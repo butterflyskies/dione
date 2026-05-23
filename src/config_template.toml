@@ -13,3 +13,9 @@ admins = []             # Discord user IDs that receive access requests
 
 [delivery]
 text_chunk_limit = 2000
+
+# [render]
+# text_color = "#1a1a2e"   # Text color for rendered math
+# font_size_pt = 16        # Font size in points
+# margin_pt = 8            # Page margin in points
+# pixel_per_pt = 3.0       # Render resolution (pixels per point)

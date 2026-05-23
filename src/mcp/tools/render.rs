@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use typst::layout::PagedDocument;
 use typst_as_lib::TypstEngine;
 
+use crate::config::RenderConfig;
 use crate::mcp::tools::messaging::MessagingCtx;
 
 const MATH_TEMPLATE: &str = r##"
@@ -10,10 +11,8 @@ const MATH_TEMPLATE: &str = r##"
 $<<<MATH_CONTENT>>>$
 "##;
 
-const PIXEL_PER_PT: f32 = 3.0;
-
 /// Render a LaTeX expression to PNG bytes.
-pub fn render_latex_to_png(latex: &str) -> Result<Vec<u8>, String> {
+pub fn render_latex_to_png(latex: &str, config: &RenderConfig) -> Result<Vec<u8>, String> {
     if latex.contains(r"\iftypst") {
         return Err("\\iftypst is not supported".to_string());
     }
@@ -26,7 +25,7 @@ pub fn render_latex_to_png(latex: &str) -> Result<Vec<u8>, String> {
     }
 
     let typst_math = fixup_mitex_output(&typst_math);
-    render_typst_math_to_png(&typst_math)
+    render_typst_math_to_png(&typst_math, config)
 }
 
 /// Fix known mitex output quirks.
@@ -45,8 +44,12 @@ fn fixup_mitex_output(typst_math: &str) -> String {
 }
 
 /// Render a Typst math expression to PNG bytes.
-fn render_typst_math_to_png(typst_math: &str) -> Result<Vec<u8>, String> {
-    let source = MATH_TEMPLATE.replace("<<<MATH_CONTENT>>>", typst_math);
+fn render_typst_math_to_png(typst_math: &str, config: &RenderConfig) -> Result<Vec<u8>, String> {
+    let source = MATH_TEMPLATE
+        .replace("<<<MATH_CONTENT>>>", typst_math)
+        .replace("<<<MARGIN>>>", &format!("{}pt", config.margin_pt))
+        .replace("<<<FONT_SIZE>>>", &format!("{}pt", config.font_size_pt))
+        .replace("<<<TEXT_COLOR>>>", &config.text_color);
 
     // Build a fresh engine for each render — the source changes each time and
     // TypstEngine binds sources at construction.  Font data comes from
@@ -66,7 +69,7 @@ fn render_typst_math_to_png(typst_math: &str) -> Result<Vec<u8>, String> {
         return Err("typst produced no pages".to_string());
     }
 
-    let pixmap = typst_render::render(&doc.pages[0], PIXEL_PER_PT);
+    let pixmap = typst_render::render(&doc.pages[0], config.pixel_per_pt);
     pixmap
         .encode_png()
         .map_err(|e| format!("PNG encode error: {e}"))
@@ -74,8 +77,9 @@ fn render_typst_math_to_png(typst_math: &str) -> Result<Vec<u8>, String> {
 
 // ── render_latex tool ────────────────────────────────────────────────────────
 
-pub async fn render_latex(latex: &str) -> Value {
-    match render_latex_to_png(latex) {
+pub async fn render_latex(latex: &str, state_dir: &camino::Utf8Path) -> Value {
+    let config = crate::config::load_config(state_dir);
+    match render_latex_to_png(latex, &config.render) {
         Ok(png_bytes) => {
             let tmp = match tempfile::Builder::new()
                 .prefix("dione-latex-")
@@ -116,7 +120,8 @@ pub async fn render_latex_to_channel(
         return e;
     }
 
-    let png_bytes = match render_latex_to_png(latex) {
+    let config = crate::config::load_config(&ctx.state_dir);
+    let png_bytes = match render_latex_to_png(latex, &config.render) {
         Ok(bytes) => bytes,
         Err(e) => return json!({ "error": e }),
     };

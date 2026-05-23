@@ -34,6 +34,7 @@ pub struct Config {
     pub delivery: DeliveryConfig,
     pub access_requests: AccessRequestsConfig,
     pub voice: VoiceConfig,
+    pub render: RenderConfig,
 }
 
 /// Access control configuration.
@@ -166,6 +167,27 @@ impl Default for AccessRequestsConfig {
 #[serde(default)]
 pub struct VoiceConfig {
     pub enabled: bool,
+}
+
+/// LaTeX / Typst render configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RenderConfig {
+    pub text_color: String,
+    pub font_size_pt: u8,
+    pub margin_pt: u8,
+    pub pixel_per_pt: f32,
+}
+
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            text_color: "#1a1a2e".to_string(),
+            font_size_pt: 16,
+            margin_pt: 8,
+            pixel_per_pt: 3.0,
+        }
+    }
 }
 
 // ── Loaded config (pre-parsed for hot-path performance) ──────────────────────

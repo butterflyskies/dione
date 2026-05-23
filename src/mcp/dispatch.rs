@@ -188,7 +188,7 @@ pub(crate) async fn call_tool(
                 .get("latex")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing latex".to_string())?;
-            render_latex(latex).await
+            render_latex(latex, &server.state_dir).await
         }
         "render_latex_to_channel" => {
             let ctx = server.messaging_ctx();
