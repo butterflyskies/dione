@@ -5,8 +5,8 @@ use typst_as_lib::TypstEngine;
 use crate::mcp::tools::messaging::MessagingCtx;
 
 const MATH_TEMPLATE: &str = r##"
-#set page(width: auto, height: auto, margin: 4pt)
-#set text(size: 16pt, fill: rgb("#e0e0e0"))
+#set page(width: auto, height: auto, margin: <<<MARGIN>>>)
+#set text(size: <<<FONT_SIZE>>>, fill: rgb("<<<TEXT_COLOR>>>"))
 $<<<MATH_CONTENT>>>$
 "##;
 
