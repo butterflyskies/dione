@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-07-29
+
+### Added
+- **Construct nameplate provider.** Bot-to-bot pronoun enrichment via self-attested
+  `construct-nameplates` YAML registry, parallel to PronounDB for humans. Nameplates
+  are fetched from GitHub, cached with TTL, sanitized against injection, and
+  size-bounded. Negative caching prevents fetch storms during outages. Exclusion
+  list respected. (#270)
+
 ## [0.25.0] - 2026-07-26
 
 ### Added
