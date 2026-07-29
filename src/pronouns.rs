@@ -83,7 +83,11 @@ pub struct PronounProvider {
 impl PronounProvider {
     pub fn new(deadline_ms: u64, cache_ttl: Duration) -> Self {
         let client = reqwest::Client::builder()
-            .user_agent("dione/0.24.0 (https://github.com/butterflyskies/dione)")
+            .user_agent(concat!(
+                "dione/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/butterflyskies/dione)"
+            ))
             .timeout(Duration::from_millis(deadline_ms))
             .build()
             .expect("failed to build reqwest client");

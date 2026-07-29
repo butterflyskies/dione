@@ -142,24 +142,39 @@ pub struct Handler {
 }
 
 impl Handler {
+    /// Enriches a display name with pronoun information from the appropriate
+    /// provider: nameplates for bot users, PronounDB for humans. Respects
+    /// the exclusion list for both paths.
+    async fn resolve_enriched_name(
+        &self,
+        user_id: u64,
+        is_bot: bool,
+        base_name: &str,
+    ) -> String {
+        if is_bot {
+            if let Some(svc) = self.nameplate_service.as_ref() {
+                svc.resolve_display_name(user_id, base_name).await
+            } else {
+                base_name.to_string()
+            }
+        } else {
+            let service = match self.pronoun_service.as_ref() {
+                Some(s) => s,
+                None => return base_name.to_string(),
+            };
+            if service.is_excluded(user_id) {
+                return base_name.to_string();
+            }
+            service.resolve_display_name(user_id, base_name).await
+        }
+    }
+
     async fn resolve_pronoun_name(&self, msg: &Message) -> Option<PronounDisplayName> {
         let user_id = msg.author.id.get();
         let base_name = resolve_user_identity(Some(&display_name(msg)), Some(&msg.author.name));
-
-        // Route bots to nameplate provider, humans to PronounDB.
-        let resolved = if msg.author.bot {
-            if let Some(svc) = self.nameplate_service.as_ref() {
-                svc.resolve_display_name(user_id, &base_name).await
-            } else {
-                return None;
-            }
-        } else {
-            let service = self.pronoun_service.as_ref()?;
-            if service.is_excluded(user_id) {
-                return None;
-            }
-            service.resolve_display_name(user_id, &base_name).await
-        };
+        let resolved = self
+            .resolve_enriched_name(user_id, msg.author.bot, &base_name)
+            .await;
 
         if resolved == base_name {
             None
@@ -499,18 +514,10 @@ impl EventHandler for Handler {
                 .as_ref()
                 .map(display_name)
                 .unwrap_or_else(|| display_name_from_user(author));
-            let mut sender_name = resolve_user_identity(Some(&resolved), Some(&author.name));
-            if author.bot {
-                if let Some(svc) = &self.nameplate_service {
-                    sender_name = svc
-                        .resolve_display_name(author.id.get(), &sender_name)
-                        .await;
-                }
-            } else if let Some(svc) = &self.pronoun_service {
-                sender_name = svc
-                    .resolve_display_name(author.id.get(), &sender_name)
-                    .await;
-            }
+            let base_name = resolve_user_identity(Some(&resolved), Some(&author.name));
+            let sender_name = self
+                .resolve_enriched_name(author.id.get(), author.bot, &base_name)
+                .await;
             state.cache_username(author.id.get(), sender_name.clone());
             sender_name
         };
