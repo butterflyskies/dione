@@ -91,10 +91,10 @@ impl NameplateProvider {
         // Fast path: read lock, check TTL.
         {
             let cache = self.cache.read().await;
-            if let Some(ref cached) = *cache {
-                if cached.fetched_at.elapsed() < self.ttl {
-                    return Arc::clone(&cached.entries);
-                }
+            if let Some(ref cached) = *cache
+                && cached.fetched_at.elapsed() < self.ttl
+            {
+                return Arc::clone(&cached.entries);
             }
         }
 
@@ -156,15 +156,15 @@ impl NameplateProvider {
             };
 
         // Check Content-Length before buffering (if the header is present).
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_RESPONSE_BYTES {
-                tracing::warn!(
-                    content_length = len,
-                    max = MAX_RESPONSE_BYTES,
-                    "nameplates response too large, skipping"
-                );
-                return None;
-            }
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_RESPONSE_BYTES
+        {
+            tracing::warn!(
+                content_length = len,
+                max = MAX_RESPONSE_BYTES,
+                "nameplates response too large, skipping"
+            );
+            return None;
         }
 
         let body = match resp.text().await {
@@ -201,22 +201,20 @@ fn parse_nameplates(file: NameplatesFile) -> Option<HashMap<u64, Nameplate>> {
     let entries: HashMap<u64, Nameplate> = file
         .nameplates
         .into_iter()
-        .filter_map(|(id_str, raw)| {
-            match id_str.parse::<u64>() {
-                Ok(id) => {
-                    let pronouns: Vec<String> = raw
-                        .pronouns
-                        .into_iter()
-                        .take(MAX_PRONOUN_SETS)
-                        .map(|p| sanitize_nameplate_string(&p, MAX_PRONOUN_LEN))
-                        .filter(|p| !p.is_empty())
-                        .collect();
-                    Some((id, Nameplate { pronouns }))
-                }
-                Err(_) => {
-                    tracing::warn!(key = %id_str, "nameplates entry has non-numeric id, skipping");
-                    None
-                }
+        .filter_map(|(id_str, raw)| match id_str.parse::<u64>() {
+            Ok(id) => {
+                let pronouns: Vec<String> = raw
+                    .pronouns
+                    .into_iter()
+                    .take(MAX_PRONOUN_SETS)
+                    .map(|p| sanitize_nameplate_string(&p, MAX_PRONOUN_LEN))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                Some((id, Nameplate { pronouns }))
+            }
+            Err(_) => {
+                tracing::warn!(key = %id_str, "nameplates entry has non-numeric id, skipping");
+                None
             }
         })
         .collect();
@@ -392,10 +390,8 @@ nameplates:
 
     #[test]
     fn test_format_nameplate_name_multiple_pronouns() {
-        let result = format_nameplate_name(
-            "Syne",
-            &["she/her".to_string(), "they/them".to_string()],
-        );
+        let result =
+            format_nameplate_name("Syne", &["she/her".to_string(), "they/them".to_string()]);
         assert_eq!(result, "Syne (she/her or they/them)");
     }
 

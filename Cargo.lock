@@ -796,6 +796,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "serde_yaml",
  "serenity",
  "sha2",
  "tempfile",

@@ -145,12 +145,7 @@ impl Handler {
     /// Enriches a display name with pronoun information from the appropriate
     /// provider: nameplates for bot users, PronounDB for humans. Respects
     /// the exclusion list for both paths.
-    async fn resolve_enriched_name(
-        &self,
-        user_id: u64,
-        is_bot: bool,
-        base_name: &str,
-    ) -> String {
+    async fn resolve_enriched_name(&self, user_id: u64, is_bot: bool, base_name: &str) -> String {
         if is_bot {
             if let Some(svc) = self.nameplate_service.as_ref() {
                 svc.resolve_display_name(user_id, base_name).await

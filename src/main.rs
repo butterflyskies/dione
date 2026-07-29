@@ -198,11 +198,13 @@ async fn main() -> Result<()> {
     // dedicated [nameplates] config section can be added when the tuning
     // requirements diverge.
     let nameplate_service = if config.raw.pronouns.enabled {
-        Some(std::sync::Arc::new(dione::nameplates::NameplateService::new(
-            config.pronoun_excluded.clone(),
-            config.raw.pronouns.deadline_ms,
-            std::time::Duration::from_secs(config.raw.pronouns.cache_ttl_seconds),
-        )))
+        Some(std::sync::Arc::new(
+            dione::nameplates::NameplateService::new(
+                config.pronoun_excluded.clone(),
+                config.raw.pronouns.deadline_ms,
+                std::time::Duration::from_secs(config.raw.pronouns.cache_ttl_seconds),
+            ),
+        ))
     } else {
         None
     };
