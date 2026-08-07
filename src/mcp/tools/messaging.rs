@@ -11,7 +11,7 @@ use serenity::model::id::{ChannelId, MessageId, UserId};
 use tokio::sync::mpsc;
 
 use crate::config::{ChunkMode, DmPolicy, LoadedConfig};
-use crate::contradictionary::Action;
+use crate::contradictionary::{Action, BlockOutcome, DiaryRecord, append_diary_record};
 use crate::discord::chunk;
 use crate::discord::events::NotificationEvent;
 use crate::gate::OutboundGate;
@@ -553,6 +553,10 @@ async fn deliver_prepared_reply(
             reason = %ticket.reason,
             "contradictionary held outbound message"
         );
+        // Record the hold in the durable diary — the gate firing is an
+        // evaluation, and every evaluation is recorded.
+        let pattern = ticket.reason.to_string();
+        append_diary_records(ctx, &[DiaryRecord::held_now(&pattern, &content)]);
         return bounce_json(&ticket);
     }
 
@@ -581,6 +585,18 @@ fn bounce_json(ticket: &BounceTicket) -> Value {
         "error": format!("\u{26a0}\u{fe0f} held by contradictionary: {}", ticket.reason),
         "held": held,
     })
+}
+
+fn append_diary_records(ctx: &MessagingCtx, records: &[DiaryRecord]) {
+    for record in records {
+        if let Err(e) = append_diary_record(ctx.state_dir.as_std_path(), record) {
+            tracing::warn!(
+                error = %e,
+                action = ?record.action,
+                "failed to append contradictionary record to diary"
+            );
+        }
+    }
 }
 
 /// Send one [`ReplyRequest`] to Discord: typing indicator, chunking, reply
@@ -613,16 +629,38 @@ async fn deliver_reply(
         .map(|c| c.check(content))
         .unwrap_or_default();
 
-    if !contradictionary_hits.is_empty() {
-        let patterns: Vec<&str> = contradictionary_hits
-            .iter()
-            .map(|h| h.pattern.as_str())
-            .collect();
-        tracing::info!(
-            channel = %ch,
-            patterns = ?patterns,
-            "contradictionary flagged outbound message"
-        );
+    if let Some(ref contradictionary) = ctx.config.contradictionary {
+        // Record log/celebrate tiers in the durable diary. Block hits are
+        // irrelevant here — the judge already ruled — but the quiet tiers
+        // describe *sent* text and land only through the diary.
+        match contradictionary.evaluate_block(&contradictionary_hits, content, true) {
+            BlockOutcome::Clear => {}
+            BlockOutcome::Overridden(records) => {
+                if let Some(first) = records.first() {
+                    tracing::info!(
+                        channel = %ch,
+                        pattern = %first.pattern,
+                        "contradictionary block overridden via no_rly"
+                    );
+                }
+                append_diary_records(ctx, &records);
+            }
+            BlockOutcome::Recorded(records) => append_diary_records(ctx, &records),
+            BlockOutcome::Rejected { .. } => {
+                // Should not happen in deliver_reply — the judge already cleared.
+            }
+        }
+        if !contradictionary_hits.is_empty() {
+            let patterns: Vec<&str> = contradictionary_hits
+                .iter()
+                .map(|h| h.pattern.as_str())
+                .collect();
+            tracing::info!(
+                channel = %ch,
+                patterns = ?patterns,
+                "contradictionary flagged outbound message"
+            );
+        }
     }
 
     // Fire typing indicator now that we've committed to sending a reply.
