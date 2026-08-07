@@ -201,10 +201,10 @@ async fn reply_block_reports_all_blocked_patterns() {
     assert_eq!(reasons.len(), 2);
 }
 
-/// Warn hits don't bounce. The message would send (fails here because fake
+/// Log hits don't bounce. The message would send (fails here because fake
 /// HTTP), but crucially it does NOT return the contradictionary hold.
 #[tokio::test]
-async fn reply_warn_does_not_block() {
+async fn reply_log_does_not_block() {
     let (_dir, ctx) = test_ctx(config_with_contradictionary(ariadne_entries()));
 
     let result = messaging::reply(
@@ -222,13 +222,13 @@ async fn reply_warn_does_not_block() {
         let msg = error.as_str().unwrap_or("");
         assert!(
             !msg.contains("contradictionary"),
-            "warn hits must not trigger the bounce path, got: {msg}"
+            "log hits must not trigger the bounce path, got: {msg}"
         );
     }
     assert_eq!(
         ctx.no_rly.pending().await,
         0,
-        "warn must not queue anything"
+        "log must not queue anything"
     );
 }
 

@@ -600,7 +600,7 @@ fn append_diary_records(ctx: &MessagingCtx, records: &[DiaryRecord]) {
 }
 
 /// Send one [`ReplyRequest`] to Discord: typing indicator, chunking, reply
-/// threading, and post-send warn/celebrate self-reacts. This is the path
+/// threading, and post-send celebrate self-reacts. This is the path
 /// shared by judged sends and by release/rephrase — the outbound channel
 /// gate is re-checked here so a held message cannot outlive a config change
 /// that revoked its channel.
@@ -617,11 +617,11 @@ async fn deliver_reply(
 
     // Seam cost: a clean send scans the contradictionary twice — once as the
     // judge in `reply` (for block-tier bounces) and again here for the
-    // warn/celebrate self-reacts. The two are deliberately separate concerns
+    // celebrate self-reacts. The two are deliberately separate concerns
     // (the judge gates delivery; these reactions ride along after it), and a
     // bounce path never reaches here, so the second scan only runs on sends
     // that were already going out. Block hits are irrelevant here (the judge
-    // already ruled); warn/log/celebrate ride along on every path out.
+    // already ruled); log/celebrate ride along on every path out.
     let contradictionary_hits = ctx
         .config
         .contradictionary

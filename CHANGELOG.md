@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [0.32.0] - 2026-08-07
 
 ### Added
-- **Durable diary sink for all four contradictionary tiers.** Every gate
-  evaluation -- block (held and crossed), log, and celebrate -- now appends
+- **Durable diary sink for all four contradictionary diary outcomes.** Every
+  gate evaluation -- held block, crossed block, log, and celebrate -- now appends
   a JSONL record to `contradictionary.jsonl` under the channel state
   directory. Each line self-identifies via an `action` field, so the single
   sink stays partitionable (`jq 'select(.action == "celebrate")'`).
