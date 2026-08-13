@@ -39,7 +39,8 @@ pub(crate) fn tools_list(mode: TransportMode) -> Value {
                     "reply_to_message_id": { "type": "string", "description": "Optional message ID to reply to" },
                     "suppress_ping": { "type": "boolean", "description": "When true, the reply will not ping the user being replied to (default: false)" },
                     "no_rly": { "type": "boolean", "description": "Consent-gate override for the contradictionary block action. A blocked send returns an error naming the matched pattern (⚠️ blocked: <pattern>); resend the identical message with no_rly=true to bypass the block, send anyway, and record a durable diary entry. No effect on non-blocked messages (default: false)." },
-                    "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass for this send. Every bypass is audited. This does not bypass the contradictionary; use no_rly for that legacy gate." }
+                    "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass for this send. Every bypass is audited. This does not bypass the contradictionary; use no_rly for that legacy gate." },
+                    "evidence_keys": evidence_keys_schema()
                 }
             })),
             tool("react", "Add a reaction to a message", json!({
@@ -151,7 +152,8 @@ pub(crate) fn tools_list(mode: TransportMode) -> Value {
                 "properties": {
                     "user_id": { "type": "string", "description": "Discord user ID to send the DM to" },
                     "content": { "type": "string", "description": "Message content to send" },
-                    "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass; every bypass is audited." }
+                    "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass; every bypass is audited." },
+                    "evidence_keys": evidence_keys_schema()
                 }
             })),
             tool("list_guilds", "List guilds the bot is in", json!({
@@ -442,5 +444,22 @@ pub(crate) fn tool(name: &str, description: &str, input_schema: Value) -> Value 
         "name": name,
         "description": description,
         "inputSchema": input_schema,
+    })
+}
+
+fn evidence_keys_schema() -> Value {
+    json!({
+        "type": "array",
+        "maxItems": crate::evidence::MAX_EVIDENCE_REFS,
+        "items": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]*$",
+            "maxLength": 20
+        },
+        "description": format!(
+            "Canonical positive decimal u64 strings naming opaque keys into the Vaelii evidence bridge. JSON numbers are rejected to avoid precision loss. Dione encodes each as exactly eight big-endian bytes using unpadded base64url and appends terminal [🔍=v1:<token>] markers; at most {} references and {} aggregate marker bytes. A locator is author-offered evidence, not verification.",
+            crate::evidence::MAX_EVIDENCE_REFS,
+            crate::evidence::MAX_EVIDENCE_MARKER_BYTES,
+        )
     })
 }

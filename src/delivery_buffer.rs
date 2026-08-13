@@ -26,6 +26,11 @@ struct ChannelBuffer {
 pub enum BufferResult {
     /// Event should be forwarded immediately (not buffered).
     Immediate(Box<NotificationEvent>),
+    /// Older same-channel events must be delivered before this immediate event.
+    FlushThenImmediate {
+        preceding: Vec<NotificationEvent>,
+        event: Box<NotificationEvent>,
+    },
     /// Event was buffered; will be flushed at the channel's deadline.
     Buffered,
 }
@@ -38,9 +43,14 @@ impl DeliveryBuffer {
     /// Offer an event to the buffer. Returns `Immediate` for events that
     /// should not be buffered (non-channel events, or channels with delay=0).
     pub fn buffer_event(&mut self, event: NotificationEvent, delay_ms: u64) -> BufferResult {
-        // No delay → immediate passthrough regardless of event type.
-        if delay_ms == 0 {
-            return BufferResult::Immediate(Box::new(event));
+        // Legacy compact batch formats have no structured evidence field.
+        // Evidence-bearing messages remain individual notifications so their
+        // parsed locators and Discord-derived author attribution survive.
+        // Ordinary channel events also become immediate when a live config
+        // change removes their delay. In both cases, drain older same-channel
+        // events first so the immediate path cannot overtake them.
+        if event.has_offered_evidence() || delay_ms == 0 {
+            return self.immediate_in_channel_order(event);
         }
 
         // Non-channel events (Trace, PermissionResponse, ConfigError) always
@@ -68,6 +78,26 @@ impl DeliveryBuffer {
 
         buf.events.push_back(event);
         BufferResult::Buffered
+    }
+
+    fn immediate_in_channel_order(&mut self, event: NotificationEvent) -> BufferResult {
+        if !is_channel_event(&event) {
+            return BufferResult::Immediate(Box::new(event));
+        }
+
+        let channel_id = extract_channel_id(&event);
+        let preceding = self
+            .channels
+            .remove(&channel_id)
+            .map_or_else(Vec::new, |buffer| buffer.events.into_iter().collect());
+        if preceding.is_empty() {
+            BufferResult::Immediate(Box::new(event))
+        } else {
+            BufferResult::FlushThenImmediate {
+                preceding,
+                event: Box::new(event),
+            }
+        }
     }
 
     /// Returns the earliest flush deadline across all non-empty channel
@@ -188,6 +218,207 @@ mod tests {
             message: "trace msg".to_string(),
             fields: vec![],
         }
+    }
+
+    #[test]
+    fn evidence_bearing_message_bypasses_delayed_coalescing() {
+        let mut event = msg_event(42);
+        let NotificationEvent::Message(message) = &mut event else {
+            panic!("message fixture");
+        };
+        message.content = "claim [🔍=v1:AAAAAAAAAAw]".to_string();
+        let mut buffer = DeliveryBuffer::new();
+
+        assert!(matches!(
+            buffer.buffer_event(event, 500),
+            BufferResult::Immediate(_)
+        ));
+        assert!(buffer.flush_all().is_empty());
+    }
+
+    #[test]
+    fn evidence_message_flushes_older_same_channel_events_first() {
+        let mut buffer = DeliveryBuffer::new();
+        let mut older = msg_event(42);
+        let NotificationEvent::Message(message) = &mut older else {
+            panic!("message fixture");
+        };
+        message.content = "older".to_string();
+        assert!(matches!(
+            buffer.buffer_event(older, 500),
+            BufferResult::Buffered
+        ));
+
+        let mut evidence = msg_event(42);
+        let NotificationEvent::Message(message) = &mut evidence else {
+            panic!("message fixture");
+        };
+        message.content = "claim [🔍=v1:AAAAAAAAAAw]".to_string();
+        let BufferResult::FlushThenImmediate { preceding, event } =
+            buffer.buffer_event(evidence, 500)
+        else {
+            panic!("evidence event must flush its predecessors");
+        };
+
+        assert_eq!(preceding.len(), 1);
+        let NotificationEvent::Message(older) = &preceding[0] else {
+            panic!("older message");
+        };
+        assert_eq!(older.content, "older");
+        assert!(event.has_offered_evidence());
+        assert!(buffer.flush_all().is_empty());
+    }
+
+    #[test]
+    fn evidence_message_flushes_predecessors_after_delay_changes_to_zero() {
+        let mut buffer = DeliveryBuffer::new();
+        assert!(matches!(
+            buffer.buffer_event(msg_event(42), 500),
+            BufferResult::Buffered
+        ));
+        let mut evidence = msg_event(42);
+        let NotificationEvent::Message(message) = &mut evidence else {
+            panic!("message fixture");
+        };
+        message.content = "claim [🔍=v1:AAAAAAAAAAw]".to_string();
+
+        let BufferResult::FlushThenImmediate { preceding, .. } =
+            buffer.buffer_event(evidence, 0)
+        else {
+            panic!("configuration change must not reorder the channel");
+        };
+        assert_eq!(preceding.len(), 1);
+    }
+
+    #[test]
+    fn ordinary_message_flushes_predecessors_after_delay_changes_to_zero() {
+        let mut buffer = DeliveryBuffer::new();
+        let mut older = msg_event(42);
+        let NotificationEvent::Message(message) = &mut older else {
+            panic!("message fixture");
+        };
+        message.content = "older".to_string();
+        assert!(matches!(
+            buffer.buffer_event(older, 500),
+            BufferResult::Buffered
+        ));
+
+        let mut current = msg_event(42);
+        let NotificationEvent::Message(message) = &mut current else {
+            panic!("message fixture");
+        };
+        message.content = "current".to_string();
+        let BufferResult::FlushThenImmediate { preceding, event } = buffer.buffer_event(current, 0)
+        else {
+            panic!("configuration change must preserve ordinary message FIFO");
+        };
+
+        assert_eq!(preceding.len(), 1);
+        let NotificationEvent::Message(older) = &preceding[0] else {
+            panic!("older message");
+        };
+        let NotificationEvent::Message(current) = *event else {
+            panic!("current message");
+        };
+        assert_eq!(older.content, "older");
+        assert_eq!(current.content, "current");
+        assert!(buffer.flush_all().is_empty());
+    }
+
+    #[test]
+    fn ordinary_edit_flushes_predecessors_after_delay_changes_to_zero() {
+        let mut buffer = DeliveryBuffer::new();
+        assert!(matches!(
+            buffer.buffer_event(msg_event(42), 500),
+            BufferResult::Buffered
+        ));
+        let edit = NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(42),
+            message_id: MessageId::new(1),
+            user: "alice".to_string(),
+            user_id: UserId::new(100),
+            new_content: "edited".to_string(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        };
+
+        let BufferResult::FlushThenImmediate { preceding, event } = buffer.buffer_event(edit, 0)
+        else {
+            panic!("configuration change must preserve ordinary edit FIFO");
+        };
+
+        assert_eq!(preceding.len(), 1);
+        assert!(matches!(preceding[0], NotificationEvent::Message(_)));
+        assert!(matches!(*event, NotificationEvent::MessageEdit { .. }));
+        assert!(buffer.flush_all().is_empty());
+    }
+
+    #[test]
+    fn malformed_marker_remains_eligible_for_coalescing() {
+        let mut event = msg_event(42);
+        let NotificationEvent::Message(message) = &mut event else {
+            panic!("message fixture");
+        };
+        message.content = "claim [🔍=v1:short]".to_string();
+        let mut buffer = DeliveryBuffer::new();
+
+        assert!(matches!(
+            buffer.buffer_event(event, 500),
+            BufferResult::Buffered
+        ));
+    }
+
+    #[test]
+    fn edit_coalescing_tracks_only_the_marker_in_current_content() {
+        let edit = |new_content: &str| NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(42),
+            message_id: MessageId::new(1),
+            user: "alice".to_string(),
+            user_id: UserId::new(100),
+            new_content: new_content.to_string(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        };
+        let mut buffer = DeliveryBuffer::new();
+
+        assert!(matches!(
+            buffer.buffer_event(edit("edited [🔍=v1:AAAAAAAAAAw]"), 500),
+            BufferResult::Immediate(_)
+        ));
+        assert!(matches!(
+            buffer.buffer_event(edit("edited"), 500),
+            BufferResult::Buffered
+        ));
+    }
+
+    #[test]
+    fn evidence_edit_flushes_older_same_channel_events_first() {
+        let mut buffer = DeliveryBuffer::new();
+        assert!(matches!(
+            buffer.buffer_event(msg_event(42), 500),
+            BufferResult::Buffered
+        ));
+        let evidence_edit = NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(42),
+            message_id: MessageId::new(1),
+            user: "alice".to_string(),
+            user_id: UserId::new(100),
+            new_content: "edited [🔍=v1:AAAAAAAAAAw]".to_string(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        };
+
+        let BufferResult::FlushThenImmediate { preceding, event } =
+            buffer.buffer_event(evidence_edit, 500)
+        else {
+            panic!("evidence edit must flush its predecessors");
+        };
+        assert_eq!(preceding.len(), 1);
+        assert!(matches!(preceding[0], NotificationEvent::Message(_)));
+        assert!(matches!(*event, NotificationEvent::MessageEdit { .. }));
     }
 
     #[test]
@@ -395,6 +626,10 @@ mod proptests {
                         let event = events[event_idx % pool_size].clone();
                         match buf.buffer_event(event, *delay_ms) {
                             BufferResult::Immediate(_) => total_immediate += 1,
+                            BufferResult::FlushThenImmediate { preceding, .. } => {
+                                total_flushed += preceding.len();
+                                total_immediate += 1;
+                            }
                             BufferResult::Buffered => total_buffered += 1,
                         }
                     }
@@ -507,6 +742,9 @@ mod proptests {
                         let event = events[event_idx % pool_size].clone();
                         match buf.buffer_event(event, *delay_ms) {
                             BufferResult::Immediate(_) => {} // not tracked
+                            BufferResult::FlushThenImmediate { preceding, .. } => {
+                                total_flushed_ready += preceding.len();
+                            }
                             BufferResult::Buffered => total_buffered += 1,
                         }
                     }

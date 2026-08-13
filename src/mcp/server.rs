@@ -244,6 +244,19 @@ pub async fn run(
                                 break;
                             }
                         }
+                        BufferResult::FlushThenImmediate { preceding, event } => {
+                            if let Err(error) = deliver_flushed(&notification_sink, preceding, tz).await {
+                                tracing::error!(error = %error, "inbound FIFO flush failed; shutting down");
+                                cancel_notif.cancel();
+                                break;
+                            }
+                            let notification = (*event).into_notification();
+                            if let Err(error) = notification_sink.deliver(&notification).await {
+                                tracing::error!(error = %error, "inbound delivery failed; shutting down");
+                                cancel_notif.cancel();
+                                break;
+                            }
+                        }
                         BufferResult::Buffered => {
                             // Will be flushed when the deadline fires.
                         }
@@ -745,6 +758,9 @@ mod tests {
         let result = buf.buffer_event(message_event(42), 0);
         let notification = match result {
             BufferResult::Immediate(event) => (*event).into_notification(),
+            BufferResult::FlushThenImmediate { .. } => {
+                panic!("delay=0 cannot require a preceding flush")
+            }
             BufferResult::Buffered => panic!("expected Immediate for delay=0"),
         };
         assert_eq!(notification["jsonrpc"], "2.0");

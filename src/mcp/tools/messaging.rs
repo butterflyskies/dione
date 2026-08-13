@@ -11,6 +11,10 @@ use serenity::model::id::{ChannelId, MessageId, UserId};
 use crate::config::{ChunkMode, DmPolicy, LoadedConfig};
 use crate::contradictionary::{Action, BlockOutcome, append_diary_record};
 use crate::discord::chunk;
+use crate::evidence::{
+    VaeliiEvidenceKey, append_markers, locator_metadata, parse_evidence_locators,
+    project_evidence,
+};
 use crate::gate::OutboundGate;
 use crate::pre_send::{
     ChannelType as HookChannelType, ConstructId, HookContext, HookDecision, HookName,
@@ -157,6 +161,7 @@ struct OutboundDraft<'a> {
     text: &'a str,
     reply_to: Option<MessageId>,
     pre_send: PreSendOptions<'a>,
+    evidence_keys: &'a [VaeliiEvidenceKey],
 }
 
 impl<'a> OutboundDraft<'a> {
@@ -171,6 +176,7 @@ impl<'a> OutboundDraft<'a> {
             text,
             reply_to,
             pre_send,
+            evidence_keys: &[],
         }
     }
 
@@ -180,7 +186,13 @@ impl<'a> OutboundDraft<'a> {
             text,
             reply_to: None,
             pre_send,
+            evidence_keys: &[],
         }
+    }
+
+    fn with_evidence(mut self, evidence_keys: &'a [VaeliiEvidenceKey]) -> Self {
+        self.evidence_keys = evidence_keys;
+        self
     }
 }
 
@@ -235,7 +247,7 @@ async fn prepare_outbound(
     let Some((pipeline, no_rly)) = prepared_pipeline else {
         return Ok(PreparedOutbound {
             destination: draft.destination,
-            text: draft.text.to_owned(),
+            text: append_markers(draft.text, draft.evidence_keys),
             reply_to: draft.reply_to,
             surface: draft.pre_send.surface,
         });
@@ -258,7 +270,7 @@ async fn prepare_outbound(
             }
         }
     };
-    let hook_context = HookContext::new(
+    let mut hook_context = HookContext::new(
         draft.text,
         draft.destination,
         channel_type,
@@ -267,6 +279,17 @@ async fn prepare_outbound(
     .with_author_id(ctx.author_id)
     .with_reply_to(draft.reply_to)
     .with_metadata("outbound_surface", draft.pre_send.surface.as_str());
+    if !draft.evidence_keys.is_empty() {
+        // Rewrites operate on marker-free prose. The hook and sink context
+        // carries the canonical locators and transport phase needed to
+        // reconstruct the exact suffix appended after the final rewrite.
+        hook_context = hook_context
+            .with_metadata("evidence_locators", locator_metadata(draft.evidence_keys))
+            .with_metadata(
+                "evidence_transport",
+                "terminal-visible-suffix-v1-after-hooks",
+            );
+    }
     let outcome =
         match tokio::task::spawn_blocking(move || pipeline.run(&hook_context, &no_rly)).await {
             Ok(Ok(outcome)) => outcome,
@@ -317,7 +340,10 @@ async fn prepare_outbound(
 
     Ok(PreparedOutbound {
         destination,
-        text: outcome.final_text().unwrap_or(draft.text).to_owned(),
+        text: append_markers(
+            outcome.final_text().unwrap_or(draft.text),
+            draft.evidence_keys,
+        ),
         reply_to,
         surface: draft.pre_send.surface,
     })
@@ -377,6 +403,35 @@ pub async fn reply_with_hook_overrides(
     no_rly: bool,
     no_rly_hooks: &[HookName],
 ) -> Value {
+    reply_with_evidence_and_hook_overrides(
+        ctx,
+        channel_id,
+        content,
+        reply_to_message_id,
+        ReplyToolOptions {
+            suppress_ping,
+            no_rly,
+            no_rly_hooks,
+            evidence_keys: &[],
+        },
+    )
+    .await
+}
+
+pub(crate) struct ReplyToolOptions<'a> {
+    pub(crate) suppress_ping: bool,
+    pub(crate) no_rly: bool,
+    pub(crate) no_rly_hooks: &'a [HookName],
+    pub(crate) evidence_keys: &'a [VaeliiEvidenceKey],
+}
+
+pub(crate) async fn reply_with_evidence_and_hook_overrides(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    content: &str,
+    reply_to_message_id: Option<MessageId>,
+    options: ReplyToolOptions<'_>,
+) -> Value {
     let prepared = match prepare_outbound(
         ctx,
         OutboundDraft::channel(
@@ -385,21 +440,29 @@ pub async fn reply_with_hook_overrides(
             reply_to_message_id,
             PreSendOptions {
                 surface: OutboundSurface::Reply,
-                bypasses: no_rly_hooks,
+                bypasses: options.no_rly_hooks,
             },
-        ),
+        )
+        .with_evidence(options.evidence_keys),
     )
     .await
     {
         Ok(prepared) => prepared,
         Err(error) => return error,
     };
+    if !options.evidence_keys.is_empty()
+        && parse_evidence_locators(&prepared.text).is_empty()
+    {
+        return json!({
+            "error": "evidence markers cannot be attached inside quoted or fenced content"
+        });
+    }
     deliver_prepared_reply(
         ctx,
         prepared,
         ReplyTransportOptions {
-            suppress_ping,
-            no_rly,
+            suppress_ping: options.suppress_ping,
+            no_rly: options.no_rly,
         },
     )
     .await
@@ -424,6 +487,10 @@ async fn deliver_prepared_reply(
     };
     let reply_to_message_id = prepared.reply_to;
     let content = prepared.text;
+    let chunks = match outbound_chunks(&ctx.config, &content) {
+        Ok(chunks) => chunks,
+        Err(error) => return error,
+    };
 
     let ch = channel_id;
 
@@ -481,19 +548,7 @@ async fn deliver_prepared_reply(
     // Fire typing indicator now that we've committed to sending a reply.
     let _ = ctx.http.broadcast_typing(ch).await;
 
-    let limit = ctx.config.delivery.text_chunk_limit;
-    let mode = ctx.config.delivery.chunk_mode;
     let reply_mode = ctx.config.delivery.reply_to_mode;
-
-    // Determine chunk mode default.
-    let effective_mode = if limit == 0 {
-        ChunkMode::Paragraph
-    } else {
-        mode
-    };
-    let effective_limit = if limit == 0 { 2000 } else { limit };
-
-    let chunks = chunk(&content, effective_limit, effective_mode);
     let mut sent_ids: Vec<u64> = Vec::new();
     let mut first_msg_id: Option<MessageId> = None;
 
@@ -578,10 +633,38 @@ async fn deliver_prepared_reply(
         }
     }
 
-    json!({
+    let mut response = json!({
         "ok": true,
         "message_ids": sent_ids,
-    })
+    });
+    let locators = parse_evidence_locators(&content);
+    if !locators.is_empty() {
+        response["evidence_locators"] = json!(
+            locators
+                .iter()
+                .map(crate::evidence::EvidenceLocator::as_str)
+                .collect::<Vec<_>>()
+        );
+    }
+    response
+}
+
+fn outbound_chunks<'a>(config: &LoadedConfig, content: &'a str) -> Result<Vec<&'a str>, Value> {
+    let limit = config.delivery.text_chunk_limit;
+    let mode = config.delivery.chunk_mode;
+    let effective_mode = if limit == 0 {
+        ChunkMode::Paragraph
+    } else {
+        mode
+    };
+    let effective_limit = if limit == 0 { 2000 } else { limit };
+    let chunks = chunk(content, effective_limit, effective_mode);
+    if !parse_evidence_locators(content).is_empty() && chunks.len() > 1 {
+        return Err(json!({
+            "error": "evidence-bearing messages must fit in one Discord message"
+        }));
+    }
+    Ok(chunks)
 }
 
 // ── react ─────────────────────────────────────────────────────────────────────
@@ -678,7 +761,7 @@ pub async fn fetch_messages(ctx: &MessagingCtx, channel_id: ChannelId, limit: u8
 /// Serializes one message into the wire shape shared by `fetch_messages`,
 /// `fetch_new_since`, and `search_messages`, so the tools cannot drift apart.
 pub(crate) fn message_json(config: &LoadedConfig, m: &Message) -> Value {
-    json!({
+    let mut message = json!({
         "id": m.id.get().to_string(),
         "author": m.author.name,
         "author_id": m.author.id.get().to_string(),
@@ -689,7 +772,9 @@ pub(crate) fn message_json(config: &LoadedConfig, m: &Message) -> Value {
             "url": a.url,
             "size": a.size,
         })).collect::<Vec<_>>(),
-    })
+    });
+    project_evidence(&mut message, &m.content, m.author.id);
+    message
 }
 
 // ── fetch_new_since ───────────────────────────────────────────────────────────
@@ -929,6 +1014,16 @@ pub async fn send_dm_with_hook_overrides(
     content: &str,
     no_rly_hooks: &[HookName],
 ) -> Value {
+    send_dm_with_evidence_and_hook_overrides(ctx, user_id, content, no_rly_hooks, &[]).await
+}
+
+pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
+    ctx: &MessagingCtx,
+    user_id: UserId,
+    content: &str,
+    no_rly_hooks: &[HookName],
+    evidence_keys: &[VaeliiEvidenceKey],
+) -> Value {
     if ctx.config.access.dm_policy == DmPolicy::Disabled {
         return json!({ "error": "dm_policy is set to disabled; cannot initiate DMs" });
     }
@@ -942,13 +1037,25 @@ pub async fn send_dm_with_hook_overrides(
                 surface: OutboundSurface::SendDm,
                 bypasses: no_rly_hooks,
             },
-        ),
+        )
+        .with_evidence(evidence_keys),
     )
     .await
     {
         Ok(prepared) => prepared,
         Err(error) => return error,
     };
+
+    if !evidence_keys.is_empty()
+        && parse_evidence_locators(&prepared.text).is_empty()
+    {
+        return json!({
+            "error": "evidence markers cannot be attached inside quoted or fenced content"
+        });
+    }
+    if let Err(error) = outbound_chunks(&ctx.config, &prepared.text) {
+        return error;
+    }
 
     if prepared.channel_id().is_some() {
         return deliver_prepared_reply(
@@ -988,12 +1095,17 @@ pub async fn send_dm_with_hook_overrides(
         return result;
     }
 
-    let message_ids = result["message_ids"].clone();
-    json!({
-        "ok": true,
-        "channel_id": channel_id.get().to_string(),
-        "message_ids": message_ids,
-    })
+    add_dm_channel_receipt(result, channel_id)
+}
+
+fn add_dm_channel_receipt(mut result: Value, channel_id: ChannelId) -> Value {
+    if let Value::Object(fields) = &mut result {
+        fields.insert(
+            "channel_id".to_string(),
+            Value::String(channel_id.get().to_string()),
+        );
+    }
+    result
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -1070,23 +1182,19 @@ pub async fn get_message(
     }
 
     match ctx.http.get_message(channel_id, message_id).await {
-        Ok(m) => {
-            json!({
-                "id": m.id.get().to_string(),
-                "author": m.author.name,
-                "author_id": m.author.id.get().to_string(),
-                "content": m.content,
-                "timestamp": ctx.config.localize_rfc3339(&serenity_ts_to_rfc3339(&m.timestamp)),
-                "attachments": m.attachments.iter().map(|a| json!({
-                    "name": a.filename,
-                    "url": a.url,
-                    "size": a.size,
-                    "content_type": a.content_type,
-                })).collect::<Vec<_>>(),
-            })
-        }
+        Ok(m) => get_message_json(&ctx.config, &m),
         Err(e) => json!({ "error": e.to_string() }),
     }
+}
+
+fn get_message_json(config: &LoadedConfig, message: &Message) -> Value {
+    let mut projected = message_json(config, message);
+    if let Some(attachments) = projected["attachments"].as_array_mut() {
+        for (attachment, source) in attachments.iter_mut().zip(&message.attachments) {
+            attachment["content_type"] = json!(source.content_type);
+        }
+    }
+    projected
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -1117,10 +1225,13 @@ mod tests {
     use super::*;
     use crate::config::{ChannelConfig, Config};
     use crate::pre_send::{
-        Assessment, AuditTrail, ConstructFeedback, HookContext, HookDecision, HookOutput,
-        PipelineMode, PreSendHook, PreSendPipeline,
+        Assessment, AuditSink, AuditTrail, ConstructFeedback, FeedbackSink, HookContext,
+        HookDecision, HookOutput, PipelineMode, PreSendHook, PreSendPipeline, SinkError,
+        SinkFailurePolicy,
     };
     use crate::state::new_state;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn outbound_surface_strings_are_canonical() {
@@ -1143,6 +1254,12 @@ mod tests {
     }
 
     struct ContextCaptureHook(Arc<std::sync::Mutex<Option<HookContext>>>);
+
+    struct MetadataRewriteHook(Arc<std::sync::Mutex<Option<HookContext>>>);
+
+    struct ContextAuditSink(Arc<std::sync::Mutex<Option<HookContext>>>);
+
+    struct QuietFeedbackSink;
 
     struct CountingDecisionHook {
         decision: HookDecision,
@@ -1181,6 +1298,44 @@ mod tests {
         }
     }
 
+    impl PreSendHook for MetadataRewriteHook {
+        fn name(&self) -> HookName {
+            HookName::parse("metadata-rewrite").unwrap()
+        }
+
+        fn execute(&self, context: &HookContext) -> HookOutput {
+            *self.0.lock().expect("context lock") = Some(context.clone());
+            HookOutput::new(
+                HookDecision::Rewrite {
+                    text: "rewritten".to_string(),
+                },
+                ConstructFeedback::default(),
+                AuditTrail::new(vec![Assessment::new("receipt", 1.0, "rewritten")]),
+            )
+        }
+    }
+
+    impl FeedbackSink for QuietFeedbackSink {
+        fn record(
+            &self,
+            _feedback: &ConstructFeedback,
+            _context: &HookContext,
+        ) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    impl AuditSink for ContextAuditSink {
+        fn record(
+            &self,
+            _trail: &AuditTrail,
+            context: &HookContext,
+        ) -> Result<(), SinkError> {
+            *self.0.lock().expect("audit context lock") = Some(context.clone());
+            Ok(())
+        }
+    }
+
     impl PreSendHook for SurfaceHaltHook {
         fn name(&self) -> HookName {
             HookName::parse("surface-halt").unwrap()
@@ -1216,6 +1371,119 @@ mod tests {
         )
     }
 
+    async fn fake_discord_http() -> (
+        Arc<serenity::http::Http>,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake Discord API");
+        let address = listener.local_addr().expect("fake Discord API address");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    let Some(header_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or_default();
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+
+                let request_text = String::from_utf8_lossy(&request);
+                let request_line = request_text.lines().next().unwrap_or_default();
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let body = request_text
+                    .split_once("\r\n\r\n")
+                    .map_or("", |(_, body)| body);
+                captured
+                    .lock()
+                    .expect("request capture lock")
+                    .push((path.to_owned(), body.to_owned()));
+
+                let (status, response_body) = if path.ends_with("/users/@me/channels") {
+                    (
+                        "200 OK",
+                        json!({
+                            "id": "4242",
+                            "last_message_id": null,
+                            "last_pin_timestamp": null,
+                            "type": 1,
+                            "recipients": [{
+                                "id": "77",
+                                "username": "recipient",
+                                "global_name": null,
+                                "avatar": null,
+                                "discriminator": "0",
+                                "public_flags": 0,
+                                "bot": false
+                            }]
+                        })
+                        .to_string(),
+                    )
+                } else if path.ends_with("/typing") {
+                    ("204 No Content", String::new())
+                } else if path.ends_with("/messages") {
+                    let content = serde_json::from_str::<Value>(body)
+                        .ok()
+                        .and_then(|body| body["content"].as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    (
+                        "200 OK",
+                        wire_message(
+                            9001,
+                            &content,
+                            "2026-08-15T09:00:00.000000+00:00",
+                            json!([]),
+                        )
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write fake Discord response");
+            }
+        });
+        let http = serenity::http::HttpBuilder::new("fake")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+        (Arc::new(http), requests, server)
+    }
+
     fn messaging_ctx_with_halt_pipeline(
         config: LoadedConfig,
     ) -> (MessagingCtx, Arc<std::sync::Mutex<Vec<String>>>) {
@@ -1228,6 +1496,74 @@ mod tests {
         let ctx = messaging_ctx(config);
         let ctx = ctx.with_pre_send_pipeline(Arc::new(pipeline));
         (ctx, surfaces)
+    }
+
+    #[tokio::test]
+    async fn ordered_evidence_metadata_and_transport_reach_hooks_and_final_audit_context() {
+        let hook_context = Arc::new(std::sync::Mutex::new(None));
+        let audit_context = Arc::new(std::sync::Mutex::new(None));
+        let pipeline = PreSendPipeline::new(vec![Box::new(MetadataRewriteHook(Arc::clone(
+            &hook_context,
+        )))])
+        .unwrap()
+        .with_mode(PipelineMode::Enforce)
+        .with_sinks(
+            Box::new(QuietFeedbackSink),
+            Box::new(ContextAuditSink(Arc::clone(&audit_context))),
+            SinkFailurePolicy::FailClosed,
+        );
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        let ctx =
+            messaging_ctx(LoadedConfig::from_raw(raw)).with_pre_send_pipeline(Arc::new(pipeline));
+        let keys =
+            crate::evidence::parse_tool_evidence_keys(&json!({ "evidence_keys": ["34", "12"] }))
+                .unwrap();
+
+        let prepared = prepare_outbound(
+            &ctx,
+            OutboundDraft::channel(
+                ChannelId::new(42),
+                "original",
+                None,
+                PreSendOptions {
+                    surface: OutboundSurface::Reply,
+                    bypasses: &[],
+                },
+            )
+            .with_evidence(&keys),
+        )
+        .await
+        .unwrap();
+
+        let hook_context = hook_context.lock().unwrap().clone().unwrap();
+        assert_eq!(hook_context.text(), "original");
+        assert_eq!(
+            hook_context.metadata("evidence_locators"),
+            Some("v1:AAAAAAAAACI,v1:AAAAAAAAAAw")
+        );
+        assert_eq!(
+            hook_context.metadata("evidence_transport"),
+            Some("terminal-visible-suffix-v1-after-hooks")
+        );
+
+        let audit_context = audit_context.lock().unwrap().clone().unwrap();
+        assert_eq!(audit_context.text(), "rewritten");
+        assert_eq!(
+            audit_context.metadata("evidence_locators"),
+            Some("v1:AAAAAAAAACI,v1:AAAAAAAAAAw")
+        );
+        assert_eq!(
+            audit_context.metadata("evidence_transport"),
+            Some("terminal-visible-suffix-v1-after-hooks")
+        );
+        assert_eq!(
+            prepared.text,
+            "rewritten [🔍=v1:AAAAAAAAACI] [🔍=v1:AAAAAAAAAAw]"
+        );
     }
 
     #[tokio::test]
@@ -1625,6 +1961,141 @@ mod tests {
             resp["messages"].as_array().expect("messages array").len(),
             3
         );
+    }
+
+    #[test]
+    fn fetch_projection_preserves_content_and_adds_author_bound_locator() {
+        let content = "grounded [🔍=v1:AAAAAAAAAAw]";
+        let messages = from_wire(json!([wire_message(
+            3001,
+            content,
+            "2026-06-09T12:00:00.000000+00:00",
+            json!([])
+        )]));
+
+        let message = message_json(&test_config(), &messages[0]);
+        assert_eq!(message["content"], content);
+        assert_eq!(
+            message["evidence"],
+            json!([{
+                "locator": "v1:AAAAAAAAAAw",
+                "author_id": "210987654321098765"
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_bearing_multi_chunk_reply_fails_before_discord_delivery() {
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        raw.delivery.text_chunk_limit = 8;
+        let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
+        let keys = crate::evidence::parse_tool_evidence_keys(&json!({ "evidence_keys": ["12"] }))
+            .expect("valid bridge key");
+
+        let response = reply_with_evidence_and_hook_overrides(
+            &ctx,
+            ChannelId::new(42),
+            "long enough to split",
+            None,
+            ReplyToolOptions {
+                suppress_ping: false,
+                no_rly: false,
+                no_rly_hooks: &[],
+                evidence_keys: &keys,
+            },
+        )
+        .await;
+
+        assert_eq!(
+            response["error"],
+            "evidence-bearing messages must fit in one Discord message"
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_bearing_multi_chunk_dm_fails_before_dm_channel_creation() {
+        let mut raw = Config::default();
+        raw.delivery.text_chunk_limit = 8;
+        let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
+        let keys = crate::evidence::parse_tool_evidence_keys(
+            &json!({ "evidence_keys": ["12"] }),
+        )
+        .expect("valid bridge key");
+
+        let response = send_dm_with_evidence_and_hook_overrides(
+            &ctx,
+            UserId::new(42),
+            "long enough to split",
+            &[],
+            &keys,
+        )
+        .await;
+
+        assert_eq!(
+            response["error"],
+            "evidence-bearing messages must fit in one Discord message"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_contact_dm_branch_preserves_ordered_evidence_receipt() {
+        let (http, requests, server) = fake_discord_http().await;
+        let ctx = MessagingCtx::new(http, new_state(), Arc::new(test_config()), "/tmp".into());
+        let keys =
+            crate::evidence::parse_tool_evidence_keys(&json!({ "evidence_keys": ["34", "12"] }))
+                .expect("valid bridge keys");
+
+        let result =
+            send_dm_with_evidence_and_hook_overrides(&ctx, UserId::new(77), "grounded", &[], &keys)
+                .await;
+        server.abort();
+
+        assert_eq!(
+            result,
+            json!({
+                "ok": true,
+                "channel_id": "4242",
+                "message_ids": [9001],
+                "evidence_locators": ["v1:AAAAAAAAACI", "v1:AAAAAAAAAAw"],
+            })
+        );
+        let requests = requests.lock().expect("request capture lock");
+        assert!(
+            requests
+                .iter()
+                .any(|(path, _)| path.ends_with("/users/@me/channels")),
+            "the first-contact branch must create the DM channel"
+        );
+        let sent_body = requests
+            .iter()
+            .find(|(path, _)| path.ends_with("/messages"))
+            .map(|(_, body)| body)
+            .expect("the first-contact branch must send the prepared message");
+        assert_eq!(
+            serde_json::from_str::<Value>(sent_body).unwrap()["content"],
+            "grounded [🔍=v1:AAAAAAAAACI] [🔍=v1:AAAAAAAAAAw]"
+        );
+    }
+
+    #[test]
+    fn get_message_and_fetch_share_evidence_projection() {
+        let content = "grounded [🔍=v1:AAAAAAAAAAw]";
+        let messages = from_wire(json!([wire_message(
+            3001,
+            content,
+            "2026-06-09T12:00:00.000000+00:00",
+            json!([])
+        )]));
+
+        let fetched = message_json(&test_config(), &messages[0]);
+        let single = get_message_json(&test_config(), &messages[0]);
+        assert_eq!(single["content"], fetched["content"]);
+        assert_eq!(single["evidence"], fetched["evidence"]);
+        assert_eq!(single["author_id"], fetched["author_id"]);
     }
 
     #[test]

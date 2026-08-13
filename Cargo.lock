@@ -744,6 +744,7 @@ version = "0.20.0"
 dependencies = [
  "aho-corasick",
  "arc-swap",
+ "base64",
  "camino",
  "chrono",
  "chrono-tz",

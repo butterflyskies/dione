@@ -5,6 +5,7 @@
 //! line — no batch wrapping.
 
 use crate::discord::events::{MessageEvent, NotificationEvent};
+use crate::evidence::project_evidence;
 use serde_json::{Value, json};
 
 // ── Trait ────────────────────────────────────────────────────────────────────
@@ -72,6 +73,7 @@ impl IntoNotification for NotificationEvent {
                         .collect();
                     meta["attachments"] = json!(att_desc.join("; "));
                 }
+                project_evidence(&mut meta, &content, user_id);
                 json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/claude/channel",
@@ -166,6 +168,7 @@ impl IntoNotification for NotificationEvent {
                 if let Some(reply_id) = reply_to_message_id {
                     meta["reply_to_message_id"] = json!(reply_id.get().to_string());
                 }
+                project_evidence(&mut meta, &new_content, user_id);
                 json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/claude/channel",
@@ -498,5 +501,61 @@ mod tests {
         let json = event.into_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("reply_to_message_id").is_none());
+    }
+
+    #[test]
+    fn message_projects_locator_with_discord_author_and_preserves_content() {
+        let content = "grounded claim [🔍=v1:AAAAAAAAAAw]";
+        let event = NotificationEvent::Message(MessageEvent {
+            chat_id: ChannelId::new(100),
+            message_id: MessageId::new(200),
+            user: "alice".into(),
+            user_id: UserId::new(300),
+            content: content.into(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            attachments: vec![],
+            is_voice_message: false,
+            thread_parent_id: None,
+            reply_to_message_id: None,
+            reply_to_user_id: None,
+            reply_to_user: None,
+            reply_to_content_preview: None,
+        });
+
+        let notification = event.into_notification();
+        assert_eq!(notification["params"]["content"], content);
+        assert_eq!(
+            notification["params"]["meta"]["evidence"],
+            json!([{ "locator": "v1:AAAAAAAAAAw", "author_id": "300" }])
+        );
+    }
+
+    #[test]
+    fn edit_evidence_is_derived_only_from_current_canonical_content() {
+        let with_marker = NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(100),
+            message_id: MessageId::new(200),
+            user: "alice".into(),
+            user_id: UserId::new(300),
+            new_content: "edited [🔍=v1:AAAAAAAAAAw]".into(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        }
+        .into_notification();
+        let removed = NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(100),
+            message_id: MessageId::new(200),
+            user: "alice".into(),
+            user_id: UserId::new(300),
+            new_content: "edited".into(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        }
+        .into_notification();
+
+        assert_eq!(with_marker["params"]["meta"]["evidence"][0]["author_id"], "300");
+        assert!(removed["params"]["meta"].get("evidence").is_none());
     }
 }

@@ -146,6 +146,9 @@ fn pipeline_step(
     // Delivery buffer: coalesce message events per channel.
     match delivery_buffer.buffer_event(event, delay_ms) {
         BufferResult::Immediate(event) => Some(*event),
+        BufferResult::FlushThenImmediate { .. } => {
+            panic!("pipeline fixture did not expect buffered predecessors")
+        }
         BufferResult::Buffered => None,
     }
 }
@@ -1059,6 +1062,12 @@ async fn run_notif_loop(
                     let delay_ms = delay_ms_fn(&event);
                     match delivery_buffer.buffer_event(event, delay_ms) {
                         BufferResult::Immediate(event) => {
+                            let _ = output_tx.send(*event).await;
+                        }
+                        BufferResult::FlushThenImmediate { preceding, event } => {
+                            for preceding in preceding {
+                                let _ = output_tx.send(preceding).await;
+                            }
                             let _ = output_tx.send(*event).await;
                         }
                         BufferResult::Buffered => {}

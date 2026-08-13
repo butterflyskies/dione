@@ -5,6 +5,7 @@ use crate::{
         CodexThreadId, ConsumerId, DeliveryToken, consumer_ttl, lease_duration, timeout_response,
         wait_duration,
     },
+    evidence::parse_tool_evidence_keys,
     config_store::{ConfigStore, DiscordId},
     mcp::{
         ids::Snowflake,
@@ -20,8 +21,9 @@ use crate::{
             management::{create_thread, delete_message, pin_message, unpin_message},
             messaging::{
                 download_attachment, edit_message_with_hook_overrides, fetch_messages,
-                fetch_new_since, get_message, react as discord_react, reply_with_hook_overrides,
-                send_dm_with_hook_overrides, send_file_with_hook_overrides,
+                fetch_new_since, get_message, react as discord_react,
+                ReplyToolOptions, reply_with_evidence_and_hook_overrides,
+                send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
             },
             render::{render_latex, render_latex_to_channel_with_hook_overrides},
             search::{SearchParams, search_messages},
@@ -191,14 +193,18 @@ pub(crate) async fn call_tool(
                 .unwrap_or(false);
             let no_rly = args.get("no_rly").and_then(Value::as_bool).unwrap_or(false);
             let no_rly_hooks = parse_hook_overrides(&args)?;
-            reply_with_hook_overrides(
+            let evidence_keys = parse_tool_evidence_keys(&args)?;
+            reply_with_evidence_and_hook_overrides(
                 &ctx,
                 channel_id,
                 content,
                 reply_to,
-                suppress_ping,
-                no_rly,
-                &no_rly_hooks,
+                ReplyToolOptions {
+                    suppress_ping,
+                    no_rly,
+                    no_rly_hooks: &no_rly_hooks,
+                    evidence_keys: &evidence_keys,
+                },
             )
             .await
         }
@@ -277,7 +283,15 @@ pub(crate) async fn call_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing content".to_string())?;
             let no_rly_hooks = parse_hook_overrides(&args)?;
-            send_dm_with_hook_overrides(&ctx, user_id, content, &no_rly_hooks).await
+            let evidence_keys = parse_tool_evidence_keys(&args)?;
+            send_dm_with_evidence_and_hook_overrides(
+                &ctx,
+                user_id,
+                content,
+                &no_rly_hooks,
+                &evidence_keys,
+            )
+            .await
         }
 
         // Introspection
