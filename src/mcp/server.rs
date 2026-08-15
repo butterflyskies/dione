@@ -225,7 +225,13 @@ pub async fn run(
                 } => {
                     let now = tokio::time::Instant::now();
                     let flushed = delivery_buffer.flush_ready(now);
-                    if let Err(error) = deliver_flushed(&notification_sink, flushed, tz).await {
+                    let outcome = deliver_flushed(&notification_sink, flushed, tz).await;
+                    // Re-buffer any undelivered evidence events so flush_all
+                    // can attempt them on shutdown.
+                    for event in outcome.undelivered {
+                        delivery_buffer.buffer_event(event, 0);
+                    }
+                    if let Some(error) = outcome.error {
                         tracing::error!(error = %error, "inbound delivery failed; shutting down");
                         cancel_notif.cancel();
                         break;
@@ -322,7 +328,11 @@ pub async fn run(
                             }
                         }
                         BufferResult::FlushThenImmediate { preceding, event } => {
-                            if let Err(error) = deliver_flushed(&notification_sink, preceding, tz).await {
+                            let outcome = deliver_flushed(&notification_sink, preceding, tz).await;
+                            for requeue in outcome.undelivered {
+                                delivery_buffer.buffer_event(requeue, 0);
+                            }
+                            if let Some(error) = outcome.error {
                                 tracing::error!(error = %error, "inbound FIFO flush failed; shutting down");
                                 cancel_notif.cancel();
                                 break;
@@ -351,7 +361,15 @@ pub async fn run(
 
         // Channel closed — flush any remaining buffered events.
         let remaining = delivery_buffer.flush_all();
-        if let Err(error) = deliver_flushed(&notification_sink, remaining, tz).await {
+        let outcome = deliver_flushed(&notification_sink, remaining, tz).await;
+        if !outcome.undelivered.is_empty() {
+            tracing::error!(
+                dropped = outcome.undelivered.len(),
+                "final flush: {} evidence events could not be delivered",
+                outcome.undelivered.len()
+            );
+        }
+        if let Some(error) = outcome.error {
             tracing::error!(error = %error, "failed to persist final inbound events");
             cancel_notif.cancel();
         }
@@ -580,13 +598,38 @@ async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, value: &Value) {
 /// Single events pass through as individual notifications. Multiple events
 /// are coalesced into a single batched notification so the LLM receives one
 /// prompt injection per batch window instead of N.
+/// Outcome of attempting to deliver a batch of flushed events.
+struct DeliverOutcome {
+    /// First error encountered, if any.
+    error: Option<String>,
+    /// Evidence events that could not be delivered due to a mid-FIFO sink
+    /// error. The caller should re-buffer these to prevent silent drops.
+    undelivered: Vec<NotificationEvent>,
+}
+
+impl DeliverOutcome {
+    fn ok() -> Self {
+        Self {
+            error: None,
+            undelivered: Vec::new(),
+        }
+    }
+
+    fn into_result(self) -> Result<(), String> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
 async fn deliver_flushed(
     sink: &NotificationSink,
     events: Vec<NotificationEvent>,
     tz: Option<chrono_tz::Tz>,
-) -> Result<(), String> {
+) -> DeliverOutcome {
     if events.is_empty() {
-        return Ok(());
+        return DeliverOutcome::ok();
     }
 
     let event_count = events.len();
@@ -600,29 +643,51 @@ async fn deliver_flushed(
             event_count,
             "delivering evidence-bearing flush as individual FIFO notifications"
         );
-        for event in events {
-            sink.deliver(&event.into_notification()).await?;
+        let mut events = events.into_iter();
+        while let Some(event) = events.next() {
+            if let Err(error) = sink.deliver(&event.into_notification()).await {
+                let undelivered: Vec<_> = events.collect();
+                tracing::warn!(
+                    remaining = undelivered.len(),
+                    "mid-FIFO sink error; preserving {} undelivered evidence events for requeue",
+                    undelivered.len()
+                );
+                return DeliverOutcome {
+                    error: Some(error),
+                    undelivered,
+                };
+            }
         }
-        return Ok(());
+        return DeliverOutcome::ok();
     }
 
     match coalesce(events, tz) {
         Some(CoalesceResult::Single(event)) => {
             let notification = event.into_notification();
-            sink.deliver(&notification).await?;
+            if let Err(error) = sink.deliver(&notification).await {
+                return DeliverOutcome {
+                    error: Some(error),
+                    undelivered: Vec::new(),
+                };
+            }
         }
         Some(CoalesceResult::Coalesced(notification)) => {
             tracing::debug!(
                 event_count,
                 "coalesced {event_count} events into single delivery"
             );
-            sink.deliver(&notification).await?;
+            if let Err(error) = sink.deliver(&notification).await {
+                return DeliverOutcome {
+                    error: Some(error),
+                    undelivered: Vec::new(),
+                };
+            }
         }
         None => {
             // Empty — nothing to deliver.
         }
     }
-    Ok(())
+    DeliverOutcome::ok()
 }
 
 /// Extract the delivery delay (ms) for an event based on its channel ID.
@@ -854,7 +919,9 @@ mod tests {
         tokio::time::advance(Duration::from_millis(500)).await;
         let overflow = buffer.flush_ready(tokio::time::Instant::now());
         assert_eq!(overflow.len(), 2);
-        deliver_flushed(&sink, overflow, None).await.unwrap();
+        let outcome = deliver_flushed(&sink, overflow, None).await;
+        assert!(outcome.undelivered.is_empty());
+        outcome.into_result().unwrap();
 
         for index in 0..6 {
             let leased = queue

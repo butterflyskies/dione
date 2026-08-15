@@ -260,6 +260,11 @@ fn marker_is_in_quote_or_code(content: &str, suffix_start: usize) -> bool {
     let mut inline_delimiter = None;
     let mut after_multiline_quote_start = false;
     let mut current_line_is_quote = false;
+    // CommonMark: an indented code block cannot interrupt a paragraph.
+    // Four-space-indented lines are only indented code when preceded by a
+    // blank line (or at document start). Otherwise the indented content is
+    // a paragraph continuation and its backticks participate in inline spans.
+    let mut prev_line_blank = true;
 
     for line in preceding.split('\n') {
         let structural = line.trim_start();
@@ -279,6 +284,7 @@ fn marker_is_in_quote_or_code(content: &str, suffix_start: usize) -> bool {
             }) {
                 fenced_delimiter = None;
             }
+            prev_line_blank = false;
             continue;
         }
 
@@ -286,17 +292,30 @@ fn marker_is_in_quote_or_code(content: &str, suffix_start: usize) -> bool {
             && let Some(length) = fence_structural.and_then(fence_delimiter)
         {
             fenced_delimiter = Some(length);
+            prev_line_blank = false;
             continue;
         }
 
-        // Four-space-indented lines are indented code under CommonMark. A
-        // backtick run there is literal code content and must not open an
-        // inline span that poisons a later, unindented evidence suffix. If an
-        // inline span was already open on an earlier line, it may still close
-        // here because CommonMark code spans can cross line endings.
-        if fence_structural.is_some() || inline_delimiter.is_some() {
+        // Determine whether backtick runs on this line should be scanned as
+        // inline code delimiters:
+        //
+        // - Lines with ≤3 spaces indent (fence_structural.is_some()): always
+        //   scan — these are structurally significant under CommonMark.
+        // - Lines with 4+ spaces indent preceded by a blank line AND no open
+        //   inline span: genuine indented code block — backtick runs are
+        //   literal code content and must not open new spans.
+        // - Lines with 4+ spaces indent NOT preceded by a blank line:
+        //   paragraph continuation — backtick runs participate in inline
+        //   spans and must be scanned.
+        // - Any line when an inline span is already open: always scan so the
+        //   span can close (CommonMark code spans cross line boundaries).
+        let is_genuine_indented_code =
+            fence_structural.is_none() && prev_line_blank && inline_delimiter.is_none();
+        if !is_genuine_indented_code {
             scan_inline_delimiters(line, &mut inline_delimiter);
         }
+
+        prev_line_blank = structural.is_empty();
     }
 
     current_line_is_quote
@@ -448,7 +467,37 @@ mod tests {
 
     #[test]
     fn four_space_indented_backticks_do_not_poison_a_later_claim() {
+        // Indented code block after a blank line — backticks are literal.
         let content = "    ```\nclaim [🔍=v1:AAAAAAAAAAw]";
+        let locators = parse_evidence_locators(content);
+        assert_eq!(locators.len(), 1);
+        assert_eq!(locators[0].as_str(), "v1:AAAAAAAAAAw");
+    }
+
+    #[test]
+    fn paragraph_continuation_indented_backtick_poisons_later_claim() {
+        // No blank line between paragraph and indented line — the indented
+        // line is a paragraph continuation under CommonMark, NOT indented code.
+        // The backtick opens an inline code span that crosses into the next
+        // line, poisoning the evidence marker.
+        for content in [
+            // Single backtick on indented paragraph continuation
+            "paragraph text\n    `unclosed span\nclaim [🔍=v1:AAAAAAAAAAw]",
+            // Double backtick on indented paragraph continuation
+            "paragraph text\n    ``unclosed span\nclaim [🔍=v1:AAAAAAAAAAw]",
+        ] {
+            assert!(
+                parse_evidence_locators(content).is_empty(),
+                "paragraph-continuation indented backtick must poison: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn genuine_indented_code_backtick_does_not_poison_claim() {
+        // Blank line before indented line — genuine indented code block.
+        // Backtick is literal code content, should NOT open an inline span.
+        let content = "paragraph text\n\n    `indented code\nclaim [🔍=v1:AAAAAAAAAAw]";
         let locators = parse_evidence_locators(content);
         assert_eq!(locators.len(), 1);
         assert_eq!(locators[0].as_str(), "v1:AAAAAAAAAAw");
