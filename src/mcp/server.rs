@@ -321,6 +321,19 @@ pub async fn run(
                                 break;
                             }
                         }
+                        BufferResult::FlushThenImmediate { preceding, event } => {
+                            if let Err(error) = deliver_flushed(&notification_sink, preceding, tz).await {
+                                tracing::error!(error = %error, "inbound FIFO flush failed; shutting down");
+                                cancel_notif.cancel();
+                                break;
+                            }
+                            let notification = (*event).into_notification();
+                            if let Err(error) = notification_sink.deliver(&notification).await {
+                                tracing::error!(error = %error, "inbound delivery failed; shutting down");
+                                cancel_notif.cancel();
+                                break;
+                            }
+                        }
                         BufferResult::Buffered => {
                             // Will be flushed when the deadline fires.
                         }
@@ -578,6 +591,21 @@ async fn deliver_flushed(
 
     let event_count = events.len();
 
+    // The legacy coalesced format is intentionally compact and cannot carry
+    // author-bound structured evidence per event. If any delayed event bears
+    // evidence, preserve the entire FIFO as individual notifications at the
+    // normal flush deadline rather than silently erasing provenance.
+    if events.iter().any(NotificationEvent::has_offered_evidence) {
+        tracing::debug!(
+            event_count,
+            "delivering evidence-bearing flush as individual FIFO notifications"
+        );
+        for event in events {
+            sink.deliver(&event.into_notification()).await?;
+        }
+        return Ok(());
+    }
+
     match coalesce(events, tz) {
         Some(CoalesceResult::Single(event)) => {
             let notification = event.into_notification();
@@ -770,6 +798,90 @@ mod tests {
         })
     }
 
+    fn evidence_message_event(index: u64) -> NotificationEvent {
+        NotificationEvent::Message(MessageEvent {
+            chat_id: ChannelId::new(42),
+            message_id: MessageId::new(100 + index),
+            user: format!("user-{index}"),
+            user_id: UserId::new(200 + index),
+            content: format!("claim-{index} [🔍=v1:AAAAAAAAAAw] [🔍=v1:AAAAAAAAACI]"),
+            targeting: crate::discord::events::MessageTargeting::Ambient,
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            attachments: vec![],
+            is_voice_message: false,
+            thread_parent_id: None,
+            reply_to_message_id: None,
+            reply_to_user_id: None,
+            reply_to_user: None,
+            reply_to_content_preview: None,
+            bells: None,
+            bells_status: None,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evidence_burst_overflow_reaches_real_sink_losslessly_in_fifo_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let queue = CodexEventQueue::load(&state_dir).unwrap();
+        let consumer = queue
+            .register_consumer(
+                "evidence overflow test".to_owned(),
+                Duration::from_secs(60),
+                true,
+                true,
+            )
+            .await
+            .unwrap()
+            .consumer_id;
+        let sink = NotificationSink::Codex(queue.clone());
+        let mut buffer = DeliveryBuffer::new();
+
+        for index in 0..6 {
+            match buffer.buffer_event(evidence_message_event(index), 500) {
+                BufferResult::Immediate(event) => {
+                    sink.deliver(&event.into_notification()).await.unwrap();
+                }
+                BufferResult::Buffered => {
+                    assert!(index >= 4, "only budget overflow may be delayed");
+                }
+                BufferResult::FlushThenImmediate { .. } => {
+                    panic!("one uninterrupted burst has no buffered predecessor recovery")
+                }
+            }
+        }
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let overflow = buffer.flush_ready(tokio::time::Instant::now());
+        assert_eq!(overflow.len(), 2);
+        deliver_flushed(&sink, overflow, None).await.unwrap();
+
+        for index in 0..6 {
+            let leased = queue
+                .next_event(&consumer, Duration::ZERO, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .expect("all six events must reach the final sink");
+            assert_eq!(
+                leased.event["params"]["content"],
+                format!("claim-{index} [🔍=v1:AAAAAAAAAAw] [🔍=v1:AAAAAAAAACI]")
+            );
+            let evidence = leased.event["params"]["meta"]["evidence"]
+                .as_array()
+                .expect("structured evidence must survive final delivery");
+            assert_eq!(evidence.len(), 2);
+            assert_eq!(evidence[0]["locator"], "v1:AAAAAAAAAAw");
+            assert_eq!(evidence[1]["locator"], "v1:AAAAAAAAACI");
+            assert_eq!(evidence[0]["author_id"], (200 + index).to_string());
+            assert_eq!(evidence[1]["author_id"], (200 + index).to_string());
+            queue
+                .acknowledge(&consumer, &leased.delivery_token)
+                .await
+                .unwrap();
+        }
+        assert_eq!(queue.status().await.queued, 0);
+    }
+
     #[test]
     fn extract_delay_message_uses_channel_config() {
         let config = config_with_channel_delay(42, 500);
@@ -841,6 +953,9 @@ mod tests {
         let result = buf.buffer_event(message_event(42), 0);
         let notification = match result {
             BufferResult::Immediate(event) => (*event).into_notification(),
+            BufferResult::FlushThenImmediate { .. } => {
+                panic!("delay=0 cannot require a preceding flush")
+            }
             BufferResult::Buffered => panic!("expected Immediate for delay=0"),
         };
         assert_eq!(notification["jsonrpc"], "2.0");
