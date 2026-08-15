@@ -260,15 +260,21 @@ fn marker_is_in_quote_or_code(content: &str, suffix_start: usize) -> bool {
     let mut inline_delimiter = None;
     let mut after_multiline_quote_start = false;
     let mut current_line_is_quote = false;
-    // CommonMark: an indented code block cannot interrupt a paragraph.
-    // Four-space-indented lines are only indented code when preceded by a
-    // blank line (or at document start). Otherwise the indented content is
-    // a paragraph continuation and its backticks participate in inline spans.
-    let mut prev_line_blank = true;
+    // Track block-level state for indented code detection.
+    // CommonMark: an indented code block cannot interrupt a paragraph,
+    // but CAN follow a heading, fence close, quote, or blank line.
+    let mut in_indented_code = false;
+    let mut in_paragraph = false;
 
     for line in preceding.split('\n') {
         let structural = line.trim_start();
         let fence_structural = markdown_fence_structural(line);
+        let indentation = line
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        let line_is_indented = indentation >= 4 || line.starts_with('\t');
+
         current_line_is_quote =
             fenced_delimiter.is_none() && inline_delimiter.is_none() && structural.starts_with('>');
         if fenced_delimiter.is_none() && inline_delimiter.is_none() && structural.starts_with(">>>")
@@ -276,6 +282,7 @@ fn marker_is_in_quote_or_code(content: &str, suffix_start: usize) -> bool {
             after_multiline_quote_start = true;
         }
 
+        // Inside a fenced code block — everything is code content.
         if let Some(opening_length) = fenced_delimiter {
             if fence_structural.is_some_and(|candidate| {
                 fence_delimiter(candidate).is_some_and(|length| {
@@ -283,45 +290,74 @@ fn marker_is_in_quote_or_code(content: &str, suffix_start: usize) -> bool {
                 })
             }) {
                 fenced_delimiter = None;
+                in_paragraph = false;
             }
-            prev_line_blank = false;
+            in_indented_code = false;
             continue;
         }
 
+        // Blank line — ends indented code blocks and paragraphs.
+        if structural.is_empty() {
+            in_indented_code = false;
+            in_paragraph = false;
+            continue;
+        }
+
+        // Opening a fenced code block (only at ≤3 spaces indent).
         if inline_delimiter.is_none()
             && let Some(length) = fence_structural.and_then(fence_delimiter)
         {
             fenced_delimiter = Some(length);
-            prev_line_blank = false;
+            in_indented_code = false;
+            in_paragraph = false;
             continue;
         }
 
-        // Determine whether backtick runs on this line should be scanned as
-        // inline code delimiters:
-        //
-        // - Lines with ≤3 spaces indent (fence_structural.is_some()): always
-        //   scan — these are structurally significant under CommonMark.
-        // - Lines with 4+ spaces indent preceded by a blank line AND no open
-        //   inline span: genuine indented code block — backtick runs are
-        //   literal code content and must not open new spans.
-        // - Lines with 4+ spaces indent NOT preceded by a blank line:
-        //   paragraph continuation — backtick runs participate in inline
-        //   spans and must be scanned.
-        // - Any line when an inline span is already open: always scan so the
-        //   span can close (CommonMark code spans cross line boundaries).
-        let is_genuine_indented_code =
-            fence_structural.is_none() && prev_line_blank && inline_delimiter.is_none();
-        if !is_genuine_indented_code {
-            scan_inline_delimiters(line, &mut inline_delimiter);
+        // Indented code block detection:
+        // - 4+ spaces (or tab) AND not currently in a paragraph AND no
+        //   open inline span → genuine indented code.
+        // - Contiguous: once in indented code, further indented lines
+        //   remain in the block until a blank or non-indented line.
+        // - CommonMark: indented code cannot interrupt a paragraph, but
+        //   CAN follow headings, fence closes, block quotes, blank lines,
+        //   and document start.
+        if line_is_indented && (in_indented_code || !in_paragraph) && inline_delimiter.is_none() {
+            in_indented_code = true;
+            // Backtick runs are literal code content — do not scan.
+            continue;
         }
 
-        prev_line_blank = structural.is_empty();
+        // Exiting indented code or starting/continuing a paragraph.
+        in_indented_code = false;
+
+        // ATX headings end any paragraph — next line starts a fresh block.
+        if structural.starts_with('#') {
+            let hashes = structural.bytes().take_while(|b| *b == b'#').count();
+            if hashes <= 6 && (structural.len() == hashes || structural.as_bytes()[hashes] == b' ')
+            {
+                in_paragraph = false;
+                scan_inline_delimiters(line, &mut inline_delimiter);
+                continue;
+            }
+        }
+
+        // Block quotes are not paragraph content.
+        if current_line_is_quote {
+            in_paragraph = false;
+            scan_inline_delimiters(line, &mut inline_delimiter);
+            continue;
+        }
+
+        // Regular content — we are in a paragraph.
+        in_paragraph = true;
+        scan_inline_delimiters(line, &mut inline_delimiter);
     }
 
     current_line_is_quote
         || after_multiline_quote_start
         || fenced_delimiter.is_some()
         || inline_delimiter.is_some()
+        || in_indented_code
 }
 
 /// CommonMark permits at most three leading spaces before a fenced-code
@@ -501,6 +537,84 @@ mod tests {
         let locators = parse_evidence_locators(content);
         assert_eq!(locators.len(), 1);
         assert_eq!(locators[0].as_str(), "v1:AAAAAAAAAAw");
+    }
+
+    #[test]
+    fn marker_on_indented_code_line_is_rejected() {
+        // The marker itself is on a 4+-space indented line at document start
+        // (indented code block). Must be rejected.
+        for content in [
+            "    claim [🔍=v1:AAAAAAAAAAw]",
+            "\t claim [🔍=v1:AAAAAAAAAAw]",
+            "paragraph\n\n    claim [🔍=v1:AAAAAAAAAAw]",
+        ] {
+            assert!(
+                parse_evidence_locators(content).is_empty(),
+                "marker on indented code line must be rejected: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn consecutive_indented_lines_remain_in_code_block() {
+        // Multiple contiguous 4+-space lines after a blank are all indented
+        // code — backticks on the second line must not open a span.
+        for content in [
+            "paragraph\n\n    line 1\n    `line 2\nclaim [🔍=v1:AAAAAAAAAAw]",
+            "\n    line 1\n    line 2\n    line 3\nclaim [🔍=v1:AAAAAAAAAAw]",
+        ] {
+            let locators = parse_evidence_locators(content);
+            assert_eq!(
+                locators.len(),
+                1,
+                "claim after exiting contiguous indented code must parse: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn indented_code_after_heading_is_rejected() {
+        // After a heading (not a paragraph), indented code CAN start
+        // without a blank line. A marker there is in code.
+        let content = "# Heading\n    claim [🔍=v1:AAAAAAAAAAw]";
+        assert!(
+            parse_evidence_locators(content).is_empty(),
+            "marker in indented code after heading must be rejected"
+        );
+    }
+
+    #[test]
+    fn indented_code_after_fence_close_is_rejected() {
+        // After a fence closes, a 4+-space line is indented code (not a
+        // paragraph continuation).
+        let content = "```\ncode\n```\n    claim [🔍=v1:AAAAAAAAAAw]";
+        assert!(
+            parse_evidence_locators(content).is_empty(),
+            "marker in indented code after fence close must be rejected"
+        );
+    }
+
+    #[test]
+    fn blank_line_inside_indented_block_exits_code() {
+        // A blank line inside indented content ends the code block.
+        // The next indented line after a paragraph is a continuation.
+        let content =
+            "paragraph\n\n    code line\n\nparagraph 2\n    `backtick\nclaim [🔍=v1:AAAAAAAAAAw]";
+        assert!(
+            parse_evidence_locators(content).is_empty(),
+            "backtick on paragraph continuation after code block must poison"
+        );
+    }
+
+    #[test]
+    fn unindented_line_exits_code_block() {
+        // After an unindented line, we're in a paragraph — indented lines
+        // are continuations.
+        let content = "\n    code\nparagraph\n    `backtick\nclaim [🔍=v1:AAAAAAAAAAw]";
+        assert!(
+            parse_evidence_locators(content).is_empty(),
+            "backtick on paragraph continuation after exiting code must poison"
+        );
     }
 
     #[test]

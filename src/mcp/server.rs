@@ -226,11 +226,8 @@ pub async fn run(
                     let now = tokio::time::Instant::now();
                     let flushed = delivery_buffer.flush_ready(now);
                     let outcome = deliver_flushed(&notification_sink, flushed, tz).await;
-                    // Re-buffer any undelivered evidence events so flush_all
-                    // can attempt them on shutdown.
-                    for event in outcome.undelivered {
-                        delivery_buffer.buffer_event(event, 0);
-                    }
+                    // Requeue undelivered events so flush_all picks them up.
+                    delivery_buffer.requeue(outcome.undelivered);
                     if let Some(error) = outcome.error {
                         tracing::error!(error = %error, "inbound delivery failed; shutting down");
                         cancel_notif.cancel();
@@ -329,10 +326,10 @@ pub async fn run(
                         }
                         BufferResult::FlushThenImmediate { preceding, event } => {
                             let outcome = deliver_flushed(&notification_sink, preceding, tz).await;
-                            for requeue in outcome.undelivered {
-                                delivery_buffer.buffer_event(requeue, 0);
-                            }
+                            delivery_buffer.requeue(outcome.undelivered);
                             if let Some(error) = outcome.error {
+                                // Preserve the trigger event — it was never attempted.
+                                delivery_buffer.requeue(vec![*event]);
                                 tracing::error!(error = %error, "inbound FIFO flush failed; shutting down");
                                 cancel_notif.cancel();
                                 break;
@@ -643,19 +640,27 @@ async fn deliver_flushed(
             event_count,
             "delivering evidence-bearing flush as individual FIFO notifications"
         );
-        let mut events = events.into_iter();
-        while let Some(event) = events.next() {
-            if let Err(error) = sink.deliver(&event.into_notification()).await {
-                let undelivered: Vec<_> = events.collect();
-                tracing::warn!(
-                    remaining = undelivered.len(),
-                    "mid-FIFO sink error; preserving {} undelivered evidence events for requeue",
-                    undelivered.len()
-                );
-                return DeliverOutcome {
-                    error: Some(error),
-                    undelivered,
-                };
+        let mut events = events;
+        let mut index = 0;
+        while index < events.len() {
+            // Clone to build the notification — the original stays in the
+            // Vec so it can be returned on failure.
+            let notification = events[index].clone().into_notification();
+            match sink.deliver(&notification).await {
+                Ok(()) => index += 1,
+                Err(error) => {
+                    // Preserve the failed event AND the unattempted tail.
+                    let undelivered = events.split_off(index);
+                    tracing::warn!(
+                        remaining = undelivered.len(),
+                        "mid-FIFO sink error; preserving {} undelivered evidence events for requeue",
+                        undelivered.len()
+                    );
+                    return DeliverOutcome {
+                        error: Some(error),
+                        undelivered,
+                    };
+                }
             }
         }
         return DeliverOutcome::ok();

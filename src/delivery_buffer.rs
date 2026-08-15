@@ -35,6 +35,7 @@ struct EvidenceImmediateBudget {
 }
 
 /// Result of offering an event to the buffer.
+#[must_use]
 pub enum BufferResult {
     /// Event should be forwarded immediately (not buffered).
     Immediate(Box<NotificationEvent>),
@@ -137,6 +138,30 @@ impl DeliveryBuffer {
                 preceding,
                 event: Box::new(event),
             }
+        }
+    }
+
+    /// Re-insert events that could not be delivered. Events are prepended
+    /// to their channel's buffer in original order so `flush_all` will
+    /// include them. The flush deadline is set to `now` (already past due)
+    /// so the next `flush_ready` picks them up immediately.
+    ///
+    /// This bypasses `buffer_event`'s delay/immediate policy — requeued
+    /// events are stored unconditionally and never returned as `Immediate`.
+    pub fn requeue(&mut self, events: Vec<NotificationEvent>) {
+        for event in events.into_iter().rev() {
+            if !is_channel_event(&event) {
+                continue;
+            }
+            let channel_id = extract_channel_id(&event);
+            let buf = self
+                .channels
+                .entry(channel_id)
+                .or_insert_with(|| ChannelBuffer {
+                    events: VecDeque::new(),
+                    flush_at: Instant::now(),
+                });
+            buf.events.push_front(event);
         }
     }
 
