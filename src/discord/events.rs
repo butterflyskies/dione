@@ -9,8 +9,7 @@ use crate::{
         },
     },
     gate::{GateDecision, InboundGate, MentionDetector, MentionKind},
-    mcp::tools::bot_state::DiscordCommand,
-    mcp::tools::messaging::create_dm_channel,
+    mcp::tools::{bot_state::DiscordCommand, messaging::create_dm_channel},
     queue::AccessRequest,
     timestamp::Timestamp,
 };
@@ -300,6 +299,30 @@ async fn send_gateway_admitted_message(
 
 #[async_trait]
 impl EventHandler for Handler {
+    async fn guild_create(&self, _ctx: Context, guild: Guild, _is_new: Option<bool>) {
+        self.state.write().await.replace_guild_presences(
+            guild.id,
+            presence_snapshot_is_complete(guild.member_count),
+            guild.presences.values(),
+        );
+    }
+
+    async fn guild_delete(
+        &self,
+        _ctx: Context,
+        incomplete: UnavailableGuild,
+        _full: Option<Guild>,
+    ) {
+        self.state
+            .write()
+            .await
+            .clear_guild_presences(incomplete.id);
+    }
+
+    async fn presence_update(&self, _ctx: Context, new_data: Presence) {
+        self.state.write().await.record_presence(&new_data);
+    }
+
     async fn ready(&self, ctx: Context, ready: Ready) {
         let id = ready.user.id.get();
         self.bot_user_id.store(id, Ordering::Relaxed);
@@ -1022,6 +1045,12 @@ impl EventHandler for Handler {
     }
 }
 
+const COMPLETE_PRESENCE_SNAPSHOT_MAX_MEMBERS: u64 = 75_000;
+
+fn presence_snapshot_is_complete(member_count: u64) -> bool {
+    member_count <= COMPLETE_PRESENCE_SNAPSHOT_MAX_MEMBERS
+}
+
 // ── Discord command processing ───────────────────────────────────────────────
 
 /// Processes gateway-level commands sent from MCP tools.
@@ -1723,6 +1752,12 @@ fn is_direct_dm_transport(is_dm: bool, is_webhook: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presence_snapshot_completeness_pins_discord_large_guild_boundary() {
+        assert!(presence_snapshot_is_complete(75_000));
+        assert!(!presence_snapshot_is_complete(75_001));
+    }
     use crate::config::{AccessConfig, Config, DmPolicy, LoadedConfig};
 
     fn config_with_allow_from(ids: Vec<&str>) -> LoadedConfig {

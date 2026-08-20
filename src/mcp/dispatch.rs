@@ -15,8 +15,8 @@ use crate::{
             bot_state::{send_typing, set_presence},
             diagnostics::{get_version, set_stderr_level, set_trace_level},
             introspection::{
-                get_channel, get_member, get_user, list_channels, list_emojis, list_guilds,
-                list_roles,
+                get_channel, get_member, get_presence, get_user, list_channels, list_emojis,
+                list_guilds, list_roles,
             },
             management::{create_thread, delete_message, pin_message, unpin_message},
             messaging::{
@@ -375,6 +375,12 @@ pub(crate) async fn call_tool(
             let guild_id = parse_id(&args, "guild_id")?.guild();
             let user_id = parse_id(&args, "user_id")?.user();
             get_member(&ctx, guild_id, user_id).await
+        }
+        "get_presence" => {
+            let ctx = server.introspection_ctx(config.clone());
+            let guild_id = parse_string_id(&args, "guild_id")?.guild();
+            let user_id = parse_string_id(&args, "user_id")?.user();
+            get_presence(&ctx, guild_id, user_id).await
         }
         "list_roles" => {
             let ctx = server.introspection_ctx(config.clone());
@@ -753,6 +759,21 @@ pub(crate) fn parse_id(args: &Value, key: &str) -> Result<Snowflake, String> {
     } else {
         return Err(format!("missing {key}"));
     };
+    Snowflake::new(id).ok_or_else(|| format!("invalid {key}: must be a nonzero Discord snowflake"))
+}
+
+fn parse_string_id(args: &Value, key: &str) -> Result<Snowflake, String> {
+    let value = args
+        .get(key)
+        .ok_or_else(|| format!("missing {key}"))?
+        .as_str()
+        .ok_or_else(|| format!("invalid {key}: expected a decimal string ID"))?;
+    if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid {key}: expected a decimal string ID"));
+    }
+    let id = value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {key}: not a valid u64"))?;
     Snowflake::new(id).ok_or_else(|| format!("invalid {key}: must be a nonzero Discord snowflake"))
 }
 

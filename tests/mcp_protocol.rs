@@ -11,11 +11,11 @@ use dione::{
     mcp::server::{DioneServer, test_helpers},
     no_rly::consent::ConsentGate,
     queue::AccessQueue,
-    state::new_state,
+    state::{PresenceCapability, new_state, new_state_with_presence},
     timestamp::Timestamp,
     tracing_channel::TraceLevelController,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use serenity::{
     http::{Http, HttpBuilder},
     model::id::{ChannelId, MessageId, UserId},
@@ -25,7 +25,7 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, Notify, mpsc},
     task::JoinHandle,
 };
 
@@ -84,7 +84,7 @@ fn make_server(state_dir: &camino::Utf8PathBuf) -> DioneServer {
 }
 
 fn make_server_with_http(state_dir: &camino::Utf8PathBuf, http: Arc<Http>) -> DioneServer {
-    let state = new_state();
+    let state = new_state_with_presence(PresenceCapability::configured(true));
     let queue = Arc::new(Mutex::new(AccessQueue::load(state_dir)));
     let (tx, _rx) = mpsc::channel(4);
     DioneServer {
@@ -174,6 +174,81 @@ async fn missing_access_http() -> (Arc<Http>, Arc<Mutex<Vec<String>>>, JoinHandl
         .ratelimiter_disabled(true)
         .build();
     (Arc::new(http), requests, server)
+}
+
+async fn member_http() -> (Arc<Http>, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured_requests = Arc::clone(&requests);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        captured_requests
+            .lock()
+            .await
+            .push(String::from_utf8(bytes).unwrap());
+        let body = r#"{"user":{"id":"9","username":"member","discriminator":"0","avatar":null},"roles":[],"joined_at":null,"deaf":false,"mute":false,"flags":0}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let http = HttpBuilder::new("fake-token-for-tests")
+        .proxy(format!("http://{address}"))
+        .ratelimiter_disabled(true)
+        .build();
+    (Arc::new(http), requests, server)
+}
+
+async fn delayed_member_http() -> (Arc<Http>, Arc<Notify>, Arc<Notify>, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let request_seen = Arc::new(Notify::new());
+    let release_response = Arc::new(Notify::new());
+    let seen = Arc::clone(&request_seen);
+    let release = Arc::clone(&release_response);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            if read == 0
+                || buffer[..read]
+                    .windows(4)
+                    .any(|window| window == b"\r\n\r\n")
+            {
+                break;
+            }
+        }
+        seen.notify_one();
+        release.notified().await;
+        let body = r#"{"user":{"id":"9","username":"member","discriminator":"0","avatar":null},"roles":[],"joined_at":null,"deaf":false,"mute":false,"flags":0}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let http = HttpBuilder::new("fake-token-for-tests")
+        .proxy(format!("http://{address}"))
+        .ratelimiter_disabled(true)
+        .build();
+    (Arc::new(http), request_seen, release_response, server)
 }
 
 // ── Initialize handshake ──────────────────────────────────────────────────────
@@ -392,6 +467,274 @@ async fn test_tools_list_contains_expected_tools() {
         names.contains(&"no_rly_vacuum"),
         "tools/list must include no_rly_vacuum"
     );
+}
+
+#[test]
+fn get_presence_schema_requires_exact_decimal_string_ids() {
+    let list = test_helpers::get_tools_list();
+    let tool = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "get_presence")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["guild_id", "user_id"])
+    );
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    assert_eq!(
+        tool["inputSchema"]["properties"]["guild_id"]["type"],
+        "string"
+    );
+    for key in ["guild_id", "user_id"] {
+        assert_eq!(tool["inputSchema"]["properties"][key]["type"], "string");
+        assert_eq!(
+            tool["inputSchema"]["properties"][key]["pattern"],
+            "^[1-9][0-9]*$"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_presence_dispatch_rejects_noncanonical_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = make_server(&state_dir);
+    let cases = [
+        (json!(1), json!("9"), "guild_id"),
+        (json!("1"), json!(9), "user_id"),
+        (json!("01"), json!("9"), "guild_id"),
+        (json!("1"), json!("09"), "user_id"),
+        (json!("0"), json!("9"), "guild_id"),
+        (json!("1"), json!("0"), "user_id"),
+        (json!("-1"), json!("9"), "guild_id"),
+        (json!("1"), json!(" 9"), "user_id"),
+        (json!("18446744073709551616"), json!("9"), "guild_id"),
+        (json!("1"), json!("18446744073709551616"), "user_id"),
+    ];
+    for (guild_id, user_id, rejected_key) in cases {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_presence", "arguments": { "guild_id": guild_id, "user_id": user_id } }
+        });
+        let response = test_helpers::dispatch_request(&server, request)
+            .await
+            .unwrap();
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(rejected_key),
+            "wrong error for {rejected_key}: {response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_presence_fails_closed_when_privileged_intent_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = make_server(&state_dir);
+    let server = DioneServer {
+        state: new_state(),
+        ..server
+    };
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "get_presence", "arguments": { "guild_id": "1", "user_id": "9" } }
+    });
+
+    let response = test_helpers::dispatch_request(&server, request)
+        .await
+        .unwrap();
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(response["result"]["isError"].as_bool().unwrap());
+    assert!(result["error"].as_str().unwrap().contains("is disabled"));
+}
+
+#[tokio::test]
+async fn get_presence_dispatch_reads_gateway_state_after_membership_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let (http, requests, handle) = member_http().await;
+    let server = make_server_with_http(&state_dir, http);
+    let presence = serde_json::from_value(json!({
+        "guild_id": "1",
+        "user": { "id": "9" },
+        "status": "idle",
+        "activities": [{ "type": 3, "name": "clouds", "state": "north", "created_at": 1 }],
+        "client_status": {}
+    }))
+    .unwrap();
+    server.state.write().await.record_presence(&presence);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "get_presence", "arguments": { "guild_id": "1", "user_id": "9" } }
+    });
+
+    let response = test_helpers::dispatch_request(&server, request)
+        .await
+        .unwrap();
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["guild_id"], "1");
+    assert_eq!(result["user_id"], "9");
+    assert_eq!(result["status"], "idle");
+    assert_eq!(
+        result["activities"][0],
+        json!({ "kind": "watching", "name": "clouds", "state": "north" })
+    );
+    assert_eq!(requests.lock().await.len(), 1);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn get_presence_reads_gateway_state_after_membership_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let (http, request_seen, release_response, handle) = delayed_member_http().await;
+    let server = Arc::new(make_server_with_http(&state_dir, http));
+    let online = serde_json::from_value(json!({
+        "guild_id": "1",
+        "user": { "id": "9" },
+        "status": "online",
+        "activities": [{ "type": 0, "name": "private activity", "created_at": 1 }],
+        "client_status": {}
+    }))
+    .unwrap();
+    server.state.write().await.replace_guild_presences(
+        serenity::model::id::GuildId::new(1),
+        true,
+        [&online],
+    );
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "get_presence", "arguments": { "guild_id": "1", "user_id": "9" } }
+    });
+    let query_server = Arc::clone(&server);
+    let query = tokio::spawn(async move {
+        test_helpers::dispatch_request(&query_server, request)
+            .await
+            .unwrap()
+    });
+
+    request_seen.notified().await;
+    let offline = serde_json::from_value(json!({
+        "guild_id": "1",
+        "user": { "id": "9" },
+        "status": "offline",
+        "activities": [],
+        "client_status": {}
+    }))
+    .unwrap();
+    server.state.write().await.record_presence(&offline);
+    release_response.notify_one();
+
+    let response = query.await.unwrap();
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "offline");
+    assert_eq!(result["activities"], json!([]));
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn get_presence_absence_reports_membership_provider_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let (http, requests, handle) = missing_access_http().await;
+    let server = make_server_with_http(&state_dir, http);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "get_presence", "arguments": { "guild_id": "1", "user_id": "9" } }
+    });
+
+    let response = test_helpers::dispatch_request(&server, request)
+        .await
+        .unwrap();
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(response["result"]["isError"].as_bool().unwrap());
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not verify user 9 as a member of guild 1")
+    );
+    let requests = requests.lock().await;
+    assert_eq!(
+        requests[0].lines().next(),
+        Some("GET /api/v10/guilds/1/members/9 HTTP/1.1")
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn get_presence_reports_offline_only_after_membership_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let (http, requests, handle) = member_http().await;
+    let server = make_server_with_http(&state_dir, http);
+    server.state.write().await.replace_guild_presences(
+        serenity::model::id::GuildId::new(1),
+        true,
+        std::iter::empty(),
+    );
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "get_presence", "arguments": { "guild_id": "1", "user_id": "9" } }
+    });
+
+    let response = test_helpers::dispatch_request(&server, request)
+        .await
+        .unwrap();
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "offline");
+    assert_eq!(result["activities"], json!([]));
+    let requests = requests.lock().await;
+    assert_eq!(
+        requests[0].lines().next(),
+        Some("GET /api/v10/guilds/1/members/9 HTTP/1.1")
+    );
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn get_presence_reports_unknown_before_gateway_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let (http, _requests, handle) = member_http().await;
+    let server = make_server_with_http(&state_dir, http);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "get_presence", "arguments": { "guild_id": "1", "user_id": "9" } }
+    });
+
+    let response = test_helpers::dispatch_request(&server, request)
+        .await
+        .unwrap();
+    let result: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(response["result"]["isError"].as_bool().unwrap());
+    assert!(result["error"].as_str().unwrap().contains("not yet known"));
+    handle.await.unwrap();
 }
 
 /// Wire contract: every tool schema must declare `type: "object"` — a strict

@@ -330,6 +330,15 @@ pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) ->
                     }
                 }
             })),
+            tool("get_presence", "Get gateway-observed presence for a member of one Discord guild", json!({
+                "type": "object",
+                "required": ["guild_id", "user_id"],
+                "additionalProperties": false,
+                "properties": {
+                    "guild_id": { "type": "string", "pattern": "^[1-9][0-9]*$", "description": "Discord guild ID as an exact decimal string" },
+                    "user_id": { "type": "string", "pattern": "^[1-9][0-9]*$", "description": "Discord user ID as an exact decimal string" }
+                }
+            })),
             tool("render_latex", "Render a LaTeX math expression to a PNG image file", json!({
                 "type": "object",
                 "required": ["latex"],

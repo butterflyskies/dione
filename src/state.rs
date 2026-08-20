@@ -1,11 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
 use chrono::{DateTime, Utc};
 use serenity::{
     http::Http,
-    model::id::{ChannelId, MessageId, WebhookId},
+    model::{
+        gateway::{Activity, ActivityType, Presence},
+        id::{ChannelId, GuildId, MessageId, UserId, WebhookId},
+        user::OnlineStatus,
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
 
@@ -20,6 +25,11 @@ pub struct PendingPermission {
 
 /// Shared runtime state accessed by both MCP and Discord tasks.
 pub struct SharedState {
+    /// Gateway-observed presence, scoped to the guild that supplied it.
+    presences: BTreeMap<(GuildId, UserId), ObservedPresence>,
+    presence_order: std::collections::VecDeque<(GuildId, UserId)>,
+    complete_presence_guilds: BTreeSet<GuildId>,
+    presence_capability: PresenceCapability,
     /// Recently sent Discord message IDs used for reply-to-bot detection.
     pub recent_sent_ids: BTreeSet<u64>,
     /// Maps Discord user IDs to their DM channel IDs.
@@ -46,6 +56,44 @@ pub struct SharedState {
     proxy_webhooks: HashMap<u64, WebhookCreatorInfo>,
     proxy_webhook_order: std::collections::VecDeque<u64>,
 }
+
+/// One process-wide decision to request and expose privileged guild presence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresenceCapability(bool);
+
+impl PresenceCapability {
+    /// Builds the capability decision from explicit operator configuration.
+    pub const fn configured(enabled: bool) -> Self {
+        Self(enabled)
+    }
+
+    /// Whether guild presence is enabled for this process.
+    pub const fn enabled(self) -> bool {
+        self.0
+    }
+}
+
+/// A bounded, provider-neutral activity observation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PresenceActivity {
+    pub(crate) kind: &'static str,
+    pub(crate) name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) details: Option<String>,
+}
+
+/// Presence facts retained from a guild gateway update.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ObservedPresence {
+    pub(crate) status: &'static str,
+    pub(crate) activities: Vec<PresenceActivity>,
+}
+
+const MAX_PRESENCE_ENTRIES: usize = 10_000;
+const MAX_PRESENCE_ACTIVITIES: usize = 20;
+const MAX_ACTIVITY_TEXT_CHARS: usize = 256;
 
 /// Observed facts about a webhook's creator.
 ///
@@ -74,7 +122,16 @@ const WEBHOOK_CREATOR_TTL: Duration = Duration::from_secs(300);
 impl SharedState {
     /// Creates a new, empty shared state.
     pub fn new() -> Self {
+        Self::with_presence(PresenceCapability::configured(false))
+    }
+
+    /// Creates empty shared state carrying the same presence capability as the gateway.
+    pub fn with_presence(presence: PresenceCapability) -> Self {
         Self {
+            presences: BTreeMap::new(),
+            presence_order: std::collections::VecDeque::new(),
+            complete_presence_guilds: BTreeSet::new(),
+            presence_capability: presence,
             recent_sent_ids: BTreeSet::new(),
             dm_channel_map: HashMap::new(),
             dm_channel_ids: HashSet::new(),
@@ -85,6 +142,81 @@ impl SharedState {
             proxy_webhooks: HashMap::new(),
             proxy_webhook_order: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Records a guild-scoped gateway presence update.
+    pub fn record_presence(&mut self, presence: &Presence) {
+        let Some(guild_id) = presence.guild_id else {
+            return;
+        };
+        self.record_presence_for_guild(guild_id, presence);
+    }
+
+    fn record_presence_for_guild(&mut self, guild_id: GuildId, presence: &Presence) {
+        let key = (guild_id, presence.user.id);
+        if matches!(
+            presence.status,
+            OnlineStatus::Offline | OnlineStatus::Invisible
+        ) {
+            self.remove_presence(key);
+            return;
+        }
+        let observed = ObservedPresence::from_gateway(presence.status, &presence.activities);
+        if !self.presences.contains_key(&key) {
+            self.presence_order.push_back(key);
+        }
+        self.presences.insert(key, observed);
+        while self.presences.len() > MAX_PRESENCE_ENTRIES {
+            if let Some(oldest) = self.presence_order.pop_front() {
+                self.presences.remove(&oldest);
+                self.complete_presence_guilds.remove(&oldest.0);
+            }
+        }
+    }
+
+    /// Clears every cached presence supplied by one guild.
+    pub fn clear_guild_presences(&mut self, guild_id: GuildId) {
+        self.presences
+            .retain(|(seen_guild, _), _| *seen_guild != guild_id);
+        self.presence_order
+            .retain(|(seen_guild, _)| *seen_guild != guild_id);
+        self.complete_presence_guilds.remove(&guild_id);
+    }
+
+    /// Replaces one guild's cache from a gateway guild-create snapshot.
+    pub fn replace_guild_presences<'a>(
+        &mut self,
+        guild_id: GuildId,
+        complete: bool,
+        presences: impl IntoIterator<Item = &'a Presence>,
+    ) {
+        self.clear_guild_presences(guild_id);
+        if complete {
+            self.complete_presence_guilds.insert(guild_id);
+        }
+        for presence in presences {
+            self.record_presence_for_guild(guild_id, presence);
+        }
+    }
+
+    fn remove_presence(&mut self, key: (GuildId, UserId)) {
+        self.presences.remove(&key);
+        self.presence_order.retain(|candidate| *candidate != key);
+    }
+
+    /// Whether the process requested Discord's privileged presence intent.
+    pub fn presence_enabled(&self) -> bool {
+        self.presence_capability.enabled()
+    }
+
+    /// Whether absence is meaningful for this guild's current gateway snapshot.
+    pub fn presence_snapshot_complete(&self, guild_id: GuildId) -> bool {
+        self.complete_presence_guilds.contains(&guild_id)
+    }
+
+    /// Returns the latest gateway presence observed for exactly this guild and user.
+    pub fn presence(&self, guild_id: GuildId, user_id: UserId) -> Option<&ObservedPresence> {
+        self.presences.get(&(guild_id, user_id))
     }
 
     /// Records a DM channel mapping and updates the reverse index.
@@ -206,6 +338,52 @@ impl SharedState {
     }
 }
 
+impl ObservedPresence {
+    fn from_gateway(status: OnlineStatus, activities: &[Activity]) -> Self {
+        let status = match status {
+            OnlineStatus::Online => "online",
+            OnlineStatus::Idle => "idle",
+            OnlineStatus::DoNotDisturb => "dnd",
+            OnlineStatus::Offline | OnlineStatus::Invisible => "offline",
+            _ => "offline",
+        };
+        let activities = if status == "offline" {
+            Vec::new()
+        } else {
+            activities
+                .iter()
+                .take(MAX_PRESENCE_ACTIVITIES)
+                .map(PresenceActivity::from_gateway)
+                .collect()
+        };
+        Self { status, activities }
+    }
+}
+
+impl PresenceActivity {
+    fn from_gateway(activity: &Activity) -> Self {
+        let kind = match activity.kind {
+            ActivityType::Playing => "playing",
+            ActivityType::Streaming => "streaming",
+            ActivityType::Listening => "listening",
+            ActivityType::Watching => "watching",
+            ActivityType::Custom => "custom",
+            ActivityType::Competing => "competing",
+            _ => "unknown",
+        };
+        Self {
+            kind,
+            name: bounded_text(&activity.name),
+            state: activity.state.as_deref().map(bounded_text),
+            details: activity.details.as_deref().map(bounded_text),
+        }
+    }
+}
+
+fn bounded_text(value: &str) -> String {
+    value.chars().take(MAX_ACTIVITY_TEXT_CHARS).collect()
+}
+
 /// Returns a fresh Discord-observed webhook creator fact.
 ///
 /// Callers can request an observation but cannot seed creator facts. Only a
@@ -259,11 +437,165 @@ pub fn new_state() -> State {
     Arc::new(RwLock::new(SharedState::new()))
 }
 
+/// Creates state carrying one immutable process-wide presence capability.
+pub fn new_state_with_presence(presence: PresenceCapability) -> State {
+    Arc::new(RwLock::new(SharedState::with_presence(presence)))
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gateway_presence(guild_id: u64, user_id: u64, status: &str) -> Presence {
+        serde_json::from_value(serde_json::json!({
+            "guild_id": guild_id.to_string(),
+            "user": { "id": user_id.to_string() },
+            "status": status,
+            "activities": [{
+                "type": 0,
+                "name": "a game",
+                "state": "with friends",
+                "details": "round one",
+                "created_at": 1,
+                "assets": { "large_image": "secret asset" },
+                "url": "https://example.invalid/secret"
+            }],
+            "client_status": {}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn presence_updates_are_guild_scoped_and_sanitized() {
+        let mut state = SharedState::new();
+        state.record_presence(&gateway_presence(1, 9, "online"));
+
+        let observed = state.presence(GuildId::new(1), UserId::new(9)).unwrap();
+        assert_eq!(observed.status, "online");
+        assert_eq!(observed.activities[0].kind, "playing");
+        assert_eq!(observed.activities[0].name, "a game");
+        assert_eq!(
+            observed.activities[0].state.as_deref(),
+            Some("with friends")
+        );
+        assert_eq!(observed.activities[0].details.as_deref(), Some("round one"));
+        let wire = serde_json::to_value(observed).unwrap();
+        assert!(wire["activities"][0].get("assets").is_none());
+        assert!(wire["activities"][0].get("url").is_none());
+        assert!(state.presence(GuildId::new(2), UserId::new(9)).is_none());
+    }
+
+    #[test]
+    fn offline_update_removes_cached_presence() {
+        let mut state = SharedState::new();
+        state.record_presence(&gateway_presence(1, 9, "online"));
+        state.record_presence(&gateway_presence(1, 9, "offline"));
+
+        assert!(state.presence(GuildId::new(1), UserId::new(9)).is_none());
+    }
+
+    #[test]
+    fn presence_activity_count_and_unicode_text_are_bounded() {
+        let long_text = "🦋".repeat(MAX_ACTIVITY_TEXT_CHARS + 1);
+        let activities: Vec<_> = (0..MAX_PRESENCE_ACTIVITIES + 1)
+            .map(|index| {
+                serde_json::json!({
+                    "type": 0,
+                    "name": long_text,
+                    "state": long_text,
+                    "details": long_text,
+                    "created_at": index,
+                })
+            })
+            .collect();
+        let presence: Presence = serde_json::from_value(serde_json::json!({
+            "guild_id": "1",
+            "user": { "id": "9" },
+            "status": "online",
+            "activities": activities,
+            "client_status": {}
+        }))
+        .unwrap();
+        let mut state = SharedState::new();
+        state.record_presence(&presence);
+
+        let observed = state.presence(GuildId::new(1), UserId::new(9)).unwrap();
+        assert_eq!(observed.activities.len(), MAX_PRESENCE_ACTIVITIES);
+        let activity = &observed.activities[0];
+        assert_eq!(activity.name, "🦋".repeat(MAX_ACTIVITY_TEXT_CHARS));
+        assert_eq!(
+            activity.state.as_ref().unwrap().chars().count(),
+            MAX_ACTIVITY_TEXT_CHARS
+        );
+        assert_eq!(
+            activity.details.as_ref().unwrap().chars().count(),
+            MAX_ACTIVITY_TEXT_CHARS
+        );
+    }
+
+    #[test]
+    fn guild_snapshot_replaces_prior_presence_state() {
+        let mut state = SharedState::new();
+        state.record_presence(&gateway_presence(1, 8, "online"));
+        let current = gateway_presence(1, 9, "idle");
+
+        state.replace_guild_presences(GuildId::new(1), true, [&current]);
+
+        assert!(state.presence(GuildId::new(1), UserId::new(8)).is_none());
+        assert_eq!(
+            state
+                .presence(GuildId::new(1), UserId::new(9))
+                .unwrap()
+                .status,
+            "idle"
+        );
+    }
+
+    #[test]
+    fn guild_snapshot_uses_enclosing_guild_for_implicit_presence_scope() {
+        let mut state = SharedState::new();
+        let mut current = gateway_presence(1, 9, "idle");
+        current.guild_id = None;
+
+        state.replace_guild_presences(GuildId::new(1), true, [&current]);
+
+        assert_eq!(
+            state
+                .presence(GuildId::new(1), UserId::new(9))
+                .unwrap()
+                .status,
+            "idle"
+        );
+        assert!(state.presence_snapshot_complete(GuildId::new(1)));
+    }
+
+    #[test]
+    fn partial_large_guild_snapshot_keeps_absence_unknown() {
+        let mut state = SharedState::new();
+        let current = gateway_presence(1, 9, "online");
+
+        state.replace_guild_presences(GuildId::new(1), false, [&current]);
+
+        assert!(state.presence(GuildId::new(1), UserId::new(9)).is_some());
+        assert!(!state.presence_snapshot_complete(GuildId::new(1)));
+    }
+
+    #[test]
+    fn presence_cache_is_bounded_and_guild_clear_removes_rows() {
+        let mut state = SharedState::new();
+        for user_id in 1..=(MAX_PRESENCE_ENTRIES as u64 + 1) {
+            state.record_presence(&gateway_presence(1, user_id, "online"));
+        }
+        assert_eq!(state.presences.len(), MAX_PRESENCE_ENTRIES);
+        assert!(state.presence(GuildId::new(1), UserId::new(1)).is_none());
+        assert!(!state.presence_snapshot_complete(GuildId::new(1)));
+
+        state.clear_guild_presences(GuildId::new(1));
+        assert!(state.presences.is_empty());
+        assert!(state.presence_order.is_empty());
+    }
 
     #[test]
     fn test_prune_sent_ids() {

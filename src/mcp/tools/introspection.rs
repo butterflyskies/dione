@@ -1,13 +1,12 @@
-use std::sync::Arc;
-
+use crate::config::LoadedConfig;
 use serde_json::{Value, json};
 use serenity::model::id::{ChannelId, GuildId, UserId};
-
-use crate::config::LoadedConfig;
+use std::sync::Arc;
 
 /// Context for introspection tools.
 pub struct IntrospectionCtx {
     pub http: Arc<serenity::http::Http>,
+    pub state: crate::state::State,
     pub config: Arc<LoadedConfig>,
 }
 
@@ -106,6 +105,60 @@ pub async fn get_member(ctx: &IntrospectionCtx, guild_id: GuildId, user_id: User
             })
         }
         Err(e) => json!({ "error": e.to_string() }),
+    }
+}
+
+// ── get_presence ─────────────────────────────────────────────────────────────
+
+/// Returns gateway-observed presence for one member of one guild.
+pub async fn get_presence(ctx: &IntrospectionCtx, guild_id: GuildId, user_id: UserId) -> Value {
+    let enabled = ctx.state.read().await.presence_enabled();
+    if !enabled {
+        return json!({
+            "error": "get_presence is disabled; enable DIONE_ENABLE_PRESENCE_INTENT only after GUILD_PRESENCES is enabled in the Discord developer portal"
+        });
+    }
+
+    if let Err(error) = ctx.http.get_member(guild_id, user_id).await {
+        return json!({
+            "error": format!(
+                "could not verify user {} as a member of guild {}: {error}",
+                user_id.get(),
+                guild_id.get()
+            )
+        });
+    }
+
+    let (presence, snapshot_complete) = {
+        let state = ctx.state.read().await;
+        (
+            state.presence(guild_id, user_id).cloned(),
+            state.presence_snapshot_complete(guild_id),
+        )
+    };
+    if let Some(presence) = presence {
+        return json!({
+            "guild_id": guild_id.get().to_string(),
+            "user_id": user_id.get().to_string(),
+            "status": presence.status,
+            "activities": presence.activities,
+        });
+    }
+
+    if snapshot_complete {
+        json!({
+            "guild_id": guild_id.get().to_string(),
+            "user_id": user_id.get().to_string(),
+            "status": "offline",
+            "activities": [],
+        })
+    } else {
+        json!({
+            "error": format!(
+                "presence is not yet known for guild {}; wait for a complete gateway snapshot",
+                guild_id.get()
+            )
+        })
     }
 }
 

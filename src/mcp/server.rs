@@ -96,6 +96,7 @@ impl DioneServer {
     ) -> IntrospectionCtx {
         IntrospectionCtx {
             http: self.http.clone(),
+            state: self.state.clone(),
             config,
         }
     }

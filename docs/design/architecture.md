@@ -75,6 +75,7 @@ GatewayIntents::DIRECT_MESSAGES
 | GatewayIntents::GUILD_MESSAGES
 | GatewayIntents::MESSAGE_CONTENT  // privileged — must be enabled in dev portal
 | GatewayIntents::GUILD_MESSAGE_REACTIONS
+| GatewayIntents::GUILD_PRESENCES  // opt-in — must be enabled in dev portal
 | GatewayIntents::GUILD_VOICE_STATES  // for future voice channel support
 ```
 

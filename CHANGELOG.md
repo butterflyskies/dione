@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-08-20
+
+### Added
+- **Guild-scoped Discord presence introspection.** Added the read-only
+  `get_presence` MCP tool with exact decimal guild and user IDs, current guild
+  membership verification, and bounded activity projection. Presence storage
+  is process-local, bounded, cleared across guild/member lifecycle changes,
+  and distinguishes an observed offline member from an unavailable or partial
+  gateway snapshot.
+
+### Security
+- The privileged `GUILD_PRESENCES` gateway intent is disabled by default and
+  enabled only by `--enable-presence-intent` or
+  `DIONE_ENABLE_PRESENCE_INTENT=true`. The same immutable capability controls
+  gateway identification and tool availability, preventing a deployment from
+  advertising presence access without requesting the required intent. Discord
+  developer-portal enablement remains a prerequisite before opting in.
+
 ### Fixed
 - **Per-channel identity policy now enforces transport/principal separation.**
   The per-channel allowlist previously compared the webhook's user ID (a

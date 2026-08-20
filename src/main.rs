@@ -5,7 +5,7 @@ use dione::{
     codex::{CodexDeliveryConfig, CodexEventQueue, TransportMode},
     discord::events::{Handler, NotificationEvent},
     mcp::server::DioneServer,
-    state::SharedState,
+    state::{PresenceCapability, SharedState},
     tracing_channel::{TraceLevelController, TracingChannelLayer},
 };
 use std::{
@@ -47,6 +47,11 @@ struct Cli {
     /// Exact Codex thread to receive Discord events (defaults to CODEX_THREAD_ID)
     #[arg(long)]
     codex_thread_id: Option<dione::codex::CodexThreadId>,
+
+    /// Enable the privileged guild-presences intent and get_presence tool.
+    /// Requires GUILD_PRESENCES to be enabled in the Discord developer portal.
+    #[arg(long, env = "DIONE_ENABLE_PRESENCE_INTENT", default_value_t = false)]
+    enable_presence_intent: bool,
 }
 
 #[tokio::main]
@@ -139,7 +144,9 @@ async fn main() -> Result<()> {
     })?;
 
     let cancel = CancellationToken::new();
-    let state = Arc::new(RwLock::new(SharedState::new()));
+    let presence_capability = PresenceCapability::configured(cli.enable_presence_intent);
+    let initial_state = SharedState::with_presence(presence_capability);
+    let state = Arc::new(RwLock::new(initial_state));
     let queue = Arc::new(tokio::sync::Mutex::new(dione::queue::AccessQueue::load(
         &state_dir,
     )));
@@ -244,9 +251,10 @@ async fn main() -> Result<()> {
         pk_resolver,
     };
 
-    let mut discord_client = dione::discord::client::build_client(&token, handler)
-        .await
-        .wrap_err("failed to build Discord client")?;
+    let mut discord_client =
+        dione::discord::client::build_client(&token, handler, presence_capability)
+            .await
+            .wrap_err("failed to build Discord client")?;
 
     let http = discord_client.http.clone();
 
