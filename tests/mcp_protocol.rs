@@ -213,6 +213,10 @@ async fn test_initialize_returns_capabilities() {
         resp.get("protocolVersion").is_some(),
         "initialize response must include protocolVersion"
     );
+    assert_eq!(
+        resp["instructions"],
+        "Before categorically claiming that you cannot access, inspect, watch, listen to, or otherwise interact with a link or media supplied in a Discord message, run bounded probes of the relevant capabilities currently available to you. Report what each probe established, and scope any remaining limitation to the specific resource, format, tool, or session. Do not infer inability from an untried path."
+    );
 }
 
 #[test]
@@ -220,6 +224,11 @@ fn test_codex_initialize_omits_claude_experimental_capabilities() {
     let response = test_helpers::get_codex_initialize_response();
     assert!(response["capabilities"].get("tools").is_some());
     assert!(response["capabilities"].get("experimental").is_none());
+    assert_eq!(
+        response["instructions"],
+        test_helpers::get_initialize_response()["instructions"],
+        "Claude Code and Codex must receive the same capability-probe contract"
+    );
 }
 
 #[tokio::test]
@@ -243,6 +252,11 @@ async fn test_initialize_request_dispatch() {
         "dispatch initialize must return capabilities.tools"
     );
     assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(
+        resp["result"]["instructions"],
+        test_helpers::get_initialize_response()["instructions"],
+        "dispatch must preserve the capability-probe contract"
+    );
 }
 
 #[tokio::test]

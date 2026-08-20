@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   short-lived provider proofs. Construct-facing notifications expose the
   represented user as the ordinary participant and retain each message's visible
   sender name without leaking provider or verification state. (#321, #322, #328)
+- **Media-link inability claims now require bounded capability probing.** The
+  MCP initialize response gives Claude Code and Codex one shared instruction:
+  probe the capabilities available in the current session before making a
+  categorical inability claim, report what each probe established, and scope
+  any remaining limitation to the resource, format, tool, or session that was
+  actually tested.
 
 ## [0.34.0] - 2026-08-15
 

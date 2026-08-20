@@ -11,6 +11,7 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2025-03-26",
     "2024-11-05",
 ];
+const SERVER_INSTRUCTIONS: &str = "Before categorically claiming that you cannot access, inspect, watch, listen to, or otherwise interact with a link or media supplied in a Discord message, run bounded probes of the relevant capabilities currently available to you. Report what each probe established, and scope any remaining limitation to the specific resource, format, tool, or session. Do not infer inability from an untried path.";
 
 /// Build the MCP `initialize` response.
 pub(crate) fn initialize_response(
@@ -33,6 +34,7 @@ pub(crate) fn initialize_response(
     json!({
         "protocolVersion": protocol_version,
         "capabilities": capabilities,
+        "instructions": SERVER_INSTRUCTIONS,
         "serverInfo": {
             "name": "dione",
             "version": env!("CARGO_PKG_VERSION"),
