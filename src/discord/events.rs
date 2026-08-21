@@ -158,8 +158,11 @@ pub struct Handler {
     pub state_dir: camino::Utf8PathBuf,
     pub bot_user_id: AtomicU64,
     /// Receiver for gateway-level commands from MCP tools (e.g. presence updates).
-    /// Taken once during `ready()` to spawn the command processing task.
+    /// Taken once during the first `ready()` to spawn the command processing task.
     pub discord_cmd_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<DiscordCommand>>>,
+    /// Shared gateway context updated on each `ready()` event, so the command
+    /// processor always uses a fresh shard messenger after reconnects.
+    pub discord_gateway_ctx: Arc<tokio::sync::RwLock<Option<Context>>>,
     /// Pronoun resolution service (PronounDB v2 adapter with cache).
     pub pronoun_service: Option<Arc<crate::pronouns::PronounService>>,
     /// Construct nameplate service (construct-nameplates repo adapter with cache).
@@ -332,10 +335,15 @@ impl EventHandler for Handler {
             "Discord gateway ready"
         );
 
-        // Take the command receiver and spawn a task that processes gateway
-        // commands (e.g. presence updates) using this Context.
+        // Always update the shared gateway context so the command processor
+        // uses a fresh shard messenger after reconnects.
+        *self.discord_gateway_ctx.write().await = Some(ctx);
+
+        // Spawn the command processor only once — it reads from the shared
+        // context on each command, so it automatically picks up reconnects.
         if let Some(rx) = self.discord_cmd_rx.lock().await.take() {
-            tokio::spawn(run_discord_commands(ctx, rx));
+            let gateway_ctx = Arc::clone(&self.discord_gateway_ctx);
+            tokio::spawn(run_discord_commands(gateway_ctx, rx));
         }
     }
 
@@ -1055,12 +1063,20 @@ fn presence_snapshot_is_complete(member_count: u64) -> bool {
 
 /// Processes gateway-level commands sent from MCP tools.
 ///
-/// Spawned in `ready()` with a cloned `Context` so it can call
-/// `ctx.set_presence()` and other gateway operations that require the
-/// shard messenger.
-async fn run_discord_commands(ctx: Context, mut rx: tokio::sync::mpsc::Receiver<DiscordCommand>) {
+/// Reads the gateway `Context` from a shared lock that is updated on each
+/// `ready()` event, so presence updates always use a fresh shard messenger
+/// even after gateway reconnects.
+async fn run_discord_commands(
+    gateway_ctx: Arc<tokio::sync::RwLock<Option<Context>>>,
+    mut rx: tokio::sync::mpsc::Receiver<DiscordCommand>,
+) {
     tracing::debug!("discord command processor started");
     while let Some(cmd) = rx.recv().await {
+        let ctx_guard = gateway_ctx.read().await;
+        let Some(ref ctx) = *ctx_guard else {
+            tracing::warn!("discord command received but no gateway context available yet");
+            continue;
+        };
         match cmd {
             DiscordCommand::SetPresence {
                 online_status,

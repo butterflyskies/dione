@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-08-21
+
+### Fixed
+- **Presence updates survive gateway reconnects.** The `run_discord_commands`
+  task previously captured the `Context` from the first `ready()` event. After
+  a gateway reconnect, subsequent `ready()` events provided a fresh context but
+  the command processor kept using the stale one, silently dropping
+  `set_presence` calls. The gateway context is now stored behind a shared lock
+  that `ready()` updates on every reconnect, so presence commands always use a
+  live shard messenger.
+
 ## [0.35.0] - 2026-08-20
 
 ### Added
