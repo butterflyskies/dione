@@ -490,13 +490,8 @@ mod tests {
                                 });
                             }
                             let config = loaded(raw);
-                            let legacy = InboundGate::check_guild(
-                                &config,
-                                500,
-                                999,
-                                mentioned,
-                                None,
-                            );
+                            let legacy =
+                                InboundGate::check_guild(&config, 500, 999, mentioned, None);
                             let typed = LegacyPolicyTranslation::guild(
                                 channel_is_configured,
                                 require_mention,
@@ -508,13 +503,12 @@ mod tests {
                                 Attention::MentionOnly => mentioned,
                                 Attention::Quiet => false,
                             };
-                            let translated = if typed.admission == Admission::Admit
-                                && attention_allows
-                            {
-                                GateDecision::Deliver
-                            } else {
-                                GateDecision::Drop
-                            };
+                            let translated =
+                                if typed.admission == Admission::Admit && attention_allows {
+                                    GateDecision::Deliver
+                                } else {
+                                    GateDecision::Drop
+                                };
 
                             assert_eq!(
                                 translated, legacy,

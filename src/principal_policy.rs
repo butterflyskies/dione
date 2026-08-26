@@ -46,7 +46,6 @@ impl LegacyPolicyTranslation {
             (_, true) => Admission::Admit,
             (DmPolicy::Queue, false) => Admission::Request,
             (DmPolicy::Drop, false) => Admission::Reject,
-            (_, false) => Admission::Reject,
         };
         Self {
             admission,
@@ -61,13 +60,12 @@ impl LegacyPolicyTranslation {
         identity_filter_is_active: bool,
         sender_is_allowed: bool,
     ) -> Self {
-        let admission = if !channel_is_configured
-            || (identity_filter_is_active && !sender_is_allowed)
-        {
-            Admission::Reject
-        } else {
-            Admission::Admit
-        };
+        let admission =
+            if !channel_is_configured || (identity_filter_is_active && !sender_is_allowed) {
+                Admission::Reject
+            } else {
+                Admission::Admit
+            };
         let attention = if require_mention {
             Attention::MentionOnly
         } else {
