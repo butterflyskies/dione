@@ -1066,6 +1066,25 @@ mod tests {
             AppServerClient::connect(config, CodexThreadId::parse("thread-race").unwrap())
                 .await
                 .unwrap();
+        let expected_steer_params = json!({
+            "threadId": "thread-race",
+            "expectedTurnId": "turn-settled",
+            "clientUserMessageId": "dione-99",
+            "input": [{
+                "type": "text",
+                "text": "{\"params\":{\"content\":\"test event\"}}",
+                "text_elements": []
+            }]
+        });
+        let expected_start_params = json!({
+            "threadId": "thread-race",
+            "clientUserMessageId": "dione-99",
+            "input": [{
+                "type": "text",
+                "text": "{\"params\":{\"content\":\"test event\"}}",
+                "text_elements": []
+            }]
+        });
 
         client.deliver(&test_event(), None).await.unwrap();
 
@@ -1087,9 +1106,8 @@ mod tests {
         );
         let steer = &received[4]["params"];
         let start = &received[5]["params"];
-        assert_eq!(start["threadId"], steer["threadId"]);
-        assert_eq!(start["clientUserMessageId"], steer["clientUserMessageId"]);
-        assert_eq!(start["input"], steer["input"]);
+        assert_eq!(steer, &expected_steer_params);
+        assert_eq!(start, &expected_start_params);
         assert!(start.get("expectedTurnId").is_none());
         assert_eq!(
             methods
