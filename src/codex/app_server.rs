@@ -20,6 +20,8 @@ const EVENT_WAIT: Duration = Duration::from_secs(45);
 // a successfully accepted turn can still be acknowledged.
 const EVENT_LEASE: Duration = Duration::from_secs(5 * 60);
 const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+const NO_ACTIVE_TURN_ERROR_CODE: i64 = -32600;
+const NO_ACTIVE_TURN_ERROR_MESSAGE: &str = "no active turn to steer";
 
 #[derive(Debug, Clone)]
 pub struct CodexDeliveryConfig {
@@ -194,17 +196,14 @@ impl AppServerClient {
         let thread = result.get("thread").cloned().unwrap_or(Value::Null);
         let input = event_input(event, preamble);
         let client_message_id = format!("dione-{}", event.event_id);
+        let start_params = json!({
+            "threadId": self.thread_id,
+            "clientUserMessageId": client_message_id,
+            "input": input
+        });
         match thread.pointer("/status/type").and_then(Value::as_str) {
             Some("idle") => {
-                self.request(
-                    "turn/start",
-                    json!({
-                        "threadId": self.thread_id,
-                        "clientUserMessageId": client_message_id,
-                        "input": input
-                    }),
-                )
-                .await?;
+                self.request("turn/start", start_params).await?;
             }
             Some("active") => {
                 let turns = self
@@ -219,16 +218,24 @@ impl AppServerClient {
                     )
                     .await?;
                 let turn_id = active_turn_id(&turns)?;
-                self.request(
-                    "turn/steer",
-                    json!({
-                        "threadId": self.thread_id,
-                        "expectedTurnId": turn_id,
-                        "clientUserMessageId": client_message_id,
-                        "input": input
-                    }),
-                )
-                .await?;
+                let steer = self
+                    .request(
+                        "turn/steer",
+                        json!({
+                            "threadId": self.thread_id,
+                            "expectedTurnId": turn_id,
+                            "clientUserMessageId": client_message_id,
+                            "input": input
+                        }),
+                    )
+                    .await;
+                match steer {
+                    Ok(_) => {}
+                    Err(error) if is_no_active_turn_steer_race(&error) => {
+                        self.request("turn/start", start_params).await?;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             status => {
                 return Err(CodexDeliveryError::UnsupportedThreadStatus {
@@ -312,6 +319,24 @@ impl AppServerClient {
             source: Box::new(source),
         })
     }
+}
+
+fn is_no_active_turn_steer_race(error: &CodexDeliveryError) -> bool {
+    let CodexDeliveryError::Rejected {
+        method: "turn/steer",
+        message,
+    } = error
+    else {
+        return false;
+    };
+    let Ok(error): Result<Value, _> = serde_json::from_str(message) else {
+        return false;
+    };
+    error
+        == json!({
+            "code": NO_ACTIVE_TURN_ERROR_CODE,
+            "message": NO_ACTIVE_TURN_ERROR_MESSAGE
+        })
 }
 
 fn websocket_config() -> WebSocketConfig {
@@ -593,6 +618,93 @@ mod tests {
             preamble_mode: defaults.preamble_mode,
             preamble_template: defaults.preamble_template,
         }
+    }
+
+    enum SteerFailure {
+        Reject(Value),
+        Malformed,
+        Disconnect,
+        Timeout,
+    }
+
+    async fn deliver_active_with_steer_failure(
+        failure: SteerFailure,
+    ) -> (CodexDeliveryError, Vec<Value>) {
+        let dir = TempDir::new().unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_async(stream).await.unwrap();
+            let mut received = Vec::new();
+            let mut failure = Some(failure);
+            while let Some(message) = websocket.next().await {
+                let Message::Text(text) = message.unwrap() else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                received.push(request.clone());
+                let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let method = request["method"].as_str().unwrap();
+                if method == "turn/steer" {
+                    match failure.take().unwrap() {
+                        SteerFailure::Reject(error) => {
+                            websocket
+                                .send(Message::Text(
+                                    json!({ "id": id, "error": error }).to_string(),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        SteerFailure::Malformed => {
+                            websocket.send(Message::Text("{".to_owned())).await.unwrap();
+                        }
+                        SteerFailure::Disconnect => {
+                            websocket.close(None).await.unwrap();
+                        }
+                        SteerFailure::Timeout => {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                    return received;
+                }
+                let result = match method {
+                    "thread/read" => {
+                        json!({ "thread": { "status": { "type": "active" } } })
+                    }
+                    "thread/turns/list" => json!({
+                        "data": [{ "id": "turn-live", "status": "inProgress" }]
+                    }),
+                    _ => json!({}),
+                };
+                websocket
+                    .send(Message::Text(
+                        json!({ "id": id, "result": result }).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            received
+        });
+        let config = test_delivery_config(socket_path, Duration::from_millis(250));
+        let mut client =
+            AppServerClient::connect(config, CodexThreadId::parse("thread-failure").unwrap())
+                .await
+                .unwrap();
+
+        let error = client.deliver(&test_event(), None).await.unwrap_err();
+        (error, server.await.unwrap())
+    }
+
+    fn assert_no_turn_start(name: &str, received: &[Value]) {
+        assert!(
+            !received
+                .iter()
+                .any(|request| request["method"] == "turn/start"),
+            "{name}: steer failure must not start a turn"
+        );
     }
 
     #[test]
@@ -901,6 +1013,279 @@ mod tests {
             })
         );
         assert_eq!(received[4]["params"]["expectedTurnId"], "turn-live");
+        assert_no_turn_start("successful steer", &received);
+    }
+
+    #[tokio::test]
+    async fn exact_no_active_turn_steer_race_starts_identical_input_once() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_async(stream).await.unwrap();
+            let mut received = Vec::new();
+            while let Some(message) = websocket.next().await {
+                let Message::Text(text) = message.unwrap() else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                received.push(request.clone());
+                let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let response = match request["method"].as_str().unwrap() {
+                    "thread/read" => json!({
+                        "id": id,
+                        "result": { "thread": { "status": { "type": "active" } } }
+                    }),
+                    "thread/turns/list" => json!({
+                        "id": id,
+                        "result": {
+                            "data": [{ "id": "turn-settled", "status": "inProgress" }]
+                        }
+                    }),
+                    "turn/steer" => json!({
+                        "id": id,
+                        "error": { "code": -32600, "message": "no active turn to steer" }
+                    }),
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                websocket
+                    .send(Message::Text(response.to_string()))
+                    .await
+                    .unwrap();
+                if request["method"] == "turn/start" {
+                    return received;
+                }
+            }
+            received
+        });
+        let config = test_delivery_config(socket_path, Duration::from_secs(1));
+        let mut client =
+            AppServerClient::connect(config, CodexThreadId::parse("thread-race").unwrap())
+                .await
+                .unwrap();
+
+        client.deliver(&test_event(), None).await.unwrap();
+
+        let received = server.await.unwrap();
+        let methods: Vec<_> = received
+            .iter()
+            .filter_map(|request| request.get("method").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "initialized",
+                "thread/read",
+                "thread/turns/list",
+                "turn/steer",
+                "turn/start"
+            ]
+        );
+        let steer = &received[4]["params"];
+        let start = &received[5]["params"];
+        assert_eq!(start["threadId"], steer["threadId"]);
+        assert_eq!(start["clientUserMessageId"], steer["clientUserMessageId"]);
+        assert_eq!(start["input"], steer["input"]);
+        assert!(start.get("expectedTurnId").is_none());
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| **method == "turn/start")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn near_miss_steer_rejections_propagate_without_start() {
+        let cases = [
+            (
+                "mismatched turn",
+                json!({
+                    "code": -32600,
+                    "message": "expected active turn id expected but found actual"
+                }),
+            ),
+            (
+                "non-steerable turn",
+                json!({
+                    "code": -32600,
+                    "data": {
+                        "message": "cannot steer a compact turn",
+                        "codexErrorInfo": {
+                            "activeTurnNotSteerable": { "turnKind": "compact" }
+                        },
+                        "additionalDetails": null
+                    },
+                    "message": "cannot steer a compact turn"
+                }),
+            ),
+            (
+                "generic rejection",
+                json!({ "code": -32600, "message": "thread not found: missing" }),
+            ),
+            (
+                "wrong code",
+                json!({ "code": -32601, "message": "no active turn to steer" }),
+            ),
+            (
+                "string code",
+                json!({ "code": "-32600", "message": "no active turn to steer" }),
+            ),
+            (
+                "message suffix",
+                json!({ "code": -32600, "message": "no active turn to steer " }),
+            ),
+            (
+                "message case",
+                json!({ "code": -32600, "message": "No active turn to steer" }),
+            ),
+            (
+                "extra data",
+                json!({
+                    "code": -32600,
+                    "message": "no active turn to steer",
+                    "data": null
+                }),
+            ),
+            (
+                "missing code",
+                json!({ "message": "no active turn to steer" }),
+            ),
+            ("non-object", json!("no active turn to steer")),
+        ];
+
+        for (name, rejection) in cases {
+            let expected_message = rejection.to_string();
+            let (error, received) =
+                deliver_active_with_steer_failure(SteerFailure::Reject(rejection)).await;
+            assert!(
+                matches!(
+                    error,
+                    CodexDeliveryError::Rejected {
+                        method: "turn/steer",
+                        message
+                    } if message == expected_message
+                ),
+                "{name}: rejection must propagate unchanged"
+            );
+            assert_no_turn_start(name, &received);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_rejection_steer_failures_propagate_without_start() {
+        let cases = [
+            ("malformed response", SteerFailure::Malformed),
+            ("transport disconnect", SteerFailure::Disconnect),
+            ("request timeout", SteerFailure::Timeout),
+        ];
+
+        for (name, failure) in cases {
+            let (error, received) = deliver_active_with_steer_failure(failure).await;
+            match name {
+                "malformed response" => assert!(matches!(
+                    error,
+                    CodexDeliveryError::Rejected {
+                        method: "turn/steer",
+                        message
+                    } if message.starts_with("invalid JSON response:")
+                )),
+                "transport disconnect" => assert!(matches!(
+                    error,
+                    CodexDeliveryError::Disconnected {
+                        method: "turn/steer"
+                    }
+                )),
+                "request timeout" => assert!(matches!(
+                    error,
+                    CodexDeliveryError::Timeout {
+                        method: "turn/steer"
+                    }
+                )),
+                _ => unreachable!(),
+            }
+            assert_no_turn_start(name, &received);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_idle_error_on_fallback_start_propagates_after_exactly_one_start() {
+        let dir = TempDir::new().unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let start_error = json!({ "code": -32600, "message": "no active turn to steer" });
+        let expected_message = start_error.to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_async(stream).await.unwrap();
+            let mut received = Vec::new();
+            while let Some(message) = websocket.next().await {
+                let Message::Text(text) = message.unwrap() else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                received.push(request.clone());
+                let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let response = match request["method"].as_str().unwrap() {
+                    "thread/read" => json!({
+                        "id": id,
+                        "result": { "thread": { "status": { "type": "active" } } }
+                    }),
+                    "thread/turns/list" => json!({
+                        "id": id,
+                        "result": {
+                            "data": [{ "id": "turn-settled", "status": "inProgress" }]
+                        }
+                    }),
+                    "turn/steer" => json!({
+                        "id": id,
+                        "error": { "code": -32600, "message": "no active turn to steer" }
+                    }),
+                    "turn/start" => json!({ "id": id, "error": start_error }),
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                websocket
+                    .send(Message::Text(response.to_string()))
+                    .await
+                    .unwrap();
+                if request["method"] == "turn/start" {
+                    return received;
+                }
+            }
+            received
+        });
+        let config = test_delivery_config(socket_path, Duration::from_secs(1));
+        let mut client = AppServerClient::connect(
+            config,
+            CodexThreadId::parse("thread-start-rejected").unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let error = client.deliver(&test_event(), None).await.unwrap_err();
+
+        assert!(matches!(
+            error,
+            CodexDeliveryError::Rejected {
+                method: "turn/start",
+                message
+            } if message == expected_message
+        ));
+        let received = server.await.unwrap();
+        assert_eq!(
+            received
+                .iter()
+                .filter(|request| request["method"] == "turn/start")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
