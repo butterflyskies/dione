@@ -59,6 +59,11 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    if cli.mode == TransportMode::Dsh && cli.mcp_authority_profile != McpAuthorityProfile::DshPlugin
+    {
+        color_eyre::eyre::bail!("--mode dsh requires --mcp-authority-profile dsh-plugin");
+    }
+
     if let Some(config_path) = cli.config {
         dione::config::set_config_path(config_path);
     }
@@ -167,41 +172,46 @@ async fn main() -> Result<()> {
 
     // Codex owns one durable pull queue. The lifetime file lock prevents two
     // stdio-spawned Dione processes from corrupting the same inbox.
-    let (codex_queue, codex_handle, codex_thread_binding) = if cli.mode == TransportMode::Codex {
+    let queue_mode = matches!(cli.mode, TransportMode::Codex | TransportMode::Dsh);
+    let (codex_queue, codex_handle, codex_thread_binding) = if queue_mode {
         let codex_queue =
             CodexEventQueue::load(&state_dir).wrap_err("failed to open Codex event queue")?;
-        let mut delivery_config = CodexDeliveryConfig::resolve(cli.codex_app_server_socket)
-            .wrap_err("failed to configure Codex live delivery")?;
-        delivery_config.preamble_mode = config.delivery.preamble_mode;
-        delivery_config.preamble_template = config.delivery.preamble_template.clone();
-        let initial_thread = match cli.codex_thread_id {
-            Some(thread_id) => Some(thread_id),
-            None => env::var("CODEX_THREAD_ID")
-                .ok()
-                .map(|value| value.parse())
-                .transpose()
-                .wrap_err("invalid CODEX_THREAD_ID")?,
-        };
-        codex_queue
-            .bind_live_thread(initial_thread.clone())
-            .await
-            .wrap_err("failed to persist initial Codex thread binding")?;
-        let (binding_tx, binding_rx) = watch::channel(initial_thread);
-        let delivery_queue = codex_queue.clone();
-        let delivery_cancel = cancel.clone();
-        let handle = tokio::spawn(async move {
-            if let Err(error) = dione::codex::run_delivery_worker(
-                delivery_queue,
-                delivery_config,
-                binding_rx,
-                delivery_cancel,
-            )
-            .await
-            {
-                tracing::error!(error = %error, "Codex live delivery worker exited");
-            }
-        });
-        (Some(codex_queue), Some(handle), Some(binding_tx))
+        if cli.mode == TransportMode::Dsh {
+            (Some(codex_queue), None, None)
+        } else {
+            let mut delivery_config = CodexDeliveryConfig::resolve(cli.codex_app_server_socket)
+                .wrap_err("failed to configure Codex live delivery")?;
+            delivery_config.preamble_mode = config.delivery.preamble_mode;
+            delivery_config.preamble_template = config.delivery.preamble_template.clone();
+            let initial_thread = match cli.codex_thread_id {
+                Some(thread_id) => Some(thread_id),
+                None => env::var("CODEX_THREAD_ID")
+                    .ok()
+                    .map(|value| value.parse())
+                    .transpose()
+                    .wrap_err("invalid CODEX_THREAD_ID")?,
+            };
+            codex_queue
+                .bind_live_thread(initial_thread.clone())
+                .await
+                .wrap_err("failed to persist initial Codex thread binding")?;
+            let (binding_tx, binding_rx) = watch::channel(initial_thread);
+            let delivery_queue = codex_queue.clone();
+            let delivery_cancel = cancel.clone();
+            let handle = tokio::spawn(async move {
+                if let Err(error) = dione::codex::run_delivery_worker(
+                    delivery_queue,
+                    delivery_config,
+                    binding_rx,
+                    delivery_cancel,
+                )
+                .await
+                {
+                    tracing::error!(error = %error, "Codex live delivery worker exited");
+                }
+            });
+            (Some(codex_queue), Some(handle), Some(binding_tx))
+        }
     } else {
         (None, None, None)
     };

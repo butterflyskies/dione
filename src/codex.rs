@@ -60,6 +60,8 @@ pub enum TransportMode {
     ClaudeCode,
     /// Persist events for explicit pull through MCP tools.
     Codex,
+    /// Persist events for a DSH-native plugin without starting Codex live delivery.
+    Dsh,
 }
 
 /// Opaque acknowledgement token for one active event lease.

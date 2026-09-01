@@ -28,7 +28,7 @@ pub(crate) fn initialize_response(
                 "claude/channel/permission": {},
             }
         }),
-        TransportMode::Codex => json!({ "tools": {} }),
+        TransportMode::Codex | TransportMode::Dsh => json!({ "tools": {} }),
     };
     json!({
         "protocolVersion": protocol_version,
@@ -456,7 +456,7 @@ pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) ->
             })),
         ]
     });
-    if mode == TransportMode::Codex
+    if matches!(mode, TransportMode::Codex | TransportMode::Dsh)
         && let Some(tools) = response["tools"].as_array_mut()
     {
         tools.extend([

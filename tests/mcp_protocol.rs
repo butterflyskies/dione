@@ -405,7 +405,7 @@ async fn test_tools_list_contains_expected_tools() {
 async fn dsh_plugin_profile_exposes_only_plugin_safe_tools() {
     let (_dir, state_dir) = temp_state_dir();
     let mut server = make_server(&state_dir);
-    server.mode = TransportMode::Codex;
+    server.mode = TransportMode::Dsh;
     server.authority_profile = McpAuthorityProfile::DshPlugin;
     let response = test_helpers::dispatch_request(
         &server,
@@ -442,7 +442,7 @@ async fn dsh_plugin_profile_exposes_only_plugin_safe_tools() {
 async fn dsh_plugin_profile_denies_hidden_tools_at_dispatch() {
     let (_dir, state_dir) = temp_state_dir();
     let mut server = make_server(&state_dir);
-    server.mode = TransportMode::Codex;
+    server.mode = TransportMode::Dsh;
     server.authority_profile = McpAuthorityProfile::DshPlugin;
     for (id, tool) in [
         "register_event_consumer",

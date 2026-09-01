@@ -697,9 +697,9 @@ impl NotificationSink {
             // Claude Code must always retain the original MCP stdout path,
             // even if a stray Codex sender is present in the server fixture.
             TransportMode::ClaudeCode => Ok(Self::ClaudeCode(stdout)),
-            TransportMode::Codex => codex_queue
+            TransportMode::Codex | TransportMode::Dsh => codex_queue
                 .map(Self::Codex)
-                .ok_or("Codex mode requires a durable event queue"),
+                .ok_or("durable pull mode requires an event queue"),
         }
     }
 
@@ -1004,6 +1004,20 @@ mod tests {
         let queue = crate::codex::CodexEventQueue::load(&path).unwrap();
         let sink = NotificationSink::new(
             TransportMode::Codex,
+            Arc::new(Mutex::new(tokio::io::stdout())),
+            Some(queue),
+        )
+        .unwrap();
+        assert!(matches!(sink, NotificationSink::Codex(_)));
+    }
+
+    #[test]
+    fn dsh_mode_selects_durable_event_queue_without_stdout_delivery() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let queue = crate::codex::CodexEventQueue::load(&path).unwrap();
+        let sink = NotificationSink::new(
+            TransportMode::Dsh,
             Arc::new(Mutex::new(tokio::io::stdout())),
             Some(queue),
         )
