@@ -801,6 +801,7 @@ mod tests {
             lease_expires_at: chrono::Utc::now(),
             consumer_id: ConsumerId::parse("consumer-7").unwrap(),
             event: json!({ "params": { "content": "ping" } }),
+            publication: None,
         };
 
         let mut client =
@@ -1383,6 +1384,7 @@ mod tests {
             lease_expires_at: chrono::Utc::now(),
             consumer_id: ConsumerId::parse("consumer-test").unwrap(),
             event: json!({ "params": { "content": "test event" } }),
+            publication: None,
         }
     }
 

@@ -1,0 +1,33 @@
+{
+  "schema_version": 2,
+  "logical_consumers": [],
+  "generations": [],
+  "events": [
+    {
+      "id": 0,
+      "payload": {"params":{"message_id":"9002","content":"pending"}},
+      "discord_message_id": "9002",
+      "live_thread_id": null,
+      "assignment": {"kind":"unassigned"},
+      "legacy_lease": null
+    },
+    {
+      "id": 1,
+      "payload": {"params":{"message_id":"9003","content":"leased"}},
+      "discord_message_id": "9003",
+      "live_thread_id": "thread-live",
+      "assignment": {"kind":"legacy_runtime_consumer","runtime_consumer_id":"codex-consumer-7"},
+      "legacy_lease": {"token":"legacy-token","consumer_id":"codex-consumer-7","expires_at":"2026-09-01T00:02:00Z"}
+    }
+  ],
+  "publication_sagas": [],
+  "legacy_primary_consumer": "codex-consumer-7",
+  "legacy_metadata": {
+    "next_id": 2,
+    "next_lease_generation": 12,
+    "next_consumer_generation": 8,
+    "live_thread_id": "thread-live",
+    "consumers": [{"id":"codex-consumer-7","label":"legacy populated fixture","expires_at":"2026-09-01T01:00:00Z","ttl_seconds":900}],
+    "processed_message_ids": ["9001"]
+  }
+}

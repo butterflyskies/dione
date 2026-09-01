@@ -4,7 +4,7 @@ use color_eyre::eyre::{Result, WrapErr};
 use dione::{
     codex::{CodexDeliveryConfig, CodexEventQueue, TransportMode},
     discord::events::{Handler, NotificationEvent},
-    mcp::server::DioneServer,
+    mcp::server::{DioneServer, McpAuthorityProfile},
     state::SharedState,
     tracing_channel::{TraceLevelController, TracingChannelLayer},
 };
@@ -39,6 +39,10 @@ struct Cli {
     /// Agent harness transport for inbound Discord events
     #[arg(long, value_enum, default_value_t = TransportMode::ClaudeCode)]
     mode: TransportMode,
+
+    /// Restrict the MCP tool surface for a bounded client integration.
+    #[arg(long, value_enum, default_value_t = McpAuthorityProfile::Full)]
+    mcp_authority_profile: McpAuthorityProfile,
 
     /// Codex app-server Unix socket (defaults to the managed daemon socket)
     #[arg(long)]
@@ -280,7 +284,8 @@ async fn main() -> Result<()> {
     .with_presence(server_presence)
     .with_codex_queue(codex_queue)
     .with_codex_thread_binding(codex_thread_binding)
-    .with_event_tx(Some(event_tx.clone()));
+    .with_event_tx(Some(event_tx.clone()))
+    .with_authority_profile(cli.mcp_authority_profile);
 
     // Spawn the tracing-channel forwarder: converts tracing events into NotificationEvents.
     let trace_event_tx = event_tx.clone();

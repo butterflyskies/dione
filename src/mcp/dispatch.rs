@@ -2,8 +2,8 @@
 
 use crate::{
     codex::{
-        CodexThreadId, ConsumerId, DeliveryToken, consumer_ttl, lease_duration, timeout_response,
-        wait_duration,
+        CodexThreadId, ConsumerId, DeliveryToken, EventId, PublicationAttemptResult, consumer_ttl,
+        domain::QuarantineReason, lease_duration, timeout_response, wait_duration,
     },
     config_store::{ConfigStore, DiscordId},
     evidence::{EvidenceKeys, parse_tool_evidence_keys},
@@ -20,9 +20,10 @@ use crate::{
             },
             management::{create_thread, delete_message, pin_message, unpin_message},
             messaging::{
-                ReplyToolOptions, download_attachment, edit_message_with_hook_overrides,
-                fetch_messages, fetch_new_since, fetch_pins, get_message, react as discord_react,
-                release_held, rephrase_held, reply_with_evidence_and_hook_overrides,
+                ReplyToolOptions, deliver_nonce_bound_event_reply, download_attachment,
+                edit_message_with_hook_overrides, fetch_messages, fetch_new_since, fetch_pins,
+                get_message, prepare_nonce_bound_event_reply, react as discord_react, release_held,
+                rephrase_held, reply_with_evidence_and_hook_overrides,
                 send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
             },
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
@@ -150,6 +151,126 @@ pub(crate) async fn call_tool(
             serde_json::to_value(queue.status().await)
                 .map_err(|error| format!("failed to serialize queue status: {error}"))?
         }
+        "ensure_logical_consumer" => {
+            let queue = server.codex_queue.as_ref().ok_or_else(|| {
+                "ensure_logical_consumer is only available in Codex mode".to_string()
+            })?;
+            let logical_consumer = parse_str(&args, "logical_consumer")?;
+            let renewal_secret = parse_str(&args, "renewal_secret")?;
+            let ttl = consumer_ttl(args.get("ttl_seconds").and_then(Value::as_u64));
+            let registration = queue
+                .ensure_logical_consumer(logical_consumer, renewal_secret, ttl)
+                .await
+                .map_err(|error| error.to_string())?;
+            serde_json::to_value(registration).map_err(|error| {
+                format!("failed to serialize logical consumer registration: {error}")
+            })?
+        }
+        "next_logical_event" => {
+            let queue = server
+                .codex_queue
+                .as_ref()
+                .ok_or_else(|| "next_logical_event is only available in Codex mode".to_string())?;
+            let wait = wait_duration(args.get("wait_seconds").and_then(Value::as_u64));
+            let lease = lease_duration(args.get("lease_seconds").and_then(Value::as_u64));
+            match queue
+                .next_logical_event(
+                    parse_str(&args, "logical_consumer")?,
+                    parse_str(&args, "renewal_secret")?,
+                    parse_str(&args, "generation_id")?,
+                    wait,
+                    lease,
+                )
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                Some(event) => serde_json::to_value(event)
+                    .map_err(|error| format!("failed to serialize leased event: {error}"))?,
+                None => timeout_response(),
+            }
+        }
+        "ack_silenced_event" => {
+            let queue = server
+                .codex_queue
+                .as_ref()
+                .ok_or_else(|| "ack_silenced_event is only available in Codex mode".to_string())?;
+            queue
+                .acknowledge_logical_silence(
+                    parse_str(&args, "logical_consumer")?,
+                    parse_str(&args, "renewal_secret")?,
+                    parse_str(&args, "generation_id")?,
+                    parse_str(&args, "delivery_token")?,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            json!({ "acknowledged": true, "disposition": "silenced" })
+        }
+        "ack_published_event" => {
+            let queue = server
+                .codex_queue
+                .as_ref()
+                .ok_or_else(|| "ack_published_event is only available in Codex mode".to_string())?;
+            let message_id = queue
+                .acknowledge_logical_published(
+                    parse_str(&args, "logical_consumer")?,
+                    parse_str(&args, "renewal_secret")?,
+                    parse_str(&args, "generation_id")?,
+                    parse_str(&args, "delivery_token")?,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            json!({
+                "acknowledged": true,
+                "disposition": "published",
+                "message_id": message_id.get(),
+            })
+        }
+        "logical_consumer_status" => {
+            let queue = server.codex_queue.as_ref().ok_or_else(|| {
+                "logical_consumer_status is only available in Codex mode".to_string()
+            })?;
+            serde_json::to_value(
+                queue
+                    .logical_consumer_status(
+                        parse_str(&args, "logical_consumer")?,
+                        parse_str(&args, "renewal_secret")?,
+                        parse_str(&args, "generation_id")?,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| format!("failed to serialize logical consumer status: {error}"))?
+        }
+        "enter_consumer_quarantine" => {
+            let queue = server.codex_queue.as_ref().ok_or_else(|| {
+                "enter_consumer_quarantine is only available in Codex mode".to_string()
+            })?;
+            if parse_str(&args, "reason")? != "parser_violation" {
+                return Err("plugin quarantine reason must be parser_violation".to_string());
+            }
+            let event_id = args
+                .get("event_id")
+                .and_then(Value::as_u64)
+                .map(EventId::new)
+                .ok_or_else(|| "event_id must be a non-negative integer".to_string())?;
+            queue
+                .enter_logical_quarantine(
+                    parse_str(&args, "logical_consumer")?,
+                    parse_str(&args, "renewal_secret")?,
+                    parse_str(&args, "generation_id")?,
+                    event_id,
+                    parse_str(&args, "delivery_token")?,
+                    QuarantineReason::ParserViolation,
+                    parse_str(&args, "terminal_output_digest")?,
+                    parse_str(&args, "evidence_pointer")?,
+                    parse_str(&args, "session")?,
+                    parse_str(&args, "turn")?,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            json!({ "quarantined": true, "event_id": event_id })
+        }
+        "reply_for_event" => reply_for_event(server, config.clone(), &args).await?,
         "register_event_consumer" => {
             let queue = server.codex_queue.as_ref().ok_or_else(|| {
                 "register_event_consumer is only available in Codex mode".to_string()
@@ -769,6 +890,179 @@ pub(crate) async fn call_tool(
 }
 
 // ── Parameter parsing helpers ─────────────────────────────────────────────────
+
+/// Publish one leased event through a durable, nonce-bound saga.
+async fn reply_for_event(
+    server: &DioneServer,
+    config: std::sync::Arc<crate::config::LoadedConfig>,
+    args: &Value,
+) -> Result<Value, String> {
+    let queue = server
+        .codex_queue
+        .as_ref()
+        .ok_or_else(|| "reply_for_event is only available in Codex mode".to_string())?;
+    let event_id = args
+        .get("event_id")
+        .and_then(Value::as_u64)
+        .map(EventId::new)
+        .ok_or_else(|| "event_id must be a non-negative integer".to_string())?;
+    let channel_id = parse_id(args, "channel_id")?.channel();
+    let reply_to_message_id = parse_id(args, "reply_to_message_id")?.message();
+    let logical_consumer = parse_str(args, "logical_consumer")?;
+    let renewal_secret = parse_str(args, "renewal_secret")?;
+    let generation_id = parse_str(args, "generation_id")?;
+    let delivery_token = parse_str(args, "delivery_token")?;
+    let session = parse_str(args, "session")?;
+    let turn = parse_str(args, "turn")?;
+    let content = parse_str(args, "content")?;
+    let suppress_ping = args
+        .get("suppress_ping")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    queue
+        .validate_publication_authority(
+            logical_consumer,
+            renewal_secret,
+            generation_id,
+            event_id,
+            delivery_token,
+            channel_id.get(),
+            reply_to_message_id.get(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let ctx = server.messaging_ctx(config);
+    let prepared = match prepare_nonce_bound_event_reply(
+        &ctx,
+        channel_id,
+        content,
+        Some(reply_to_message_id),
+        suppress_ping,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(policy_result) => return Ok(policy_result),
+    };
+
+    let mut attempt = queue
+        .begin_publication(
+            logical_consumer,
+            renewal_secret,
+            generation_id,
+            event_id,
+            delivery_token,
+            channel_id.get(),
+            reply_to_message_id.get(),
+            &prepared.content,
+            session,
+            turn,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+    loop {
+        match attempt {
+            PublicationAttemptResult::Published { message_id } => {
+                return Ok(json!({
+                    "published": true,
+                    "already_published": true,
+                    "message_id": message_id.get(),
+                    "event_id": event_id,
+                }));
+            }
+            PublicationAttemptResult::Ambiguous => {
+                return Ok(json!({
+                    "error": "publication is durably ambiguous; consumer is quarantined",
+                    "publish_ambiguous": true,
+                    "event_id": event_id,
+                }));
+            }
+            PublicationAttemptResult::InFlight => {
+                return Ok(json!({
+                    "published": false,
+                    "publication_in_flight": true,
+                    "event_id": event_id,
+                }));
+            }
+            PublicationAttemptResult::Send {
+                ref nonce,
+                attempt: attempt_number,
+                ..
+            } => {
+                match deliver_nonce_bound_event_reply(&ctx, prepared.clone(), nonce.as_str()).await
+                {
+                    Ok(message_id) => {
+                        queue
+                            .complete_publication(
+                                event_id,
+                                nonce.as_str(),
+                                attempt_number,
+                                message_id,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        return Ok(json!({
+                            "published": true,
+                            "already_published": false,
+                            "message_id": message_id,
+                            "event_id": event_id,
+                            "attempt": attempt_number,
+                        }));
+                    }
+                    Err(_delivery_error) if attempt_number == 1 => {
+                        let first_nonce = nonce.as_str().to_owned();
+                        queue
+                            .fail_publication_attempt(event_id, nonce.as_str(), attempt_number)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        attempt = queue
+                            .begin_publication(
+                                logical_consumer,
+                                renewal_secret,
+                                generation_id,
+                                event_id,
+                                delivery_token,
+                                channel_id.get(),
+                                reply_to_message_id.get(),
+                                &prepared.content,
+                                session,
+                                turn,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        if let PublicationAttemptResult::Send { nonce, .. } = &attempt
+                            && nonce.as_str() != first_nonce
+                        {
+                            return Err("publication retry changed its durable nonce".to_string());
+                        }
+                    }
+                    Err(_delivery_error) => {
+                        queue
+                            .mark_publication_ambiguous(
+                                logical_consumer,
+                                generation_id,
+                                event_id,
+                                nonce.as_str(),
+                                attempt_number,
+                                session,
+                                turn,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        return Ok(json!({
+                            "error": "publication remained unresolved after the bounded retry; consumer is quarantined",
+                            "publish_ambiguous": true,
+                            "event_id": event_id,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub(crate) fn parse_id(args: &Value, key: &str) -> Result<Snowflake, String> {
     // Accept both numeric and string IDs.

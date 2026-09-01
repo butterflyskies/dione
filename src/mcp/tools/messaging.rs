@@ -647,6 +647,107 @@ pub(crate) async fn reply_with_evidence_and_hook_overrides(
     .await
 }
 
+/// Prepare one Dione-owned event reply through the ordinary outbound policy
+/// stack without entering the interactive no_rly hold lifecycle. The caller
+/// must persist its publication intent before calling
+/// [`deliver_nonce_bound_event_reply`].
+pub(crate) async fn prepare_nonce_bound_event_reply(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    content: &str,
+    reply_to_message_id: Option<MessageId>,
+    suppress_ping: bool,
+) -> Result<ReplyRequest, Value> {
+    check_outbound(ctx, channel_id).await?;
+    if let Some(ref_id) = reply_to_message_id
+        && let Err(error) = verify_message_target(
+            &ctx.ingress_ledger,
+            &ctx.http,
+            &ctx.config,
+            ref_id,
+            channel_id,
+            "reply_to",
+        )
+    {
+        return Err(error);
+    }
+    let prepared = prepare_outbound(
+        ctx,
+        OutboundDraft::channel(
+            channel_id,
+            content,
+            reply_to_message_id,
+            PreSendOptions {
+                surface: OutboundSurface::Reply,
+                bypasses: &[],
+            },
+        ),
+    )
+    .await?;
+    if prepared.channel_id() != Some(channel_id)
+        || prepared.reply_to != reply_to_message_id
+        || prepared.surface != OutboundSurface::Reply
+    {
+        return Err(json!({
+            "error": "event replies cannot be redirected from their receipt-bound target"
+        }));
+    }
+    let content = prepared.text;
+    validate_evidence_chunking(&ctx.config, &content)?;
+    let limit = if ctx.config.delivery.text_chunk_limit == 0 {
+        2000
+    } else {
+        ctx.config.delivery.text_chunk_limit
+    };
+    let mode = if ctx.config.delivery.text_chunk_limit == 0 {
+        ChunkMode::Paragraph
+    } else {
+        ctx.config.delivery.chunk_mode
+    };
+    let chunks = chunk_preserving_fences_with_context(&content, limit, mode, None)
+        .map_err(|error| json!({ "error": error.to_string() }))?;
+    if chunks.len() != 1 {
+        return Err(json!({
+            "error": "event reply must fit in exactly one Discord message"
+        }));
+    }
+    if let Some(ref judge) = ctx.config.contradictionary
+        && let Verdict::Bounce(reason) = judge.judge(&content)
+    {
+        return Err(json!({
+            "error": format!("event reply blocked by contradictionary: {reason}")
+        }));
+    }
+    Ok(ReplyRequest {
+        channel_id,
+        content,
+        reply_to_message_id,
+        suppress_ping,
+        nonce: None,
+        pending_diary_records: Vec::new(),
+        fence_context: Default::default(),
+    })
+}
+
+/// Deliver an already prepared single-message event reply with Discord-side
+/// nonce enforcement. The exact nonce is reusable only by the bounded saga
+/// retry path.
+pub(crate) async fn deliver_nonce_bound_event_reply(
+    ctx: &MessagingCtx,
+    mut request: ReplyRequest,
+    nonce: &str,
+) -> Result<u64, String> {
+    if nonce.is_empty() || nonce.len() > 25 || !nonce.is_ascii() {
+        return Err("publication nonce must contain 1 to 25 ASCII bytes".to_string());
+    }
+    request.nonce = Some(nonce.to_owned());
+    match deliver_reply(ctx, &request).await {
+        Ok(ids) if ids.len() == 1 => Ok(ids[0]),
+        Ok(_) => Err("nonce-bound publication returned an invalid message count".to_string()),
+        Err(error) => Err(error.message),
+    }
+}
+
 struct ReplyTransportOptions {
     suppress_ping: bool,
 }
@@ -674,6 +775,7 @@ async fn deliver_prepared_reply(
         content: content.to_string(),
         reply_to_message_id,
         suppress_ping: options.suppress_ping,
+        nonce: None,
         pending_diary_records: Vec::new(),
         fence_context: Default::default(),
     };
@@ -869,12 +971,22 @@ async fn deliver_reply(
         request.fence_context(),
     )
     .map_err(|error| DeliverError::total(error.to_string()))?;
+    if request.nonce.is_some() && chunks.len() != 1 {
+        return Err(DeliverError::total(
+            "nonce-bound publication must fit in exactly one Discord message",
+        ));
+    }
     let mut sent_ids: Vec<u64> = Vec::new();
     let mut first_msg_id: Option<MessageId> = None;
     let mut bot_author: Option<(UserId, BotDisplayName)> = None;
 
     for (i, chunk) in chunks.iter().enumerate() {
         let mut builder = CreateMessage::new().content(&chunk.rendered);
+        if let Some(nonce) = &request.nonce {
+            builder = builder
+                .nonce(serenity::model::channel::Nonce::String(nonce.clone()))
+                .enforce_nonce(true);
+        }
 
         // Reply threading.
         let should_reply = match reply_mode {

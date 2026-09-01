@@ -59,6 +59,10 @@ pub struct ReplyRequest {
     pub reply_to_message_id: Option<MessageId>,
     /// Whether to suppress the reply ping.
     pub suppress_ping: bool,
+    /// Optional Discord de-duplication nonce for an internally prepared,
+    /// single-message publication saga. Ordinary and held replies leave this
+    /// unset.
+    pub(crate) nonce: Option<String>,
     /// Full-message contradictionary records pending completion after a
     /// partial chunked delivery. This is internal retry context, not wire data.
     pub(crate) pending_diary_records: Vec<DiaryRecord>,
@@ -390,6 +394,7 @@ impl ConsentGate {
             content: replacement.to_string(),
             reply_to_message_id: entry.payload.reply_to_message_id,
             suppress_ping: entry.payload.suppress_ping,
+            nonce: entry.payload.nonce.clone(),
             pending_diary_records: entry.payload.pending_diary_records.clone(),
             fence_context: ReplyFenceContext::default(),
         };
@@ -682,6 +687,7 @@ mod tests {
             fence_context: ReplyFenceContext::default(),
             reply_to_message_id: Some(MessageId::new(7)),
             suppress_ping: true,
+            nonce: None,
         }
     }
 

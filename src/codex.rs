@@ -7,17 +7,26 @@
 //! lease. Expired leases become eligible for redelivery.
 
 mod app_server;
+pub mod domain;
 
 pub use app_server::{CodexDeliveryConfig, CodexDeliveryError, run_delivery_worker};
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::ValueEnum;
+use domain::{
+    ContentHash, DiscordPublishedMessageId, DiscordTargetId, EvidenceDigest, Generation,
+    GenerationExpiry, GenerationId, LogicalConsumer, LogicalConsumerName, LogicalConsumerState,
+    PrivateEvidencePointer, PublicationAttemptExpiry, PublicationNonce, PublicationSaga,
+    PublicationStartedAt, PublicationState, Quarantine, QuarantineCreatedAt, QuarantineEvidence,
+    QuarantineReason, RenewalSecretHash, RuntimeConsumerId, SessionCoordinate, TurnCoordinate,
+};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serenity::model::id::MessageId;
+use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{File, OpenOptions},
     io::{self, Write},
     sync::Arc,
@@ -36,6 +45,12 @@ const MAX_CONSUMER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PROCESSED_MESSAGE_IDS: usize = 10_000;
 const LIVE_CONSUMER_LABEL: &str = "dione-live-app-server";
+const PUBLICATION_HORIZON: Duration = Duration::from_secs(2 * 60);
+const RUNTIME_SCHEMA_VERSION: u8 = 2;
+
+const fn legacy_runtime_schema_version() -> u8 {
+    1
+}
 
 /// Determines how inbound Discord events are delivered to an agent harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -63,6 +78,10 @@ impl DeliveryToken {
 
     fn new(event_id: EventId, generation: u64) -> Self {
         Self(format!("dione-{event_id}-{generation}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -179,9 +198,14 @@ impl ConsumerId {
     fn new(generation: u64) -> Self {
         Self(format!("codex-consumer-{generation}"))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConsumerRegistration {
     id: ConsumerId,
     label: String,
@@ -197,6 +221,7 @@ impl ConsumerRegistration {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Lease {
     token: DeliveryToken,
     #[serde(default)]
@@ -205,6 +230,7 @@ struct Lease {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueuedEvent {
     id: EventId,
     payload: Value,
@@ -219,8 +245,11 @@ struct QueuedEvent {
     lease: Option<Lease>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InboxState {
+    #[serde(default = "legacy_runtime_schema_version")]
+    schema_version: u8,
     next_id: u64,
     #[serde(default)]
     next_lease_generation: u64,
@@ -234,7 +263,32 @@ struct InboxState {
     consumers: Vec<ConsumerRegistration>,
     #[serde(default)]
     processed_message_ids: VecDeque<DiscordMessageId>,
+    #[serde(default)]
+    logical_consumers: Vec<LogicalConsumer>,
+    #[serde(default)]
+    generations: Vec<Generation>,
+    #[serde(default)]
+    publication_sagas: Vec<PublicationSaga>,
     entries: VecDeque<QueuedEvent>,
+}
+
+impl Default for InboxState {
+    fn default() -> Self {
+        Self {
+            schema_version: RUNTIME_SCHEMA_VERSION,
+            next_id: 0,
+            next_lease_generation: 0,
+            next_consumer_generation: 0,
+            primary_consumer: None,
+            live_thread_id: None,
+            consumers: Vec::new(),
+            processed_message_ids: VecDeque::new(),
+            logical_consumers: Vec::new(),
+            generations: Vec::new(),
+            publication_sagas: Vec::new(),
+            entries: VecDeque::new(),
+        }
+    }
 }
 
 struct DurableInbox {
@@ -262,6 +316,9 @@ pub struct LeasedEvent {
     pub consumer_id: ConsumerId,
     /// Structured MCP notification. User-authored content remains data.
     pub event: Value,
+    /// Existing durable publication state, if this event has entered a saga.
+    /// A published redelivery must skip the model and ACK the canonical result.
+    pub publication: Option<PublicationState>,
 }
 
 /// Queue status for diagnostics and operational checks.
@@ -288,6 +345,41 @@ pub struct ConsumerRegistrationResult {
     pub consumer_id: ConsumerId,
     pub primary: bool,
     pub expires_at: DateTime<Utc>,
+}
+
+/// Result of idempotently ensuring one stable logical consumer generation.
+#[derive(Debug, Clone, Serialize)]
+pub struct LogicalConsumerRegistrationResult {
+    pub logical_consumer: LogicalConsumerName,
+    pub generation_id: GenerationId,
+    pub consumer_id: ConsumerId,
+    pub primary: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogicalConsumerStatus {
+    pub logical_consumer: LogicalConsumerName,
+    pub generation_id: GenerationId,
+    pub expires_at: DateTime<Utc>,
+    pub queued: usize,
+    pub leased: usize,
+}
+
+/// Result of beginning or resuming one bounded Discord publication saga.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PublicationAttemptResult {
+    Send {
+        nonce: PublicationNonce,
+        attempt: u8,
+        content_hash: ContentHash,
+    },
+    Published {
+        message_id: DiscordPublishedMessageId,
+    },
+    Ambiguous,
+    InFlight,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -329,9 +421,380 @@ pub enum CodexQueueError {
     PrimaryConsumerExists,
     #[error("delivery token is unknown or its lease expired")]
     UnknownDeliveryToken,
+    #[error("invalid renewal secret")]
+    InvalidRenewalSecret,
+    #[error("renewal secret does not match the logical consumer")]
+    RenewalSecretMismatch,
+    #[error("logical consumer is quarantined")]
+    LogicalConsumerQuarantined,
+    #[error("logical consumer is retired")]
+    LogicalConsumerRetired,
+    #[error("logical consumer generation does not match")]
+    LogicalGenerationMismatch,
+    #[error("event is not leased by this logical consumer generation")]
+    LogicalEventNotOwned,
+    #[error("publication request contradicts the durable saga")]
+    PublicationContradiction,
+    #[error("publication is durably ambiguous")]
+    PublicationAmbiguous,
+    #[error("publication must settle before acknowledgement")]
+    PublicationNotSettled,
+    #[error(transparent)]
+    NativeDomain(#[from] domain::DomainError),
 }
 
 impl DurableInbox {
+    fn validate_persisted_state(state: &InboxState) -> Result<(), CodexQueueError> {
+        if state.schema_version != RUNTIME_SCHEMA_VERSION {
+            return Err(domain::DomainError::UnsupportedSchemaVersion.into());
+        }
+        let consumer_ids: HashSet<_> = state.consumers.iter().map(|c| c.id.clone()).collect();
+        if consumer_ids.len() != state.consumers.len() {
+            return Err(domain::DomainError::DuplicateRuntimeConsumer.into());
+        }
+        if state
+            .primary_consumer
+            .as_ref()
+            .is_some_and(|primary| !consumer_ids.contains(primary))
+        {
+            return Err(domain::DomainError::InvalidPrimaryGeneration.into());
+        }
+        let logical_names: HashSet<_> = state
+            .logical_consumers
+            .iter()
+            .map(|consumer| consumer.name.clone())
+            .collect();
+        if logical_names.len() != state.logical_consumers.len() {
+            return Err(domain::DomainError::DuplicateLogicalConsumer.into());
+        }
+        let generation_ids: HashSet<_> = state
+            .generations
+            .iter()
+            .map(|generation| generation.id.clone())
+            .collect();
+        if generation_ids.len() != state.generations.len() {
+            return Err(domain::DomainError::DuplicateGeneration.into());
+        }
+        let runtime_ids: HashSet<_> = state
+            .generations
+            .iter()
+            .map(|generation| generation.runtime_consumer_id.as_str())
+            .collect();
+        if runtime_ids.len() != state.generations.len() {
+            return Err(domain::DomainError::DuplicateRuntimeConsumer.into());
+        }
+        let generation_map: HashMap<_, _> = state
+            .generations
+            .iter()
+            .map(|generation| (generation.id.clone(), generation))
+            .collect();
+        for generation in &state.generations {
+            if !logical_names.contains(&generation.logical_consumer) {
+                return Err(domain::DomainError::UnknownGenerationOwner.into());
+            }
+        }
+        for logical in &state.logical_consumers {
+            let current = match &logical.lifecycle {
+                LogicalConsumerState::Active { current_generation }
+                | LogicalConsumerState::Quarantined {
+                    current_generation, ..
+                } => current_generation,
+                LogicalConsumerState::Retired => &None,
+            };
+            if current.as_ref().is_some_and(|id| {
+                generation_map
+                    .get(id)
+                    .is_none_or(|generation| generation.logical_consumer != logical.name)
+            }) {
+                return Err(domain::DomainError::InvalidCurrentGeneration.into());
+            }
+        }
+        let event_ids: HashSet<_> = state.entries.iter().map(|event| event.id).collect();
+        if event_ids.len() != state.entries.len() {
+            return Err(domain::DomainError::DuplicateEvent.into());
+        }
+        for event in &state.entries {
+            if event
+                .consumer_id
+                .as_ref()
+                .is_some_and(|owner| !consumer_ids.contains(owner))
+                || event.lease.as_ref().is_some_and(|lease| {
+                    lease.consumer_id.as_ref() != event.consumer_id.as_ref()
+                        || lease
+                            .consumer_id
+                            .as_ref()
+                            .is_some_and(|owner| !consumer_ids.contains(owner))
+                })
+            {
+                return Err(domain::DomainError::InvalidNativeAssignment.into());
+            }
+        }
+        if state
+            .entries
+            .iter()
+            .map(|event| event.id.0)
+            .max()
+            .is_some_and(|maximum| state.next_id <= maximum)
+        {
+            return Err(domain::DomainError::DuplicateEvent.into());
+        }
+        let maximum_consumer_generation = state
+            .consumers
+            .iter()
+            .filter_map(|consumer| {
+                consumer
+                    .id
+                    .as_str()
+                    .strip_prefix("codex-consumer-")?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .chain(state.generations.iter().filter_map(|generation| {
+                generation
+                    .id
+                    .as_str()
+                    .strip_prefix("generation-")?
+                    .parse::<u64>()
+                    .ok()
+            }))
+            .max();
+        if maximum_consumer_generation
+            .is_some_and(|maximum| state.next_consumer_generation <= maximum)
+        {
+            return Err(domain::DomainError::DuplicateRuntimeConsumer.into());
+        }
+        let maximum_lease_generation = state
+            .entries
+            .iter()
+            .filter_map(|event| event.lease.as_ref())
+            .filter_map(|lease| lease.token.as_str().rsplit('-').next()?.parse::<u64>().ok())
+            .max();
+        if maximum_lease_generation.is_some_and(|maximum| state.next_lease_generation <= maximum) {
+            return Err(domain::DomainError::InvalidNativeAssignment.into());
+        }
+        if state.next_id == u64::MAX
+            || state.next_consumer_generation == u64::MAX
+            || state.next_lease_generation == u64::MAX
+        {
+            return Err(domain::DomainError::InvalidNativeAssignment.into());
+        }
+        let primary_generations: Vec<_> = state
+            .generations
+            .iter()
+            .filter(|generation| generation.primary)
+            .collect();
+        if primary_generations.len() > 1 {
+            return Err(domain::DomainError::MultiplePrimaryGenerations.into());
+        }
+        if let Some(primary_generation) = primary_generations.first() {
+            let correlated = state.primary_consumer.as_ref().is_some_and(|primary| {
+                primary.as_str() == primary_generation.runtime_consumer_id.as_str()
+            }) && state.logical_consumers.iter().any(|logical| {
+                logical.name == primary_generation.logical_consumer
+                    && matches!(&logical.lifecycle, LogicalConsumerState::Active { current_generation: Some(current) } if current == &primary_generation.id)
+            });
+            if !correlated {
+                return Err(domain::DomainError::InvalidPrimaryGeneration.into());
+            }
+        }
+        if let Some(primary) = &state.primary_consumer
+            && let Some(generation) = state.generations.iter().find(|generation| {
+                generation.runtime_consumer_id.as_str() == primary.as_str()
+            })
+            && (!generation.primary
+                || !state.logical_consumers.iter().any(|logical| {
+                    logical.name == generation.logical_consumer
+                        && matches!(&logical.lifecycle, LogicalConsumerState::Active { current_generation: Some(current) } if current == &generation.id)
+                }))
+        {
+            return Err(domain::DomainError::InvalidPrimaryGeneration.into());
+        }
+        let saga_events: HashSet<_> = state
+            .publication_sagas
+            .iter()
+            .map(|saga| saga.event_id)
+            .collect();
+        if saga_events.len() != state.publication_sagas.len() {
+            return Err(domain::DomainError::DuplicatePublicationSaga.into());
+        }
+        let nonces: HashSet<_> = state
+            .publication_sagas
+            .iter()
+            .map(|saga| saga.nonce.clone())
+            .collect();
+        if nonces.len() != state.publication_sagas.len() {
+            return Err(domain::DomainError::DuplicatePublicationNonce.into());
+        }
+        let mut published = HashSet::new();
+        for saga in &state.publication_sagas {
+            if !event_ids.contains(&saga.event_id)
+                || !generation_ids.contains(&saga.generation_id)
+                || !(1..=2).contains(&saga.attempts_started)
+            {
+                return Err(domain::DomainError::InvalidPublicationReference.into());
+            }
+            let generation = generation_map
+                .get(&saga.generation_id)
+                .ok_or(domain::DomainError::InvalidPublicationReference)?;
+            let event = state
+                .entries
+                .iter()
+                .find(|event| event.id == saga.event_id)
+                .ok_or(domain::DomainError::InvalidPublicationReference)?;
+            if event
+                .consumer_id
+                .as_ref()
+                .is_none_or(|owner| owner.as_str() != generation.runtime_consumer_id.as_str())
+            {
+                return Err(domain::DomainError::InvalidPublicationReference.into());
+            }
+            match saga.publication {
+                PublicationState::Intent {
+                    active_attempt,
+                    attempt_expires_at,
+                } => {
+                    if active_attempt.is_some() != attempt_expires_at.is_some()
+                        || active_attempt
+                            .is_some_and(|attempt| attempt == 0 || attempt > saga.attempts_started)
+                    {
+                        return Err(domain::DomainError::InvalidPublicationAttempts.into());
+                    }
+                }
+                PublicationState::Published { message_id } => {
+                    if !published.insert(message_id) {
+                        return Err(domain::DomainError::DuplicatePublishedMessage.into());
+                    }
+                }
+                PublicationState::Ambiguous => {}
+            }
+        }
+        for logical in &state.logical_consumers {
+            if let LogicalConsumerState::Quarantined { quarantine, .. } = &logical.lifecycle {
+                let generation = generation_map
+                    .get(&quarantine.observed_generation_id)
+                    .ok_or(domain::DomainError::InvalidQuarantineReference)?;
+                if generation.logical_consumer != logical.name
+                    || !event_ids.contains(&quarantine.event_id)
+                {
+                    return Err(domain::DomainError::InvalidQuarantineReference.into());
+                }
+                let event = state
+                    .entries
+                    .iter()
+                    .find(|event| event.id == quarantine.event_id)
+                    .ok_or(domain::DomainError::InvalidQuarantineReference)?;
+                if event
+                    .consumer_id
+                    .as_ref()
+                    .is_none_or(|owner| owner.as_str() != generation.runtime_consumer_id.as_str())
+                {
+                    return Err(domain::DomainError::InvalidQuarantineAssignment.into());
+                }
+                if matches!(quarantine.reason, QuarantineReason::PublicationAmbiguous)
+                    && !state.publication_sagas.iter().any(|saga| {
+                        saga.event_id == quarantine.event_id
+                            && saga.generation_id == quarantine.observed_generation_id
+                            && matches!(saga.publication, PublicationState::Ambiguous)
+                    })
+                {
+                    return Err(domain::DomainError::InvalidPublicationReference.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize_logical_generation(
+        &self,
+        logical_name: &LogicalConsumerName,
+        renewal_secret_hash: &RenewalSecretHash,
+        generation_id: &GenerationId,
+        now: DateTime<Utc>,
+    ) -> Result<ConsumerId, CodexQueueError> {
+        let logical = self
+            .state
+            .logical_consumers
+            .iter()
+            .find(|candidate| candidate.name == *logical_name)
+            .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+        if logical.renewal_secret_hash != *renewal_secret_hash {
+            return Err(CodexQueueError::RenewalSecretMismatch);
+        }
+        match &logical.lifecycle {
+            LogicalConsumerState::Quarantined { .. } => {
+                return Err(CodexQueueError::LogicalConsumerQuarantined);
+            }
+            LogicalConsumerState::Retired => return Err(CodexQueueError::LogicalConsumerRetired),
+            LogicalConsumerState::Active { current_generation }
+                if current_generation.as_ref() != Some(generation_id) =>
+            {
+                return Err(CodexQueueError::LogicalGenerationMismatch);
+            }
+            LogicalConsumerState::Active { .. } => {}
+        }
+        let generation = self
+            .state
+            .generations
+            .iter()
+            .find(|candidate| {
+                candidate.id == *generation_id
+                    && candidate.logical_consumer == *logical_name
+                    && candidate.expires_at.get() > now
+            })
+            .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+        self.state
+            .consumers
+            .iter()
+            .find(|registration| {
+                registration.id.as_str() == generation.runtime_consumer_id.as_str()
+                    && registration.expires_at > now
+            })
+            .map(|registration| registration.id.clone())
+            .ok_or(CodexQueueError::UnknownConsumer)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the read-only fence checks every event authority coordinate before policy work"
+    )]
+    fn validate_publication_authority(
+        &self,
+        logical_name: &LogicalConsumerName,
+        renewal_secret_hash: &RenewalSecretHash,
+        generation_id: &GenerationId,
+        event_id: EventId,
+        delivery_token: &DeliveryToken,
+        target_id: u64,
+        reply_to_message_id: u64,
+        now: DateTime<Utc>,
+    ) -> Result<(), CodexQueueError> {
+        let consumer_id = self.authorize_logical_generation(
+            logical_name,
+            renewal_secret_hash,
+            generation_id,
+            now,
+        )?;
+        let event = self
+            .state
+            .entries
+            .iter()
+            .find(|event| event.id == event_id)
+            .ok_or(CodexQueueError::LogicalEventNotOwned)?;
+        let owned = event.consumer_id.as_ref() == Some(&consumer_id)
+            && event.lease.as_ref().is_some_and(|lease| {
+                lease.token == *delivery_token
+                    && lease.expires_at > now
+                    && lease.consumer_id.as_ref() == Some(&consumer_id)
+            });
+        if !owned
+            || event_target_id(&event.payload) != Some(target_id)
+            || event_message_id(&event.payload) != Some(reply_to_message_id)
+        {
+            return Err(CodexQueueError::LogicalEventNotOwned);
+        }
+        Ok(())
+    }
+
     fn load(state_dir: &Utf8Path) -> Result<Self, CodexQueueError> {
         std::fs::create_dir_all(state_dir.as_std_path()).map_err(|source| {
             CodexQueueError::InboxIo {
@@ -374,11 +837,63 @@ impl DurableInbox {
                 });
             }
         };
+        if state.schema_version == 1 {
+            state.next_id = state
+                .entries
+                .iter()
+                .map(|event| event.id.0.saturating_add(1))
+                .max()
+                .unwrap_or(state.next_id)
+                .max(state.next_id);
+            state.next_consumer_generation = state
+                .consumers
+                .iter()
+                .filter_map(|consumer| {
+                    consumer
+                        .id
+                        .as_str()
+                        .strip_prefix("codex-consumer-")?
+                        .parse::<u64>()
+                        .ok()
+                        .map(|generation| generation.saturating_add(1))
+                })
+                .chain(state.generations.iter().filter_map(|generation| {
+                    generation
+                        .id
+                        .as_str()
+                        .strip_prefix("generation-")?
+                        .parse::<u64>()
+                        .ok()
+                        .map(|generation| generation.saturating_add(1))
+                }))
+                .max()
+                .unwrap_or(state.next_consumer_generation)
+                .max(state.next_consumer_generation);
+            state.next_lease_generation = state
+                .entries
+                .iter()
+                .filter_map(|event| event.lease.as_ref())
+                .filter_map(|lease| {
+                    lease
+                        .token
+                        .as_str()
+                        .rsplit('-')
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                        .map(|generation| generation.saturating_add(1))
+                })
+                .max()
+                .unwrap_or(state.next_lease_generation)
+                .max(state.next_lease_generation);
+            state.schema_version = RUNTIME_SCHEMA_VERSION;
+        }
         for event in &mut state.entries {
             if event.discord_message_id.is_none() {
                 event.discord_message_id = discord_message_id(&event.payload);
             }
         }
+        Self::validate_persisted_state(&state)?;
         let message_ids = state
             .entries
             .iter()
@@ -407,7 +922,12 @@ impl DurableInbox {
 
         self.transaction(move |inbox| {
             let id = EventId::new(inbox.state.next_id);
-            inbox.state.next_id = inbox.state.next_id.saturating_add(1);
+            inbox.state.next_id = inbox
+                .state
+                .next_id
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(domain::DomainError::DuplicateEvent)?;
             if let Some(message_id) = &discord_message_id {
                 inbox.message_ids.insert(*message_id);
             }
@@ -452,7 +972,17 @@ impl DurableInbox {
             };
 
             let generation = inbox.state.next_lease_generation;
-            inbox.state.next_lease_generation = generation.saturating_add(1);
+            inbox.state.next_lease_generation = generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(domain::DomainError::InvalidNativeAssignment)?;
+            let event_id = inbox.state.entries[index].id;
+            let publication = inbox
+                .state
+                .publication_sagas
+                .iter()
+                .find(|saga| saga.event_id == event_id)
+                .map(|saga| saga.publication.clone());
             let event = &mut inbox.state.entries[index];
             let token = DeliveryToken::new(event.id, generation);
             let expires_at = now + duration_delta(lease_duration);
@@ -467,6 +997,69 @@ impl DurableInbox {
                 lease_expires_at: expires_at,
                 consumer_id: consumer_id.clone(),
                 event: event.payload.clone(),
+                publication,
+            }))
+        })
+    }
+
+    fn lease_next_logical(
+        &mut self,
+        logical_name: LogicalConsumerName,
+        renewal_secret_hash: RenewalSecretHash,
+        generation_id: GenerationId,
+        now: DateTime<Utc>,
+        lease_duration: Duration,
+    ) -> Result<Option<LeasedEvent>, CodexQueueError> {
+        self.transaction(move |inbox| {
+            inbox.expire_consumers(now);
+            let consumer_id = inbox.authorize_logical_generation(
+                &logical_name,
+                &renewal_secret_hash,
+                &generation_id,
+                now,
+            )?;
+            inbox.touch_consumer(&consumer_id, now)?;
+            for event in &mut inbox.state.entries {
+                if event
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.expires_at <= now)
+                {
+                    event.lease = None;
+                }
+            }
+            let Some(index) = inbox.state.entries.iter().position(|event| {
+                event.lease.is_none() && event.consumer_id.as_ref() == Some(&consumer_id)
+            }) else {
+                return Ok(None);
+            };
+            let lease_generation = inbox.state.next_lease_generation;
+            inbox.state.next_lease_generation = lease_generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(domain::DomainError::InvalidNativeAssignment)?;
+            let event_id = inbox.state.entries[index].id;
+            let publication = inbox
+                .state
+                .publication_sagas
+                .iter()
+                .find(|saga| saga.event_id == event_id)
+                .map(|saga| saga.publication.clone());
+            let event = &mut inbox.state.entries[index];
+            let token = DeliveryToken::new(event.id, lease_generation);
+            let expires_at = now + duration_delta(lease_duration);
+            event.lease = Some(Lease {
+                token: token.clone(),
+                consumer_id: Some(consumer_id.clone()),
+                expires_at,
+            });
+            Ok(Some(LeasedEvent {
+                event_id: event.id,
+                delivery_token: token,
+                lease_expires_at: expires_at,
+                consumer_id,
+                event: event.payload.clone(),
+                publication,
             }))
         })
     }
@@ -505,6 +1098,14 @@ impl DurableInbox {
             }) else {
                 return Err(CodexQueueError::UnknownDeliveryToken);
             };
+            if inbox
+                .state
+                .publication_sagas
+                .iter()
+                .any(|saga| saga.event_id == inbox.state.entries[index].id)
+            {
+                return Err(CodexQueueError::PublicationNotSettled);
+            }
             let Some(removed) = inbox.state.entries.remove(index) else {
                 return Err(CodexQueueError::UnknownDeliveryToken);
             };
@@ -513,6 +1114,110 @@ impl DurableInbox {
                 inbox.remember_processed_message(message_id);
             }
             Ok(())
+        })
+    }
+
+    fn acknowledge_logical_silence(
+        &mut self,
+        logical_name: LogicalConsumerName,
+        renewal_secret_hash: RenewalSecretHash,
+        generation_id: GenerationId,
+        token: DeliveryToken,
+        now: DateTime<Utc>,
+    ) -> Result<(), CodexQueueError> {
+        self.transaction(move |inbox| {
+            inbox.expire_consumers(now);
+            let consumer_id = inbox.authorize_logical_generation(
+                &logical_name,
+                &renewal_secret_hash,
+                &generation_id,
+                now,
+            )?;
+            inbox.touch_consumer(&consumer_id, now)?;
+            let Some(index) = inbox.state.entries.iter().position(|event| {
+                event.lease.as_ref().is_some_and(|lease| {
+                    lease.token == token
+                        && lease.expires_at > now
+                        && lease.consumer_id.as_ref() == Some(&consumer_id)
+                })
+            }) else {
+                return Err(CodexQueueError::UnknownDeliveryToken);
+            };
+            if inbox
+                .state
+                .publication_sagas
+                .iter()
+                .any(|saga| saga.event_id == inbox.state.entries[index].id)
+            {
+                return Err(CodexQueueError::PublicationNotSettled);
+            }
+            let removed = inbox
+                .state
+                .entries
+                .remove(index)
+                .ok_or(CodexQueueError::UnknownDeliveryToken)?;
+            if let Some(message_id) = removed.discord_message_id {
+                inbox.message_ids.remove(&message_id);
+                inbox.remember_processed_message(message_id);
+            }
+            Ok(())
+        })
+    }
+
+    fn acknowledge_logical_published(
+        &mut self,
+        logical_name: LogicalConsumerName,
+        renewal_secret_hash: RenewalSecretHash,
+        generation_id: GenerationId,
+        token: DeliveryToken,
+        now: DateTime<Utc>,
+    ) -> Result<DiscordPublishedMessageId, CodexQueueError> {
+        self.transaction(move |inbox| {
+            inbox.expire_consumers(now);
+            let consumer_id = inbox.authorize_logical_generation(
+                &logical_name,
+                &renewal_secret_hash,
+                &generation_id,
+                now,
+            )?;
+            inbox.touch_consumer(&consumer_id, now)?;
+            let Some(index) = inbox.state.entries.iter().position(|event| {
+                event.lease.as_ref().is_some_and(|lease| {
+                    lease.token == token
+                        && lease.expires_at > now
+                        && lease.consumer_id.as_ref() == Some(&consumer_id)
+                })
+            }) else {
+                return Err(CodexQueueError::UnknownDeliveryToken);
+            };
+            let event_id = inbox.state.entries[index].id;
+            let message_id = inbox
+                .state
+                .publication_sagas
+                .iter()
+                .find_map(|saga| {
+                    (saga.event_id == event_id && saga.generation_id == generation_id)
+                        .then_some(&saga.publication)
+                })
+                .and_then(|publication| match publication {
+                    PublicationState::Published { message_id } => Some(*message_id),
+                    _ => None,
+                })
+                .ok_or(CodexQueueError::PublicationNotSettled)?;
+            let removed = inbox
+                .state
+                .entries
+                .remove(index)
+                .ok_or(CodexQueueError::UnknownDeliveryToken)?;
+            inbox
+                .state
+                .publication_sagas
+                .retain(|saga| saga.event_id != event_id || saga.generation_id != generation_id);
+            if let Some(discord_message_id) = removed.discord_message_id {
+                inbox.message_ids.remove(&discord_message_id);
+                inbox.remember_processed_message(discord_message_id);
+            }
+            Ok(message_id)
         })
     }
 
@@ -575,7 +1280,10 @@ impl DurableInbox {
                 return Err(CodexQueueError::PrimaryConsumerExists);
             }
             let generation = inbox.state.next_consumer_generation;
-            inbox.state.next_consumer_generation = generation.saturating_add(1);
+            inbox.state.next_consumer_generation = generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(domain::DomainError::DuplicateRuntimeConsumer)?;
             let consumer_id = ConsumerId::new(generation);
             let expires_at = now + duration_delta(ttl);
             inbox.state.consumers.push(ConsumerRegistration {
@@ -600,6 +1308,621 @@ impl DurableInbox {
                 expires_at,
             })
         })
+    }
+
+    fn ensure_logical_consumer(
+        &mut self,
+        logical_name: LogicalConsumerName,
+        renewal_secret_hash: RenewalSecretHash,
+        now: DateTime<Utc>,
+        ttl: Duration,
+    ) -> Result<LogicalConsumerRegistrationResult, CodexQueueError> {
+        self.transaction(move |inbox| {
+            inbox.expire_consumers(now);
+            let existing_index = inbox
+                .state
+                .logical_consumers
+                .iter()
+                .position(|consumer| consumer.name == logical_name);
+
+            if let Some(index) = existing_index {
+                let existing = &inbox.state.logical_consumers[index];
+                if existing.renewal_secret_hash != renewal_secret_hash {
+                    return Err(CodexQueueError::RenewalSecretMismatch);
+                }
+                match &existing.lifecycle {
+                    LogicalConsumerState::Quarantined { .. } => {
+                        return Err(CodexQueueError::LogicalConsumerQuarantined);
+                    }
+                    LogicalConsumerState::Retired => {
+                        return Err(CodexQueueError::LogicalConsumerRetired);
+                    }
+                    LogicalConsumerState::Active {
+                        current_generation: Some(generation_id),
+                    } => {
+                        if let Some(generation_index) = inbox
+                            .state
+                            .generations
+                            .iter()
+                            .position(|generation| generation.id == *generation_id)
+                        {
+                            let runtime_id = inbox.state.generations[generation_index]
+                                .runtime_consumer_id
+                                .as_str();
+                            if let Some(registration_index) =
+                                inbox.state.consumers.iter().position(|registration| {
+                                    registration.id.as_str() == runtime_id
+                                        && registration.expires_at > now
+                                })
+                            {
+                                let expires_at = now + duration_delta(ttl);
+                                inbox.state.consumers[registration_index].expires_at = expires_at;
+                                inbox.state.consumers[registration_index].ttl_seconds =
+                                    ttl.as_secs();
+                                inbox.state.generations[generation_index].expires_at =
+                                    GenerationExpiry::new(expires_at);
+                                let consumer_id =
+                                    inbox.state.consumers[registration_index].id.clone();
+                                let primary =
+                                    inbox.state.primary_consumer.as_ref() == Some(&consumer_id);
+                                return Ok(LogicalConsumerRegistrationResult {
+                                    logical_consumer: logical_name,
+                                    generation_id: generation_id.clone(),
+                                    consumer_id,
+                                    primary,
+                                    expires_at,
+                                });
+                            }
+                        }
+                    }
+                    LogicalConsumerState::Active {
+                        current_generation: None,
+                    } => {}
+                }
+            }
+
+            let generation_number = inbox.state.next_consumer_generation;
+            inbox.state.next_consumer_generation = generation_number
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(domain::DomainError::DuplicateRuntimeConsumer)?;
+            let consumer_id = ConsumerId::new(generation_number);
+            let generation_id = GenerationId::parse(&format!("generation-{generation_number}"))?;
+            let runtime_consumer_id = RuntimeConsumerId::parse(consumer_id.as_str())?;
+            let expires_at = now + duration_delta(ttl);
+            inbox.state.consumers.push(ConsumerRegistration {
+                id: consumer_id.clone(),
+                label: logical_name.as_str().to_owned(),
+                expires_at,
+                ttl_seconds: ttl.as_secs(),
+            });
+            inbox.state.generations.push(Generation {
+                id: generation_id.clone(),
+                logical_consumer: logical_name.clone(),
+                runtime_consumer_id,
+                expires_at: GenerationExpiry::new(expires_at),
+                primary: false,
+            });
+            match existing_index {
+                Some(index) => {
+                    inbox.state.logical_consumers[index].lifecycle = LogicalConsumerState::Active {
+                        current_generation: Some(generation_id.clone()),
+                    };
+                }
+                None => inbox.state.logical_consumers.push(LogicalConsumer {
+                    name: logical_name.clone(),
+                    renewal_secret_hash,
+                    lifecycle: LogicalConsumerState::Active {
+                        current_generation: Some(generation_id.clone()),
+                    },
+                }),
+            }
+            Ok(LogicalConsumerRegistrationResult {
+                logical_consumer: logical_name,
+                generation_id,
+                consumer_id,
+                primary: false,
+                expires_at,
+            })
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separately validated part of the durable quarantine receipt"
+    )]
+    fn enter_logical_quarantine(
+        &mut self,
+        logical_name: LogicalConsumerName,
+        renewal_secret_hash: RenewalSecretHash,
+        generation_id: GenerationId,
+        event_id: EventId,
+        delivery_token: DeliveryToken,
+        reason: QuarantineReason,
+        terminal_output_digest: EvidenceDigest,
+        evidence_pointer: PrivateEvidencePointer,
+        session: SessionCoordinate,
+        turn: TurnCoordinate,
+        now: DateTime<Utc>,
+    ) -> Result<(), CodexQueueError> {
+        self.transaction(move |inbox| {
+            let consumer_index = inbox
+                .state
+                .logical_consumers
+                .iter()
+                .position(|consumer| consumer.name == logical_name)
+                .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+            let consumer = &inbox.state.logical_consumers[consumer_index];
+            if consumer.renewal_secret_hash != renewal_secret_hash {
+                return Err(CodexQueueError::RenewalSecretMismatch);
+            }
+            match &consumer.lifecycle {
+                LogicalConsumerState::Quarantined { .. } => {
+                    return Err(CodexQueueError::LogicalConsumerQuarantined);
+                }
+                LogicalConsumerState::Retired => {
+                    return Err(CodexQueueError::LogicalConsumerRetired);
+                }
+                LogicalConsumerState::Active { current_generation }
+                    if current_generation.as_ref() != Some(&generation_id) =>
+                {
+                    return Err(CodexQueueError::LogicalGenerationMismatch);
+                }
+                LogicalConsumerState::Active { .. } => {}
+            }
+            let generation = inbox
+                .state
+                .generations
+                .iter()
+                .find(|candidate| {
+                    candidate.id == generation_id && candidate.logical_consumer == logical_name
+                })
+                .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+            let runtime_id = generation.runtime_consumer_id.as_str();
+            let event = inbox
+                .state
+                .entries
+                .iter()
+                .find(|event| event.id == event_id)
+                .ok_or(CodexQueueError::LogicalEventNotOwned)?;
+            let owned = event
+                .consumer_id
+                .as_ref()
+                .is_some_and(|owner| owner.as_str() == runtime_id)
+                && event.lease.as_ref().is_some_and(|lease| {
+                    lease.token == delivery_token
+                        && lease.expires_at > now
+                        && lease
+                            .consumer_id
+                            .as_ref()
+                            .is_some_and(|owner| owner.as_str() == runtime_id)
+                });
+            if !owned {
+                return Err(CodexQueueError::LogicalEventNotOwned);
+            }
+            inbox.state.logical_consumers[consumer_index].lifecycle =
+                LogicalConsumerState::Quarantined {
+                    current_generation: Some(generation_id.clone()),
+                    quarantine: Quarantine {
+                        event_id,
+                        observed_generation_id: generation_id.clone(),
+                        reason,
+                        evidence: QuarantineEvidence::ParserViolation {
+                            terminal_output_digest,
+                            evidence_pointer,
+                        },
+                        session,
+                        turn,
+                        created_at: QuarantineCreatedAt::new(now),
+                    },
+                };
+            inbox.clear_primary_generation(&generation_id);
+            Ok(())
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the durable saga binds every authority and publication coordinate explicitly"
+    )]
+    fn begin_publication(
+        &mut self,
+        logical_name: LogicalConsumerName,
+        renewal_secret_hash: RenewalSecretHash,
+        generation_id: GenerationId,
+        event_id: EventId,
+        delivery_token: DeliveryToken,
+        target_id: DiscordTargetId,
+        reply_to_message_id: u64,
+        content_hash: ContentHash,
+        session: SessionCoordinate,
+        turn: TurnCoordinate,
+        now: DateTime<Utc>,
+    ) -> Result<PublicationAttemptResult, CodexQueueError> {
+        self.transaction(move |inbox| {
+            let consumer_index = inbox
+                .state
+                .logical_consumers
+                .iter()
+                .position(|consumer| consumer.name == logical_name)
+                .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+            let consumer = &inbox.state.logical_consumers[consumer_index];
+            if consumer.renewal_secret_hash != renewal_secret_hash {
+                return Err(CodexQueueError::RenewalSecretMismatch);
+            }
+            match &consumer.lifecycle {
+                LogicalConsumerState::Quarantined { .. } => {
+                    return Err(CodexQueueError::LogicalConsumerQuarantined);
+                }
+                LogicalConsumerState::Retired => {
+                    return Err(CodexQueueError::LogicalConsumerRetired);
+                }
+                LogicalConsumerState::Active { current_generation }
+                    if current_generation.as_ref() != Some(&generation_id) =>
+                {
+                    return Err(CodexQueueError::LogicalGenerationMismatch);
+                }
+                LogicalConsumerState::Active { .. } => {}
+            }
+            let generation = inbox
+                .state
+                .generations
+                .iter()
+                .find(|candidate| {
+                    candidate.id == generation_id && candidate.logical_consumer == logical_name
+                })
+                .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+            let runtime_id = generation.runtime_consumer_id.as_str();
+            let event = inbox
+                .state
+                .entries
+                .iter()
+                .find(|event| event.id == event_id)
+                .ok_or(CodexQueueError::LogicalEventNotOwned)?;
+            let owned = event
+                .consumer_id
+                .as_ref()
+                .is_some_and(|owner| owner.as_str() == runtime_id)
+                && event.lease.as_ref().is_some_and(|lease| {
+                    lease.token == delivery_token
+                        && lease.expires_at > now
+                        && lease
+                            .consumer_id
+                            .as_ref()
+                            .is_some_and(|owner| owner.as_str() == runtime_id)
+                });
+            if !owned
+                || event_target_id(&event.payload) != Some(target_id.get())
+                || event_message_id(&event.payload) != Some(reply_to_message_id)
+            {
+                return Err(CodexQueueError::LogicalEventNotOwned);
+            }
+
+            if let Some(saga_index) = inbox
+                .state
+                .publication_sagas
+                .iter()
+                .position(|saga| saga.event_id == event_id)
+            {
+                let saga = &inbox.state.publication_sagas[saga_index];
+                if saga.generation_id != generation_id
+                    || saga.target_id != target_id
+                    || saga.content_hash != content_hash
+                {
+                    let nonce = saga.nonce.clone();
+                    if let PublicationState::Published { message_id } = saga.publication {
+                        inbox.quarantine_publication_contradiction(
+                            consumer_index,
+                            event_id,
+                            generation_id,
+                            nonce,
+                            session,
+                            turn,
+                            now,
+                        )?;
+                        return Ok(PublicationAttemptResult::Published { message_id });
+                    }
+                    inbox.state.publication_sagas[saga_index].publication =
+                        PublicationState::Ambiguous;
+                    inbox.quarantine_publication(
+                        consumer_index,
+                        event_id,
+                        generation_id,
+                        nonce,
+                        session,
+                        turn,
+                        now,
+                    )?;
+                    return Ok(PublicationAttemptResult::Ambiguous);
+                }
+                match saga.publication {
+                    PublicationState::Published { message_id } => {
+                        return Ok(PublicationAttemptResult::Published { message_id });
+                    }
+                    PublicationState::Ambiguous => {
+                        return Ok(PublicationAttemptResult::Ambiguous);
+                    }
+                    PublicationState::Intent {
+                        active_attempt: Some(_),
+                        attempt_expires_at: Some(expires_at),
+                    } if expires_at.get() > now => {
+                        return Ok(PublicationAttemptResult::InFlight);
+                    }
+                    PublicationState::Intent { .. } => {}
+                }
+                let expired = now
+                    .signed_duration_since(saga.started_at.get())
+                    .to_std()
+                    .map_or(true, |age| age > PUBLICATION_HORIZON);
+                if expired || saga.attempts_started >= 2 {
+                    let nonce = saga.nonce.clone();
+                    inbox.state.publication_sagas[saga_index].publication =
+                        PublicationState::Ambiguous;
+                    inbox.quarantine_publication(
+                        consumer_index,
+                        event_id,
+                        generation_id,
+                        nonce,
+                        session,
+                        turn,
+                        now,
+                    )?;
+                    return Ok(PublicationAttemptResult::Ambiguous);
+                }
+                inbox.state.publication_sagas[saga_index].attempts_started += 1;
+                let attempt = inbox.state.publication_sagas[saga_index].attempts_started;
+                inbox.state.publication_sagas[saga_index].publication = PublicationState::Intent {
+                    active_attempt: Some(attempt),
+                    attempt_expires_at: Some(PublicationAttemptExpiry::new(
+                        now + duration_delta(PUBLICATION_HORIZON),
+                    )),
+                };
+                return Ok(PublicationAttemptResult::Send {
+                    nonce: inbox.state.publication_sagas[saga_index].nonce.clone(),
+                    attempt,
+                    content_hash,
+                });
+            }
+
+            let nonce = deterministic_publication_nonce(
+                event_id,
+                &generation_id,
+                target_id,
+                &content_hash,
+            )?;
+            inbox.state.publication_sagas.push(PublicationSaga {
+                event_id,
+                generation_id,
+                target_id,
+                content_hash: content_hash.clone(),
+                nonce: nonce.clone(),
+                started_at: PublicationStartedAt::new(now),
+                session,
+                turn,
+                attempts_started: 1,
+                publication: PublicationState::Intent {
+                    active_attempt: Some(1),
+                    attempt_expires_at: Some(PublicationAttemptExpiry::new(
+                        now + duration_delta(PUBLICATION_HORIZON),
+                    )),
+                },
+            });
+            Ok(PublicationAttemptResult::Send {
+                nonce,
+                attempt: 1,
+                content_hash,
+            })
+        })
+    }
+
+    fn complete_publication(
+        &mut self,
+        event_id: EventId,
+        nonce: &PublicationNonce,
+        attempt: u8,
+        message_id: DiscordPublishedMessageId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, CodexQueueError> {
+        self.transaction(|inbox| {
+            let saga = inbox
+                .state
+                .publication_sagas
+                .iter_mut()
+                .find(|saga| saga.event_id == event_id)
+                .ok_or(CodexQueueError::PublicationContradiction)?;
+            if matches!(saga.publication, PublicationState::Published { .. }) {
+                return Ok(false);
+            }
+            if &saga.nonce != nonce
+                || !matches!(saga.publication, PublicationState::Intent { active_attempt: Some(active), .. } if active == attempt)
+            {
+                let generation_id = saga.generation_id.clone();
+                let stored_nonce = saga.nonce.clone();
+                let session = saga.session.clone();
+                let turn = saga.turn.clone();
+                let consumer_index = inbox
+                    .state
+                    .logical_consumers
+                    .iter()
+                    .position(|consumer| {
+                        matches!(&consumer.lifecycle, LogicalConsumerState::Active { current_generation: Some(current) } if current == &generation_id)
+                    })
+                    .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+                saga.publication = PublicationState::Ambiguous;
+                inbox.quarantine_publication(
+                    consumer_index,
+                    event_id,
+                    generation_id,
+                    stored_nonce,
+                    session,
+                    turn,
+                    now,
+                )?;
+                return Ok(true);
+            }
+            saga.publication = PublicationState::Published { message_id };
+            Ok(false)
+        })
+    }
+
+    fn fail_publication_attempt(
+        &mut self,
+        event_id: EventId,
+        nonce: &PublicationNonce,
+        attempt: u8,
+    ) -> Result<(), CodexQueueError> {
+        self.transaction(|inbox| {
+            let saga = inbox
+                .state
+                .publication_sagas
+                .iter_mut()
+                .find(|saga| saga.event_id == event_id)
+                .ok_or(CodexQueueError::PublicationContradiction)?;
+            if matches!(saga.publication, PublicationState::Published { .. }) {
+                return Ok(());
+            }
+            if &saga.nonce != nonce
+                || !matches!(saga.publication, PublicationState::Intent { active_attempt: Some(active), .. } if active == attempt)
+            {
+                return Err(CodexQueueError::PublicationContradiction);
+            }
+            saga.publication = PublicationState::Intent {
+                active_attempt: None,
+                attempt_expires_at: None,
+            };
+            Ok(())
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ambiguity settlement binds the exact saga and private evidence coordinates"
+    )]
+    fn mark_publication_ambiguous(
+        &mut self,
+        logical_name: &LogicalConsumerName,
+        generation_id: &GenerationId,
+        event_id: EventId,
+        nonce: &PublicationNonce,
+        attempt: u8,
+        session: SessionCoordinate,
+        turn: TurnCoordinate,
+        now: DateTime<Utc>,
+    ) -> Result<(), CodexQueueError> {
+        self.transaction(|inbox| {
+            let consumer_index = inbox
+                .state
+                .logical_consumers
+                .iter()
+                .position(|consumer| consumer.name == *logical_name)
+                .ok_or(CodexQueueError::LogicalGenerationMismatch)?;
+            let saga_index = inbox
+                .state
+                .publication_sagas
+                .iter()
+                .position(|saga| saga.event_id == event_id && saga.generation_id == *generation_id)
+                .ok_or(CodexQueueError::PublicationContradiction)?;
+            if matches!(inbox.state.publication_sagas[saga_index].publication, PublicationState::Published { .. }) {
+                return Ok(());
+            }
+            if inbox.state.publication_sagas[saga_index].nonce != *nonce
+                || !matches!(inbox.state.publication_sagas[saga_index].publication, PublicationState::Intent { active_attempt: Some(active), .. } if active == attempt)
+            {
+                return Err(CodexQueueError::PublicationContradiction);
+            }
+            inbox.state.publication_sagas[saga_index].publication = PublicationState::Ambiguous;
+            inbox.quarantine_publication(
+                consumer_index,
+                event_id,
+                generation_id.clone(),
+                nonce.clone(),
+                session,
+                turn,
+                now,
+            )
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the quarantine receipt is deliberately complete and privacy bounded"
+    )]
+    fn quarantine_publication(
+        &mut self,
+        consumer_index: usize,
+        event_id: EventId,
+        generation_id: GenerationId,
+        nonce: PublicationNonce,
+        session: SessionCoordinate,
+        turn: TurnCoordinate,
+        now: DateTime<Utc>,
+    ) -> Result<(), CodexQueueError> {
+        self.state.logical_consumers[consumer_index].lifecycle =
+            LogicalConsumerState::Quarantined {
+                current_generation: Some(generation_id.clone()),
+                quarantine: Quarantine {
+                    event_id,
+                    observed_generation_id: generation_id.clone(),
+                    reason: QuarantineReason::PublicationAmbiguous,
+                    evidence: QuarantineEvidence::PublicationAmbiguous { nonce },
+                    session,
+                    turn,
+                    created_at: QuarantineCreatedAt::new(now),
+                },
+            };
+        self.clear_primary_generation(&generation_id);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "contradiction quarantine binds the exact saga and private coordinates"
+    )]
+    fn quarantine_publication_contradiction(
+        &mut self,
+        consumer_index: usize,
+        event_id: EventId,
+        generation_id: GenerationId,
+        nonce: PublicationNonce,
+        session: SessionCoordinate,
+        turn: TurnCoordinate,
+        now: DateTime<Utc>,
+    ) -> Result<(), CodexQueueError> {
+        self.state.logical_consumers[consumer_index].lifecycle =
+            LogicalConsumerState::Quarantined {
+                current_generation: Some(generation_id.clone()),
+                quarantine: Quarantine {
+                    event_id,
+                    observed_generation_id: generation_id.clone(),
+                    reason: QuarantineReason::PublicationContradiction,
+                    evidence: QuarantineEvidence::PublicationContradiction { nonce },
+                    session,
+                    turn,
+                    created_at: QuarantineCreatedAt::new(now),
+                },
+            };
+        self.clear_primary_generation(&generation_id);
+        Ok(())
+    }
+
+    fn clear_primary_generation(&mut self, generation_id: &GenerationId) {
+        let runtime_id = self
+            .state
+            .generations
+            .iter_mut()
+            .find(|generation| generation.id == *generation_id)
+            .map(|generation| {
+                generation.primary = false;
+                generation.runtime_consumer_id.as_str().to_owned()
+            });
+        if runtime_id.as_ref().is_some_and(|runtime_id| {
+            self.state
+                .primary_consumer
+                .as_ref()
+                .is_some_and(|primary| primary.as_str() == runtime_id)
+        }) {
+            self.state.primary_consumer = None;
+        }
     }
 
     fn register_live_consumer(
@@ -628,7 +1951,10 @@ impl DurableInbox {
                 return Err(CodexQueueError::PrimaryConsumerExists);
             }
             let generation = inbox.state.next_consumer_generation;
-            inbox.state.next_consumer_generation = generation.saturating_add(1);
+            inbox.state.next_consumer_generation = generation
+                .checked_add(1)
+                .filter(|next| *next != u64::MAX)
+                .ok_or(domain::DomainError::DuplicateRuntimeConsumer)?;
             let consumer_id = ConsumerId::new(generation);
             inbox.state.consumers.push(ConsumerRegistration {
                 id: consumer_id.clone(),
@@ -670,6 +1996,9 @@ impl DurableInbox {
                 }
             }
             inbox.state.primary_consumer = Some(to.clone());
+            for generation in &mut inbox.state.generations {
+                generation.primary = generation.runtime_consumer_id.as_str() == to.as_str();
+            }
             Ok(HandoffResult {
                 previous_consumer_id: from.clone(),
                 primary_consumer_id: to.clone(),
@@ -695,15 +2024,37 @@ impl DurableInbox {
                 .state
                 .consumers
                 .iter()
+                .filter(|consumer| consumer.expires_at > now)
                 .map(|consumer| consumer.id.clone())
+                .collect();
+            let protected_historical_owners: HashSet<_> = inbox
+                .state
+                .generations
+                .iter()
+                .filter(|generation| {
+                    inbox.state.logical_consumers.iter().any(|logical| {
+                        logical.name == generation.logical_consumer
+                            && matches!(
+                                logical.lifecycle,
+                                LogicalConsumerState::Quarantined { .. }
+                                    | LogicalConsumerState::Retired
+                            )
+                    })
+                })
+                .map(|generation| generation.runtime_consumer_id.as_str().to_owned())
                 .collect();
             let mut claimed = 0;
             if claim_orphaned {
                 for event in &mut inbox.state.entries {
-                    if event
+                    let protected = event
                         .consumer_id
                         .as_ref()
-                        .is_none_or(|owner| !active_consumers.contains(owner))
+                        .is_some_and(|owner| protected_historical_owners.contains(owner.as_str()));
+                    if !protected
+                        && event
+                            .consumer_id
+                            .as_ref()
+                            .is_none_or(|owner| !active_consumers.contains(owner))
                     {
                         event.lease = None;
                         event.consumer_id = Some(consumer_id.clone());
@@ -712,6 +2063,10 @@ impl DurableInbox {
                 }
             }
             inbox.state.primary_consumer = Some(consumer_id.clone());
+            for generation in &mut inbox.state.generations {
+                generation.primary =
+                    generation.runtime_consumer_id.as_str() == consumer_id.as_str();
+            }
             Ok(claimed)
         })
     }
@@ -722,6 +2077,27 @@ impl DurableInbox {
         now: DateTime<Utc>,
     ) -> Result<(), CodexQueueError> {
         self.expire_consumers(now);
+        if let Some(generation) = self
+            .state
+            .generations
+            .iter()
+            .find(|generation| generation.runtime_consumer_id.as_str() == consumer_id.as_str())
+            && let Some(logical) = self
+                .state
+                .logical_consumers
+                .iter()
+                .find(|logical| logical.name == generation.logical_consumer)
+        {
+            match &logical.lifecycle {
+                LogicalConsumerState::Quarantined { .. } => {
+                    return Err(CodexQueueError::LogicalConsumerQuarantined);
+                }
+                LogicalConsumerState::Retired => {
+                    return Err(CodexQueueError::LogicalConsumerRetired);
+                }
+                LogicalConsumerState::Active { .. } => {}
+            }
+        }
         let Some(consumer) = self
             .state
             .consumers
@@ -730,22 +2106,40 @@ impl DurableInbox {
         else {
             return Err(CodexQueueError::UnknownConsumer);
         };
-        consumer.expires_at = now + duration_delta(consumer.ttl());
+        let expires_at = now + duration_delta(consumer.ttl());
+        consumer.expires_at = expires_at;
+        if let Some(generation) = self
+            .state
+            .generations
+            .iter_mut()
+            .find(|generation| generation.runtime_consumer_id.as_str() == consumer_id.as_str())
+        {
+            generation.expires_at = GenerationExpiry::new(expires_at);
+        }
         Ok(())
     }
 
     fn expire_consumers(&mut self, now: DateTime<Utc>) {
-        self.state
-            .consumers
-            .retain(|consumer| consumer.expires_at > now);
         if self.state.primary_consumer.as_ref().is_some_and(|primary| {
-            !self
-                .state
+            self.state
                 .consumers
                 .iter()
-                .any(|consumer| consumer.id == *primary)
+                .find(|consumer| consumer.id == *primary)
+                .is_none_or(|consumer| consumer.expires_at <= now)
         }) {
             self.state.primary_consumer = None;
+        }
+        let active_runtime_ids: HashSet<_> = self
+            .state
+            .consumers
+            .iter()
+            .filter(|consumer| consumer.expires_at > now)
+            .map(|consumer| consumer.id.as_str())
+            .collect();
+        for generation in &mut self.state.generations {
+            if !active_runtime_ids.contains(generation.runtime_consumer_id.as_str()) {
+                generation.primary = false;
+            }
         }
     }
 
@@ -950,6 +2344,334 @@ impl CodexEventQueue {
         Ok(result)
     }
 
+    /// Idempotently ensure or renew one stable logical consumer generation.
+    /// This operation never grants primary authority or moves events.
+    pub async fn ensure_logical_consumer(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        ttl: Duration,
+    ) -> Result<LogicalConsumerRegistrationResult, CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let result = self.inbox.lock().await.ensure_logical_consumer(
+            logical_name,
+            renewal_secret_hash,
+            Utc::now(),
+            ttl.min(MAX_CONSUMER_TTL),
+        )?;
+        self.changed.notify_waiters();
+        Ok(result)
+    }
+
+    pub async fn next_logical_event(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        generation_id: &str,
+        wait: Duration,
+        lease: Duration,
+    ) -> Result<Option<LeasedEvent>, CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let deadline = tokio::time::Instant::now() + wait.min(MAX_WAIT);
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(event) = self.inbox.lock().await.lease_next_logical(
+                logical_name.clone(),
+                renewal_secret_hash.clone(),
+                generation_id.clone(),
+                Utc::now(),
+                lease.min(MAX_LEASE),
+            )? {
+                return Ok(Some(event));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub async fn acknowledge_logical_silence(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        generation_id: &str,
+        delivery_token: &str,
+    ) -> Result<(), CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let token = DeliveryToken::parse(delivery_token)?;
+        self.inbox.lock().await.acknowledge_logical_silence(
+            logical_name,
+            renewal_secret_hash,
+            generation_id,
+            token,
+            Utc::now(),
+        )?;
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    pub async fn acknowledge_logical_published(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        generation_id: &str,
+        delivery_token: &str,
+    ) -> Result<DiscordPublishedMessageId, CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let token = DeliveryToken::parse(delivery_token)?;
+        let message_id = self.inbox.lock().await.acknowledge_logical_published(
+            logical_name,
+            renewal_secret_hash,
+            generation_id,
+            token,
+            Utc::now(),
+        )?;
+        self.changed.notify_waiters();
+        Ok(message_id)
+    }
+
+    pub async fn logical_consumer_status(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        generation_id: &str,
+    ) -> Result<LogicalConsumerStatus, CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let now = Utc::now();
+        let inbox = self.inbox.lock().await;
+        let consumer_id = inbox.authorize_logical_generation(
+            &logical_name,
+            &renewal_secret_hash,
+            &generation_id,
+            now,
+        )?;
+        let registration = inbox
+            .state
+            .consumers
+            .iter()
+            .find(|candidate| candidate.id == consumer_id)
+            .ok_or(CodexQueueError::UnknownConsumer)?;
+        Ok(LogicalConsumerStatus {
+            logical_consumer: logical_name,
+            generation_id,
+            expires_at: registration.expires_at,
+            queued: inbox
+                .state
+                .entries
+                .iter()
+                .filter(|event| event.consumer_id.as_ref() == Some(&consumer_id))
+                .count(),
+            leased: inbox
+                .state
+                .entries
+                .iter()
+                .filter(|event| {
+                    event.consumer_id.as_ref() == Some(&consumer_id)
+                        && event
+                            .lease
+                            .as_ref()
+                            .is_some_and(|lease| lease.expires_at > now)
+                })
+                .count(),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wire validation supplies each privacy-bounded quarantine receipt field"
+    )]
+    pub async fn enter_logical_quarantine(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        generation_id: &str,
+        event_id: EventId,
+        delivery_token: &str,
+        reason: QuarantineReason,
+        terminal_output_digest: &str,
+        evidence_pointer: &str,
+        session: &str,
+        turn: &str,
+    ) -> Result<(), CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let delivery_token = DeliveryToken::parse(delivery_token)?;
+        let terminal_output_digest = EvidenceDigest::parse(terminal_output_digest)?;
+        let evidence_pointer = PrivateEvidencePointer::parse(evidence_pointer)?;
+        let session = SessionCoordinate::parse(session)?;
+        let turn = TurnCoordinate::parse(turn)?;
+        self.inbox.lock().await.enter_logical_quarantine(
+            logical_name,
+            renewal_secret_hash,
+            generation_id,
+            event_id,
+            delivery_token,
+            reason,
+            terminal_output_digest,
+            evidence_pointer,
+            session,
+            turn,
+            Utc::now(),
+        )?;
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the public boundary validates every saga authority and evidence coordinate"
+    )]
+    pub async fn begin_publication(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        generation_id: &str,
+        event_id: EventId,
+        delivery_token: &str,
+        target_id: u64,
+        reply_to_message_id: u64,
+        prepared_content: &str,
+        session: &str,
+        turn: &str,
+    ) -> Result<PublicationAttemptResult, CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let delivery_token = DeliveryToken::parse(delivery_token)?;
+        let target_id = DiscordTargetId::new(target_id)?;
+        let content_hash = ContentHash::parse(&format!(
+            "{:x}",
+            Sha256::digest(prepared_content.as_bytes())
+        ))?;
+        let session = SessionCoordinate::parse(session)?;
+        let turn = TurnCoordinate::parse(turn)?;
+        self.inbox.lock().await.begin_publication(
+            logical_name,
+            renewal_secret_hash,
+            generation_id,
+            event_id,
+            delivery_token,
+            target_id,
+            reply_to_message_id,
+            content_hash,
+            session,
+            turn,
+            Utc::now(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pre-policy fence validates every event authority coordinate"
+    )]
+    pub async fn validate_publication_authority(
+        &self,
+        logical_name: &str,
+        renewal_secret: &str,
+        generation_id: &str,
+        event_id: EventId,
+        delivery_token: &str,
+        target_id: u64,
+        reply_to_message_id: u64,
+    ) -> Result<(), CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let renewal_secret_hash = hash_renewal_secret(renewal_secret)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let delivery_token = DeliveryToken::parse(delivery_token)?;
+        self.inbox.lock().await.validate_publication_authority(
+            &logical_name,
+            &renewal_secret_hash,
+            &generation_id,
+            event_id,
+            &delivery_token,
+            target_id,
+            reply_to_message_id,
+            Utc::now(),
+        )
+    }
+
+    pub async fn complete_publication(
+        &self,
+        event_id: EventId,
+        nonce: &str,
+        attempt: u8,
+        message_id: u64,
+    ) -> Result<(), CodexQueueError> {
+        let nonce = PublicationNonce::parse(nonce)?;
+        let message_id = DiscordPublishedMessageId::new(message_id)?;
+        let contradicted = self.inbox.lock().await.complete_publication(
+            event_id,
+            &nonce,
+            attempt,
+            message_id,
+            Utc::now(),
+        )?;
+        if contradicted {
+            Err(CodexQueueError::PublicationContradiction)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn fail_publication_attempt(
+        &self,
+        event_id: EventId,
+        nonce: &str,
+        attempt: u8,
+    ) -> Result<(), CodexQueueError> {
+        let nonce = PublicationNonce::parse(nonce)?;
+        self.inbox
+            .lock()
+            .await
+            .fail_publication_attempt(event_id, &nonce, attempt)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "ambiguity settlement binds the exact durable attempt and evidence coordinates"
+    )]
+    pub async fn mark_publication_ambiguous(
+        &self,
+        logical_name: &str,
+        generation_id: &str,
+        event_id: EventId,
+        nonce: &str,
+        attempt: u8,
+        session: &str,
+        turn: &str,
+    ) -> Result<(), CodexQueueError> {
+        let logical_name = LogicalConsumerName::parse(logical_name)?;
+        let generation_id = GenerationId::parse(generation_id)?;
+        let nonce = PublicationNonce::parse(nonce)?;
+        let session = SessionCoordinate::parse(session)?;
+        let turn = TurnCoordinate::parse(turn)?;
+        self.inbox.lock().await.mark_publication_ambiguous(
+            &logical_name,
+            &generation_id,
+            event_id,
+            &nonce,
+            attempt,
+            session,
+            turn,
+            Utc::now(),
+        )?;
+        self.changed.notify_waiters();
+        Ok(())
+    }
+
     pub(crate) async fn register_live_consumer(&self) -> Result<ConsumerId, CodexQueueError> {
         let consumer_id = self.inbox.lock().await.register_live_consumer(Utc::now())?;
         self.changed.notify_waiters();
@@ -1007,6 +2729,47 @@ pub fn consumer_ttl(seconds: Option<u64>) -> Duration {
         .clamp(Duration::from_secs(60), MAX_CONSUMER_TTL)
 }
 
+fn hash_renewal_secret(secret: &str) -> Result<RenewalSecretHash, CodexQueueError> {
+    if !(32..=512).contains(&secret.len()) || !secret.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(CodexQueueError::InvalidRenewalSecret);
+    }
+    RenewalSecretHash::parse(&format!("{:x}", Sha256::digest(secret.as_bytes())))
+        .map_err(CodexQueueError::from)
+}
+
+fn deterministic_publication_nonce(
+    event_id: EventId,
+    generation_id: &GenerationId,
+    target_id: DiscordTargetId,
+    content_hash: &ContentHash,
+) -> Result<PublicationNonce, CodexQueueError> {
+    let digest = Sha256::digest(
+        format!(
+            "{event_id}:{}:{}:{}",
+            generation_id.as_str(),
+            target_id.get(),
+            content_hash.as_str()
+        )
+        .as_bytes(),
+    );
+    let hex = format!("{digest:x}");
+    PublicationNonce::parse(&format!("d{}", &hex[..24])).map_err(CodexQueueError::from)
+}
+
+fn event_target_id(payload: &Value) -> Option<u64> {
+    payload
+        .pointer("/params/meta/chat_id")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse().ok())
+}
+
+fn event_message_id(payload: &Value) -> Option<u64> {
+    payload
+        .pointer("/params/meta/message_id")
+        .and_then(Value::as_str)
+        .and_then(|value| value.parse().ok())
+}
+
 const fn default_consumer_ttl_seconds() -> u64 {
     DEFAULT_CONSUMER_TTL.as_secs()
 }
@@ -1055,6 +2818,860 @@ mod tests {
             .await
             .unwrap()
             .consumer_id
+    }
+
+    #[tokio::test]
+    async fn logical_consumer_ensure_is_idempotent_non_primary_and_durable() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let queue = CodexEventQueue::load(&path).unwrap();
+        queue.enqueue(message("1", "preserved")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+
+        let first = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        let second = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(first.consumer_id, second.consumer_id);
+        assert_eq!(first.generation_id, second.generation_id);
+        assert!(!first.primary && !second.primary);
+        assert_eq!(queue.status().await.unassigned, 1);
+        drop(queue);
+
+        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let third = reloaded
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(600))
+            .await
+            .unwrap();
+        assert_eq!(third.consumer_id, first.consumer_id);
+        assert_eq!(third.generation_id, first.generation_id);
+    }
+
+    #[tokio::test]
+    async fn logical_consumer_wrong_or_invalid_secret_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            queue
+                .ensure_logical_consumer(
+                    "janus-dsh",
+                    "fedcba9876543210fedcba9876543210",
+                    Duration::from_secs(300),
+                )
+                .await,
+            Err(CodexQueueError::RenewalSecretMismatch)
+        ));
+        assert!(matches!(
+            queue
+                .ensure_logical_consumer("janus-dsh", "short", Duration::from_secs(300))
+                .await,
+            Err(CodexQueueError::InvalidRenewalSecret)
+        ));
+    }
+
+    #[tokio::test]
+    async fn logical_lease_and_status_require_the_exact_secret_and_generation() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "owned")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            queue
+                .logical_consumer_status(
+                    "janus-dsh",
+                    "fedcba9876543210fedcba9876543210",
+                    logical.generation_id.as_str(),
+                )
+                .await,
+            Err(CodexQueueError::RenewalSecretMismatch)
+        ));
+        assert!(matches!(
+            queue
+                .next_logical_event(
+                    "janus-dsh",
+                    secret,
+                    "generation-999",
+                    Duration::ZERO,
+                    DEFAULT_LEASE,
+                )
+                .await,
+            Err(CodexQueueError::LogicalGenerationMismatch)
+        ));
+        let leased = queue
+            .next_logical_event(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                Duration::ZERO,
+                DEFAULT_LEASE,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        queue
+            .acknowledge_logical_silence(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.delivery_token.as_str(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn production_load_rejects_unknown_fields_without_rewriting_source() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        std::fs::create_dir_all(path.as_std_path()).unwrap();
+        let inbox_path = path.join(INBOX_FILE_NAME);
+        let bytes = br#"{"next_id":0,"entries":[],"unexpected_authority":true}"#;
+        std::fs::write(inbox_path.as_std_path(), bytes).unwrap();
+
+        assert!(matches!(
+            CodexEventQueue::load(&path),
+            Err(CodexQueueError::InboxDecode { .. })
+        ));
+        assert_eq!(std::fs::read(inbox_path.as_std_path()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn production_load_rejects_crossed_saga_ownership_and_invalid_primary() {
+        fn hostile_state(crossed_saga: bool) -> InboxState {
+            let now = Utc::now();
+            let consumer_a = ConsumerId::parse("codex-consumer-0").unwrap();
+            let consumer_b = ConsumerId::parse("codex-consumer-1").unwrap();
+            let logical_a = LogicalConsumerName::parse("logical-a").unwrap();
+            let logical_b = LogicalConsumerName::parse("logical-b").unwrap();
+            let generation_a = GenerationId::parse("generation-0").unwrap();
+            let generation_b = GenerationId::parse("generation-1").unwrap();
+            let mut state = InboxState {
+                schema_version: RUNTIME_SCHEMA_VERSION,
+                next_id: 1,
+                next_lease_generation: 1,
+                next_consumer_generation: 2,
+                primary_consumer: Some(consumer_a.clone()),
+                live_thread_id: None,
+                consumers: vec![
+                    ConsumerRegistration {
+                        id: consumer_a.clone(),
+                        label: "logical-a".to_owned(),
+                        expires_at: now + TimeDelta::minutes(5),
+                        ttl_seconds: 300,
+                    },
+                    ConsumerRegistration {
+                        id: consumer_b.clone(),
+                        label: "logical-b".to_owned(),
+                        expires_at: now + TimeDelta::minutes(5),
+                        ttl_seconds: 300,
+                    },
+                ],
+                processed_message_ids: VecDeque::new(),
+                logical_consumers: vec![
+                    LogicalConsumer {
+                        name: logical_a.clone(),
+                        renewal_secret_hash: RenewalSecretHash::parse(&"a".repeat(64)).unwrap(),
+                        lifecycle: LogicalConsumerState::Active {
+                            current_generation: Some(generation_a.clone()),
+                        },
+                    },
+                    LogicalConsumer {
+                        name: logical_b.clone(),
+                        renewal_secret_hash: RenewalSecretHash::parse(&"b".repeat(64)).unwrap(),
+                        lifecycle: LogicalConsumerState::Active {
+                            current_generation: Some(generation_b.clone()),
+                        },
+                    },
+                ],
+                generations: vec![
+                    Generation {
+                        id: generation_a.clone(),
+                        logical_consumer: logical_a,
+                        runtime_consumer_id: RuntimeConsumerId::parse(consumer_a.as_str()).unwrap(),
+                        expires_at: GenerationExpiry::new(now + TimeDelta::minutes(5)),
+                        primary: !crossed_saga,
+                    },
+                    Generation {
+                        id: generation_b.clone(),
+                        logical_consumer: logical_b,
+                        runtime_consumer_id: RuntimeConsumerId::parse(consumer_b.as_str()).unwrap(),
+                        expires_at: GenerationExpiry::new(now + TimeDelta::minutes(5)),
+                        primary: false,
+                    },
+                ],
+                publication_sagas: Vec::new(),
+                entries: VecDeque::from([QueuedEvent {
+                    id: EventId::new(0),
+                    payload: message("1", "owned by a"),
+                    discord_message_id: None,
+                    consumer_id: Some(consumer_a),
+                    live_thread_id: None,
+                    lease: None,
+                }]),
+            };
+            if crossed_saga {
+                state.publication_sagas.push(PublicationSaga {
+                    event_id: EventId::new(0),
+                    generation_id: generation_b,
+                    target_id: DiscordTargetId::new(123).unwrap(),
+                    content_hash: ContentHash::parse(&"c".repeat(64)).unwrap(),
+                    nonce: PublicationNonce::parse("nonce-0").unwrap(),
+                    started_at: PublicationStartedAt::new(now),
+                    session: SessionCoordinate::parse("session-1").unwrap(),
+                    turn: TurnCoordinate::parse("turn-1").unwrap(),
+                    attempts_started: 1,
+                    publication: PublicationState::Intent {
+                        active_attempt: Some(1),
+                        attempt_expires_at: Some(PublicationAttemptExpiry::new(
+                            now + TimeDelta::minutes(2),
+                        )),
+                    },
+                });
+            } else {
+                state.primary_consumer = Some(consumer_b);
+            }
+            state
+        }
+
+        for state in [hostile_state(true), hostile_state(false)] {
+            let dir = TempDir::new().unwrap();
+            let path = temp_path(&dir);
+            std::fs::create_dir_all(path.as_std_path()).unwrap();
+            std::fs::write(
+                path.join(INBOX_FILE_NAME).as_std_path(),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                CodexEventQueue::load(&path),
+                Err(CodexQueueError::NativeDomain(_))
+            ));
+        }
+
+        let mut inverse_primary = hostile_state(true);
+        inverse_primary.publication_sagas.clear();
+        inverse_primary.primary_consumer = Some(ConsumerId::parse("codex-consumer-0").unwrap());
+        let mut generation_collision = inverse_primary.clone();
+        generation_collision.primary_consumer = None;
+        generation_collision.generations[1].id = GenerationId::parse("generation-2").unwrap();
+        if let LogicalConsumerState::Active { current_generation } =
+            &mut generation_collision.logical_consumers[1].lifecycle
+        {
+            *current_generation = Some(GenerationId::parse("generation-2").unwrap());
+        }
+        let mut counter_base = generation_collision.clone();
+        counter_base.generations[1].id = GenerationId::parse("generation-1").unwrap();
+        if let LogicalConsumerState::Active { current_generation } =
+            &mut counter_base.logical_consumers[1].lifecycle
+        {
+            *current_generation = Some(GenerationId::parse("generation-1").unwrap());
+        }
+        let mut exhausted_event = counter_base.clone();
+        exhausted_event.next_id = u64::MAX;
+        let mut exhausted_consumer = counter_base.clone();
+        exhausted_consumer.next_consumer_generation = u64::MAX;
+        let mut exhausted_lease = counter_base;
+        exhausted_lease.next_lease_generation = u64::MAX;
+
+        for state in [
+            inverse_primary,
+            generation_collision,
+            exhausted_event,
+            exhausted_consumer,
+            exhausted_lease,
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = temp_path(&dir);
+            std::fs::create_dir_all(path.as_std_path()).unwrap();
+            std::fs::write(
+                path.join(INBOX_FILE_NAME).as_std_path(),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                CodexEventQueue::load(&path),
+                Err(CodexQueueError::NativeDomain(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_generation_rollover_reloads_with_historical_generation() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let secret = "0123456789abcdef0123456789abcdef";
+        let queue = CodexEventQueue::load(&path).unwrap();
+        let first = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_millis(1))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let second = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        assert_ne!(first.generation_id, second.generation_id);
+        drop(queue);
+        CodexEventQueue::load(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parser_quarantine_is_sticky_and_preserves_the_leased_event() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let queue = CodexEventQueue::load(&path).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "poisoned")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+        let leased = queue
+            .next_event(
+                &logical.consumer_id,
+                Duration::ZERO,
+                Duration::from_secs(300),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        queue
+            .enter_logical_quarantine(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.event_id,
+                leased.delivery_token.as_str(),
+                QuarantineReason::ParserViolation,
+                &"a".repeat(64),
+                &format!("private-evidence:{}", "b".repeat(64)),
+                "session-1",
+                "turn-1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue.status().await.queued, 1);
+        assert!(matches!(
+            queue
+                .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+                .await,
+            Err(CodexQueueError::LogicalConsumerQuarantined)
+        ));
+        assert!(matches!(
+            queue
+                .next_event(&logical.consumer_id, Duration::ZERO, DEFAULT_LEASE)
+                .await,
+            Err(CodexQueueError::LogicalConsumerQuarantined)
+        ));
+        drop(queue);
+
+        let reloaded = CodexEventQueue::load(&path).unwrap();
+        assert!(matches!(
+            reloaded
+                .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+                .await,
+            Err(CodexQueueError::LogicalConsumerQuarantined)
+        ));
+        let claimant = reloaded
+            .register_consumer(
+                "recovery claimant".to_owned(),
+                Duration::from_secs(60 * 60),
+                false,
+                false,
+            )
+            .await
+            .unwrap()
+            .consumer_id;
+        let claimed = reloaded
+            .inbox
+            .lock()
+            .await
+            .claim_primary(&claimant, Utc::now() + TimeDelta::minutes(10), true)
+            .unwrap();
+        assert_eq!(claimed, 0);
+        assert!(
+            reloaded
+                .next_event(&claimant, Duration::ZERO, DEFAULT_LEASE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(reloaded);
+        CodexEventQueue::load(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn quarantine_requires_the_exact_live_lease_token() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "poisoned")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+        let leased = queue
+            .next_event(
+                &logical.consumer_id,
+                Duration::ZERO,
+                Duration::from_secs(300),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(
+            queue
+                .enter_logical_quarantine(
+                    "janus-dsh",
+                    secret,
+                    logical.generation_id.as_str(),
+                    leased.event_id,
+                    "wrong-token",
+                    QuarantineReason::ParserViolation,
+                    &"a".repeat(64),
+                    &format!("private-evidence:{}", "b".repeat(64)),
+                    "session-1",
+                    "turn-1",
+                )
+                .await,
+            Err(CodexQueueError::LogicalEventNotOwned)
+        ));
+        assert!(
+            queue
+                .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_retry_reuses_nonce_then_closes_ambiguous() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "reply to me")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+        let leased = queue
+            .next_event(
+                &logical.consumer_id,
+                Duration::ZERO,
+                Duration::from_secs(300),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let first = queue
+            .begin_publication(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.event_id,
+                leased.delivery_token.as_str(),
+                123,
+                1,
+                "prepared reply",
+                "session-1",
+                "turn-1",
+            )
+            .await
+            .unwrap();
+        let PublicationAttemptResult::Send {
+            nonce: first_nonce,
+            attempt: 1,
+            ..
+        } = first
+        else {
+            panic!("first publication must create intent");
+        };
+        assert_eq!(first_nonce.as_str().len(), 25);
+        assert!(matches!(
+            queue
+                .acknowledge(&logical.consumer_id, &leased.delivery_token)
+                .await,
+            Err(CodexQueueError::PublicationNotSettled)
+        ));
+        queue
+            .fail_publication_attempt(leased.event_id, first_nonce.as_str(), 1)
+            .await
+            .unwrap();
+
+        let second = queue
+            .begin_publication(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.event_id,
+                leased.delivery_token.as_str(),
+                123,
+                1,
+                "prepared reply",
+                "session-1",
+                "turn-2",
+            )
+            .await
+            .unwrap();
+        let PublicationAttemptResult::Send {
+            nonce: second_nonce,
+            attempt: 2,
+            ..
+        } = second
+        else {
+            panic!("second publication must reuse the intent");
+        };
+        assert_eq!(second_nonce, first_nonce);
+
+        queue
+            .mark_publication_ambiguous(
+                "janus-dsh",
+                logical.generation_id.as_str(),
+                leased.event_id,
+                second_nonce.as_str(),
+                2,
+                "session-1",
+                "turn-3",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            queue
+                .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+                .await,
+            Err(CodexQueueError::LogicalConsumerQuarantined)
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_publication_attempt_is_in_flight_and_cannot_regress_published() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let queue = CodexEventQueue::load(&path).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "reply to me")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+        let leased = queue
+            .next_event(&logical.consumer_id, Duration::ZERO, DEFAULT_LEASE)
+            .await
+            .unwrap()
+            .unwrap();
+        let first = queue
+            .begin_publication(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.event_id,
+                leased.delivery_token.as_str(),
+                123,
+                1,
+                "reply",
+                "session-1",
+                "turn-1",
+            )
+            .await
+            .unwrap();
+        let PublicationAttemptResult::Send { nonce, attempt, .. } = first else {
+            panic!("first caller owns the attempt");
+        };
+        assert!(matches!(
+            queue
+                .begin_publication(
+                    "janus-dsh",
+                    secret,
+                    logical.generation_id.as_str(),
+                    leased.event_id,
+                    leased.delivery_token.as_str(),
+                    123,
+                    1,
+                    "reply",
+                    "session-1",
+                    "turn-2",
+                )
+                .await,
+            Ok(PublicationAttemptResult::InFlight)
+        ));
+        queue
+            .complete_publication(leased.event_id, nonce.as_str(), attempt, 456)
+            .await
+            .unwrap();
+        assert!(matches!(
+            queue
+                .acknowledge(&logical.consumer_id, &leased.delivery_token)
+                .await,
+            Err(CodexQueueError::PublicationNotSettled)
+        ));
+        queue
+            .mark_publication_ambiguous(
+                "janus-dsh",
+                logical.generation_id.as_str(),
+                leased.event_id,
+                nonce.as_str(),
+                attempt,
+                "session-1",
+                "turn-3",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            queue
+                .begin_publication(
+                    "janus-dsh", secret, logical.generation_id.as_str(), leased.event_id,
+                    leased.delivery_token.as_str(), 123, 1, "reply", "session-1", "turn-4",
+                )
+                .await,
+            Ok(PublicationAttemptResult::Published { message_id }) if message_id.get() == 456
+        ));
+        queue
+            .acknowledge_logical_published(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.delivery_token.as_str(),
+            )
+            .await
+            .unwrap();
+        drop(queue);
+        let reloaded = CodexEventQueue::load(&path).unwrap();
+        assert_eq!(reloaded.status().await.queued, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_logical_silence_token_cannot_settle() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "owned")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+        let leased = queue
+            .next_logical_event(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                Duration::ZERO,
+                Duration::from_millis(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(matches!(
+            queue
+                .acknowledge_logical_silence(
+                    "janus-dsh",
+                    secret,
+                    logical.generation_id.as_str(),
+                    leased.delivery_token.as_str(),
+                )
+                .await,
+            Err(CodexQueueError::UnknownDeliveryToken)
+        ));
+        assert_eq!(queue.status().await.queued, 1);
+    }
+
+    #[tokio::test]
+    async fn completion_contradiction_commits_ambiguity_and_quarantine_across_restart() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let queue = CodexEventQueue::load(&path).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "reply")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+        let leased = queue
+            .next_event(&logical.consumer_id, Duration::ZERO, DEFAULT_LEASE)
+            .await
+            .unwrap()
+            .unwrap();
+        let started = queue
+            .begin_publication(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.event_id,
+                leased.delivery_token.as_str(),
+                123,
+                1,
+                "reply",
+                "session-1",
+                "turn-1",
+            )
+            .await
+            .unwrap();
+        let PublicationAttemptResult::Send { nonce, .. } = started else {
+            panic!("intent expected");
+        };
+        assert!(matches!(
+            queue
+                .complete_publication(leased.event_id, nonce.as_str(), 2, 456)
+                .await,
+            Err(CodexQueueError::PublicationContradiction)
+        ));
+        drop(queue);
+        let reloaded = CodexEventQueue::load(&path).unwrap();
+        assert!(matches!(
+            reloaded
+                .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+                .await,
+            Err(CodexQueueError::LogicalConsumerQuarantined)
+        ));
+        let inbox = reloaded.inbox.lock().await;
+        assert!(matches!(
+            inbox.state.publication_sagas[0].publication,
+            PublicationState::Ambiguous
+        ));
+    }
+
+    #[tokio::test]
+    async fn published_saga_survives_contradictory_replay_without_regression() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let previous = primary_consumer(&queue).await;
+        queue.enqueue(message("1", "reply to me")).await.unwrap();
+        let secret = "0123456789abcdef0123456789abcdef";
+        let logical = queue
+            .ensure_logical_consumer("janus-dsh", secret, Duration::from_secs(300))
+            .await
+            .unwrap();
+        queue
+            .handoff(&previous, &logical.consumer_id, true)
+            .await
+            .unwrap();
+        let leased = queue
+            .next_event(
+                &logical.consumer_id,
+                Duration::ZERO,
+                Duration::from_secs(300),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let started = queue
+            .begin_publication(
+                "janus-dsh",
+                secret,
+                logical.generation_id.as_str(),
+                leased.event_id,
+                leased.delivery_token.as_str(),
+                123,
+                1,
+                "prepared reply",
+                "session-1",
+                "turn-1",
+            )
+            .await
+            .unwrap();
+        let PublicationAttemptResult::Send { nonce, .. } = started else {
+            panic!("publication must create intent");
+        };
+        queue
+            .complete_publication(leased.event_id, nonce.as_str(), 1, 456)
+            .await
+            .unwrap();
+        assert!(matches!(
+            queue
+                .begin_publication(
+                    "janus-dsh",
+                    secret,
+                    logical.generation_id.as_str(),
+                    leased.event_id,
+                    leased.delivery_token.as_str(),
+                    123,
+                    1,
+                    "prepared reply",
+                    "session-1",
+                    "turn-3",
+                )
+                .await,
+            Ok(PublicationAttemptResult::Published { message_id }) if message_id.get() == 456
+        ));
+        assert!(matches!(
+            queue
+                .begin_publication(
+                    "janus-dsh",
+                    secret,
+                    logical.generation_id.as_str(),
+                    leased.event_id,
+                    leased.delivery_token.as_str(),
+                    123,
+                    1,
+                    "contradictory reply",
+                    "session-1",
+                    "turn-4",
+                )
+                .await,
+            Ok(PublicationAttemptResult::Published { message_id }) if message_id.get() == 456
+        ));
+        let inbox = queue.inbox.lock().await;
+        assert!(matches!(
+            inbox.state.publication_sagas[0].publication,
+            PublicationState::Published { message_id } if message_id.get() == 456
+        ));
+        assert!(matches!(
+            inbox.state.logical_consumers[0].lifecycle,
+            LogicalConsumerState::Quarantined { .. }
+        ));
     }
 
     #[tokio::test]

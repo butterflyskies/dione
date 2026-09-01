@@ -467,6 +467,88 @@ pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) ->
                     "thread_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Exact current CODEX_THREAD_ID; Dione never guesses among loaded threads" }
                 }
             })),
+            tool("ensure_logical_consumer", "Idempotently create or renew one stable DSH logical-consumer generation. The renewal secret is hashed before persistence. This operation never grants primary authority and never moves queued events.", json!({
+                "type": "object",
+                "required": ["logical_consumer", "renewal_secret"],
+                "properties": {
+                    "logical_consumer": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$", "description": "Stable construct-owned consumer name" },
+                    "renewal_secret": { "type": "string", "minLength": 32, "maxLength": 512, "description": "High-entropy secret persisted mode 0600 by the DSH plugin; Dione stores only its SHA-256 hash" },
+                    "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 900 }
+                }
+            })),
+            tool("enter_consumer_quarantine", "Fail closed on the first strict-parser violation for one currently leased event. The event remains unacknowledged and assigned; renewal and further leasing stop. This plugin-safe operation cannot clear quarantine.", json!({
+                "type": "object",
+                "required": ["logical_consumer", "renewal_secret", "generation_id", "event_id", "delivery_token", "reason", "terminal_output_digest", "evidence_pointer", "session", "turn"],
+                "properties": {
+                    "logical_consumer": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "renewal_secret": { "type": "string", "minLength": 32, "maxLength": 512 },
+                    "generation_id": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "event_id": { "type": "integer", "minimum": 0 },
+                    "delivery_token": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "reason": { "type": "string", "enum": ["parser_violation"] },
+                    "terminal_output_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                    "evidence_pointer": { "type": "string", "pattern": "^private-evidence:[0-9a-f]{64}$" },
+                    "session": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "turn": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" }
+                }
+            })),
+            tool("reply_for_event", "Publish one policy-checked Discord reply for the exact leased event through a durable nonce-bound saga. Dione retries at most once with the same nonce inside two minutes; unresolved publication becomes sticky quarantine and forbids ACK.", json!({
+                "type": "object",
+                "required": ["logical_consumer", "renewal_secret", "generation_id", "event_id", "delivery_token", "channel_id", "reply_to_message_id", "content", "session", "turn"],
+                "properties": {
+                    "logical_consumer": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "renewal_secret": { "type": "string", "minLength": 32, "maxLength": 512 },
+                    "generation_id": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "event_id": { "type": "integer", "minimum": 0 },
+                    "delivery_token": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "channel_id": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+                    "reply_to_message_id": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+                    "content": { "type": "string", "minLength": 1 },
+                    "session": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "turn": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "suppress_ping": { "type": "boolean", "default": true }
+                }
+            })),
+            tool("next_logical_event", "Lease the next event for one authenticated logical-consumer generation. The renewal secret and generation fence are checked atomically with the lease.", json!({
+                "type": "object",
+                "required": ["logical_consumer", "renewal_secret", "generation_id"],
+                "properties": {
+                    "logical_consumer": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "renewal_secret": { "type": "string", "minLength": 32, "maxLength": 512 },
+                    "generation_id": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 55, "default": 45 },
+                    "lease_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 120 }
+                }
+            })),
+            tool("ack_silenced_event", "Settle one authenticated leased event as intentionally silent. This refuses any event that entered a publication saga.", json!({
+                "type": "object",
+                "required": ["logical_consumer", "renewal_secret", "generation_id", "delivery_token"],
+                "properties": {
+                    "logical_consumer": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "renewal_secret": { "type": "string", "minLength": 32, "maxLength": 512 },
+                    "generation_id": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "delivery_token": { "type": "string", "minLength": 1, "maxLength": 128 }
+                }
+            })),
+            tool("ack_published_event", "Acknowledge a redelivered event only after its authenticated logical generation has a canonical Published settlement. Returns the canonical Discord message id.", json!({
+                "type": "object",
+                "required": ["logical_consumer", "renewal_secret", "generation_id", "delivery_token"],
+                "properties": {
+                    "logical_consumer": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "renewal_secret": { "type": "string", "minLength": 32, "maxLength": 512 },
+                    "generation_id": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "delivery_token": { "type": "string", "minLength": 1, "maxLength": 128 }
+                }
+            })),
+            tool("logical_consumer_status", "Inspect only the authenticated logical consumer generation and its own assigned queue projection.", json!({
+                "type": "object",
+                "required": ["logical_consumer", "renewal_secret", "generation_id"],
+                "properties": {
+                    "logical_consumer": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" },
+                    "renewal_secret": { "type": "string", "minLength": 32, "maxLength": 512 },
+                    "generation_id": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$" }
+                }
+            })),
             tool("register_event_consumer", "Register this Codex conversation as an event consumer. A consumer may become primary only when no live primary exists; use handoff_event_consumer to switch deliberately.", json!({
                 "type": "object",
                 "required": ["label"],

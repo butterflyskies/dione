@@ -48,6 +48,34 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Tool authority projected onto one MCP transport. The DSH plugin profile
+/// is intentionally incapable of discovering or invoking legacy ownership,
+/// configuration, or general Discord mutation tools.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum McpAuthorityProfile {
+    #[default]
+    Full,
+    DshPlugin,
+}
+
+impl McpAuthorityProfile {
+    pub(crate) fn allows(self, tool_name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::DshPlugin => matches!(
+                tool_name,
+                "ensure_logical_consumer"
+                    | "next_logical_event"
+                    | "ack_silenced_event"
+                    | "ack_published_event"
+                    | "enter_consumer_quarantine"
+                    | "reply_for_event"
+                    | "logical_consumer_status"
+            ),
+        }
+    }
+}
+
 // ── Server struct ─────────────────────────────────────────────────────────────
 
 /// Runtime context for the MCP server.
@@ -61,6 +89,7 @@ pub struct DioneServer {
     pub presence: Option<crate::discord::events::SharedPresence>,
     pub trace_controller: TraceLevelController,
     pub mode: TransportMode,
+    pub authority_profile: McpAuthorityProfile,
     pub codex_queue: Option<CodexEventQueue>,
     pub codex_thread_binding: Option<watch::Sender<Option<crate::codex::CodexThreadId>>>,
     pub no_rly: Arc<ConsentGate>,
@@ -99,6 +128,7 @@ impl DioneServer {
             presence: None,
             trace_controller,
             mode,
+            authority_profile: McpAuthorityProfile::Full,
             codex_queue: None,
             codex_thread_binding: None,
             no_rly,
@@ -135,6 +165,11 @@ impl DioneServer {
 
     pub fn with_event_tx(mut self, event_tx: Option<mpsc::Sender<NotificationEvent>>) -> Self {
         self.event_tx = event_tx;
+        self
+    }
+
+    pub fn with_authority_profile(mut self, authority_profile: McpAuthorityProfile) -> Self {
+        self.authority_profile = authority_profile;
         self
     }
 }
@@ -567,10 +602,17 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
         // ── Tool discovery ────────────────────────────────────────────────────
         "tools/list" => {
             let config = crate::config::load_config(&server.state_dir);
-            Ok(tools_list(
-                server.mode,
-                config.delivery.evidence_markers_enabled,
-            ))
+            let mut list = tools_list(server.mode, config.delivery.evidence_markers_enabled);
+            if server.authority_profile == McpAuthorityProfile::DshPlugin
+                && let Some(tools) = list["tools"].as_array_mut()
+            {
+                tools.retain(|tool| {
+                    tool.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| server.authority_profile.allows(name))
+                });
+            }
+            Ok(list)
         }
 
         // ── Tool invocation ───────────────────────────────────────────────────
@@ -579,6 +621,11 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing tool name".to_string())?;
+            if !server.authority_profile.allows(tool_name) {
+                return Err(format!(
+                    "tool {tool_name} is unavailable in the active MCP authority profile"
+                ));
+            }
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             call_tool(server, tool_name, arguments).await
         }

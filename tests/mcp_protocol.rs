@@ -8,7 +8,7 @@
 use dione::{
     codex::TransportMode,
     discord::events::{AttachmentMeta, MessageEvent, NotificationEvent},
-    mcp::server::{DioneServer, test_helpers},
+    mcp::server::{DioneServer, McpAuthorityProfile, test_helpers},
     no_rly::consent::ConsentGate,
     queue::AccessQueue,
     state::new_state,
@@ -102,6 +102,7 @@ fn make_server_with_http(state_dir: &camino::Utf8PathBuf, http: Arc<Http>) -> Di
         presence: None,
         trace_controller: TraceLevelController::noop(),
         mode: TransportMode::ClaudeCode,
+        authority_profile: McpAuthorityProfile::Full,
         codex_queue: None,
         codex_thread_binding: None,
         no_rly: Arc::new(ConsentGate::new(state_dir)),
@@ -400,6 +401,80 @@ async fn test_tools_list_contains_expected_tools() {
     );
 }
 
+#[tokio::test]
+async fn dsh_plugin_profile_exposes_only_plugin_safe_tools() {
+    let (_dir, state_dir) = temp_state_dir();
+    let mut server = make_server(&state_dir);
+    server.mode = TransportMode::Codex;
+    server.authority_profile = McpAuthorityProfile::DshPlugin;
+    let response = test_helpers::dispatch_request(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "tools/list",
+            "params": {}
+        }),
+    )
+    .await
+    .unwrap();
+    let names: std::collections::BTreeSet<&str> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        std::collections::BTreeSet::from([
+            "ack_published_event",
+            "ack_silenced_event",
+            "ensure_logical_consumer",
+            "enter_consumer_quarantine",
+            "logical_consumer_status",
+            "next_logical_event",
+            "reply_for_event",
+        ])
+    );
+}
+
+#[tokio::test]
+async fn dsh_plugin_profile_denies_hidden_tools_at_dispatch() {
+    let (_dir, state_dir) = temp_state_dir();
+    let mut server = make_server(&state_dir);
+    server.mode = TransportMode::Codex;
+    server.authority_profile = McpAuthorityProfile::DshPlugin;
+    for (id, tool) in [
+        "register_event_consumer",
+        "handoff_event_consumer",
+        "claim_event_consumer",
+        "reply",
+        "add_admin",
+        "mute_server",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let response = test_helpers::dispatch_request(
+            &server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 910 + id,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            response["error"]["message"].as_str().is_some_and(
+                |message| message.contains("unavailable in the active MCP authority profile")
+            ),
+            "{tool} must be denied by dispatch: {response}"
+        );
+    }
+}
+
 /// Wire contract: every tool schema must declare `type: "object"` — a strict
 /// MCP client (Claude Code) rejects the entire tool list otherwise.
 #[test]
@@ -452,6 +527,20 @@ async fn test_tools_list_dispatch() {
     assert!(
         resp["result"]["tools"].is_array(),
         "tools/list result must have tools array"
+    );
+}
+
+#[test]
+fn codex_tools_list_exposes_stable_logical_consumer_ensure() {
+    let list = test_helpers::get_codex_tools_list();
+    let tools = list["tools"].as_array().expect("tools must be an array");
+    let ensure = tools
+        .iter()
+        .find(|tool| tool["name"] == "ensure_logical_consumer")
+        .expect("Codex tools must expose logical consumer ensure");
+    assert_eq!(
+        ensure["inputSchema"]["required"],
+        json!(["logical_consumer", "renewal_secret"])
     );
 }
 
@@ -932,6 +1021,47 @@ async fn test_bind_codex_thread_updates_live_binding() {
             .is_err(),
         "binding the current thread again must not notify the delivery worker"
     );
+}
+
+#[tokio::test]
+async fn ensure_logical_consumer_wire_is_idempotent_and_never_primary() {
+    let (_dir, state_dir) = temp_state_dir();
+    let mut server = make_server(&state_dir);
+    server.mode = TransportMode::Codex;
+    server.codex_queue = Some(dione::codex::CodexEventQueue::load(&state_dir).unwrap());
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 72,
+        "method": "tools/call",
+        "params": {
+            "name": "ensure_logical_consumer",
+            "arguments": {
+                "logical_consumer": "janus-dsh",
+                "renewal_secret": "0123456789abcdef0123456789abcdef",
+                "ttl_seconds": 300
+            }
+        }
+    });
+
+    let first = test_helpers::dispatch_request(&server, request.clone())
+        .await
+        .unwrap();
+    let second = test_helpers::dispatch_request(&server, request)
+        .await
+        .unwrap();
+    assert!(first.get("error").is_none());
+    let first_result: serde_json::Value =
+        serde_json::from_str(first["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let second_result: serde_json::Value =
+        serde_json::from_str(second["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(first_result["logical_consumer"], "janus-dsh");
+    assert_eq!(first_result["primary"], false);
+    assert_eq!(first_result["consumer_id"], second_result["consumer_id"]);
+    assert_eq!(
+        first_result["generation_id"],
+        second_result["generation_id"]
+    );
+    assert_ne!(first_result["expires_at"], second_result["expires_at"]);
 }
 
 // ── Notification format tests ─────────────────────────────────────────────────
