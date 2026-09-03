@@ -80,15 +80,8 @@ impl<P: BotTokenProvider> TeamsResidentBridge<P> {
                 },
             );
         }
-        match self.queue.enqueue(notification).await {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                self.pending
-                    .lock()
-                    .expect("Teams reply registry poisoned")
-                    .remove(&handle);
-                Err(TeamsRuntimeError::ResidentRejected)
-            }
+        match self.queue.enqueue_live(notification).await {
+            Ok(()) => Ok(()),
             Err(error) => {
                 self.pending
                     .lock()
@@ -202,8 +195,6 @@ pub enum TeamsRuntimeError {
     ReplyRegistryFull,
     #[error("Teams reply handle is unknown or already consumed")]
     UnknownReplyHandle,
-    #[error("resident delivery rejected the Teams event")]
-    ResidentRejected,
     #[error("resident delivery failed: {0}")]
     Resident(String),
 }

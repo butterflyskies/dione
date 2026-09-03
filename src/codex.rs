@@ -327,6 +327,8 @@ pub enum CodexQueueError {
     NotPrimaryConsumer,
     #[error("an active primary consumer already exists")]
     PrimaryConsumerExists,
+    #[error("no exact live resident route is ready")]
+    LiveResidentUnavailable,
     #[error("delivery token is unknown or its lease expired")]
     UnknownDeliveryToken,
 }
@@ -421,6 +423,42 @@ impl DurableInbox {
                 lease: None,
             });
             Ok(true)
+        })
+    }
+
+    fn enqueue_live(&mut self, payload: Value) -> Result<(), CodexQueueError> {
+        let now = Utc::now();
+        self.expire_consumers(now);
+        let Some(consumer_id) = self.state.primary_consumer.clone() else {
+            return Err(CodexQueueError::LiveResidentUnavailable);
+        };
+        let Some(consumer) = self
+            .state
+            .consumers
+            .iter()
+            .find(|consumer| consumer.id == consumer_id)
+        else {
+            return Err(CodexQueueError::LiveResidentUnavailable);
+        };
+        if consumer.label != LIVE_CONSUMER_LABEL {
+            return Err(CodexQueueError::LiveResidentUnavailable);
+        }
+        let Some(live_thread_id) = self.state.live_thread_id.clone() else {
+            return Err(CodexQueueError::LiveResidentUnavailable);
+        };
+
+        self.transaction(move |inbox| {
+            let id = EventId::new(inbox.state.next_id);
+            inbox.state.next_id = inbox.state.next_id.saturating_add(1);
+            inbox.state.entries.push_back(QueuedEvent {
+                id,
+                payload,
+                discord_message_id: None,
+                consumer_id: Some(consumer_id),
+                live_thread_id: Some(live_thread_id),
+                lease: None,
+            });
+            Ok(())
         })
     }
 
@@ -845,6 +883,16 @@ impl CodexEventQueue {
             self.changed.notify_waiters();
         }
         Ok(inserted)
+    }
+
+    /// Persist an event only when an exact live resident route is ready.
+    ///
+    /// The consumer and thread are snapshotted atomically with insertion, so
+    /// callers can fail closed instead of accepting an unroutable event.
+    pub(crate) async fn enqueue_live(&self, payload: Value) -> Result<(), CodexQueueError> {
+        self.inbox.lock().await.enqueue_live(payload)?;
+        self.changed.notify_waiters();
+        Ok(())
     }
 
     pub async fn next_event(

@@ -398,15 +398,38 @@ mod tests {
         let queue = crate::codex::CodexEventQueue::load(&queue_path).expect("load resident queue");
         let resident_thread =
             crate::codex::CodexThreadId::parse("thread-janus").expect("parse resident thread");
+        let bridge = crate::teams_runtime::TeamsResidentBridge::new(edge, queue.clone());
+
+        let unavailable = bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect_err("admission fails without a bound live resident");
+        assert!(matches!(
+            unavailable,
+            crate::teams_runtime::TeamsRuntimeError::Resident(message)
+                if message.contains("no exact live resident route")
+        ));
+        assert_eq!(queue.status().await.queued, 0);
+
         queue
             .bind_live_thread(Some(resident_thread.clone()))
             .await
             .expect("bind resident thread");
+        let unavailable = bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect_err("admission fails before the live consumer registers");
+        assert!(matches!(
+            unavailable,
+            crate::teams_runtime::TeamsRuntimeError::Resident(message)
+                if message.contains("no exact live resident route")
+        ));
+        assert_eq!(queue.status().await.queued, 0);
+
         let consumer = queue
             .register_live_consumer()
             .await
             .expect("register live resident");
-        let bridge = crate::teams_runtime::TeamsResidentBridge::new(edge, queue.clone());
 
         bridge
             .admit(&authorization, &activity(TENANT_ID), NOW)
