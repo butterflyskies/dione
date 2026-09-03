@@ -57,6 +57,14 @@ pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) ->
                     "citation_handles": sentex_handles_schema("Claims cited as support or context")
                 }
             })),
+            tool("teams_reply", "Reply once to an authenticated Microsoft Teams Activity using the opaque single-use authority handle delivered with that event.", json!({
+                "type": "object",
+                "required": ["reply_handle", "content"],
+                "properties": {
+                    "reply_handle": { "type": "string", "description": "Opaque single-use reply authority from a Teams inbound event" },
+                    "content": { "type": "string", "description": "Reply text" }
+                }
+            })),
             tool("no_rly", "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry. Ordering: the message lands when released, not at its original position in the conversation.", json!({
                 "type": "object",
                 "required": ["handle"],

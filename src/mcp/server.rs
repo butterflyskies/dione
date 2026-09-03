@@ -66,6 +66,7 @@ pub struct DioneServer {
     pub no_rly: Arc<ConsentGate>,
     pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
+    pub teams_reply: Option<Arc<dyn crate::teams_runtime::TeamsReplyAuthority>>,
 }
 
 // ── Construction ──────────────────────────────────────────────────────────────
@@ -104,6 +105,7 @@ impl DioneServer {
             no_rly,
             event_tx: None,
             ingress_ledger,
+            teams_reply: None,
         }
     }
 
@@ -135,6 +137,14 @@ impl DioneServer {
 
     pub fn with_event_tx(mut self, event_tx: Option<mpsc::Sender<NotificationEvent>>) -> Self {
         self.event_tx = event_tx;
+        self
+    }
+
+    pub fn with_teams_reply(
+        mut self,
+        teams_reply: Option<Arc<dyn crate::teams_runtime::TeamsReplyAuthority>>,
+    ) -> Self {
+        self.teams_reply = teams_reply;
         self
     }
 }

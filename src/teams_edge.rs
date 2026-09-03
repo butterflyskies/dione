@@ -1,7 +1,8 @@
 //! Minimal live Microsoft Bot Connector edge used by the Teams canary.
 
 use crate::teams::{
-    AdmissionPolicy, ProbeError, authenticate_activity, correlated_reply, parse_connector_metadata,
+    AdmissionPolicy, AuthenticatedTeamsEnvelope, ProbeError, authenticate_activity,
+    correlated_reply, parse_connector_metadata,
 };
 use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
@@ -146,6 +147,17 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         now: u64,
         reply_text: &str,
     ) -> Result<LiveReplyReceipt, TeamsEdgeError> {
+        let envelope = self.authenticate(authorization, raw_activity, now).await?;
+        self.reply(&envelope, reply_text).await
+    }
+
+    /// Authenticate one inbound Activity and seal every field later reply code may use.
+    pub(crate) async fn authenticate(
+        &self,
+        authorization: &str,
+        raw_activity: &[u8],
+        now: u64,
+    ) -> Result<AuthenticatedTeamsEnvelope, TeamsEdgeError> {
         let openid = self
             .client
             .get(self.openid_url.clone())
@@ -172,9 +184,22 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
             .bytes()
             .await?;
         let metadata = parse_connector_metadata(&openid, &jwks)?;
-        let envelope =
-            authenticate_activity(authorization, raw_activity, &metadata, &self.policy, now)?;
-        let request = correlated_reply(&envelope, reply_text)?;
+        Ok(authenticate_activity(
+            authorization,
+            raw_activity,
+            &metadata,
+            &self.policy,
+            now,
+        )?)
+    }
+
+    /// Send one reply using only a previously authenticated, sealed envelope.
+    pub(crate) async fn reply(
+        &self,
+        envelope: &AuthenticatedTeamsEnvelope,
+        reply_text: &str,
+    ) -> Result<LiveReplyReceipt, TeamsEdgeError> {
+        let request = correlated_reply(envelope, reply_text)?;
         let token = self.token_provider.access_token().await?;
         let response = self
             .client
@@ -187,9 +212,9 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
             .json::<ConnectorReceipt>()
             .await?;
         Ok(LiveReplyReceipt {
-            incoming_activity_id: envelope.reference.incoming_activity_id,
+            incoming_activity_id: envelope.reference.incoming_activity_id.clone(),
             outgoing_activity_id: response.id,
-            conversation_id: envelope.reference.conversation_id,
+            conversation_id: envelope.reference.conversation_id.clone(),
         })
     }
 }
@@ -243,6 +268,7 @@ mod tests {
         net::TcpListener,
         sync::{Arc, Mutex},
     };
+    use tempfile::TempDir;
     use tokio::sync::mpsc;
 
     const APP_ID: &str = "00000000-1111-2222-3333-444444444444";
@@ -366,10 +392,62 @@ mod tests {
         );
         let authorization = signed_authorization("https://connector.test/");
 
-        let receipt = edge
-            .authenticate_and_reply(&authorization, &activity(TENANT_ID), NOW, "edge reply")
+        let queue_dir = TempDir::new().expect("create queue directory");
+        let queue_path = camino::Utf8PathBuf::from_path_buf(queue_dir.path().to_owned())
+            .expect("UTF-8 queue path");
+        let queue = crate::codex::CodexEventQueue::load(&queue_path).expect("load resident queue");
+        let resident_thread =
+            crate::codex::CodexThreadId::parse("thread-janus").expect("parse resident thread");
+        queue
+            .bind_live_thread(Some(resident_thread.clone()))
             .await
-            .expect("composed edge succeeds");
+            .expect("bind resident thread");
+        let consumer = queue
+            .register_live_consumer()
+            .await
+            .expect("register live resident");
+        let bridge = crate::teams_runtime::TeamsResidentBridge::new(edge, queue.clone());
+
+        bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect("admit authenticated Activity");
+        assert!(
+            queue
+                .next_live_event(
+                    &consumer,
+                    &crate::codex::CodexThreadId::parse("thread-other").unwrap(),
+                    Duration::ZERO,
+                    Duration::from_secs(30),
+                )
+                .await
+                .expect("check other thread")
+                .is_none(),
+            "Teams event must not cross into another resident thread"
+        );
+        let delivered = queue
+            .next_live_event(
+                &consumer,
+                &resident_thread,
+                Duration::ZERO,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("lease resident event")
+            .expect("event reaches exact resident thread");
+        assert_eq!(delivered.event["params"]["content"], "hello");
+        assert_eq!(delivered.event["params"]["meta"]["provider"], "teams");
+        assert_eq!(delivered.event["params"]["meta"]["tenant_id"], TENANT_ID);
+        let reply_handle = delivered.event["params"]["meta"]["reply_handle"]
+            .as_str()
+            .expect("opaque reply handle");
+        assert!(reply_handle.starts_with("teams-"));
+        assert!(!reply_handle.contains("conversation/id"));
+
+        let receipt = bridge
+            .reply(reply_handle, "resident reply")
+            .await
+            .expect("resident speech uses sealed authority");
         assert_eq!(receipt.incoming_activity_id, "activity/id");
         assert_eq!(receipt.outgoing_activity_id, "outgoing-activity-id");
         assert_eq!(receipt.conversation_id, "conversation/id");
@@ -405,23 +483,29 @@ mod tests {
                     "recipient": {"id": "sender-id"},
                     "conversation": {"id": "conversation/id"},
                     "replyToId": "activity/id",
-                    "text": "edge reply"
+                    "text": "resident reply"
                 })
             );
         }
 
-        let error = edge
-            .authenticate_and_reply(
-                &authorization,
-                &activity("wrong-tenant"),
-                NOW,
-                "must not send",
-            )
+        let replay = bridge
+            .reply(reply_handle, "must not send twice")
+            .await
+            .expect_err("reply handle is single-use");
+        assert!(matches!(
+            replay,
+            crate::teams_runtime::TeamsRuntimeError::UnknownReplyHandle
+        ));
+
+        let error = bridge
+            .admit(&authorization, &activity("wrong-tenant"), NOW)
             .await
             .expect_err("tenant denial stops the edge");
         assert!(matches!(
             error,
-            TeamsEdgeError::Probe(ProbeError::TenantDenied)
+            crate::teams_runtime::TeamsRuntimeError::Edge(TeamsEdgeError::Probe(
+                ProbeError::TenantDenied
+            ))
         ));
         assert_eq!(
             fixture.token_forms.lock().expect("token forms lock").len(),

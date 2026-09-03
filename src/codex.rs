@@ -1017,6 +1017,13 @@ fn duration_delta(duration: Duration) -> TimeDelta {
 }
 
 fn discord_message_id(payload: &Value) -> Option<DiscordMessageId> {
+    if payload
+        .pointer("/params/meta/provider")
+        .and_then(Value::as_str)
+        .is_some_and(|provider| provider != "discord")
+    {
+        return None;
+    }
     payload
         .pointer("/params/meta/message_id")
         .and_then(Value::as_str)
@@ -1091,6 +1098,13 @@ mod tests {
             .await
             .unwrap()
             .consumer_id
+    }
+
+    #[test]
+    fn non_discord_provider_ids_do_not_enter_discord_dedup_namespace() {
+        let mut payload = message("1545158063651168376", "Teams message");
+        payload["params"]["meta"]["provider"] = json!("teams");
+        assert_eq!(discord_message_id(&payload), None);
     }
 
     #[tokio::test]

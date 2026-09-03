@@ -6,10 +6,15 @@ use dione::{
     discord::events::{Handler, NotificationEvent},
     mcp::server::DioneServer,
     state::SharedState,
+    teams::{AdmissionPolicy, ChannelPolicy},
+    teams_edge::{ClientSecretTokenProvider, TeamsEdge},
+    teams_runtime::{TeamsReplyAuthority, TeamsResidentBridge},
     tracing_channel::{TraceLevelController, TracingChannelLayer},
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env,
+    net::SocketAddr,
     sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
@@ -202,6 +207,69 @@ async fn main() -> Result<()> {
         (None, None, None)
     };
 
+    // Optional Teams ingress shares the exact Codex resident queue and thread
+    // binding. Discord remains independently owned by its gateway task below.
+    let (teams_reply, teams_handle): (
+        Option<Arc<dyn TeamsReplyAuthority>>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) = if let Ok(app_id) = env::var("TEAMS_APP_ID") {
+        let codex_queue = codex_queue.clone().ok_or_else(|| {
+            color_eyre::eyre::eyre!("Teams resident ingress requires --mode codex")
+        })?;
+        let tenant_id = env::var("TEAMS_TENANT_ID")
+            .wrap_err("TEAMS_TENANT_ID is required when TEAMS_APP_ID is set")?;
+        let client_secret = secrecy::SecretString::from(
+            env::var("TEAMS_CLIENT_SECRET")
+                .wrap_err("TEAMS_CLIENT_SECRET is required when TEAMS_APP_ID is set")?,
+        );
+        let allowed_host = env::var("TEAMS_ALLOWED_SERVICE_HOST")
+            .wrap_err("TEAMS_ALLOWED_SERVICE_HOST is required when TEAMS_APP_ID is set")?;
+        let listen: SocketAddr = env::var("TEAMS_LISTEN_ADDR")
+            .unwrap_or_else(|_| "127.0.0.1:3978".to_owned())
+            .parse()
+            .wrap_err("TEAMS_LISTEN_ADDR is invalid")?;
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .wrap_err("failed to build Teams HTTP client")?;
+        let provider = ClientSecretTokenProvider::new(
+            client.clone(),
+            &tenant_id,
+            app_id.clone(),
+            client_secret,
+        )?;
+        let edge = TeamsEdge::new(
+            client,
+            provider,
+            AdmissionPolicy {
+                app_id,
+                tenant_id,
+                allowed_service_hosts: BTreeSet::from([allowed_host]),
+                channels: BTreeMap::from([(
+                    "msteams".to_owned(),
+                    ChannelPolicy {
+                        requires_key_endorsement: true,
+                    },
+                )]),
+            },
+        )?;
+        let bridge = Arc::new(TeamsResidentBridge::new(edge, codex_queue));
+        let authority: Arc<dyn TeamsReplyAuthority> = bridge.clone();
+        let teams_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(error) =
+                dione::teams_runtime::run_listener(bridge, listen, teams_cancel).await
+            {
+                // A Teams listener failure must not take Discord down.
+                tracing::error!(%error, "Teams resident listener exited");
+            }
+        });
+        (Some(authority), Some(handle))
+    } else {
+        (None, None)
+    };
+
     // MCP → Discord gateway command channel (for presence updates, etc.).
     let (discord_cmd_tx, discord_cmd_rx) =
         mpsc::channel::<dione::mcp::tools::bot_state::DiscordCommand>(16);
@@ -280,6 +348,7 @@ async fn main() -> Result<()> {
     .with_presence(server_presence)
     .with_codex_queue(codex_queue)
     .with_codex_thread_binding(codex_thread_binding)
+    .with_teams_reply(teams_reply)
     .with_event_tx(Some(event_tx.clone()));
 
     // Spawn the tracing-channel forwarder: converts tracing events into NotificationEvents.
@@ -353,6 +422,9 @@ async fn main() -> Result<()> {
         let _ = mcp_handle.await;
         if let Some(codex_handle) = codex_handle {
             let _ = codex_handle.await;
+        }
+        if let Some(teams_handle) = teams_handle {
+            let _ = teams_handle.await;
         }
     })
     .await;
