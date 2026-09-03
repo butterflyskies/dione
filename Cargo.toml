@@ -16,6 +16,7 @@ categories = ["command-line-utilities"]
 [dependencies]
 auspex-core = { version = "0.3.0", path = "crates/auspex-core" }
 arc-swap = "1"
+axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "http", "rustls_backend", "cache"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "fs", "io-util", "io-std", "net", "time"] }
@@ -40,8 +41,11 @@ camino = { version = "1", features = ["serde1"] }
 futures-util = "0.3"
 notify = "8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+jsonwebtoken = { version = "11", features = ["rust_crypto"] }
+secrecy = { version = "0.8", features = ["serde"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
+url = "2"
 rmcp = { version = "1.1", features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
 tokio-tungstenite = { version = "0.21", default-features = false, features = ["handshake"] }
 typst = "0.14.2"
@@ -54,7 +58,6 @@ tempfile = "3"
 [dev-dependencies]
 auspex-core = { version = "0.3.0", path = "crates/auspex-core", features = ["test-support"] }
 insta = { version = "1", features = ["json", "redactions"] }
-jsonwebtoken = { version = "11", features = ["rust_crypto"] }
 proptest = "1"
 test-case = "3"
 pretty_assertions = "1"

@@ -1,44 +1,51 @@
 //! Hermetic feasibility proof for a Rust-native Microsoft Teams transport.
 //!
-//! This deliberately remains test-only. It proves that maintained Rust crates
-//! can enforce the documented Bot Connector JWT/JWKS boundary and preserve the
-//! correlated state needed to construct a reply. It is not production ingress.
+//! The types in this module enforce the documented Bot Connector JWT/JWKS
+//! boundary and preserve the correlated state needed to construct a reply.
 
-use jsonwebtoken::{
-    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
-    jwk::Jwk,
-};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::Jwk};
+#[cfg(test)]
+use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
+#[cfg(test)]
 const CONNECTOR_ISSUER: &str = "https://api.botframework.com";
+#[cfg(test)]
 const APP_ID: &str = "00000000-1111-2222-3333-444444444444";
+#[cfg(test)]
 const TENANT_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+#[cfg(test)]
 const KEY_ID: &str = "fixture-rsa-1";
+#[cfg(test)]
 const NOW: u64 = 1_800_000_000;
 const CLOCK_SKEW_SECONDS: u64 = 300;
-const PRIVATE_KEY: &[u8] = include_bytes!("fixtures/teams/connector-private.pem");
-const OPENID_DOCUMENT: &[u8] = include_bytes!("fixtures/teams/connector-openid.json");
-const JWKS_DOCUMENT: &[u8] = include_bytes!("fixtures/teams/connector-jwks.json");
+#[cfg(test)]
+const PRIVATE_KEY: &[u8] = include_bytes!("../tests/fixtures/teams/connector-private.pem");
+#[cfg(test)]
+const OPENID_DOCUMENT: &[u8] = include_bytes!("../tests/fixtures/teams/connector-openid.json");
+#[cfg(test)]
+const JWKS_DOCUMENT: &[u8] = include_bytes!("../tests/fixtures/teams/connector-jwks.json");
 
 #[derive(Clone, Deserialize)]
-struct FrozenOpenId {
-    issuer: String,
+pub(crate) struct FrozenOpenId {
+    pub issuer: String,
     #[serde(rename = "id_token_signing_alg_values_supported")]
-    signing_algorithms: Vec<Algorithm>,
+    pub signing_algorithms: Vec<Algorithm>,
     #[serde(skip)]
-    keys: Vec<ConnectorSigningKey>,
+    pub keys: Vec<ConnectorSigningKey>,
 }
 
 #[derive(Clone, Deserialize)]
-struct ConnectorSigningKey {
+pub(crate) struct ConnectorSigningKey {
     #[serde(flatten)]
-    jwk: Jwk,
+    pub jwk: Jwk,
     #[serde(default)]
-    endorsements: BTreeSet<String>,
+    pub endorsements: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -47,16 +54,16 @@ struct ConnectorJwks {
 }
 
 #[derive(Clone)]
-struct AdmissionPolicy {
-    app_id: String,
-    tenant_id: String,
-    allowed_service_hosts: BTreeSet<String>,
-    channels: BTreeMap<String, ChannelPolicy>,
+pub struct AdmissionPolicy {
+    pub app_id: String,
+    pub tenant_id: String,
+    pub allowed_service_hosts: BTreeSet<String>,
+    pub channels: BTreeMap<String, ChannelPolicy>,
 }
 
 #[derive(Clone)]
-struct ChannelPolicy {
-    requires_key_endorsement: bool,
+pub struct ChannelPolicy {
+    pub requires_key_endorsement: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -106,25 +113,25 @@ struct Tenant {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct AuthenticatedConversationReference {
-    service_url: Url,
-    channel_id: String,
-    conversation_id: String,
-    incoming_activity_id: String,
-    bot_id: String,
-    sender_id: String,
-    dione_authorized_tenant_id: String,
+pub(crate) struct AuthenticatedConversationReference {
+    pub(crate) service_url: Url,
+    pub(crate) channel_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) incoming_activity_id: String,
+    pub(crate) bot_id: String,
+    pub(crate) sender_id: String,
+    pub(crate) dione_authorized_tenant_id: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct AuthenticatedTeamsEnvelope {
-    reference: AuthenticatedConversationReference,
-    text: String,
+pub(crate) struct AuthenticatedTeamsEnvelope {
+    pub(crate) reference: AuthenticatedConversationReference,
+    pub(crate) text: String,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct ReplyActivity {
+pub(crate) struct ReplyActivity {
     #[serde(rename = "type")]
     kind: &'static str,
     from: ChannelAccount,
@@ -135,14 +142,16 @@ struct ReplyActivity {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct CorrelatedReplyRequest {
-    method: Method,
-    url: Url,
-    body: ReplyActivity,
+pub(crate) struct CorrelatedReplyRequest {
+    pub(crate) method: Method,
+    pub(crate) url: Url,
+    pub(crate) body: ReplyActivity,
 }
 
 #[derive(Debug, Error)]
-enum ProbeError {
+pub enum ProbeError {
+    #[error("connector metadata JSON is invalid")]
+    InvalidMetadata(#[source] serde_json::Error),
     #[error("authorization header is not a bearer token")]
     MissingBearer,
     #[error("token header is invalid")]
@@ -183,7 +192,19 @@ enum ProbeError {
     InvalidReplyUrl,
 }
 
-fn authenticate_activity(
+pub(crate) fn parse_connector_metadata(
+    openid_document: &[u8],
+    jwks_document: &[u8],
+) -> Result<FrozenOpenId, ProbeError> {
+    let mut metadata: FrozenOpenId =
+        serde_json::from_slice(openid_document).map_err(ProbeError::InvalidMetadata)?;
+    metadata.keys = serde_json::from_slice::<ConnectorJwks>(jwks_document)
+        .map_err(ProbeError::InvalidMetadata)?
+        .keys;
+    Ok(metadata)
+}
+
+pub(crate) fn authenticate_activity(
     authorization: &str,
     raw_activity: &[u8],
     metadata: &FrozenOpenId,
@@ -288,7 +309,7 @@ fn authenticate_activity(
     })
 }
 
-fn correlated_reply(
+pub(crate) fn correlated_reply(
     envelope: &AuthenticatedTeamsEnvelope,
     text: impl Into<String>,
 ) -> Result<CorrelatedReplyRequest, ProbeError> {
@@ -324,15 +345,13 @@ fn correlated_reply(
     })
 }
 
+#[cfg(test)]
 fn fixture_metadata() -> FrozenOpenId {
-    let mut metadata: FrozenOpenId =
-        serde_json::from_slice(OPENID_DOCUMENT).expect("frozen OpenID document deserializes");
-    metadata.keys = serde_json::from_slice::<ConnectorJwks>(JWKS_DOCUMENT)
-        .expect("frozen Connector JWKS deserializes")
-        .keys;
-    metadata
+    parse_connector_metadata(OPENID_DOCUMENT, JWKS_DOCUMENT)
+        .expect("frozen Connector metadata deserializes")
 }
 
+#[cfg(test)]
 fn fixture_policy() -> AdmissionPolicy {
     AdmissionPolicy {
         app_id: APP_ID.to_owned(),
@@ -348,6 +367,7 @@ fn fixture_policy() -> AdmissionPolicy {
     }
 }
 
+#[cfg(test)]
 fn fixture_claims() -> ConnectorClaims {
     ConnectorClaims {
         iss: CONNECTOR_ISSUER.to_owned(),
@@ -358,6 +378,7 @@ fn fixture_claims() -> ConnectorClaims {
     }
 }
 
+#[cfg(test)]
 fn fixture_activity() -> Value {
     json!({
         "type": "message",
@@ -373,6 +394,7 @@ fn fixture_activity() -> Value {
     })
 }
 
+#[cfg(test)]
 fn sign(claims: &ConnectorClaims, key_id: &str) -> String {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(key_id.to_owned());
@@ -384,6 +406,7 @@ fn sign(claims: &ConnectorClaims, key_id: &str) -> String {
     .expect("fixture token signs")
 }
 
+#[cfg(test)]
 fn authenticate_fixture(
     claims: &ConnectorClaims,
     activity: &Value,
