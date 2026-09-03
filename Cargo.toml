@@ -54,6 +54,7 @@ tempfile = "3"
 [dev-dependencies]
 auspex-core = { version = "0.3.0", path = "crates/auspex-core", features = ["test-support"] }
 insta = { version = "1", features = ["json", "redactions"] }
+jsonwebtoken = { version = "11", features = ["rust_crypto"] }
 proptest = "1"
 test-case = "3"
 pretty_assertions = "1"
