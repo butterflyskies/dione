@@ -17,7 +17,7 @@ use std::{
     env,
     net::SocketAddr,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone)]
@@ -45,7 +45,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reply_text = env::var("TEAMS_REPLY_TEXT")
         .unwrap_or_else(|_| "Dione Teams edge canary received this message.".to_owned());
 
-    let client = Client::builder().https_only(true).build()?;
+    let client = Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(15))
+        .build()?;
     let provider =
         ClientSecretTokenProvider::new(client.clone(), &tenant_id, app_id.clone(), client_secret)?;
     let policy = AdmissionPolicy {
@@ -60,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )]),
     };
     let state = AppState {
-        edge: Arc::new(TeamsEdge::new(client, provider, policy)),
+        edge: Arc::new(TeamsEdge::new(client, provider, policy)?),
         reply_text: reply_text.into(),
     };
     let app = Router::new()

@@ -107,14 +107,35 @@ pub struct TeamsEdge<P> {
     client: Client,
     token_provider: P,
     policy: AdmissionPolicy,
+    openid_url: Url,
 }
 
 impl<P: BotTokenProvider> TeamsEdge<P> {
-    pub fn new(client: Client, token_provider: P, policy: AdmissionPolicy) -> Self {
+    pub fn new(
+        client: Client,
+        token_provider: P,
+        policy: AdmissionPolicy,
+    ) -> Result<Self, TeamsEdgeError> {
+        Ok(Self {
+            client,
+            token_provider,
+            policy,
+            openid_url: Url::parse(OPENID_URL)?,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_openid_url(
+        client: Client,
+        token_provider: P,
+        policy: AdmissionPolicy,
+        openid_url: Url,
+    ) -> Self {
         Self {
             client,
             token_provider,
             policy,
+            openid_url,
         }
     }
 
@@ -127,7 +148,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
     ) -> Result<LiveReplyReceipt, TeamsEdgeError> {
         let openid = self
             .client
-            .get(OPENID_URL)
+            .get(self.openid_url.clone())
             .send()
             .await?
             .error_for_status()?
@@ -206,9 +227,42 @@ pub enum TeamsEdgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Form, Json, Router, routing::post};
+    use axum::{
+        Form, Json, Router,
+        body::Bytes,
+        extract::{OriginalUri, State},
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use axum_server::tls_rustls::RustlsConfig;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use rcgen::{CertifiedKey, generate_simple_self_signed};
     use serde_json::json;
+    use std::{
+        collections::{BTreeMap, BTreeSet, HashMap},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
     use tokio::sync::mpsc;
+
+    const APP_ID: &str = "00000000-1111-2222-3333-444444444444";
+    const TENANT_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const NOW: u64 = 1_800_000_000;
+    const PRIVATE_KEY: &[u8] = include_bytes!("../tests/fixtures/teams/connector-private.pem");
+    const JWKS_DOCUMENT: &[u8] = include_bytes!("../tests/fixtures/teams/connector-jwks.json");
+
+    #[derive(Clone, Default)]
+    struct FixtureState {
+        token_forms: Arc<Mutex<Vec<HashMap<String, String>>>>,
+        replies: Arc<Mutex<Vec<CapturedReply>>>,
+    }
+
+    #[derive(Debug)]
+    struct CapturedReply {
+        authorization: String,
+        path: String,
+        body: serde_json::Value,
+    }
 
     #[tokio::test]
     async fn client_secret_provider_uses_single_tenant_v2_scope_without_exposing_secret() {
@@ -258,5 +312,217 @@ mod tests {
         );
         assert_eq!(form.get("scope").map(String::as_str), Some(SCOPE));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn composed_edge_confines_reply_and_stops_before_token_on_failed_admission() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fixture = FixtureState::default();
+        let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec![
+            "connector.test".to_owned(),
+            "login.botframework.com".to_owned(),
+        ])
+        .expect("generate fixture certificate");
+        let tls = RustlsConfig::from_pem(
+            cert.pem().into_bytes(),
+            key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .expect("load fixture TLS certificate");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture server");
+        let address = listener.local_addr().expect("fixture address");
+        let app = Router::new()
+            .route("/openid", get(openid))
+            .route("/v1/keys", get(jwks))
+            .route("/tenant/oauth2/v2.0/token", post(token))
+            .route("/v3/conversations/{*rest}", post(reply))
+            .with_state(fixture.clone());
+        let server = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .serve(app.into_make_service())
+                .await
+        });
+
+        let certificate = reqwest::Certificate::from_pem(cert.pem().as_bytes())
+            .expect("parse fixture certificate");
+        let client = Client::builder()
+            .add_root_certificate(certificate)
+            .resolve("connector.test", address)
+            .resolve("login.botframework.com", address)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build fixture client");
+        let provider = ClientSecretTokenProvider::with_endpoint(
+            client.clone(),
+            Url::parse("https://connector.test/tenant/oauth2/v2.0/token").expect("token URL"),
+            APP_ID.to_owned(),
+            SecretString::from("short-lived-secret".to_owned()),
+        );
+        let edge = TeamsEdge::with_openid_url(
+            client,
+            provider,
+            fixture_policy(),
+            Url::parse("https://connector.test/openid").expect("OpenID URL"),
+        );
+        let authorization = signed_authorization("https://connector.test/");
+
+        let receipt = edge
+            .authenticate_and_reply(&authorization, &activity(TENANT_ID), NOW, "edge reply")
+            .await
+            .expect("composed edge succeeds");
+        assert_eq!(receipt.incoming_activity_id, "activity/id");
+        assert_eq!(receipt.outgoing_activity_id, "outgoing-activity-id");
+        assert_eq!(receipt.conversation_id, "conversation/id");
+
+        {
+            let forms = fixture.token_forms.lock().expect("token forms lock");
+            assert_eq!(forms.len(), 1);
+            assert_eq!(
+                forms[0].get("grant_type").map(String::as_str),
+                Some("client_credentials")
+            );
+            assert_eq!(forms[0].get("client_id").map(String::as_str), Some(APP_ID));
+            assert_eq!(
+                forms[0].get("client_secret").map(String::as_str),
+                Some("short-lived-secret")
+            );
+            assert_eq!(forms[0].get("scope").map(String::as_str), Some(SCOPE));
+        }
+
+        {
+            let replies = fixture.replies.lock().expect("replies lock");
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].authorization, "Bearer fixture-access-token");
+            assert_eq!(
+                replies[0].path,
+                "/v3/conversations/conversation%2Fid/activities/activity%2Fid"
+            );
+            assert_eq!(
+                replies[0].body,
+                json!({
+                    "type": "message",
+                    "from": {"id": "bot-id"},
+                    "recipient": {"id": "sender-id"},
+                    "conversation": {"id": "conversation/id"},
+                    "replyToId": "activity/id",
+                    "text": "edge reply"
+                })
+            );
+        }
+
+        let error = edge
+            .authenticate_and_reply(
+                &authorization,
+                &activity("wrong-tenant"),
+                NOW,
+                "must not send",
+            )
+            .await
+            .expect_err("tenant denial stops the edge");
+        assert!(matches!(
+            error,
+            TeamsEdgeError::Probe(ProbeError::TenantDenied)
+        ));
+        assert_eq!(
+            fixture.token_forms.lock().expect("token forms lock").len(),
+            1
+        );
+        assert_eq!(fixture.replies.lock().expect("replies lock").len(), 1);
+        server.abort();
+    }
+
+    fn fixture_policy() -> AdmissionPolicy {
+        AdmissionPolicy {
+            app_id: APP_ID.to_owned(),
+            tenant_id: TENANT_ID.to_owned(),
+            allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+            channels: BTreeMap::from([(
+                "msteams".to_owned(),
+                crate::teams::ChannelPolicy {
+                    requires_key_endorsement: true,
+                },
+            )]),
+        }
+    }
+
+    fn signed_authorization(service_url: &str) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("fixture-rsa-1".to_owned());
+        let token = encode(
+            &header,
+            &json!({
+                "iss": "https://api.botframework.com",
+                "aud": APP_ID,
+                "exp": NOW + 600,
+                "serviceurl": service_url
+            }),
+            &EncodingKey::from_rsa_pem(PRIVATE_KEY).expect("fixture private key"),
+        )
+        .expect("sign fixture connector token");
+        format!("Bearer {token}")
+    }
+
+    fn activity(tenant_id: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "type": "message",
+            "id": "activity/id",
+            "serviceUrl": "https://connector.test/",
+            "channelId": "msteams",
+            "from": {"id": "sender-id"},
+            "recipient": {"id": "bot-id"},
+            "conversation": {"id": "conversation/id"},
+            "channelData": {"tenant": {"id": tenant_id}},
+            "text": "hello"
+        }))
+        .expect("serialize fixture Activity")
+    }
+
+    async fn openid() -> Json<serde_json::Value> {
+        Json(json!({
+            "issuer": "https://api.botframework.com",
+            "jwks_uri": "https://login.botframework.com/v1/keys",
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+    }
+
+    async fn jwks() -> Json<serde_json::Value> {
+        Json(serde_json::from_slice(JWKS_DOCUMENT).expect("fixture JWKS JSON"))
+    }
+
+    async fn token(
+        State(state): State<FixtureState>,
+        Form(form): Form<HashMap<String, String>>,
+    ) -> Json<serde_json::Value> {
+        state
+            .token_forms
+            .lock()
+            .expect("token forms lock")
+            .push(form);
+        Json(json!({
+            "access_token": "fixture-access-token",
+            "expires_in": 3599
+        }))
+    }
+
+    async fn reply(
+        State(state): State<FixtureState>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Json<serde_json::Value> {
+        state
+            .replies
+            .lock()
+            .expect("replies lock")
+            .push(CapturedReply {
+                authorization: headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned(),
+                path: uri.path().to_owned(),
+                body: serde_json::from_slice(&body).expect("reply body JSON"),
+            });
+        Json(json!({"id": "outgoing-activity-id"}))
     }
 }

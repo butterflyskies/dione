@@ -57,8 +57,11 @@ tempfile = "3"
 
 [dev-dependencies]
 auspex-core = { version = "0.3.0", path = "crates/auspex-core", features = ["test-support"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
 insta = { version = "1", features = ["json", "redactions"] }
 proptest = "1"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 test-case = "3"
 pretty_assertions = "1"
 tempfile = "3"
