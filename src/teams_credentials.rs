@@ -8,7 +8,8 @@
 use secrecy::SecretString;
 use std::{
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -41,17 +42,7 @@ pub fn resolve_client_secret(
                 .map_err(|_| TeamsCredentialError::DirectSecretNotUtf8)?
                 .into_bytes(),
         ),
-        (None, Some(path), Some(metadata)) => {
-            if !metadata.is_file() {
-                return Err(TeamsCredentialError::CredentialNotRegularFile);
-            }
-            if metadata.len() > MAX_CLIENT_SECRET_BYTES {
-                return Err(TeamsCredentialError::CredentialTooLarge);
-            }
-            let bytes = fs::read(&path)
-                .map_err(|source| TeamsCredentialError::CredentialIo { path, source })?;
-            validate_secret_bytes(bytes)
-        }
+        (None, Some(path), Some(metadata)) => read_credential_file(path, metadata),
         (None, _, _) => Err(TeamsCredentialError::MissingSource),
     }
 }
@@ -67,6 +58,50 @@ fn credential_metadata(path: &Path) -> Result<Option<fs::Metadata>, TeamsCredent
             source,
         }),
     }
+}
+
+fn read_credential_file(
+    path: PathBuf,
+    initial_metadata: fs::Metadata,
+) -> Result<SecretString, TeamsCredentialError> {
+    if !initial_metadata.is_file() {
+        return Err(TeamsCredentialError::CredentialNotRegularFile);
+    }
+    if initial_metadata.len() > MAX_CLIENT_SECRET_BYTES {
+        return Err(TeamsCredentialError::CredentialTooLarge);
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|source| TeamsCredentialError::CredentialIo {
+            path: path.clone(),
+            source,
+        })?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|source| TeamsCredentialError::CredentialIo {
+            path: path.clone(),
+            source,
+        })?;
+    if !opened_metadata.is_file() {
+        return Err(TeamsCredentialError::CredentialNotRegularFile);
+    }
+    if opened_metadata.len() > MAX_CLIENT_SECRET_BYTES {
+        return Err(TeamsCredentialError::CredentialTooLarge);
+    }
+
+    let mut bytes = Vec::with_capacity(opened_metadata.len() as usize);
+    file.take(MAX_CLIENT_SECRET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| TeamsCredentialError::CredentialIo { path, source })?;
+    validate_secret_bytes(bytes)
 }
 
 fn validate_secret_bytes(mut bytes: Vec<u8>) -> Result<SecretString, TeamsCredentialError> {
