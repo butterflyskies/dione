@@ -52,6 +52,10 @@ struct Cli {
     /// Exact Codex thread to receive Discord events (defaults to CODEX_THREAD_ID)
     #[arg(long)]
     codex_thread_id: Option<dione::codex::CodexThreadId>,
+
+    /// Operator-owned Unix socket for the minimum resident queue/publication API
+    #[arg(long)]
+    resident_control_socket: Option<Utf8PathBuf>,
 }
 
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -352,23 +356,44 @@ async fn run() -> Result<()> {
 
     // Build MCP server.
     let trace_controller = TraceLevelController::new(stderr_reload_handle, channel_reload_handle);
-    let server = DioneServer::new(
-        state.clone(),
-        queue.clone(),
-        http,
-        state_dir.clone(),
-        notif_tx,
-        trace_controller,
-        cli.mode,
-        Arc::new(dione::no_rly::consent::ConsentGate::new(&state_dir)),
-        ingress_ledger,
-    )
-    .with_discord_cmd_tx(Some(discord_cmd_tx))
-    .with_presence(server_presence)
-    .with_codex_queue(codex_queue)
-    .with_codex_thread_binding(codex_thread_binding)
-    .with_teams_reply(teams_reply)
-    .with_event_tx(Some(event_tx.clone()));
+    let server = Arc::new(
+        DioneServer::new(
+            state.clone(),
+            queue.clone(),
+            http,
+            state_dir.clone(),
+            notif_tx,
+            trace_controller,
+            cli.mode,
+            Arc::new(dione::no_rly::consent::ConsentGate::new(&state_dir)),
+            ingress_ledger,
+        )
+        .with_discord_cmd_tx(Some(discord_cmd_tx))
+        .with_presence(server_presence)
+        .with_codex_queue(codex_queue)
+        .with_codex_thread_binding(codex_thread_binding)
+        .with_teams_reply(teams_reply)
+        .with_event_tx(Some(event_tx.clone())),
+    );
+
+    let resident_control_handle = if let Some(socket_path) = cli.resident_control_socket {
+        let control_server = server.clone();
+        let control_cancel = cancel.clone();
+        Some(tokio::spawn(async move {
+            if let Err(error) = dione::mcp::server::run_resident_control(
+                control_server,
+                socket_path,
+                control_cancel.clone(),
+            )
+            .await
+            {
+                tracing::error!(error = %error, "resident control server exited");
+                control_cancel.cancel();
+            }
+        }))
+    } else {
+        None
+    };
 
     // Spawn the tracing-channel forwarder: converts tracing events into NotificationEvents.
     let trace_event_tx = event_tx.clone();
@@ -444,6 +469,9 @@ async fn run() -> Result<()> {
         }
         if let Some(teams_handle) = teams_handle {
             let _ = teams_handle.await;
+        }
+        if let Some(resident_control_handle) = resident_control_handle {
+            let _ = resident_control_handle.await;
         }
     })
     .await;

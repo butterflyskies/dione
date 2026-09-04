@@ -39,18 +39,21 @@ use crate::{
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 use std::{
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::{Mutex, mpsc, watch},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    sync::{Mutex, Semaphore, mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
 
 // ── Server struct ─────────────────────────────────────────────────────────────
 
 /// Runtime context for the MCP server.
+#[derive(Clone)]
 pub struct DioneServer {
     pub state: crate::state::State,
     pub queue: Arc<Mutex<crate::queue::AccessQueue>>,
@@ -219,7 +222,7 @@ impl DioneServer {
 /// Also spawns a task that converts [`NotificationEvent`]s from Discord into
 /// MCP notifications and writes them to stdout.
 pub async fn run(
-    server: DioneServer,
+    server: Arc<DioneServer>,
     event_rx: mpsc::Receiver<NotificationEvent>,
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -538,6 +541,223 @@ pub async fn run(
     Ok(())
 }
 
+const RESIDENT_QUEUE_TOOLS: &[&str] = &[
+    "register_event_consumer",
+    "handoff_event_consumer",
+    "next_event",
+    "ack_event",
+    "event_queue_status",
+];
+const RESIDENT_SOCIAL_TOOLS: &[&str] = &[
+    "fetch_messages",
+    "fetch_new_since",
+    "fetch_pins",
+    "get_message",
+    "search_messages",
+    "get_channel",
+    "get_user",
+    "get_member",
+    "list_channels",
+    "list_guilds",
+    "list_emojis",
+    "list_roles",
+    "download_attachment",
+    "reply",
+    "react",
+    "edit_message",
+    "delete_message",
+    "send_file",
+    "create_thread",
+    "pin_message",
+    "unpin_message",
+    "render_latex",
+    "render_latex_to_channel",
+];
+const RESIDENT_MAX_FRAME_BYTES: usize = 1024 * 1024;
+const RESIDENT_MAX_CONNECTIONS: usize = 4;
+const RESIDENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const RESIDENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
+
+fn resident_request_allowed(request: &Value) -> bool {
+    match request.get("method").and_then(Value::as_str).unwrap_or("") {
+        "initialize" | "notifications/initialized" => true,
+        "tools/call" => request
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| {
+                RESIDENT_QUEUE_TOOLS.contains(&name) || RESIDENT_SOCIAL_TOOLS.contains(&name)
+            }),
+        _ => false,
+    }
+}
+
+async fn read_resident_frame<R>(
+    reader: &mut R,
+    input: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut chunk = [0_u8; 8192];
+    loop {
+        if let Some(newline) = input.iter().position(|byte| *byte == b'\n') {
+            if newline > RESIDENT_MAX_FRAME_BYTES {
+                return Err("resident control frame exceeds byte limit".into());
+            }
+            let mut frame: Vec<u8> = input.drain(..=newline).collect();
+            frame.pop();
+            return Ok(Some(frame));
+        }
+        if input.len() > RESIDENT_MAX_FRAME_BYTES {
+            return Err("resident control frame exceeds byte limit".into());
+        }
+        let count = tokio::time::timeout(RESIDENT_READ_TIMEOUT, reader.read(&mut chunk))
+            .await
+            .map_err(|_| "resident control read timed out")??;
+        if count == 0 {
+            if input.is_empty() {
+                return Ok(None);
+            }
+            return Err("resident control frame ended without newline".into());
+        }
+        input.extend_from_slice(&chunk[..count]);
+    }
+}
+
+async fn serve_resident_connection(
+    server: Arc<DioneServer>,
+    stream: UnixStream,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer));
+    let mut input = Vec::new();
+    while let Some(frame) = read_resident_frame(&mut reader, &mut input).await? {
+        let text = std::str::from_utf8(&frame)?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let request = match serde_json::from_str::<Value>(trimmed) {
+            Ok(request) => request,
+            Err(_) => {
+                write_line(
+                    &writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32700, "message": "parse error" }
+                    }),
+                )
+                .await;
+                continue;
+            }
+        };
+        if !resident_request_allowed(&request) {
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            write_line(
+                    &writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "method is unavailable on the resident control socket" }
+                    }),
+                )
+                .await;
+            continue;
+        }
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        match tokio::time::timeout(RESIDENT_REQUEST_TIMEOUT, handle_request(&server, request)).await
+        {
+            Ok(Some(response)) => write_line(&writer, &response).await,
+            Ok(None) => {}
+            Err(_) => {
+                write_line(
+                    &writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32001, "message": "resident control request timed out" }
+                    }),
+                )
+                .await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serve the minimum resident queue/publication API on an operator-owned Unix
+/// socket. The socket has no Discord ingress stream and intentionally omits
+/// configuration, access-control, diagnostics, and arbitrary messaging tools.
+pub async fn run_resident_control(
+    server: Arc<DioneServer>,
+    socket_path: Utf8PathBuf,
+    cancel: CancellationToken,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if server.mode != TransportMode::Codex {
+        return Err("resident control requires Codex mode".into());
+    }
+    let parent = socket_path
+        .parent()
+        .ok_or("resident control socket needs a parent directory")?;
+    match tokio::fs::symlink_metadata(parent).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::create_dir_all(parent).await?;
+            tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let parent_metadata = tokio::fs::symlink_metadata(parent).await?;
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != unsafe { libc::geteuid() }
+        || parent_metadata.permissions().mode() & 0o777 != 0o700
+    {
+        return Err("resident control parent must be an owned mode-0700 directory".into());
+    }
+    match tokio::fs::symlink_metadata(&socket_path).await {
+        Ok(metadata)
+            if metadata.file_type().is_socket() && metadata.uid() == unsafe { libc::geteuid() } =>
+        {
+            tokio::fs::remove_file(&socket_path).await?;
+        }
+        Ok(_) => return Err("refusing to replace a non-owned or non-socket control path".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let listener = UnixListener::bind(socket_path.as_std_path())?;
+    tokio::fs::set_permissions(
+        socket_path.as_std_path(),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .await?;
+    let connections = Arc::new(Semaphore::new(RESIDENT_MAX_CONNECTIONS));
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let connection_server = server.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(error) = serve_resident_connection(connection_server, stream).await {
+                        tracing::warn!(error = %error, "resident control connection failed");
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = tokio::fs::remove_file(socket_path.as_std_path()).await;
+    Ok(())
+}
+
 // ── Request dispatch ──────────────────────────────────────────────────────────
 
 async fn handle_request(server: &DioneServer, req: Value) -> Option<Value> {
@@ -681,15 +901,18 @@ impl NotificationSink {
     }
 }
 
-async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, value: &Value) {
+async fn write_line<W>(stdout: &Arc<Mutex<W>>, value: &Value)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut line = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     line.push('\n');
     let mut out = stdout.lock().await;
     if let Err(e) = out.write_all(line.as_bytes()).await {
-        tracing::warn!(error = %e, "failed to write MCP response to stdout");
+        tracing::warn!(error = %e, "failed to write MCP response");
     }
     if let Err(e) = out.flush().await {
-        tracing::warn!(error = %e, "failed to flush stdout");
+        tracing::warn!(error = %e, "failed to flush MCP response");
     }
 }
 
@@ -900,6 +1123,91 @@ mod tests {
     };
     use serenity::model::id::{ChannelId, MessageId, UserId};
     use std::collections::HashMap;
+
+    #[test]
+    fn resident_control_allows_only_bounded_tools() {
+        for name in RESIDENT_QUEUE_TOOLS.iter().chain(RESIDENT_SOCIAL_TOOLS) {
+            let allowed = json!({
+                "method": "tools/call",
+                "params": { "name": name, "arguments": {} }
+            });
+            assert!(resident_request_allowed(&allowed), "{name} must be allowed");
+        }
+        let denied = json!({
+            "method": "tools/call",
+            "params": { "name": "reload_config", "arguments": {} }
+        });
+        assert!(!resident_request_allowed(&denied));
+        assert!(!resident_request_allowed(
+            &json!({ "method": "tools/list" })
+        ));
+    }
+
+    #[test]
+    fn resident_social_tools_are_the_exact_closed_bridge_surface() {
+        assert_eq!(
+            RESIDENT_SOCIAL_TOOLS,
+            &[
+                "fetch_messages",
+                "fetch_new_since",
+                "fetch_pins",
+                "get_message",
+                "search_messages",
+                "get_channel",
+                "get_user",
+                "get_member",
+                "list_channels",
+                "list_guilds",
+                "list_emojis",
+                "list_roles",
+                "download_attachment",
+                "reply",
+                "react",
+                "edit_message",
+                "delete_message",
+                "send_file",
+                "create_thread",
+                "pin_message",
+                "unpin_message",
+                "render_latex",
+                "render_latex_to_channel",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resident_control_frames_are_bounded_and_newline_delimited() {
+        let mut exact = vec![b'x'; RESIDENT_MAX_FRAME_BYTES];
+        exact.push(b'\n');
+        exact.extend_from_slice(b"second\n");
+        let mut reader = std::io::Cursor::new(exact);
+        let mut buffered = Vec::new();
+        let first = read_resident_frame(&mut reader, &mut buffered)
+            .await
+            .expect("maximum-size frame")
+            .expect("first frame");
+        assert_eq!(first.len(), RESIDENT_MAX_FRAME_BYTES);
+        let second = read_resident_frame(&mut reader, &mut buffered)
+            .await
+            .expect("buffered second frame")
+            .expect("second frame");
+        assert_eq!(second, b"second");
+
+        let mut oversized = vec![b'x'; RESIDENT_MAX_FRAME_BYTES + 1];
+        oversized.push(b'\n');
+        let error = read_resident_frame(&mut std::io::Cursor::new(oversized), &mut Vec::new())
+            .await
+            .expect_err("oversized frame must fail");
+        assert!(error.to_string().contains("exceeds byte limit"));
+
+        let error = read_resident_frame(
+            &mut std::io::Cursor::new(b"partial".to_vec()),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("unterminated frame must fail");
+        assert!(error.to_string().contains("without newline"));
+    }
 
     #[tokio::test]
     async fn messaging_context_uses_process_installed_pipeline() {

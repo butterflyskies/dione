@@ -76,3 +76,22 @@ The next live canary remains barred until a launcher records every pre-candidate
 transition and preserves its failure status. Repository review can proceed on
 the frozen code candidate without access to the Janus host, credentials,
 launcher runtime, or Teams-connected environment.
+
+## Fourth-attempt follow-up
+
+The instrumented retry at `2026-09-04T12:26:32Z` crossed the corrected
+incumbent-stop gate and created `candidate.log`. The candidate then exited with
+status 1 because Clap rejected `--resident-control-socket`; `tunnel.log`
+remained empty because the Dev Tunnel host was never started.
+
+The mismatch was compositional rather than a Teams, Tokio, credential, or Dev
+Tunnel failure. `feat/teams-rust-transport` contains the Teams resident bridge,
+while the deployed Janus resident-control socket was maintained as a separate
+reviewed patch and was not present in Forgejo `main`. The launcher incorrectly
+assumed both surfaces existed in one binary.
+
+The composed candidate replays that resident-control patch while retaining the
+Teams wiring. Its acceptance boundary is exact CLI parity, the closed resident
+socket allowlist and negative cases, Teams idle/cancellation behavior, bounded
+runtime teardown, and verified restoration of the incumbent transport. No live
+canary is authorized until the frozen composition receives repository review.
