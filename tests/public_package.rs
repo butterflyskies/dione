@@ -762,7 +762,7 @@ fn release_waits_for_cargo_registry_resolution() {
 }
 
 #[test]
-fn forgejo_ci_preserves_trusted_main_release_artifact_contract() {
+fn forgejo_ci_preserves_trusted_main_release_smoke_contract() {
     let workflow = include_str!("../.forgejo/workflows/linux.yml");
     let github_ci = include_str!("../.github/workflows/build.yml");
     let github_release = include_str!("../.github/workflows/release.yml");
@@ -825,44 +825,41 @@ fn forgejo_ci_preserves_trusted_main_release_artifact_contract() {
     ));
     assert!(package.contains("cargo package -p dione --list --locked > /dev/null"));
 
-    let artifact = workflow
-        .split_once("\n  release-artifact:")
-        .expect("Forgejo CI must retain its trusted-main release artifact job")
+    let release_smoke = workflow
+        .split_once("\n  release-smoke:")
+        .expect("Forgejo CI must retain its trusted-main release smoke job")
         .1;
-    assert!(artifact.contains("needs: [format, lint, test, package, msrv, audit]"));
-    assert!(artifact.contains("ref: ${{ forgejo.sha }}"));
-    assert_eq!(artifact.matches("persist-credentials: false").count(), 1);
-    assert!(!artifact.contains("token:"));
-    assert!(!artifact.contains("contents: write"));
-    assert!(artifact.contains("cargo build --release --locked --target \"${BUILD_TARGET}\""));
-    assert!(artifact.contains("actual_commit=\"$(git rev-parse HEAD)\""));
-    assert!(artifact.contains("EXPECTED_COMMIT: ${{ forgejo.sha }}"));
-    assert!(artifact.contains("scripts/workspace-package-version.sh dione"));
-    assert!(artifact.contains("(cd dist && sha256sum dione > dione.sha256)"));
-    assert!(artifact.contains("commit=%s\\n"));
-    assert!(artifact.contains("version=%s\\n"));
-    assert!(!artifact.contains("binary_sha256=%s\\n"));
-    assert!(!artifact.contains("rustc=%s\\n"));
-    assert!(!artifact.contains("cargo=%s\\n"));
-    assert!(artifact.contains("cargo package -p dione --list --locked"));
-    assert!(artifact.contains("cargo metadata --locked --no-deps --format-version 1"));
-    assert!(artifact.contains("scripts/verify-public-artifact.sh"));
-    assert!(!artifact.contains("sh scripts/verify-public-artifact.sh"));
-    assert!(artifact.contains("if-no-files-found: error"));
-    assert!(artifact.contains("retention-days: 14"));
-    assert!(artifact.contains(
-        "path: |\n            dist/dione\n            dist/dione.sha256\n            dist/build-receipt.txt"
-    ));
-    assert!(!artifact.contains("path: dist/"));
-    assert!(!artifact.contains("target/${BUILD_TARGET}/release/\n"));
-    assert!(!artifact.contains("artifact-audit/\n"));
-    assert!(!artifact.contains("tar czf"));
+    assert!(release_smoke.contains("needs: [format, lint, test, package, msrv, audit]"));
+    assert!(release_smoke.contains("ref: ${{ forgejo.sha }}"));
+    assert_eq!(
+        release_smoke.matches("persist-credentials: false").count(),
+        1
+    );
+    assert!(!release_smoke.contains("token:"));
+    assert!(!release_smoke.contains("contents: write"));
+    assert!(release_smoke.contains("cargo build --release --locked --target \"${BUILD_TARGET}\""));
+    assert!(release_smoke.contains("actual_commit=\"$(git rev-parse HEAD)\""));
+    assert!(release_smoke.contains("EXPECTED_COMMIT: ${{ forgejo.sha }}"));
+    assert!(release_smoke.contains("scripts/workspace-package-version.sh dione"));
+    assert!(release_smoke.contains("(cd dist && sha256sum dione > dione.sha256)"));
+    assert!(release_smoke.contains("commit=%s\\n"));
+    assert!(release_smoke.contains("version=%s\\n"));
+    assert!(!release_smoke.contains("binary_sha256=%s\\n"));
+    assert!(!release_smoke.contains("rustc=%s\\n"));
+    assert!(!release_smoke.contains("cargo=%s\\n"));
+    assert!(release_smoke.contains("cargo package -p dione --list --locked"));
+    assert!(release_smoke.contains("cargo metadata --locked --no-deps --format-version 1"));
+    assert!(release_smoke.contains("scripts/verify-public-artifact.sh"));
+    assert!(!release_smoke.contains("sh scripts/verify-public-artifact.sh"));
+    assert!(!workflow.contains("upload-artifact"));
+    assert!(!release_smoke.contains("retention-days:"));
+    assert!(!release_smoke.contains("tar czf"));
 
     assert!(github_ci.contains("cross-compile:"));
     assert!(github_ci.contains("target: x86_64-unknown-linux-gnu"));
     assert!(github_ci.contains("cargo build --release"));
     assert!(github_release.contains("dione-${TAG_NAME}-${{ matrix.target }}"));
-    assert!(artifact.contains("BUILD_TARGET: x86_64-unknown-linux-gnu"));
+    assert!(release_smoke.contains("BUILD_TARGET: x86_64-unknown-linux-gnu"));
     assert!(!workflow.contains("macos-latest"));
     assert!(!workflow.contains("universal-apple-darwin"));
     assert_ne!(
