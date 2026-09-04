@@ -60,6 +60,14 @@ struct Cli {
 }
 
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const TEAMS_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn teams_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(TEAMS_HTTP_TIMEOUT)
+}
 
 fn main() -> Result<()> {
     color_eyre::install()?;
@@ -262,9 +270,7 @@ async fn run() -> Result<()> {
             .unwrap_or_else(|_| "127.0.0.1:3978".to_owned())
             .parse()
             .wrap_err("TEAMS_LISTEN_ADDR is invalid")?;
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .timeout(Duration::from_secs(15))
+        let client = teams_http_client_builder()
             .build()
             .wrap_err("failed to build Teams HTTP client")?;
         let provider = ClientSecretTokenProvider::new(
@@ -529,5 +535,122 @@ mod runtime_shutdown_tests {
             started.elapsed() < Duration::from_millis(500),
             "runtime teardown waited for blocking work instead of honoring the bound"
         );
+    }
+}
+
+#[cfg(test)]
+mod teams_http_client_tests {
+    use super::*;
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::State,
+        http::{HeaderValue, StatusCode, header::LOCATION},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    use axum_server::tls_rustls::RustlsConfig;
+    use rcgen::{CertifiedKey, generate_simple_self_signed};
+    use serde_json::json;
+    use std::{net::TcpListener, sync::Mutex};
+
+    #[derive(Clone)]
+    struct RedirectFixture {
+        target_url: String,
+        received_bodies: Arc<Mutex<Vec<Bytes>>>,
+    }
+
+    async fn temporary_redirect(State(fixture): State<RedirectFixture>) -> Response {
+        redirect_response(StatusCode::TEMPORARY_REDIRECT, &fixture.target_url)
+    }
+
+    async fn permanent_redirect(State(fixture): State<RedirectFixture>) -> Response {
+        redirect_response(StatusCode::PERMANENT_REDIRECT, &fixture.target_url)
+    }
+
+    fn redirect_response(status: StatusCode, target_url: &str) -> Response {
+        let mut response = status.into_response();
+        response.headers_mut().insert(
+            LOCATION,
+            HeaderValue::from_str(target_url).expect("fixture redirect URL is a header value"),
+        );
+        response
+    }
+
+    async fn capture_redirect_target(
+        State(fixture): State<RedirectFixture>,
+        body: Bytes,
+    ) -> StatusCode {
+        fixture
+            .received_bodies
+            .lock()
+            .expect("redirect target capture lock")
+            .push(body);
+        StatusCode::OK
+    }
+
+    #[tokio::test]
+    async fn production_teams_client_does_not_follow_cross_host_307_or_308() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec![
+            "allowed.test".to_owned(),
+            "unapproved.test".to_owned(),
+        ])
+        .expect("generate redirect fixture certificate");
+        let tls = RustlsConfig::from_pem(
+            cert.pem().into_bytes(),
+            key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .expect("load redirect fixture certificate");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect fixture server");
+        let address = listener.local_addr().expect("redirect fixture address");
+        let received_bodies = Arc::new(Mutex::new(Vec::new()));
+        let fixture = RedirectFixture {
+            target_url: "https://unapproved.test/target".to_owned(),
+            received_bodies: received_bodies.clone(),
+        };
+        let app = Router::new()
+            .route("/temporary", post(temporary_redirect))
+            .route("/permanent", post(permanent_redirect))
+            .route("/target", post(capture_redirect_target))
+            .with_state(fixture);
+        let server = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .serve(app.into_make_service())
+                .await
+        });
+
+        let certificate = reqwest::Certificate::from_pem(cert.pem().as_bytes())
+            .expect("parse redirect fixture certificate");
+        let client = teams_http_client_builder()
+            .add_root_certificate(certificate)
+            .resolve("allowed.test", address)
+            .resolve("unapproved.test", address)
+            .build()
+            .expect("build production-policy Teams fixture client");
+        let body = json!({"text": "confined reply body"});
+
+        for (path, expected_status) in [
+            ("temporary", StatusCode::TEMPORARY_REDIRECT),
+            ("permanent", StatusCode::PERMANENT_REDIRECT),
+        ] {
+            let response = client
+                .post(format!("https://allowed.test/{path}"))
+                .json(&body)
+                .send()
+                .await
+                .expect("receive the redirect without following it");
+            assert_eq!(response.status(), expected_status);
+        }
+
+        assert!(
+            received_bodies
+                .lock()
+                .expect("redirect target capture lock")
+                .is_empty(),
+            "an unapproved redirect target must receive neither request nor body"
+        );
+        server.abort();
     }
 }
