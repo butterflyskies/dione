@@ -69,4 +69,3 @@ following from that exact binary and unit definition:
 If any check fails, remove the Teams drop-in and public proxy mapping, restore
 the prior binary/unit definition, reload the service manager, and verify the
 Discord resident and exact thread before attempting another activation.
-
