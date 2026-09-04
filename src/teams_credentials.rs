@@ -27,7 +27,13 @@ pub fn resolve_client_secret(
 ) -> Result<SecretString, TeamsCredentialError> {
     let credential_path = credentials_directory
         .map(PathBuf::from)
-        .map(|directory| directory.join(SYSTEMD_CREDENTIAL_ID));
+        .map(|directory| {
+            if directory.as_os_str().is_empty() || !directory.is_absolute() {
+                return Err(TeamsCredentialError::InvalidCredentialsDirectory);
+            }
+            Ok(directory.join(SYSTEMD_CREDENTIAL_ID))
+        })
+        .transpose()?;
     let credential_exists = credential_path
         .as_deref()
         .map(credential_metadata)
@@ -127,6 +133,8 @@ pub enum TeamsCredentialError {
     MissingSource,
     #[error("Teams client secret has more than one configured source")]
     AmbiguousSource,
+    #[error("CREDENTIALS_DIRECTORY must be a nonempty absolute path")]
+    InvalidCredentialsDirectory,
     #[error("TEAMS_CLIENT_SECRET is not valid UTF-8")]
     DirectSecretNotUtf8,
     #[error("Teams client credential is empty")]
@@ -187,6 +195,20 @@ mod tests {
         assert!(matches!(error, TeamsCredentialError::AmbiguousSource));
         let rendered = format!("{error:?}");
         assert!(!rendered.contains("direct-value") && !rendered.contains("durable-value"));
+    }
+
+    #[test]
+    fn empty_or_relative_credentials_directory_fails_closed() {
+        for directory in [OsString::new(), OsString::from("relative/credentials")] {
+            assert!(matches!(
+                resolve_client_secret(None, Some(directory.clone())),
+                Err(TeamsCredentialError::InvalidCredentialsDirectory)
+            ));
+            assert!(matches!(
+                resolve_client_secret(Some(OsString::from("direct-value")), Some(directory)),
+                Err(TeamsCredentialError::InvalidCredentialsDirectory)
+            ));
+        }
     }
 
     #[test]
