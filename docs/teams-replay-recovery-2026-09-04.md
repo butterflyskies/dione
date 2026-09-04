@@ -21,7 +21,12 @@ audience, and the sealed conversation reference required for one reply. It
 deliberately omits the user-authored message body. The file is
 atomically replaced, synchronized to disk, and mode `0600` on Unix. Loading
 rejects unsupported schemas, invalid key/reference bindings, malformed URLs,
-and symlink sources.
+symlink sources, and non-regular files. The store accepts at most 256 pending
+records, each at most 16 KiB when serialized. Its actual read and write ceiling
+is therefore derived as `256 * 16 KiB * 2`, allowing an equal amount for map
+keys and JSON framing, or 8 MiB. Loading uses a bounded read and rejects growth
+past that ceiling, so a FIFO cannot block startup and a corrupt file cannot
+allocate without bound.
 
 The inbox lock remains the single-process ownership boundary. The main process
 opens the inbox before the reply-authority store, so two Dione processes cannot
@@ -50,6 +55,15 @@ The ordering gives these failure properties:
 | Restart after delivery, before reply | Queue lease and original handle survive | No duplicate Activity can mint another handle |
 | Duplicate while queued or leased | Existing records unchanged | HTTP admission succeeds without resident wake |
 | Duplicate after acknowledgement | Processed event key remains durable | HTTP admission succeeds without resident wake |
+
+Acknowledged Teams event identities have no count-based eviction in this
+slice. The processed-key portion of the inbox therefore grows monotonically
+with unique completed Teams Activities. This is the explicit storage cost of
+preserving one-work/one-speech for arbitrary delayed Microsoft retries. No
+identity may be removed until a separately reviewed compaction rule establishes
+a replay-retention contract that preserves the same invariant. Discord keeps
+its pre-existing 10,000-message dedup window; the provider namespaces remain
+separate.
 
 Tests exercise queued and acknowledged duplicates across reload, equal IDs in
 different providers and conversations, queue-failure cleanup, restart before
@@ -93,7 +107,11 @@ The focused acceptance set is:
 - an outbound failure after consumption does not restore the handle;
 - queue admission failure leaves no callable handle;
 - changed policy rejects a restored reference before egress; and
-- malformed or symlinked authority state fails closed.
+- malformed or symlinked authority state fails closed;
+- non-regular, oversized, over-count, or oversized-record authority state
+  fails closed; and
+- acknowledged Teams identities still deduplicate beyond the prior 10,000-key
+  count boundary.
 
 This is repository evidence only. It does not supersede the earlier correlated
 live Teams receipt, and it does not claim a new Microsoft-edge canary.
