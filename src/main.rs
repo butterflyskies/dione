@@ -276,11 +276,12 @@ async fn run() -> Result<()> {
         let authority: Arc<dyn TeamsReplyAuthority> = bridge.clone();
         let teams_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
-            if let Err(error) =
-                dione::teams_runtime::run_listener(bridge, listen, teams_cancel).await
-            {
-                // A Teams listener failure must not take Discord down.
-                tracing::error!(%error, "Teams resident listener exited");
+            match dione::teams_runtime::run_listener(bridge, listen, teams_cancel).await {
+                Ok(()) => tracing::info!("Teams resident listener task completed normally"),
+                Err(error) => {
+                    // A Teams listener failure must not take Discord down.
+                    tracing::error!(%error, "Teams resident listener task failed");
+                }
             }
         });
         (Some(authority), Some(handle))

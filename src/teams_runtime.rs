@@ -118,9 +118,20 @@ pub async fn run_listener<P: BotTokenProvider + Clone + 'static>(
         .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(bridge);
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(cancel.cancelled_owned())
-        .await
+    let bound = listener.local_addr()?;
+    tracing::info!(listen = %bound, "Teams resident listener bound");
+    let shutdown = async move {
+        cancel.cancelled_owned().await;
+        tracing::info!(listen = %bound, "Teams resident listener received cancellation");
+    };
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await;
+    match &result {
+        Ok(()) => tracing::info!(listen = %bound, "Teams resident listener stopped normally"),
+        Err(error) => tracing::error!(listen = %bound, %error, "Teams resident listener failed"),
+    }
+    result
 }
 
 async fn messages<P: BotTokenProvider>(
@@ -251,5 +262,58 @@ mod tests {
         assert!(!lifecycle.is_cancelled());
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert!(!lifecycle.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn teams_listener_remains_alive_idle_until_explicit_cancellation() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve local port");
+        let listen = reserved.local_addr().expect("reserved address");
+        drop(reserved);
+        let queue_dir = TempDir::new().expect("create queue directory");
+        let queue_path = camino::Utf8PathBuf::from_path_buf(queue_dir.path().to_owned())
+            .expect("UTF-8 queue path");
+        let queue = CodexEventQueue::load(&queue_path).expect("load queue");
+        let edge = TeamsEdge::new(
+            reqwest::Client::new(),
+            UnusedTokenProvider,
+            AdmissionPolicy {
+                app_id: "app".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+                channels: Default::default(),
+            },
+        )
+        .expect("construct edge");
+        let lifecycle = CancellationToken::new();
+        let task_lifecycle = lifecycle.clone();
+        let mut listener = tokio::spawn(run_listener(
+            Arc::new(TeamsResidentBridge::new(edge, queue)),
+            listen,
+            task_lifecycle,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if tokio::net::TcpStream::connect(listen).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("listener binds");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut listener)
+                .await
+                .is_err(),
+            "idle listener exited without cancellation"
+        );
+
+        lifecycle.cancel();
+        tokio::time::timeout(Duration::from_secs(1), listener)
+            .await
+            .expect("listener stops after cancellation")
+            .expect("listener task joins")
+            .expect("listener stops normally");
     }
 }

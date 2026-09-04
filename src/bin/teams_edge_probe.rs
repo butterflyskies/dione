@@ -71,6 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
+    tracing::info!(listen = %listener.local_addr()?, "Teams edge probe listener bound");
     axum::serve(listener, app).await?;
     Ok(())
 }
