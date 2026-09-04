@@ -32,6 +32,7 @@ pub mod rate_limiter;
 pub(crate) mod receipt_gate;
 pub mod state;
 pub mod teams;
+pub mod teams_credentials;
 pub mod teams_edge;
 pub mod teams_runtime;
 pub mod timestamp;

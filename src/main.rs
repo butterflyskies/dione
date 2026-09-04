@@ -7,6 +7,7 @@ use dione::{
     mcp::server::{DioneServer, StdioExitPolicy},
     state::SharedState,
     teams::{AdmissionPolicy, ChannelPolicy},
+    teams_credentials::resolve_client_secret,
     teams_edge::{ClientSecretTokenProvider, TeamsEdge},
     teams_runtime::{TeamsReplyAuthority, TeamsResidentBridge},
     tracing_channel::{TraceLevelController, TracingChannelLayer},
@@ -240,10 +241,11 @@ async fn run() -> Result<()> {
         })?;
         let tenant_id = env::var("TEAMS_TENANT_ID")
             .wrap_err("TEAMS_TENANT_ID is required when TEAMS_APP_ID is set")?;
-        let client_secret = secrecy::SecretString::from(
-            env::var("TEAMS_CLIENT_SECRET")
-                .wrap_err("TEAMS_CLIENT_SECRET is required when TEAMS_APP_ID is set")?,
-        );
+        let client_secret = resolve_client_secret(
+            env::var_os("TEAMS_CLIENT_SECRET"),
+            env::var_os("CREDENTIALS_DIRECTORY"),
+        )
+        .wrap_err("Teams client credential is required when TEAMS_APP_ID is set")?;
         let allowed_host = env::var("TEAMS_ALLOWED_SERVICE_HOST")
             .wrap_err("TEAMS_ALLOWED_SERVICE_HOST is required when TEAMS_APP_ID is set")?;
         let listen: SocketAddr = env::var("TEAMS_LISTEN_ADDR")
