@@ -54,10 +54,28 @@ struct Cli {
     codex_thread_id: Option<dione::codex::CodexThreadId>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn main() -> Result<()> {
     color_eyre::install()?;
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .wrap_err("failed to build Tokio runtime")?;
+    let result = runtime.block_on(run());
+
+    // `#[tokio::main]` drops the runtime here and waits indefinitely for any
+    // outstanding blocking work. Dione's async shutdown may already be
+    // complete (and have logged `dione stopped`) while a third-party blocking
+    // worker still prevents the process from exiting. Bound that final runtime
+    // teardown so service managers do not need to SIGKILL an otherwise clean
+    // shutdown.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     if let Some(config_path) = cli.config {
@@ -431,4 +449,35 @@ async fn main() -> Result<()> {
 
     tracing::info!("dione stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod runtime_shutdown_tests {
+    use super::*;
+    use std::{sync::mpsc as std_mpsc, time::Instant};
+
+    #[test]
+    fn runtime_teardown_does_not_wait_for_blocking_work_forever() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (started_tx, started_rx) = std_mpsc::channel();
+
+        runtime.spawn_blocking(move || {
+            started_tx.send(()).expect("report blocking task start");
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("blocking task started");
+
+        let started = Instant::now();
+        runtime.shutdown_timeout(Duration::from_millis(20));
+
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "runtime teardown waited for blocking work instead of honoring the bound"
+        );
+    }
 }
