@@ -35,6 +35,7 @@ const DEFAULT_LEASE: Duration = Duration::from_secs(2 * 60);
 const MAX_CONSUMER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PROCESSED_MESSAGE_IDS: usize = 10_000;
+const MAX_PROCESSED_PROVIDER_EVENT_KEYS: usize = 10_000;
 const LIVE_CONSUMER_LABEL: &str = "dione-live-app-server";
 
 /// Determines how inbound Discord events are delivered to an agent harness.
@@ -137,7 +138,7 @@ impl<'de> Deserialize<'de> for CodexThreadId {
 
 /// Discord snowflake cached for durable event deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DiscordMessageId(MessageId);
+pub(crate) struct DiscordMessageId(MessageId);
 
 impl Serialize for DiscordMessageId {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -146,6 +147,73 @@ impl Serialize for DiscordMessageId {
     {
         serializer.collect_str(&self.0)
     }
+}
+
+/// Transport-scoped identity for one externally delivered event.
+///
+/// The provider is part of the key so equal opaque identifiers from different
+/// transports never collide in the durable inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "provider", content = "id", rename_all = "snake_case")]
+pub(crate) enum ProviderEventKey {
+    Discord(DiscordMessageId),
+    Teams {
+        tenant_id: String,
+        bot_id: String,
+        conversation_id: String,
+        activity_id: String,
+    },
+}
+
+impl ProviderEventKey {
+    pub(crate) fn teams(
+        tenant_id: &str,
+        bot_id: &str,
+        conversation_id: &str,
+        activity_id: &str,
+    ) -> Result<Self, CodexQueueError> {
+        if [tenant_id, bot_id, conversation_id, activity_id]
+            .into_iter()
+            .any(|value| {
+                value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
+            })
+        {
+            return Err(CodexQueueError::InvalidProviderEventId);
+        }
+        Ok(Self::Teams {
+            tenant_id: tenant_id.to_owned(),
+            bot_id: bot_id.to_owned(),
+            conversation_id: conversation_id.to_owned(),
+            activity_id: activity_id.to_owned(),
+        })
+    }
+
+    pub(crate) fn matches_teams_reference(
+        &self,
+        tenant_id: &str,
+        bot_id: &str,
+        conversation_id: &str,
+        activity_id: &str,
+    ) -> bool {
+        matches!(
+            self,
+            Self::Teams {
+                tenant_id: key_tenant,
+                bot_id: key_bot,
+                conversation_id: key_conversation,
+                activity_id: key_activity,
+            } if key_tenant == tenant_id
+                && key_bot == bot_id
+                && key_conversation == conversation_id
+                && key_activity == activity_id
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnqueueOutcome {
+    Inserted,
+    Duplicate,
 }
 
 impl<'de> Deserialize<'de> for DiscordMessageId {
@@ -211,6 +279,8 @@ struct QueuedEvent {
     #[serde(default)]
     discord_message_id: Option<DiscordMessageId>,
     #[serde(default)]
+    provider_event_key: Option<ProviderEventKey>,
+    #[serde(default)]
     consumer_id: Option<ConsumerId>,
     /// Exact live thread binding at ingress. Pull consumers leave this unset.
     #[serde(default)]
@@ -234,6 +304,8 @@ struct InboxState {
     consumers: Vec<ConsumerRegistration>,
     #[serde(default)]
     processed_message_ids: VecDeque<DiscordMessageId>,
+    #[serde(default)]
+    processed_provider_event_keys: VecDeque<ProviderEventKey>,
     entries: VecDeque<QueuedEvent>,
 }
 
@@ -242,8 +314,9 @@ struct DurableInbox {
     temporary_path: Utf8PathBuf,
     _lock_file: File,
     state: InboxState,
-    message_ids: HashSet<DiscordMessageId>,
+    provider_event_keys: HashSet<ProviderEventKey>,
     processed_message_ids: HashSet<DiscordMessageId>,
+    processed_provider_event_keys: HashSet<ProviderEventKey>,
 }
 
 /// A single-owner, durable queue shared by Discord ingress and MCP pull tools.
@@ -321,6 +394,8 @@ pub enum CodexQueueError {
     InvalidConsumerId,
     #[error("invalid Codex thread id")]
     InvalidThreadId,
+    #[error("invalid provider event id")]
+    InvalidProviderEventId,
     #[error("consumer is unknown or expired")]
     UnknownConsumer,
     #[error("consumer is not the active primary")]
@@ -380,21 +455,30 @@ impl DurableInbox {
             if event.discord_message_id.is_none() {
                 event.discord_message_id = discord_message_id(&event.payload);
             }
+            if event.provider_event_key.is_none() {
+                event.provider_event_key = provider_event_key(&event.payload);
+            }
             migrate_legacy_evidence_projection(&mut event.payload);
         }
-        let message_ids = state
+        let provider_event_keys = state
             .entries
             .iter()
-            .filter_map(|event| event.discord_message_id)
+            .filter_map(|event| event.provider_event_key.clone())
             .collect();
         let processed_message_ids = state.processed_message_ids.iter().cloned().collect();
+        let processed_provider_event_keys: HashSet<_> = state
+            .processed_provider_event_keys
+            .iter()
+            .cloned()
+            .collect();
         Ok(Self {
             path,
             temporary_path,
             _lock_file: lock_file,
             state,
-            message_ids,
+            provider_event_keys,
             processed_message_ids,
+            processed_provider_event_keys,
         })
     }
 
@@ -402,22 +486,25 @@ impl DurableInbox {
         let now = Utc::now();
         self.expire_consumers(now);
         let discord_message_id = discord_message_id(&payload);
-        if discord_message_id.as_ref().is_some_and(|id| {
-            self.message_ids.contains(id) || self.processed_message_ids.contains(id)
-        }) {
+        let provider_event_key = discord_message_id.map(ProviderEventKey::Discord);
+        if provider_event_key
+            .as_ref()
+            .is_some_and(|key| self.contains_provider_event(key))
+        {
             return Ok(false);
         }
 
         self.transaction(move |inbox| {
             let id = EventId::new(inbox.state.next_id);
             inbox.state.next_id = inbox.state.next_id.saturating_add(1);
-            if let Some(message_id) = &discord_message_id {
-                inbox.message_ids.insert(*message_id);
+            if let Some(event_key) = &provider_event_key {
+                inbox.provider_event_keys.insert(event_key.clone());
             }
             inbox.state.entries.push_back(QueuedEvent {
                 id,
                 payload,
                 discord_message_id,
+                provider_event_key,
                 consumer_id: inbox.state.primary_consumer.clone(),
                 live_thread_id: inbox.live_event_thread_id(),
                 lease: None,
@@ -426,9 +513,16 @@ impl DurableInbox {
         })
     }
 
-    fn enqueue_live(&mut self, payload: Value) -> Result<(), CodexQueueError> {
+    fn enqueue_live(
+        &mut self,
+        payload: Value,
+        provider_event_key: ProviderEventKey,
+    ) -> Result<EnqueueOutcome, CodexQueueError> {
         let now = Utc::now();
         self.expire_consumers(now);
+        if self.contains_provider_event(&provider_event_key) {
+            return Ok(EnqueueOutcome::Duplicate);
+        }
         let Some(consumer_id) = self.state.primary_consumer.clone() else {
             return Err(CodexQueueError::LiveResidentUnavailable);
         };
@@ -450,15 +544,17 @@ impl DurableInbox {
         self.transaction(move |inbox| {
             let id = EventId::new(inbox.state.next_id);
             inbox.state.next_id = inbox.state.next_id.saturating_add(1);
+            inbox.provider_event_keys.insert(provider_event_key.clone());
             inbox.state.entries.push_back(QueuedEvent {
                 id,
                 payload,
                 discord_message_id: None,
+                provider_event_key: Some(provider_event_key),
                 consumer_id: Some(consumer_id),
                 live_thread_id: Some(live_thread_id),
                 lease: None,
             });
-            Ok(())
+            Ok(EnqueueOutcome::Inserted)
         })
     }
 
@@ -547,9 +643,9 @@ impl DurableInbox {
             let Some(removed) = inbox.state.entries.remove(index) else {
                 return Err(CodexQueueError::UnknownDeliveryToken);
             };
-            if let Some(message_id) = removed.discord_message_id {
-                inbox.message_ids.remove(&message_id);
-                inbox.remember_processed_message(message_id);
+            if let Some(event_key) = removed.provider_event_key {
+                inbox.provider_event_keys.remove(&event_key);
+                inbox.remember_processed_provider_event(event_key);
             }
             Ok(())
         })
@@ -788,12 +884,35 @@ impl DurableInbox {
         }
     }
 
-    fn remember_processed_message(&mut self, message_id: DiscordMessageId) {
-        self.processed_message_ids.insert(message_id);
-        self.state.processed_message_ids.push_back(message_id);
-        while self.state.processed_message_ids.len() > MAX_PROCESSED_MESSAGE_IDS {
-            if let Some(expired) = self.state.processed_message_ids.pop_front() {
-                self.processed_message_ids.remove(&expired);
+    fn contains_provider_event(&self, key: &ProviderEventKey) -> bool {
+        self.provider_event_keys.contains(key)
+            || self.processed_provider_event_keys.contains(key)
+            || matches!(key, ProviderEventKey::Discord(message_id) if self.processed_message_ids.contains(message_id))
+    }
+
+    fn remember_processed_provider_event(&mut self, event_key: ProviderEventKey) {
+        match event_key {
+            ProviderEventKey::Discord(message_id) => {
+                self.processed_message_ids.insert(message_id);
+                self.state.processed_message_ids.push_back(message_id);
+                while self.state.processed_message_ids.len() > MAX_PROCESSED_MESSAGE_IDS {
+                    if let Some(expired) = self.state.processed_message_ids.pop_front() {
+                        self.processed_message_ids.remove(&expired);
+                    }
+                }
+            }
+            event_key => {
+                self.processed_provider_event_keys.insert(event_key.clone());
+                self.state
+                    .processed_provider_event_keys
+                    .push_back(event_key);
+                while self.state.processed_provider_event_keys.len()
+                    > MAX_PROCESSED_PROVIDER_EVENT_KEYS
+                {
+                    if let Some(expired) = self.state.processed_provider_event_keys.pop_front() {
+                        self.processed_provider_event_keys.remove(&expired);
+                    }
+                }
             }
         }
     }
@@ -803,23 +922,26 @@ impl DurableInbox {
         mutate: impl FnOnce(&mut Self) -> Result<T, CodexQueueError>,
     ) -> Result<T, CodexQueueError> {
         let state = self.state.clone();
-        let message_ids = self.message_ids.clone();
+        let provider_event_keys = self.provider_event_keys.clone();
         let processed_message_ids = self.processed_message_ids.clone();
+        let processed_provider_event_keys = self.processed_provider_event_keys.clone();
         let result = mutate(self);
         match result {
             Ok(value) => match self.persist() {
                 Ok(()) => Ok(value),
                 Err(error) => {
                     self.state = state;
-                    self.message_ids = message_ids;
+                    self.provider_event_keys = provider_event_keys;
                     self.processed_message_ids = processed_message_ids;
+                    self.processed_provider_event_keys = processed_provider_event_keys;
                     Err(error)
                 }
             },
             Err(error) => {
                 self.state = state;
-                self.message_ids = message_ids;
+                self.provider_event_keys = provider_event_keys;
                 self.processed_message_ids = processed_message_ids;
+                self.processed_provider_event_keys = processed_provider_event_keys;
                 Err(error)
             }
         }
@@ -889,10 +1011,24 @@ impl CodexEventQueue {
     ///
     /// The consumer and thread are snapshotted atomically with insertion, so
     /// callers can fail closed instead of accepting an unroutable event.
-    pub(crate) async fn enqueue_live(&self, payload: Value) -> Result<(), CodexQueueError> {
-        self.inbox.lock().await.enqueue_live(payload)?;
-        self.changed.notify_waiters();
-        Ok(())
+    pub(crate) async fn enqueue_live(
+        &self,
+        payload: Value,
+        provider_event_key: ProviderEventKey,
+    ) -> Result<EnqueueOutcome, CodexQueueError> {
+        let outcome = self
+            .inbox
+            .lock()
+            .await
+            .enqueue_live(payload, provider_event_key)?;
+        if outcome == EnqueueOutcome::Inserted {
+            self.changed.notify_waiters();
+        }
+        Ok(outcome)
+    }
+
+    pub(crate) async fn contains_provider_event(&self, key: &ProviderEventKey) -> bool {
+        self.inbox.lock().await.contains_provider_event(key)
     }
 
     pub async fn next_event(
@@ -1081,6 +1217,31 @@ fn discord_message_id(payload: &Value) -> Option<DiscordMessageId> {
         .map(DiscordMessageId)
 }
 
+fn provider_event_key(payload: &Value) -> Option<ProviderEventKey> {
+    match payload
+        .pointer("/params/meta/provider")
+        .and_then(Value::as_str)
+    {
+        Some("teams") => ProviderEventKey::teams(
+            payload
+                .pointer("/params/meta/tenant_id")
+                .and_then(Value::as_str)?,
+            payload
+                .pointer("/params/meta/bot_id")
+                .and_then(Value::as_str)?,
+            payload
+                .pointer("/params/meta/conversation_id")
+                .and_then(Value::as_str)?,
+            payload
+                .pointer("/params/meta/message_id")
+                .and_then(Value::as_str)?,
+        )
+        .ok(),
+        Some(provider) if provider != "discord" => None,
+        _ => discord_message_id(payload).map(ProviderEventKey::Discord),
+    }
+}
+
 /// Renames the pre-v2 structured projection on queued notifications.
 ///
 /// Existing v2 citations keep their order. Any distinct legacy citations are
@@ -1140,6 +1301,23 @@ mod tests {
         })
     }
 
+    fn teams_message(id: &str, content: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/claude/channel",
+            "params": {
+                "content": content,
+                "meta": {
+                    "provider": "teams",
+                    "message_id": id,
+                    "conversation_id": "conversation/id",
+                    "bot_id": "bot/id",
+                    "tenant_id": "tenant/id"
+                }
+            }
+        })
+    }
+
     async fn primary_consumer(queue: &CodexEventQueue) -> ConsumerId {
         queue
             .register_consumer("test thread".to_owned(), DEFAULT_CONSUMER_TTL, true, true)
@@ -1148,11 +1326,156 @@ mod tests {
             .consumer_id
     }
 
+    async fn live_consumer(queue: &CodexEventQueue, thread: &str) -> ConsumerId {
+        queue
+            .bind_live_thread(Some(CodexThreadId::parse(thread).unwrap()))
+            .await
+            .unwrap();
+        queue.register_live_consumer().await.unwrap()
+    }
+
     #[test]
     fn non_discord_provider_ids_do_not_enter_discord_dedup_namespace() {
         let mut payload = message("1545158063651168376", "Teams message");
         payload["params"]["meta"]["provider"] = json!("teams");
         assert_eq!(discord_message_id(&payload), None);
+    }
+
+    #[test]
+    fn teams_activity_id_accepts_url_opaque_values_but_rejects_invalid_values() {
+        assert!(ProviderEventKey::teams("tenant", "bot", "conversation", "activity/id").is_ok());
+        assert!(ProviderEventKey::teams("tenant", "bot", "conversation", "").is_err());
+        assert!(ProviderEventKey::teams("tenant", "bot", "conversation", "activity\nid").is_err());
+        assert!(
+            ProviderEventKey::teams("tenant", "bot", "conversation", &"a".repeat(513)).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_teams_activity_remains_deduplicated_across_reload() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        {
+            let queue = CodexEventQueue::load(&path).unwrap();
+            live_consumer(&queue, "thread-janus").await;
+            let key = provider_event_key(&teams_message("activity/id", "key")).unwrap();
+            assert_eq!(
+                queue
+                    .enqueue_live(teams_message("activity/id", "first"), key.clone())
+                    .await
+                    .unwrap(),
+                EnqueueOutcome::Inserted
+            );
+            assert_eq!(
+                queue
+                    .enqueue_live(teams_message("activity/id", "duplicate"), key)
+                    .await
+                    .unwrap(),
+                EnqueueOutcome::Duplicate
+            );
+            assert_eq!(queue.status().await.queued, 1);
+        }
+
+        let queue = CodexEventQueue::load(&path).unwrap();
+        assert_eq!(
+            queue
+                .enqueue_live(
+                    teams_message("activity/id", "duplicate after reload"),
+                    provider_event_key(&teams_message("activity/id", "key")).unwrap(),
+                )
+                .await
+                .unwrap(),
+            EnqueueOutcome::Duplicate
+        );
+        assert_eq!(queue.status().await.queued, 1);
+    }
+
+    #[tokio::test]
+    async fn acknowledged_teams_activity_remains_deduplicated_across_reload() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        {
+            let queue = CodexEventQueue::load(&path).unwrap();
+            let consumer = live_consumer(&queue, "thread-janus").await;
+            queue
+                .enqueue_live(
+                    teams_message("activity/id", "first"),
+                    provider_event_key(&teams_message("activity/id", "key")).unwrap(),
+                )
+                .await
+                .unwrap();
+            let event = queue
+                .next_live_event(
+                    &consumer,
+                    &CodexThreadId::parse("thread-janus").unwrap(),
+                    Duration::ZERO,
+                    DEFAULT_LEASE,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            queue
+                .acknowledge(&consumer, &event.delivery_token)
+                .await
+                .unwrap();
+        }
+
+        let queue = CodexEventQueue::load(&path).unwrap();
+        assert_eq!(
+            queue
+                .enqueue_live(
+                    teams_message("activity/id", "duplicate after ack and reload"),
+                    provider_event_key(&teams_message("activity/id", "key")).unwrap(),
+                )
+                .await
+                .unwrap(),
+            EnqueueOutcome::Duplicate
+        );
+        assert_eq!(queue.status().await.queued, 0);
+    }
+
+    #[tokio::test]
+    async fn equal_discord_and_teams_ids_do_not_collide() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        live_consumer(&queue, "thread-janus").await;
+        assert!(queue.enqueue(message("1", "Discord")).await.unwrap());
+        assert_eq!(
+            queue
+                .enqueue_live(
+                    teams_message("1", "Teams"),
+                    provider_event_key(&teams_message("1", "key")).unwrap(),
+                )
+                .await
+                .unwrap(),
+            EnqueueOutcome::Inserted
+        );
+        assert_eq!(queue.status().await.queued, 2);
+    }
+
+    #[tokio::test]
+    async fn equal_teams_activity_ids_in_different_conversations_do_not_collide() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        live_consumer(&queue, "thread-janus").await;
+        let first = teams_message("1", "first conversation");
+        let mut second = teams_message("1", "second conversation");
+        second["params"]["meta"]["conversation_id"] = json!("conversation/other");
+        assert_eq!(
+            queue
+                .enqueue_live(first.clone(), provider_event_key(&first).unwrap())
+                .await
+                .unwrap(),
+            EnqueueOutcome::Inserted
+        );
+        assert_eq!(
+            queue
+                .enqueue_live(second.clone(), provider_event_key(&second).unwrap())
+                .await
+                .unwrap(),
+            EnqueueOutcome::Inserted
+        );
+        assert_eq!(queue.status().await.queued, 2);
     }
 
     #[tokio::test]

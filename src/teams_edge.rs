@@ -2,7 +2,7 @@
 
 use crate::teams::{
     AdmissionPolicy, AuthenticatedTeamsEnvelope, ProbeError, authenticate_activity,
-    correlated_reply, parse_connector_metadata,
+    correlated_reply, parse_connector_metadata, validate_reply_reference,
 };
 use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
@@ -199,6 +199,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         envelope: &AuthenticatedTeamsEnvelope,
         reply_text: &str,
     ) -> Result<LiveReplyReceipt, TeamsEdgeError> {
+        validate_reply_reference(&envelope.reference, &self.policy)?;
         let request = correlated_reply(envelope, reply_text)?;
         let token = self.token_provider.access_token().await?;
         let response = self
@@ -288,6 +289,53 @@ mod tests {
         authorization: String,
         path: String,
         body: serde_json::Value,
+    }
+
+    #[derive(Clone)]
+    struct MustNotAcquireToken;
+
+    impl BotTokenProvider for MustNotAcquireToken {
+        async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
+            panic!("revoked reply policy must stop before token acquisition")
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_reply_policy_stops_before_token_acquisition() {
+        let edge = TeamsEdge::new(
+            Client::new(),
+            MustNotAcquireToken,
+            AdmissionPolicy {
+                app_id: APP_ID.to_owned(),
+                tenant_id: TENANT_ID.to_owned(),
+                allowed_service_hosts: BTreeSet::new(),
+                channels: BTreeMap::from([(
+                    "msteams".to_owned(),
+                    crate::teams::ChannelPolicy {
+                        requires_key_endorsement: true,
+                    },
+                )]),
+            },
+        )
+        .expect("construct policy-revoked edge");
+        let envelope = AuthenticatedTeamsEnvelope {
+            reference: crate::teams::AuthenticatedConversationReference {
+                service_url: Url::parse("https://connector.test/").unwrap(),
+                channel_id: "msteams".to_owned(),
+                conversation_id: "conversation/id".to_owned(),
+                incoming_activity_id: "activity/id".to_owned(),
+                bot_id: "bot".to_owned(),
+                sender_id: "sender".to_owned(),
+                dione_authorized_app_id: APP_ID.to_owned(),
+                dione_authorized_tenant_id: TENANT_ID.to_owned(),
+            },
+            text: String::new(),
+        };
+
+        assert!(matches!(
+            edge.reply(&envelope, "must not send").await,
+            Err(TeamsEdgeError::Probe(ProbeError::ServiceHostDenied))
+        ));
     }
 
     #[tokio::test]
@@ -398,7 +446,12 @@ mod tests {
         let queue = crate::codex::CodexEventQueue::load(&queue_path).expect("load resident queue");
         let resident_thread =
             crate::codex::CodexThreadId::parse("thread-janus").expect("parse resident thread");
-        let bridge = crate::teams_runtime::TeamsResidentBridge::new(edge, queue.clone());
+        let bridge = crate::teams_runtime::TeamsResidentBridge::load(
+            edge.clone(),
+            queue.clone(),
+            &queue_path,
+        )
+        .expect("load Teams resident bridge");
 
         let unavailable = bridge
             .admit(&authorization, &activity(TENANT_ID), NOW)
@@ -410,6 +463,7 @@ mod tests {
                 if message.contains("no exact live resident route")
         ));
         assert_eq!(queue.status().await.queued, 0);
+        assert_eq!(bridge.pending_reply_count(), 0);
 
         queue
             .bind_live_thread(Some(resident_thread.clone()))
@@ -425,16 +479,57 @@ mod tests {
                 if message.contains("no exact live resident route")
         ));
         assert_eq!(queue.status().await.queued, 0);
+        assert_eq!(bridge.pending_reply_count(), 0);
+
+        drop(bridge);
+        let bridge = crate::teams_runtime::TeamsResidentBridge::load(
+            edge.clone(),
+            queue.clone(),
+            &queue_path,
+        )
+        .expect("reload after failed queue admission");
+        assert_eq!(
+            bridge.pending_reply_count(),
+            0,
+            "queue failure cleanup must remain durable after reload"
+        );
 
         let consumer = queue
             .register_live_consumer()
             .await
             .expect("register live resident");
 
-        bridge
-            .admit(&authorization, &activity(TENANT_ID), NOW)
+        let first_activity = activity(TENANT_ID);
+        let duplicate_activity = activity(TENANT_ID);
+        let (first, duplicate) = tokio::join!(
+            bridge.admit(&authorization, &first_activity, NOW),
+            bridge.admit(&authorization, &duplicate_activity, NOW),
+        );
+        first.expect("admit authenticated Activity");
+        duplicate.expect("racing duplicate authenticated Activity is accepted");
+        assert_eq!(queue.status().await.queued, 1);
+        assert_eq!(
+            bridge.pending_reply_count(),
+            1,
+            "duplicate admission must not retain a fresh reply handle"
+        );
+
+        drop(bridge);
+        drop(queue);
+        let queue = crate::codex::CodexEventQueue::load(&queue_path)
+            .expect("reload resident queue before delivery");
+        let resumed_consumer = queue
+            .register_live_consumer()
             .await
-            .expect("admit authenticated Activity");
+            .expect("resume live resident before delivery");
+        assert_eq!(resumed_consumer, consumer);
+        let bridge = crate::teams_runtime::TeamsResidentBridge::load(
+            edge.clone(),
+            queue.clone(),
+            &queue_path,
+        )
+        .expect("reload Teams reply authority before delivery");
+        assert_eq!(bridge.pending_reply_count(), 1);
         assert!(
             queue
                 .next_live_event(
@@ -466,6 +561,30 @@ mod tests {
             .expect("opaque reply handle");
         assert!(reply_handle.starts_with("teams-"));
         assert!(!reply_handle.contains("conversation/id"));
+        bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect("duplicate after delivery is accepted");
+        assert_eq!(queue.status().await.queued, 1);
+        assert_eq!(
+            bridge.pending_reply_count(),
+            1,
+            "duplicate after delivery must retain only the original authority"
+        );
+
+        drop(bridge);
+        drop(queue);
+        let queue = crate::codex::CodexEventQueue::load(&queue_path)
+            .expect("reload resident queue after delivery");
+        let resumed_consumer = queue
+            .register_live_consumer()
+            .await
+            .expect("resume live resident after delivery");
+        assert_eq!(resumed_consumer, consumer);
+        let bridge =
+            crate::teams_runtime::TeamsResidentBridge::load(edge, queue.clone(), &queue_path)
+                .expect("reload Teams reply authority after delivery");
+        assert_eq!(bridge.pending_reply_count(), 1);
 
         let receipt = bridge
             .reply(reply_handle, "resident reply")
@@ -474,6 +593,31 @@ mod tests {
         assert_eq!(receipt.incoming_activity_id, "activity/id");
         assert_eq!(receipt.outgoing_activity_id, "outgoing-activity-id");
         assert_eq!(receipt.conversation_id, "conversation/id");
+        assert_eq!(bridge.pending_reply_count(), 0);
+        bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect("duplicate after reply but before acknowledgement is accepted");
+        assert_eq!(queue.status().await.queued, 1);
+        assert_eq!(
+            bridge.pending_reply_count(),
+            0,
+            "duplicate after reply must not mint replacement authority"
+        );
+        queue
+            .acknowledge(&consumer, &delivered.delivery_token)
+            .await
+            .expect("acknowledge resident event");
+        bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect("processed duplicate authenticated Activity is accepted");
+        assert_eq!(queue.status().await.queued, 0);
+        assert_eq!(
+            bridge.pending_reply_count(),
+            0,
+            "processed duplicate must not retain a fresh reply handle"
+        );
 
         {
             let forms = fixture.token_forms.lock().expect("token forms lock");
