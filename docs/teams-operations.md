@@ -11,6 +11,8 @@ Set these non-secret values in the service environment:
 
 - `TEAMS_APP_ID` — the Dione-specific Azure Bot application ID.
 - `TEAMS_TENANT_ID` — its single Entra tenant.
+- `TEAMS_ALLOWED_CONVERSATION_ID` — the one exact Teams conversation accepted
+  for resident delivery and correlated replies.
 - `TEAMS_ALLOWED_SERVICE_HOST` — the exact Bot Connector service host allowed
   to receive correlated replies.
 - `TEAMS_LISTEN_ADDR` — optional local HTTP listen address; defaults to
@@ -46,6 +48,7 @@ base unit:
 [Service]
 Environment=TEAMS_APP_ID=<dione-bot-application-id>
 Environment=TEAMS_TENANT_ID=<single-tenant-id>
+Environment=TEAMS_ALLOWED_CONVERSATION_ID=<exact-conversation-id>
 Environment=TEAMS_ALLOWED_SERVICE_HOST=<connector-service-host>
 Environment=TEAMS_LISTEN_ADDR=127.0.0.1:3978
 LoadCredentialEncrypted=teams-client-secret:/path/to/teams-client-secret.cred

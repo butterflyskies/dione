@@ -12,14 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - **Microsoft Teams can share Dione's existing resident runtime with Discord.**
   The new single-tenant Azure Bot Connector edge authenticates inbound
-  activities against Microsoft's OpenID/JWKS metadata and the configured
-  app/tenant policy, delivers them to the exact bound Codex thread, and issues
-  opaque single-use `teams_reply` handles. Reply egress reuses only the sealed
-  authenticated conversation reference and remains confined to HTTPS port 443
-  on the configured Bot Connector service host; callers never receive or
-  choose the raw `serviceUrl`. Resident operation keeps notification delivery
-  alive after stdio detaches and shuts the Teams listener down through the
-  shared bounded cancellation path.
+  activities against Microsoft's OpenID/JWKS metadata and the configured app,
+  tenant, service host, and exact conversation policy; provider-scoped durable
+  deduplication admits one work item per Activity. Sealed, expiring reply
+  authority survives restart and is consumed durably before one opaque
+  `teams_reply` send. Reply egress remains confined to HTTPS port 443 on the
+  configured Bot Connector service host; callers never receive or choose the
+  raw `serviceUrl`. Resident operation keeps Discord notification delivery
+  alive after stdio detaches, shares bounded cancellation, and supports a
+  fail-closed systemd credential source for normal service attachment.
 
 ## [0.40.1] - 2026-09-03
 

@@ -365,6 +365,9 @@ pub(crate) fn validate_reply_reference(
     if reference.dione_authorized_tenant_id != policy.tenant_id {
         return Err(ProbeError::TenantDenied);
     }
+    if reference.conversation_id != policy.allowed_conversation_id {
+        return Err(ProbeError::ConversationDenied);
+    }
     if !policy.channels.contains_key(&reference.channel_id) {
         return Err(ProbeError::ChannelDenied);
     }

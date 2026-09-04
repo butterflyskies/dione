@@ -652,6 +652,7 @@ mod tests {
             AdmissionPolicy {
                 app_id: "app".to_owned(),
                 tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: std::collections::BTreeMap::from([(
                     "msteams".to_owned(),
@@ -716,6 +717,7 @@ mod tests {
             AdmissionPolicy {
                 app_id: "different-app".to_owned(),
                 tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: std::collections::BTreeMap::from([(
                     "msteams".to_owned(),
@@ -733,6 +735,52 @@ mod tests {
             bridge.reply("teams-handle", "must not send").await,
             Err(TeamsRuntimeError::Edge(TeamsEdgeError::Probe(
                 crate::teams::ProbeError::AppDenied
+            )))
+        ));
+        assert_eq!(bridge.pending_reply_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn restored_authority_is_rejected_under_a_different_conversation_policy() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        {
+            let mut store = TeamsReplyStore::load(&state_path).expect("load empty reply store");
+            store
+                .insert(
+                    "teams-handle".to_owned(),
+                    pending_reply("activity/id"),
+                    DEFAULT_PENDING_LIMIT,
+                    Utc::now(),
+                )
+                .expect("persist reply authority");
+        }
+        let queue = CodexEventQueue::load(&state_path).expect("load queue");
+        let edge = TeamsEdge::new(
+            reqwest::Client::new(),
+            UnusedTokenProvider,
+            AdmissionPolicy {
+                app_id: "app".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "different-conversation".to_owned(),
+                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+                channels: std::collections::BTreeMap::from([(
+                    "msteams".to_owned(),
+                    crate::teams::ChannelPolicy {
+                        requires_key_endorsement: true,
+                    },
+                )]),
+            },
+        )
+        .expect("construct edge under replacement conversation policy");
+        let bridge = TeamsResidentBridge::load(edge, queue, &state_path)
+            .expect("reload Teams resident bridge");
+
+        assert!(matches!(
+            bridge.reply("teams-handle", "must not send").await,
+            Err(TeamsRuntimeError::Edge(TeamsEdgeError::Probe(
+                crate::teams::ProbeError::ConversationDenied
             )))
         ));
         assert_eq!(bridge.pending_reply_count(), 0);
