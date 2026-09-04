@@ -4,7 +4,8 @@ name: Forgejo Linux Main CI
 # ignores workflow `permissions`. Keep this workflow on trusted main until the
 # platform can enforce read-only PR tokens; do not claim it as a PR gate.
 # This mirrors the Linux build from GitHub CI, but deliberately omits GitHub's
-# macOS runner and every tag, release, package-publish, and write-token step.
+# macOS runner and every tag, artifact-upload, package-publish, and write-token
+# step.
 on:
   push:
     branches: [main]
@@ -155,8 +156,8 @@ jobs:
         with:
           command: check
 
-  release-artifact:
-    name: Trusted main Linux release artifact
+  release-smoke:
+    name: Trusted main Linux release smoke
     needs: [format, lint, test, package, msrv, audit]
     runs-on: docker
     timeout-minutes: 60
@@ -171,7 +172,7 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-gnu
-      - name: Build and bind release artifact to trusted main
+      - name: Build and verify release candidate at trusted main
         env:
           EXPECTED_COMMIT: ${{ forgejo.sha }}
         run: |
@@ -204,27 +205,3 @@ jobs:
             "${version}" \
             artifact-audit/package-inputs.txt \
             artifact-audit/cargo-metadata.json
-      # upload-artifact's Node.js process uses Node's bundled CA store, which
-      # does not include the RosiePKI private CA. The runner now mounts the
-      # trust bundle and injects NODE_EXTRA_CA_CERTS via runner.envs
-      # (Argo #68), so no live per-step fetch is needed here.
-      # This Forgejo instance rejects the v4+ artifact backend
-      # (GHESNotSupportedError: @actions/artifact v2.0.0+ / upload-artifact@v4+
-      # not supported) even with Forgejo's own patched v4.6.2, so this is pinned
-      # to v3-node20 (plain v3 is node16, now EOL). Verified: the v4.6.2 pin built
-      # dist/ and passed the verifier but died at the upload step on every main run.
-      # https://forgejo.org/docs/latest/user/actions/advanced-features/#artifacts
-      # Source: https://data.forgejo.org/actions/upload-artifact
-      # The ZIP transport does not preserve executable mode. Consumers verify
-      # dione.sha256, then restore mode 0755 after download.
-      - name: Upload immutable public release artifact
-        uses: https://data.forgejo.org/actions/upload-artifact@c24449f33cd45d4826c6702db7e49f7cdb9b551d # v3-node20
-        with:
-          name: dione-linux-x86_64-${{ forgejo.sha }}
-          path: |
-            dist/dione
-            dist/dione.sha256
-            dist/build-receipt.txt
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
