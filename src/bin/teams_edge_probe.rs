@@ -39,6 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tenant_id = required("TEAMS_TENANT_ID")?;
     let client_secret = SecretString::from(required("TEAMS_CLIENT_SECRET")?);
     let allowed_host = required("TEAMS_ALLOWED_SERVICE_HOST")?;
+    let allowed_conversation_id = required("TEAMS_ALLOWED_CONVERSATION_ID")?;
     let listen: SocketAddr = env::var("TEAMS_LISTEN_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:3978".to_owned())
         .parse()?;
@@ -54,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = AdmissionPolicy {
         app_id,
         tenant_id,
+        allowed_conversation_id,
         allowed_service_hosts: BTreeSet::from([allowed_host]),
         channels: BTreeMap::from([(
             "msteams".to_owned(),

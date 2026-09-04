@@ -57,6 +57,7 @@ struct ConnectorJwks {
 pub struct AdmissionPolicy {
     pub app_id: String,
     pub tenant_id: String,
+    pub allowed_conversation_id: String,
     pub allowed_service_hosts: BTreeSet<String>,
     pub channels: BTreeMap<String, ChannelPolicy>,
 }
@@ -189,6 +190,8 @@ pub enum ProbeError {
     AppDenied,
     #[error("activity tenant is denied by Dione policy")]
     TenantDenied,
+    #[error("activity conversation is denied by Dione policy")]
+    ConversationDenied,
     #[error("activity has no message text")]
     MissingText,
     #[error("reply URL cannot be constructed from the authenticated reference")]
@@ -270,6 +273,9 @@ pub(crate) fn authenticate_activity(
     }
     if activity.channel_data.tenant.id != policy.tenant_id {
         return Err(ProbeError::TenantDenied);
+    }
+    if activity.conversation.id != policy.allowed_conversation_id {
+        return Err(ProbeError::ConversationDenied);
     }
 
     let service_url =
@@ -393,6 +399,7 @@ fn fixture_policy() -> AdmissionPolicy {
     AdmissionPolicy {
         app_id: APP_ID.to_owned(),
         tenant_id: TENANT_ID.to_owned(),
+        allowed_conversation_id: "conversation/with space".to_owned(),
         // This is a Dione defense, not a Microsoft token-validation rule.
         allowed_service_hosts: BTreeSet::from(["smba.trafficmanager.net".to_owned()]),
         channels: BTreeMap::from([(
@@ -633,12 +640,19 @@ fn service_url_must_be_token_bound_and_allowed_by_dione_policy() {
 }
 
 #[test]
-fn tenant_and_activity_kind_are_dione_admission_checks() {
+fn tenant_conversation_and_activity_kind_are_dione_admission_checks() {
     let mut activity = fixture_activity();
     activity["channelData"]["tenant"]["id"] = json!("wrong-tenant");
     assert!(matches!(
         authenticate_fixture(&fixture_claims(), &activity),
         Err(ProbeError::TenantDenied)
+    ));
+
+    activity = fixture_activity();
+    activity["conversation"]["id"] = json!("unconfigured-conversation");
+    assert!(matches!(
+        authenticate_fixture(&fixture_claims(), &activity),
+        Err(ProbeError::ConversationDenied)
     ));
 
     activity = fixture_activity();
