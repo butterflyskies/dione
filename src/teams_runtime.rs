@@ -1,7 +1,7 @@
 //! Teams ingress bridge into Dione's existing resident delivery machinery.
 
 use crate::{
-    codex::CodexEventQueue,
+    codex::{CodexEventQueue, EnqueueOutcome, ProviderEventKey},
     teams::AuthenticatedTeamsEnvelope,
     teams_edge::{BotTokenProvider, LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
     timestamp::Timestamp,
@@ -14,13 +14,19 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
+use camino::{Utf8Path, Utf8PathBuf};
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
     future::Future,
+    io::{self, Read, Write},
     pin::Pin,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -28,28 +34,272 @@ use uuid::Uuid;
 
 const DEFAULT_PENDING_LIMIT: usize = 256;
 const REPLY_HANDLE_TTL: Duration = Duration::from_secs(15 * 60);
+const REPLY_AUTHORITY_FILE_NAME: &str = "teams-reply-authorities.json";
+const REPLY_AUTHORITY_SCHEMA_VERSION: u32 = 1;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SealedReplyAuthority {
+    service_url: String,
+    channel_id: String,
+    conversation_id: String,
+    incoming_activity_id: String,
+    bot_id: String,
+    sender_id: String,
+    dione_authorized_app_id: String,
+    dione_authorized_tenant_id: String,
+}
+
+impl SealedReplyAuthority {
+    fn seal(envelope: &AuthenticatedTeamsEnvelope) -> Self {
+        let reference = &envelope.reference;
+        Self {
+            service_url: reference.service_url.to_string(),
+            channel_id: reference.channel_id.clone(),
+            conversation_id: reference.conversation_id.clone(),
+            incoming_activity_id: reference.incoming_activity_id.clone(),
+            bot_id: reference.bot_id.clone(),
+            sender_id: reference.sender_id.clone(),
+            dione_authorized_app_id: reference.dione_authorized_app_id.clone(),
+            dione_authorized_tenant_id: reference.dione_authorized_tenant_id.clone(),
+        }
+    }
+
+    fn open(&self) -> Result<AuthenticatedTeamsEnvelope, TeamsRuntimeError> {
+        Ok(AuthenticatedTeamsEnvelope {
+            reference: crate::teams::AuthenticatedConversationReference {
+                service_url: Url::parse(&self.service_url)
+                    .map_err(|error| TeamsRuntimeError::ReplyStore(error.to_string()))?,
+                channel_id: self.channel_id.clone(),
+                conversation_id: self.conversation_id.clone(),
+                incoming_activity_id: self.incoming_activity_id.clone(),
+                bot_id: self.bot_id.clone(),
+                sender_id: self.sender_id.clone(),
+                dione_authorized_app_id: self.dione_authorized_app_id.clone(),
+                dione_authorized_tenant_id: self.dione_authorized_tenant_id.clone(),
+            },
+            // Reply construction uses only the authenticated reference. Avoid
+            // persisting a second copy of the user-authored message body.
+            text: String::new(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PendingReply {
-    envelope: AuthenticatedTeamsEnvelope,
-    expires_at: Instant,
+    event_key: ProviderEventKey,
+    authority: SealedReplyAuthority,
+    expires_at: DateTime<Utc>,
+}
+
+impl PendingReply {
+    fn validate(&self) -> Result<(), TeamsRuntimeError> {
+        if !self.event_key.matches_teams_reference(
+            &self.authority.dione_authorized_tenant_id,
+            &self.authority.bot_id,
+            &self.authority.conversation_id,
+            &self.authority.incoming_activity_id,
+        ) {
+            return Err(TeamsRuntimeError::ReplyStore(
+                "Teams reply authority does not match its provider event key".to_owned(),
+            ));
+        }
+        self.authority.open()?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReplyAuthorityState {
+    schema_version: u32,
+    #[serde(default)]
+    pending: BTreeMap<String, PendingReply>,
+}
+
+impl Default for ReplyAuthorityState {
+    fn default() -> Self {
+        Self {
+            schema_version: REPLY_AUTHORITY_SCHEMA_VERSION,
+            pending: BTreeMap::new(),
+        }
+    }
+}
+
+struct TeamsReplyStore {
+    path: Utf8PathBuf,
+    temporary_path: Utf8PathBuf,
+    state: ReplyAuthorityState,
+}
+
+impl TeamsReplyStore {
+    fn load(state_dir: &Utf8Path) -> Result<Self, TeamsRuntimeError> {
+        std::fs::create_dir_all(state_dir).map_err(Self::store_error)?;
+        let path = state_dir.join(REPLY_AUTHORITY_FILE_NAME);
+        let temporary_path = state_dir.join(format!("{REPLY_AUTHORITY_FILE_NAME}.tmp"));
+        let state = match Self::read_no_follow(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(Self::store_error)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ReplyAuthorityState::default(),
+            Err(error) => return Err(Self::store_error(error)),
+        };
+        if state.schema_version != REPLY_AUTHORITY_SCHEMA_VERSION {
+            return Err(TeamsRuntimeError::ReplyStore(format!(
+                "unsupported Teams reply authority schema version {}",
+                state.schema_version
+            )));
+        }
+        for pending in state.pending.values() {
+            pending.validate()?;
+        }
+        let mut store = Self {
+            path,
+            temporary_path,
+            state,
+        };
+        if store.prune_expired(Utc::now()) {
+            store.persist().map_err(Self::store_error)?;
+        }
+        Ok(store)
+    }
+
+    fn insert(
+        &mut self,
+        handle: String,
+        pending: PendingReply,
+        pending_limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<(), TeamsRuntimeError> {
+        pending.validate()?;
+        self.transaction(|state| {
+            state.pending.retain(|_, reply| reply.expires_at > now);
+            if state.pending.len() >= pending_limit {
+                return Err(TeamsRuntimeError::ReplyRegistryFull);
+            }
+            if state.pending.insert(handle, pending).is_some() {
+                return Err(TeamsRuntimeError::ReplyStore(
+                    "Teams reply handle collision".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn take(
+        &mut self,
+        handle: &str,
+        now: DateTime<Utc>,
+    ) -> Result<PendingReply, TeamsRuntimeError> {
+        self.transaction(|state| {
+            state.pending.retain(|_, reply| reply.expires_at > now);
+            state
+                .pending
+                .remove(handle)
+                .ok_or(TeamsRuntimeError::UnknownReplyHandle)
+        })
+    }
+
+    fn discard(&mut self, handle: &str, now: DateTime<Utc>) -> Result<(), TeamsRuntimeError> {
+        self.transaction(|state| {
+            state.pending.retain(|_, reply| reply.expires_at > now);
+            state.pending.remove(handle);
+            Ok(())
+        })
+    }
+
+    fn prune_expired(&mut self, now: DateTime<Utc>) -> bool {
+        let before = self.state.pending.len();
+        self.state.pending.retain(|_, reply| reply.expires_at > now);
+        self.state.pending.len() != before
+    }
+
+    fn transaction<T>(
+        &mut self,
+        mutate: impl FnOnce(&mut ReplyAuthorityState) -> Result<T, TeamsRuntimeError>,
+    ) -> Result<T, TeamsRuntimeError> {
+        let previous = self.state.clone();
+        let result = mutate(&mut self.state);
+        match result {
+            Ok(value) => match self.persist() {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    self.state = previous;
+                    Err(Self::store_error(error))
+                }
+            },
+            Err(error) => {
+                self.state = previous;
+                Err(error)
+            }
+        }
+    }
+
+    fn persist(&self) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.state).map_err(io::Error::other)?;
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut temporary = options.open(&self.temporary_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temporary.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        temporary.write_all(&bytes)?;
+        temporary.sync_all()?;
+        drop(temporary);
+        std::fs::rename(&self.temporary_path, &self.path)?;
+        let Some(parent) = self.path.parent() else {
+            return Ok(());
+        };
+        File::open(parent)?.sync_all()
+    }
+
+    fn read_no_follow(path: &Utf8Path) -> io::Result<Vec<u8>> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn store_error(error: impl std::fmt::Display) -> TeamsRuntimeError {
+        TeamsRuntimeError::ReplyStore(error.to_string())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state.pending.len()
+    }
 }
 
 #[derive(Clone)]
 pub struct TeamsResidentBridge<P> {
     edge: Arc<TeamsEdge<P>>,
     queue: CodexEventQueue,
-    pending: Arc<Mutex<HashMap<String, PendingReply>>>,
+    pending: Arc<Mutex<TeamsReplyStore>>,
     pending_limit: usize,
 }
 
 impl<P: BotTokenProvider> TeamsResidentBridge<P> {
-    pub fn new(edge: TeamsEdge<P>, queue: CodexEventQueue) -> Self {
-        Self {
+    pub fn load(
+        edge: TeamsEdge<P>,
+        queue: CodexEventQueue,
+        state_dir: &Utf8Path,
+    ) -> Result<Self, TeamsRuntimeError> {
+        Ok(Self {
             edge: Arc::new(edge),
             queue,
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(Mutex::new(TeamsReplyStore::load(state_dir)?)),
             pending_limit: DEFAULT_PENDING_LIMIT,
-        }
+        })
     }
 
     /// Authenticate a Teams Activity, retain its sealed reply authority, and
@@ -64,29 +314,49 @@ impl<P: BotTokenProvider> TeamsResidentBridge<P> {
             .edge
             .authenticate(authorization, raw_activity, now)
             .await?;
+        let event_key = ProviderEventKey::teams(
+            &envelope.reference.dione_authorized_tenant_id,
+            &envelope.reference.bot_id,
+            &envelope.reference.conversation_id,
+            &envelope.reference.incoming_activity_id,
+        )
+        .map_err(|_| TeamsRuntimeError::InvalidActivityIdentity)?;
+        if self.queue.contains_provider_event(&event_key).await {
+            return Ok(());
+        }
         let handle = format!("teams-{}", Uuid::new_v4());
         let notification = resident_notification(&envelope, &handle);
         {
-            let mut pending = self.pending.lock().expect("Teams reply registry poisoned");
-            pending.retain(|_, reply| reply.expires_at > Instant::now());
-            if pending.len() >= self.pending_limit {
-                return Err(TeamsRuntimeError::ReplyRegistryFull);
-            }
-            pending.insert(
-                handle.clone(),
-                PendingReply {
-                    envelope,
-                    expires_at: Instant::now() + REPLY_HANDLE_TTL,
-                },
-            );
+            self.pending
+                .lock()
+                .expect("Teams reply registry poisoned")
+                .insert(
+                    handle.clone(),
+                    PendingReply {
+                        event_key: event_key.clone(),
+                        authority: SealedReplyAuthority::seal(&envelope),
+                        expires_at: Utc::now()
+                            + TimeDelta::from_std(REPLY_HANDLE_TTL)
+                                .expect("reply handle TTL fits chrono duration"),
+                    },
+                    self.pending_limit,
+                    Utc::now(),
+                )?;
         }
-        match self.queue.enqueue_live(notification).await {
-            Ok(()) => Ok(()),
+        match self.queue.enqueue_live(notification, event_key).await {
+            Ok(EnqueueOutcome::Inserted) => Ok(()),
+            Ok(EnqueueOutcome::Duplicate) => {
+                self.pending
+                    .lock()
+                    .expect("Teams reply registry poisoned")
+                    .discard(&handle, Utc::now())?;
+                Ok(())
+            }
             Err(error) => {
                 self.pending
                     .lock()
                     .expect("Teams reply registry poisoned")
-                    .remove(&handle);
+                    .discard(&handle, Utc::now())?;
                 Err(TeamsRuntimeError::Resident(error.to_string()))
             }
         }
@@ -97,14 +367,22 @@ impl<P: BotTokenProvider> TeamsResidentBridge<P> {
         handle: &str,
         text: &str,
     ) -> Result<LiveReplyReceipt, TeamsRuntimeError> {
-        let pending = {
-            let mut replies = self.pending.lock().expect("Teams reply registry poisoned");
-            replies.retain(|_, reply| reply.expires_at > Instant::now());
-            replies
-                .remove(handle)
-                .ok_or(TeamsRuntimeError::UnknownReplyHandle)?
-        };
-        Ok(self.edge.reply(&pending.envelope, text).await?)
+        let pending = self
+            .pending
+            .lock()
+            .expect("Teams reply registry poisoned")
+            .take(handle, Utc::now())?;
+        pending.validate()?;
+        let envelope = pending.authority.open()?;
+        Ok(self.edge.reply(&envelope, text).await?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_reply_count(&self) -> usize {
+        self.pending
+            .lock()
+            .expect("Teams reply registry poisoned")
+            .len()
     }
 }
 
@@ -206,6 +484,10 @@ pub enum TeamsRuntimeError {
     ReplyRegistryFull,
     #[error("Teams reply handle is unknown or already consumed")]
     UnknownReplyHandle,
+    #[error("Teams reply authority store failed: {0}")]
+    ReplyStore(String),
+    #[error("Teams activity identity is invalid")]
+    InvalidActivityIdentity,
     #[error("resident delivery failed: {0}")]
     Resident(String),
 }
@@ -227,6 +509,245 @@ mod tests {
         async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
             panic!("listener bind test must not acquire a token")
         }
+    }
+
+    #[derive(Clone)]
+    struct FailingTokenProvider;
+
+    impl BotTokenProvider for FailingTokenProvider {
+        async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
+            Err(TeamsEdgeError::InvalidTokenEndpoint)
+        }
+    }
+
+    fn pending_reply(activity_id: &str) -> PendingReply {
+        PendingReply {
+            event_key: ProviderEventKey::teams("tenant", "bot", "conversation/id", activity_id)
+                .expect("valid Teams event key"),
+            authority: SealedReplyAuthority {
+                service_url: "https://connector.test/".to_owned(),
+                channel_id: "msteams".to_owned(),
+                conversation_id: "conversation/id".to_owned(),
+                incoming_activity_id: activity_id.to_owned(),
+                bot_id: "bot".to_owned(),
+                sender_id: "sender".to_owned(),
+                dione_authorized_app_id: "app".to_owned(),
+                dione_authorized_tenant_id: "tenant".to_owned(),
+            },
+            expires_at: Utc::now() + TimeDelta::minutes(15),
+        }
+    }
+
+    #[test]
+    fn reply_authority_survives_reload_and_is_consumed_durably() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        {
+            let mut store = TeamsReplyStore::load(&state_path).expect("load empty reply store");
+            store
+                .insert(
+                    "teams-handle".to_owned(),
+                    pending_reply("activity/id"),
+                    DEFAULT_PENDING_LIMIT,
+                    Utc::now(),
+                )
+                .expect("persist reply authority");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(state_path.join(REPLY_AUTHORITY_FILE_NAME))
+                .expect("reply authority metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        {
+            let mut store = TeamsReplyStore::load(&state_path).expect("reload reply store");
+            let restored = store
+                .take("teams-handle", Utc::now())
+                .expect("consume restored reply authority before send");
+            restored.validate().expect("restored authority is bound");
+            assert_eq!(store.len(), 0);
+        }
+
+        let mut reloaded = TeamsReplyStore::load(&state_path).expect("reload consumed store");
+        assert!(matches!(
+            reloaded.take("teams-handle", Utc::now()),
+            Err(TeamsRuntimeError::UnknownReplyHandle)
+        ));
+    }
+
+    #[tokio::test]
+    async fn outbound_failure_does_not_restore_consumed_reply_authority() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let queue = CodexEventQueue::load(&state_path).expect("load queue");
+        let edge = TeamsEdge::new(
+            reqwest::Client::new(),
+            FailingTokenProvider,
+            AdmissionPolicy {
+                app_id: "app".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+                channels: std::collections::BTreeMap::from([(
+                    "msteams".to_owned(),
+                    crate::teams::ChannelPolicy {
+                        requires_key_endorsement: true,
+                    },
+                )]),
+            },
+        )
+        .expect("construct edge");
+        let bridge = TeamsResidentBridge::load(edge, queue, &state_path)
+            .expect("load Teams resident bridge");
+        bridge
+            .pending
+            .lock()
+            .expect("Teams reply registry")
+            .insert(
+                "teams-handle".to_owned(),
+                pending_reply("activity/id"),
+                DEFAULT_PENDING_LIMIT,
+                Utc::now(),
+            )
+            .expect("persist reply authority");
+
+        assert!(matches!(
+            bridge.reply("teams-handle", "one attempted reply").await,
+            Err(TeamsRuntimeError::Edge(
+                TeamsEdgeError::InvalidTokenEndpoint
+            ))
+        ));
+        assert_eq!(bridge.pending_reply_count(), 0);
+        drop(bridge);
+
+        let store = TeamsReplyStore::load(&state_path).expect("reload consumed authority store");
+        assert_eq!(
+            store.len(),
+            0,
+            "failed outbound attempt must not restore consumed authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_authority_is_rejected_under_a_different_app_identity() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        {
+            let mut store = TeamsReplyStore::load(&state_path).expect("load empty reply store");
+            store
+                .insert(
+                    "teams-handle".to_owned(),
+                    pending_reply("activity/id"),
+                    DEFAULT_PENDING_LIMIT,
+                    Utc::now(),
+                )
+                .expect("persist reply authority");
+        }
+        let queue = CodexEventQueue::load(&state_path).expect("load queue");
+        let edge = TeamsEdge::new(
+            reqwest::Client::new(),
+            UnusedTokenProvider,
+            AdmissionPolicy {
+                app_id: "different-app".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+                channels: std::collections::BTreeMap::from([(
+                    "msteams".to_owned(),
+                    crate::teams::ChannelPolicy {
+                        requires_key_endorsement: true,
+                    },
+                )]),
+            },
+        )
+        .expect("construct edge under replacement app identity");
+        let bridge = TeamsResidentBridge::load(edge, queue, &state_path)
+            .expect("reload Teams resident bridge");
+
+        assert!(matches!(
+            bridge.reply("teams-handle", "must not send").await,
+            Err(TeamsRuntimeError::Edge(TeamsEdgeError::Probe(
+                crate::teams::ProbeError::AppDenied
+            )))
+        ));
+        assert_eq!(bridge.pending_reply_count(), 0);
+    }
+
+    #[test]
+    fn unexposed_orphan_authority_is_reclaimed_after_expiry() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let mut store = TeamsReplyStore::load(&state_path).expect("load empty reply store");
+        let mut orphan = pending_reply("orphan/activity");
+        orphan.expires_at = Utc::now() - TimeDelta::seconds(1);
+        store
+            .state
+            .pending
+            .insert("unexposed-handle".to_owned(), orphan);
+        store.persist().expect("persist simulated crash orphan");
+        drop(store);
+
+        let store = TeamsReplyStore::load(&state_path).expect("reload and prune expired orphan");
+        assert_eq!(store.len(), 0);
+        let persisted: ReplyAuthorityState = serde_json::from_slice(
+            &std::fs::read(state_path.join(REPLY_AUTHORITY_FILE_NAME))
+                .expect("read pruned authority state"),
+        )
+        .expect("decode pruned authority state");
+        assert!(persisted.pending.is_empty());
+    }
+
+    #[test]
+    fn mismatched_provider_key_is_rejected_on_reload() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let mut store = TeamsReplyStore::load(&state_path).expect("load empty reply store");
+        let mut pending = pending_reply("activity/id");
+        pending.authority.incoming_activity_id = "other/activity".to_owned();
+        store
+            .state
+            .pending
+            .insert("teams-handle".to_owned(), pending);
+        store.persist().expect("persist mismatched fixture");
+        drop(store);
+
+        assert!(matches!(
+            TeamsReplyStore::load(&state_path),
+            Err(TeamsRuntimeError::ReplyStore(message))
+                if message.contains("does not match")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reply_authority_store_refuses_symlink_source() {
+        use std::os::unix::fs::symlink;
+
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let outside = state_path.join("outside.json");
+        std::fs::write(
+            &outside,
+            serde_json::to_vec(&ReplyAuthorityState::default()).unwrap(),
+        )
+        .expect("write outside fixture");
+        symlink(&outside, state_path.join(REPLY_AUTHORITY_FILE_NAME))
+            .expect("create authority symlink");
+
+        assert!(matches!(
+            TeamsReplyStore::load(&state_path),
+            Err(TeamsRuntimeError::ReplyStore(_))
+        ));
     }
 
     #[tokio::test]
@@ -252,7 +773,10 @@ mod tests {
         .expect("construct edge");
         let lifecycle = CancellationToken::new();
         let error = run_listener(
-            Arc::new(TeamsResidentBridge::new(edge, queue)),
+            Arc::new(
+                TeamsResidentBridge::load(edge, queue, &queue_path)
+                    .expect("load Teams resident bridge"),
+            ),
             listen,
             lifecycle.clone(),
         )
@@ -287,7 +811,10 @@ mod tests {
         let lifecycle = CancellationToken::new();
         let task_lifecycle = lifecycle.clone();
         let mut listener = tokio::spawn(run_listener(
-            Arc::new(TeamsResidentBridge::new(edge, queue)),
+            Arc::new(
+                TeamsResidentBridge::load(edge, queue, &queue_path)
+                    .expect("load Teams resident bridge"),
+            ),
             listen,
             task_lifecycle,
         ));

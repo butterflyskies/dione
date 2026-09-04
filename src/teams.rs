@@ -120,6 +120,7 @@ pub(crate) struct AuthenticatedConversationReference {
     pub(crate) incoming_activity_id: String,
     pub(crate) bot_id: String,
     pub(crate) sender_id: String,
+    pub(crate) dione_authorized_app_id: String,
     pub(crate) dione_authorized_tenant_id: String,
 }
 
@@ -184,6 +185,8 @@ pub enum ProbeError {
     ServiceHostDenied,
     #[error("activity is not a Teams message")]
     UnsupportedActivity,
+    #[error("reply authority app ID is denied by Dione policy")]
+    AppDenied,
     #[error("activity tenant is denied by Dione policy")]
     TenantDenied,
     #[error("activity has no message text")]
@@ -300,6 +303,7 @@ pub(crate) fn authenticate_activity(
             incoming_activity_id: activity.id,
             bot_id: activity.recipient.id,
             sender_id: activity.from.id,
+            dione_authorized_app_id: policy.app_id.clone(),
             // The connector authentication makes the request admissible; this
             // tenant value comes from its body and is separately authorized by
             // Dione policy. It is not represented as a JWT claim.
@@ -343,6 +347,39 @@ pub(crate) fn correlated_reply(
             text: text.into(),
         },
     })
+}
+
+pub(crate) fn validate_reply_reference(
+    reference: &AuthenticatedConversationReference,
+    policy: &AdmissionPolicy,
+) -> Result<(), ProbeError> {
+    if reference.dione_authorized_app_id != policy.app_id {
+        return Err(ProbeError::AppDenied);
+    }
+    if reference.dione_authorized_tenant_id != policy.tenant_id {
+        return Err(ProbeError::TenantDenied);
+    }
+    if !policy.channels.contains_key(&reference.channel_id) {
+        return Err(ProbeError::ChannelDenied);
+    }
+    let service_url = &reference.service_url;
+    if service_url.scheme() != "https"
+        || service_url.cannot_be_a_base()
+        || !service_url.username().is_empty()
+        || service_url.password().is_some()
+        || service_url.query().is_some()
+        || service_url.fragment().is_some()
+        || service_url.port_or_known_default() != Some(443)
+    {
+        return Err(ProbeError::InvalidServiceUrl);
+    }
+    if service_url
+        .host_str()
+        .is_none_or(|host| !policy.allowed_service_hosts.contains(host))
+    {
+        return Err(ProbeError::ServiceHostDenied);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -427,6 +464,7 @@ fn authenticated_activity_preserves_every_value_needed_for_a_correlated_reply() 
 
     assert_eq!(envelope.text, "hello from Teams");
     assert_eq!(envelope.reference.channel_id, "msteams");
+    assert_eq!(envelope.reference.dione_authorized_app_id, APP_ID);
     assert_eq!(envelope.reference.dione_authorized_tenant_id, TENANT_ID);
     assert_eq!(envelope.reference.bot_id, "teams-bot-9");
     assert_eq!(envelope.reference.sender_id, "teams-user-7");
@@ -440,6 +478,42 @@ fn authenticated_activity_preserves_every_value_needed_for_a_correlated_reply() 
     assert_eq!(reply.body.reply_to_id, "activity/with space");
     assert_eq!(reply.body.from.id, "teams-bot-9");
     assert_eq!(reply.body.recipient.id, "teams-user-7");
+}
+
+#[test]
+fn reply_reference_is_revalidated_against_current_policy() {
+    let envelope = authenticate_fixture(&fixture_claims(), &fixture_activity())
+        .expect("valid connector request authenticates");
+
+    let mut policy = fixture_policy();
+    assert!(validate_reply_reference(&envelope.reference, &policy).is_ok());
+
+    policy.allowed_service_hosts.clear();
+    assert!(matches!(
+        validate_reply_reference(&envelope.reference, &policy),
+        Err(ProbeError::ServiceHostDenied)
+    ));
+
+    policy = fixture_policy();
+    policy.channels.clear();
+    assert!(matches!(
+        validate_reply_reference(&envelope.reference, &policy),
+        Err(ProbeError::ChannelDenied)
+    ));
+
+    policy = fixture_policy();
+    policy.app_id = "different-app".to_owned();
+    assert!(matches!(
+        validate_reply_reference(&envelope.reference, &policy),
+        Err(ProbeError::AppDenied)
+    ));
+
+    policy = fixture_policy();
+    policy.tenant_id = "different-tenant".to_owned();
+    assert!(matches!(
+        validate_reply_reference(&envelope.reference, &policy),
+        Err(ProbeError::TenantDenied)
+    ));
 }
 
 #[test]

@@ -276,7 +276,7 @@ async fn run() -> Result<()> {
                 )]),
             },
         )?;
-        let bridge = Arc::new(TeamsResidentBridge::new(edge, codex_queue));
+        let bridge = Arc::new(TeamsResidentBridge::load(edge, codex_queue, &state_dir)?);
         let authority: Arc<dyn TeamsReplyAuthority> = bridge.clone();
         let teams_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
