@@ -120,3 +120,23 @@ The same attempt also showed the launcher omitted `DIONE_STATE_DIR` and fell
 back to `/srv/janus-seat/.claude/channels/dione`. That separate launcher defect
 is not part of this lifecycle-only repository change and remains a live-canary
 blocker.
+
+## First live-ingress follow-up
+
+After the launcher exported the canonical `DIONE_STATE_DIR`, the candidate,
+Dev Tunnel, Teams listener, resident-control socket, and Discord gateway all
+remained live. One authenticated Microsoft Teams activity reached the bound
+Codex thread with an opaque single-use reply handle.
+
+The correlated reply did not run. In resident operation, stdio is deliberately
+detached after EOF, so the resident-control socket is the callable MCP surface.
+Although `teams_reply` existed in the shared dispatcher and the Teams event
+preamble instructed Codex to use it, the resident socket's exact closed social
+tool allowlist omitted it and rejected the call before dispatch. No direct
+`serviceUrl` request or other authority bypass was attempted.
+
+The bounded correction adds only `teams_reply` to that closed resident social
+surface. Existing reply-handle validation, single-use consumption, confined
+service-host checks, token acquisition, and outbound construction remain in the
+Teams reply authority; the resident socket receives no raw `serviceUrl` or
+credential capability.
