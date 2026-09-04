@@ -245,6 +245,7 @@ mod tests {
             AdmissionPolicy {
                 app_id: "app".to_owned(),
                 tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: Default::default(),
             },
@@ -279,6 +280,7 @@ mod tests {
             AdmissionPolicy {
                 app_id: "app".to_owned(),
                 tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: Default::default(),
             },

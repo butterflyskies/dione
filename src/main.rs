@@ -246,6 +246,16 @@ async fn run() -> Result<()> {
         );
         let allowed_host = env::var("TEAMS_ALLOWED_SERVICE_HOST")
             .wrap_err("TEAMS_ALLOWED_SERVICE_HOST is required when TEAMS_APP_ID is set")?;
+        let allowed_conversation_id = env::var("TEAMS_ALLOWED_CONVERSATION_ID")
+            .wrap_err("TEAMS_ALLOWED_CONVERSATION_ID is required when TEAMS_APP_ID is set")?;
+        if allowed_conversation_id.is_empty()
+            || allowed_conversation_id.len() > 512
+            || allowed_conversation_id.chars().any(char::is_control)
+        {
+            return Err(color_eyre::eyre::eyre!(
+                "TEAMS_ALLOWED_CONVERSATION_ID is invalid"
+            ));
+        }
         let listen: SocketAddr = env::var("TEAMS_LISTEN_ADDR")
             .unwrap_or_else(|_| "127.0.0.1:3978".to_owned())
             .parse()
@@ -267,6 +277,7 @@ async fn run() -> Result<()> {
             AdmissionPolicy {
                 app_id,
                 tenant_id,
+                allowed_conversation_id,
                 allowed_service_hosts: BTreeSet::from([allowed_host]),
                 channels: BTreeMap::from([(
                     "msteams".to_owned(),
