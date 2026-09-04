@@ -35,7 +35,6 @@ const DEFAULT_LEASE: Duration = Duration::from_secs(2 * 60);
 const MAX_CONSUMER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PROCESSED_MESSAGE_IDS: usize = 10_000;
-const MAX_PROCESSED_PROVIDER_EVENT_KEYS: usize = 10_000;
 const LIVE_CONSUMER_LABEL: &str = "dione-live-app-server";
 
 /// Determines how inbound Discord events are delivered to an agent harness.
@@ -901,18 +900,16 @@ impl DurableInbox {
                     }
                 }
             }
-            event_key => {
+            event_key @ ProviderEventKey::Teams { .. } => {
+                // Acknowledged Teams identities are retained without count-based
+                // eviction. Re-admitting an evicted Activity would create fresh
+                // work and reply authority, violating one-work/one-speech. Any
+                // future compaction rule must preserve that invariant and receive
+                // separate review before processed identities may be removed.
                 self.processed_provider_event_keys.insert(event_key.clone());
                 self.state
                     .processed_provider_event_keys
                     .push_back(event_key);
-                while self.state.processed_provider_event_keys.len()
-                    > MAX_PROCESSED_PROVIDER_EVENT_KEYS
-                {
-                    if let Some(expired) = self.state.processed_provider_event_keys.pop_front() {
-                        self.processed_provider_event_keys.remove(&expired);
-                    }
-                }
             }
         }
     }
@@ -1432,6 +1429,39 @@ mod tests {
             EnqueueOutcome::Duplicate
         );
         assert_eq!(queue.status().await.queued, 0);
+    }
+
+    #[test]
+    fn acknowledged_teams_id_is_not_evicted_after_the_old_count_boundary() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let first = ProviderEventKey::teams("tenant", "bot", "conversation", "activity-0")
+            .expect("valid first Teams key");
+        {
+            let mut inbox = DurableInbox::load(&path).unwrap();
+            for index in 0..=MAX_PROCESSED_MESSAGE_IDS {
+                inbox.remember_processed_provider_event(
+                    ProviderEventKey::teams(
+                        "tenant",
+                        "bot",
+                        "conversation",
+                        &format!("activity-{index}"),
+                    )
+                    .expect("valid Teams key"),
+                );
+            }
+            inbox.persist().expect("persist processed Teams identities");
+        }
+
+        let inbox = DurableInbox::load(&path).expect("reload processed Teams identities");
+        assert_eq!(
+            inbox.state.processed_provider_event_keys.len(),
+            MAX_PROCESSED_MESSAGE_IDS + 1
+        );
+        assert!(
+            inbox.contains_provider_event(&first),
+            "an acknowledged Teams Activity must not become fresh after a count boundary"
+        );
     }
 
     #[tokio::test]

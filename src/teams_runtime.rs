@@ -33,6 +33,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const DEFAULT_PENDING_LIMIT: usize = 256;
+// The admission body is bounded separately. This tighter durable-record limit
+// bounds the identity and reply reference retained after the message body is
+// discarded. The total file limit is derived from the maximum pending count,
+// maximum compact record size, and an equal allowance for map keys plus JSON
+// pretty-print framing.
+const MAX_PENDING_REPLY_RECORD_BYTES: usize = 16 * 1024;
+const MAX_REPLY_AUTHORITY_STORE_BYTES: usize =
+    DEFAULT_PENDING_LIMIT * MAX_PENDING_REPLY_RECORD_BYTES * 2;
 const REPLY_HANDLE_TTL: Duration = Duration::from_secs(15 * 60);
 const REPLY_AUTHORITY_FILE_NAME: &str = "teams-reply-authorities.json";
 const REPLY_AUTHORITY_SCHEMA_VERSION: u32 = 1;
@@ -146,9 +154,7 @@ impl TeamsReplyStore {
                 state.schema_version
             )));
         }
-        for pending in state.pending.values() {
-            pending.validate()?;
-        }
+        Self::validate_state(&state)?;
         let mut store = Self {
             path,
             temporary_path,
@@ -232,7 +238,14 @@ impl TeamsReplyStore {
     }
 
     fn persist(&self) -> io::Result<()> {
+        Self::validate_state(&self.state).map_err(io::Error::other)?;
         let bytes = serde_json::to_vec_pretty(&self.state).map_err(io::Error::other)?;
+        if bytes.len() > MAX_REPLY_AUTHORITY_STORE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Teams reply authority store exceeds its durable size limit",
+            ));
+        }
         let mut options = OpenOptions::new();
         options.create(true).write(true).truncate(true);
         #[cfg(unix)]
@@ -257,17 +270,62 @@ impl TeamsReplyStore {
     }
 
     fn read_no_follow(path: &Utf8Path) -> io::Result<Vec<u8>> {
+        let source_metadata = std::fs::symlink_metadata(path)?;
+        if !source_metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Teams reply authority source is not a regular file",
+            ));
+        }
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let mut file = options.open(path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Teams reply authority source is not a regular file",
+            ));
+        }
+        if metadata.len() > MAX_REPLY_AUTHORITY_STORE_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Teams reply authority store exceeds its durable size limit",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take((MAX_REPLY_AUTHORITY_STORE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_REPLY_AUTHORITY_STORE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Teams reply authority store exceeds its durable size limit",
+            ));
+        }
         Ok(bytes)
+    }
+
+    fn validate_state(state: &ReplyAuthorityState) -> Result<(), TeamsRuntimeError> {
+        if state.pending.len() > DEFAULT_PENDING_LIMIT {
+            return Err(TeamsRuntimeError::ReplyStore(
+                "Teams reply authority store exceeds its pending-record limit".to_owned(),
+            ));
+        }
+        for (handle, pending) in &state.pending {
+            pending.validate()?;
+            let record_bytes = serde_json::to_vec(&(handle, pending)).map_err(Self::store_error)?;
+            if record_bytes.len() > MAX_PENDING_REPLY_RECORD_BYTES {
+                return Err(TeamsRuntimeError::ReplyStore(
+                    "Teams reply authority record exceeds its durable size limit".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn store_error(error: impl std::fmt::Display) -> TeamsRuntimeError {
@@ -717,7 +775,11 @@ mod tests {
             .state
             .pending
             .insert("teams-handle".to_owned(), pending);
-        store.persist().expect("persist mismatched fixture");
+        std::fs::write(
+            state_path.join(REPLY_AUTHORITY_FILE_NAME),
+            serde_json::to_vec(&store.state).expect("serialize mismatched fixture"),
+        )
+        .expect("write mismatched fixture outside validated production persistence");
         drop(store);
 
         assert!(matches!(
@@ -747,6 +809,96 @@ mod tests {
         assert!(matches!(
             TeamsReplyStore::load(&state_path),
             Err(TeamsRuntimeError::ReplyStore(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reply_authority_store_refuses_non_regular_source_without_blocking() {
+        use std::ffi::CString;
+
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let fifo_path = state_path.join(REPLY_AUTHORITY_FILE_NAME);
+        let fifo = CString::new(fifo_path.as_str()).expect("FIFO path has no NUL");
+        // SAFETY: `fifo` is a valid, NUL-terminated path and the mode is valid.
+        let status = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+        assert_eq!(status, 0, "create FIFO fixture");
+
+        assert!(matches!(
+            TeamsReplyStore::load(&state_path),
+            Err(TeamsRuntimeError::ReplyStore(message))
+                if message.contains("not a regular file")
+        ));
+    }
+
+    #[test]
+    fn reply_authority_store_refuses_oversized_source_before_allocation() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let file = File::create(state_path.join(REPLY_AUTHORITY_FILE_NAME))
+            .expect("create oversized authority fixture");
+        file.set_len((MAX_REPLY_AUTHORITY_STORE_BYTES + 1) as u64)
+            .expect("size oversized authority fixture");
+
+        assert!(matches!(
+            TeamsReplyStore::load(&state_path),
+            Err(TeamsRuntimeError::ReplyStore(message))
+                if message.contains("exceeds its durable size limit")
+        ));
+    }
+
+    #[test]
+    fn reply_authority_store_enforces_pending_record_limit() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let mut state = ReplyAuthorityState::default();
+        for index in 0..=DEFAULT_PENDING_LIMIT {
+            state.pending.insert(
+                format!("handle-{index}"),
+                pending_reply(&format!("activity-{index}")),
+            );
+        }
+        std::fs::write(
+            state_path.join(REPLY_AUTHORITY_FILE_NAME),
+            serde_json::to_vec(&state).expect("serialize excessive pending state"),
+        )
+        .expect("write excessive pending state");
+
+        assert!(matches!(
+            TeamsReplyStore::load(&state_path),
+            Err(TeamsRuntimeError::ReplyStore(message))
+                if message.contains("pending-record limit")
+        ));
+    }
+
+    #[test]
+    fn reply_authority_store_enforces_serialized_record_limit() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let mut oversized = pending_reply("activity/id");
+        oversized.authority.service_url = format!(
+            "https://connector.test/{}",
+            "a".repeat(MAX_PENDING_REPLY_RECORD_BYTES)
+        );
+        let mut state = ReplyAuthorityState::default();
+        state
+            .pending
+            .insert("oversized-handle".to_owned(), oversized);
+        std::fs::write(
+            state_path.join(REPLY_AUTHORITY_FILE_NAME),
+            serde_json::to_vec(&state).expect("serialize oversized pending record"),
+        )
+        .expect("write oversized pending record");
+
+        assert!(matches!(
+            TeamsReplyStore::load(&state_path),
+            Err(TeamsRuntimeError::ReplyStore(message))
+                if message.contains("record exceeds its durable size limit")
         ));
     }
 
