@@ -95,3 +95,28 @@ Teams wiring. Its acceptance boundary is exact CLI parity, the closed resident
 socket allowlist and negative cases, Teams idle/cancellation behavior, bounded
 runtime teardown, and verified restoration of the incumbent transport. No live
 canary is authorized until the frozen composition receives repository review.
+
+## Fifth-attempt follow-up
+
+The composed candidate bound the Teams listener, then received immediate EOF
+on MCP stdin because the non-interactive launcher backgrounded it without an
+open stdin. That EOF cancelled the shared runtime, and Teams and Dione stopped
+normally before the tunnel launched.
+
+The lifecycle correction distinguishes stdio-owned and resident operation.
+Ordinary stdio mode retains EOF-to-shutdown. When a resident-control socket is
+configured, stdin EOF detaches the stdio request transport and waits for shared
+cancellation, leaving notification delivery and the resident runtime alive.
+
+Process-level proofs used the rebuilt candidate and no Teams/Azure traffic:
+
+- resident mode launched with `</dev/null>` kept the Teams listener, resident
+  control socket, and Discord gateway alive until SIGTERM; it exited 0 and the
+  incumbent transport was restored;
+- ordinary mode launched with `</dev/null>` logged EOF-to-shutdown, exited 0 in
+  172 ms, and the incumbent transport was restored.
+
+The same attempt also showed the launcher omitted `DIONE_STATE_DIR` and fell
+back to `/srv/janus-seat/.claude/channels/dione`. That separate launcher defect
+is not part of this lifecycle-only repository change and remains a live-canary
+blocker.

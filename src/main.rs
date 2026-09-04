@@ -4,7 +4,7 @@ use color_eyre::eyre::{Result, WrapErr};
 use dione::{
     codex::{CodexDeliveryConfig, CodexEventQueue, TransportMode},
     discord::events::{Handler, NotificationEvent},
-    mcp::server::DioneServer,
+    mcp::server::{DioneServer, StdioExitPolicy},
     state::SharedState,
     teams::{AdmissionPolicy, ChannelPolicy},
     teams_edge::{ClientSecretTokenProvider, TeamsEdge},
@@ -395,6 +395,12 @@ async fn run() -> Result<()> {
         None
     };
 
+    let stdio_exit_policy = if resident_control_handle.is_some() {
+        StdioExitPolicy::DetachUntilCancellation
+    } else {
+        StdioExitPolicy::ShutdownProcess
+    };
+
     // Spawn the tracing-channel forwarder: converts tracing events into NotificationEvents.
     let trace_event_tx = event_tx.clone();
     tokio::spawn(async move {
@@ -435,7 +441,9 @@ async fn run() -> Result<()> {
     // Spawn MCP server (owns stdin/stdout).
     let cancel_mcp = cancel.clone();
     let mcp_handle = tokio::spawn(async move {
-        if let Err(e) = dione::mcp::server::run(server, event_rx, cancel_mcp).await {
+        if let Err(e) =
+            dione::mcp::server::run(server, event_rx, cancel_mcp, stdio_exit_policy).await
+        {
             tracing::error!(error = ?e, "MCP server exited with error");
         }
     });

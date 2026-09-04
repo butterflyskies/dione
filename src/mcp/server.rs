@@ -217,6 +217,19 @@ impl DioneServer {
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StdioExitPolicy {
+    ShutdownProcess,
+    DetachUntilCancellation,
+}
+
+async fn handle_stdio_exit(cancel: &CancellationToken, policy: StdioExitPolicy) {
+    match policy {
+        StdioExitPolicy::ShutdownProcess => cancel.cancel(),
+        StdioExitPolicy::DetachUntilCancellation => cancel.cancelled().await,
+    }
+}
+
 /// Runs the MCP server: reads JSON-RPC from stdin, writes to stdout.
 ///
 /// Also spawns a task that converts [`NotificationEvent`]s from Discord into
@@ -225,6 +238,7 @@ pub async fn run(
     server: Arc<DioneServer>,
     event_rx: mpsc::Receiver<NotificationEvent>,
     cancel: CancellationToken,
+    stdio_exit_policy: StdioExitPolicy,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -508,20 +522,21 @@ pub async fn run(
                         }
                     }
                     Ok(None) => {
-                        // EOF — the MCP client closed the pipe. This is the
-                        // normal way the client dies, and it must trigger the
-                        // same graceful shutdown as Ctrl-C: fire the cancel so
-                        // the sweeper drains pending no_rly handles into the
-                        // journal instead of parking until the timeout.
-                        tracing::info!("stdin EOF, MCP server shutting down");
-                        cancel.cancel();
+                        if stdio_exit_policy == StdioExitPolicy::ShutdownProcess {
+                            tracing::info!("stdin EOF, MCP server shutting down");
+                        } else {
+                            tracing::info!("stdin EOF, stdio transport detached from resident runtime");
+                        }
+                        handle_stdio_exit(&cancel, stdio_exit_policy).await;
                         break;
                     }
                     Err(e) => {
-                        // A read error is also a terminal exit — cancel so the
-                        // background tasks run their drain paths.
-                        tracing::warn!(error = %e, "stdin read error, shutting down");
-                        cancel.cancel();
+                        if stdio_exit_policy == StdioExitPolicy::ShutdownProcess {
+                            tracing::warn!(error = %e, "stdin read error, shutting down");
+                        } else {
+                            tracing::warn!(error = %e, "stdin read error, stdio transport detached from resident runtime");
+                        }
+                        handle_stdio_exit(&cancel, stdio_exit_policy).await;
                         break;
                     }
                 }
@@ -1123,6 +1138,34 @@ mod tests {
     };
     use serenity::model::id::{ChannelId, MessageId, UserId};
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn stdio_exit_cancels_process_owned_mode() {
+        let cancel = CancellationToken::new();
+        handle_stdio_exit(&cancel, StdioExitPolicy::ShutdownProcess).await;
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stdio_exit_detaches_until_resident_cancellation() {
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let mut task = tokio::spawn(async move {
+            handle_stdio_exit(&task_cancel, StdioExitPolicy::DetachUntilCancellation).await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut task)
+                .await
+                .is_err(),
+            "resident stdio exit returned before shared cancellation"
+        );
+        assert!(!cancel.is_cancelled());
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("detached stdio task observes cancellation")
+            .expect("detached stdio task joins");
+    }
 
     #[test]
     fn resident_control_allows_only_bounded_tools() {
