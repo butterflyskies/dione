@@ -816,6 +816,7 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
             Ok(tools_list(
                 server.mode,
                 config.delivery.evidence_markers_enabled,
+                server.teams_reply.is_some(),
             ))
         }
 
@@ -1100,15 +1101,15 @@ pub mod test_helpers {
 
     /// Exposes `tools_list` for unit testing tool discovery.
     pub fn get_tools_list() -> Value {
-        crate::mcp::protocol::tools_list(TransportMode::ClaudeCode, false)
+        crate::mcp::protocol::tools_list(TransportMode::ClaudeCode, false, false)
     }
 
     pub fn get_tools_list_with_evidence() -> Value {
-        crate::mcp::protocol::tools_list(TransportMode::ClaudeCode, true)
+        crate::mcp::protocol::tools_list(TransportMode::ClaudeCode, true, false)
     }
 
     pub fn get_codex_tools_list() -> Value {
-        crate::mcp::protocol::tools_list(TransportMode::Codex, false)
+        crate::mcp::protocol::tools_list(TransportMode::Codex, false, false)
     }
 
     /// Exposes `initialize_response` for unit testing the handshake.

@@ -1372,17 +1372,11 @@ fn build_pins_response(config: &LoadedConfig, mut messages: Vec<Message>) -> Val
 /// Serializes one message into the wire shape shared by `fetch_messages`,
 /// `fetch_new_since`, and `search_messages`, so the tools cannot drift apart.
 pub(crate) fn message_json(config: &LoadedConfig, m: &Message) -> Value {
-    let reply_to_message_id = m
-        .message_reference
-        .as_ref()
-        .and_then(|reference| reference.message_id)
-        .map(|id| id.get().to_string());
     let mut message = json!({
         "id": m.id.get().to_string(),
         "author": m.author.name,
         "author_id": m.author.id.get().to_string(),
         "content": m.content,
-        "reply_to_message_id": reply_to_message_id,
         "timestamp": config.localize_rfc3339(&serenity_ts_to_rfc3339(&m.timestamp)),
         "attachments": m.attachments.iter().map(|a| json!({
             "name": a.filename,
@@ -3606,7 +3600,6 @@ mod tests {
                 "author_id",
                 "content",
                 "id",
-                "reply_to_message_id",
                 "timestamp"
             ],
             "fetch_new_since message objects must keep wire-shape parity with fetch_messages"

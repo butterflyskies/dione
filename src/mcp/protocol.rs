@@ -41,7 +41,11 @@ pub(crate) fn initialize_response(
 }
 
 /// Build the MCP `tools/list` response.
-pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) -> Value {
+pub(crate) fn tools_list(
+    mode: TransportMode,
+    evidence_markers_enabled: bool,
+    teams_reply_enabled: bool,
+) -> Value {
     let mut response = json!({
         "tools": [
             tool("reply", "Send a reply to a Discord channel or DM. A contradictionary block-tier match does not send: the message is held under a single-use handle and the error names the matched pattern(s) plus the handle. Act on it with no_rly (send verbatim), rephrase (replacement, re-checked), or ignore it to let it expire.", json!({
@@ -541,6 +545,12 @@ pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) ->
             }
         }
     }
+    if !teams_reply_enabled {
+        response["tools"]
+            .as_array_mut()
+            .expect("tools is an array")
+            .retain(|tool| tool["name"] != "teams_reply");
+    }
     response
 }
 
@@ -574,7 +584,7 @@ mod tests {
     use super::*;
 
     fn fetch_messages_schema() -> Value {
-        let list = tools_list(TransportMode::ClaudeCode, false);
+        let list = tools_list(TransportMode::ClaudeCode, false, false);
         list["tools"]
             .as_array()
             .unwrap()
@@ -588,7 +598,7 @@ mod tests {
     /// advertised list must fail here, not in a reviewer's client.
     #[test]
     fn presence_tools_are_listed_with_their_schemas() {
-        let list = tools_list(TransportMode::ClaudeCode, false);
+        let list = tools_list(TransportMode::ClaudeCode, false, false);
         let tools = list["tools"].as_array().unwrap();
         let set = tools
             .iter()
@@ -609,7 +619,7 @@ mod tests {
     #[test]
     fn claim_and_citation_handle_schemas_are_exposed_only_when_enabled() {
         for enabled in [false, true] {
-            let list = tools_list(TransportMode::Codex, enabled);
+            let list = tools_list(TransportMode::Codex, enabled, false);
             for name in ["reply", "send_dm"] {
                 let tool = list["tools"]
                     .as_array()
@@ -628,6 +638,24 @@ mod tests {
                 assert!(
                     properties.get("evidence_keys").is_none(),
                     "{name} must not advertise the removed evidence_keys alias"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn teams_reply_is_advertised_only_when_reply_authority_exists() {
+        for mode in [TransportMode::ClaudeCode, TransportMode::Codex] {
+            for enabled in [false, true] {
+                let list = tools_list(mode, false, enabled);
+                assert_eq!(
+                    list["tools"]
+                        .as_array()
+                        .expect("tools array")
+                        .iter()
+                        .any(|tool| tool["name"] == "teams_reply"),
+                    enabled,
+                    "Teams reply advertisement must follow actual authority availability"
                 );
             }
         }

@@ -29,6 +29,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -136,6 +137,8 @@ struct TeamsReplyStore {
     path: Utf8PathBuf,
     temporary_path: Utf8PathBuf,
     state: ReplyAuthorityState,
+    #[cfg(test)]
+    persist_delay: Option<Duration>,
 }
 
 impl TeamsReplyStore {
@@ -159,6 +162,8 @@ impl TeamsReplyStore {
             path,
             temporary_path,
             state,
+            #[cfg(test)]
+            persist_delay: None,
         };
         if store.prune_expired(Utc::now()) {
             store.persist().map_err(Self::store_error)?;
@@ -238,6 +243,10 @@ impl TeamsReplyStore {
     }
 
     fn persist(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(delay) = self.persist_delay {
+            std::thread::sleep(delay);
+        }
         Self::validate_state(&self.state).map_err(io::Error::other)?;
         let bytes = serde_json::to_vec_pretty(&self.state).map_err(io::Error::other)?;
         if bytes.len() > MAX_REPLY_AUTHORITY_STORE_BYTES {
@@ -343,21 +352,50 @@ pub struct TeamsResidentBridge<P> {
     edge: Arc<TeamsEdge<P>>,
     queue: CodexEventQueue,
     pending: Arc<Mutex<TeamsReplyStore>>,
+    persistence_worker: Arc<Semaphore>,
     pending_limit: usize,
 }
 
 impl<P: BotTokenProvider> TeamsResidentBridge<P> {
-    pub fn load(
+    pub async fn load(
         edge: TeamsEdge<P>,
         queue: CodexEventQueue,
         state_dir: &Utf8Path,
     ) -> Result<Self, TeamsRuntimeError> {
+        let state_dir = state_dir.to_owned();
+        let pending = tokio::task::spawn_blocking(move || TeamsReplyStore::load(&state_dir))
+            .await
+            .map_err(TeamsRuntimeError::PersistenceWorkerFailed)??;
         Ok(Self {
             edge: Arc::new(edge),
             queue,
-            pending: Arc::new(Mutex::new(TeamsReplyStore::load(state_dir)?)),
+            pending: Arc::new(Mutex::new(pending)),
+            persistence_worker: Arc::new(Semaphore::new(1)),
             pending_limit: DEFAULT_PENDING_LIMIT,
         })
+    }
+
+    async fn with_store<T, F>(&self, operation: F) -> Result<T, TeamsRuntimeError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut TeamsReplyStore) -> Result<T, TeamsRuntimeError> + Send + 'static,
+    {
+        let permit = self
+            .persistence_worker
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| TeamsRuntimeError::PersistenceWorkerUnavailable)?;
+        let pending = self.pending.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut pending = pending
+                .lock()
+                .map_err(|_| TeamsRuntimeError::ReplyStorePoisoned)?;
+            operation(&mut pending)
+        })
+        .await
+        .map_err(TeamsRuntimeError::PersistenceWorkerFailed)?
     }
 
     /// Authenticate a Teams Activity, retain its sealed reply authority, and
@@ -379,42 +417,36 @@ impl<P: BotTokenProvider> TeamsResidentBridge<P> {
             &envelope.reference.incoming_activity_id,
         )
         .map_err(|_| TeamsRuntimeError::InvalidActivityIdentity)?;
-        if self.queue.contains_provider_event(&event_key).await {
-            return Ok(());
+        match self.queue.preflight_live_event(&event_key).await {
+            Ok(EnqueueOutcome::Duplicate) => return Ok(()),
+            Ok(EnqueueOutcome::Inserted) => {}
+            Err(error) => return Err(TeamsRuntimeError::Resident(error.to_string())),
         }
         let handle = format!("teams-{}", Uuid::new_v4());
         let notification = resident_notification(&envelope, &handle);
-        {
-            self.pending
-                .lock()
-                .expect("Teams reply registry poisoned")
-                .insert(
-                    handle.clone(),
-                    PendingReply {
-                        event_key: event_key.clone(),
-                        authority: SealedReplyAuthority::seal(&envelope),
-                        expires_at: Utc::now()
-                            + TimeDelta::from_std(REPLY_HANDLE_TTL)
-                                .expect("reply handle TTL fits chrono duration"),
-                    },
-                    self.pending_limit,
-                    Utc::now(),
-                )?;
-        }
+        let pending = PendingReply {
+            event_key: event_key.clone(),
+            authority: SealedReplyAuthority::seal(&envelope),
+            expires_at: Utc::now()
+                + TimeDelta::from_std(REPLY_HANDLE_TTL)
+                    .expect("reply handle TTL fits chrono duration"),
+        };
+        let pending_limit = self.pending_limit;
+        let insert_handle = handle.clone();
+        self.with_store(move |store| {
+            store.insert(insert_handle, pending, pending_limit, Utc::now())
+        })
+        .await?;
         match self.queue.enqueue_live(notification, event_key).await {
             Ok(EnqueueOutcome::Inserted) => Ok(()),
             Ok(EnqueueOutcome::Duplicate) => {
-                self.pending
-                    .lock()
-                    .expect("Teams reply registry poisoned")
-                    .discard(&handle, Utc::now())?;
+                self.with_store(move |store| store.discard(&handle, Utc::now()))
+                    .await?;
                 Ok(())
             }
             Err(error) => {
-                self.pending
-                    .lock()
-                    .expect("Teams reply registry poisoned")
-                    .discard(&handle, Utc::now())?;
+                self.with_store(move |store| store.discard(&handle, Utc::now()))
+                    .await?;
                 Err(TeamsRuntimeError::Resident(error.to_string()))
             }
         }
@@ -425,11 +457,10 @@ impl<P: BotTokenProvider> TeamsResidentBridge<P> {
         handle: &str,
         text: &str,
     ) -> Result<LiveReplyReceipt, TeamsRuntimeError> {
+        let handle = handle.to_owned();
         let pending = self
-            .pending
-            .lock()
-            .expect("Teams reply registry poisoned")
-            .take(handle, Utc::now())?;
+            .with_store(move |store| store.take(&handle, Utc::now()))
+            .await?;
         pending.validate()?;
         let envelope = pending.authority.open()?;
         Ok(self.edge.reply(&envelope, text).await?)
@@ -449,11 +480,25 @@ pub async fn run_listener<P: BotTokenProvider + Clone + 'static>(
     listen: std::net::SocketAddr,
     cancel: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let app = Router::new()
+    let app = listener_app(bridge);
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    serve_listener(listener, app, cancel).await
+}
+
+fn listener_app<P: BotTokenProvider + Clone + 'static>(
+    bridge: Arc<TeamsResidentBridge<P>>,
+) -> Router {
+    Router::new()
         .route("/api/messages", post(messages::<P>))
         .layer(DefaultBodyLimit::max(256 * 1024))
-        .with_state(bridge);
-    let listener = tokio::net::TcpListener::bind(listen).await?;
+        .with_state(bridge)
+}
+
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    cancel: CancellationToken,
+) -> Result<(), std::io::Error> {
     let bound = listener.local_addr()?;
     tracing::info!(listen = %bound, "Teams resident listener bound");
     let shutdown = async move {
@@ -544,6 +589,12 @@ pub enum TeamsRuntimeError {
     UnknownReplyHandle,
     #[error("Teams reply authority store failed: {0}")]
     ReplyStore(String),
+    #[error("Teams reply authority store lock is poisoned")]
+    ReplyStorePoisoned,
+    #[error("Teams reply authority persistence worker is unavailable")]
+    PersistenceWorkerUnavailable,
+    #[error("Teams reply authority persistence worker failed")]
+    PersistenceWorkerFailed(#[source] tokio::task::JoinError),
     #[error("Teams activity identity is invalid")]
     InvalidActivityIdentity,
     #[error("resident delivery failed: {0}")]
@@ -554,9 +605,10 @@ pub enum TeamsRuntimeError {
 mod tests {
     use super::*;
     use crate::{
-        teams::AdmissionPolicy,
+        teams::{AdmissionPolicy, parse_connector_metadata},
         teams_edge::{BotAccessToken, TeamsEdgeError},
     };
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use std::{collections::BTreeSet, time::Duration};
     use tempfile::TempDir;
 
@@ -576,6 +628,286 @@ mod tests {
         async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
             Err(TeamsEdgeError::InvalidTokenEndpoint)
         }
+    }
+
+    const HTTP_APP_ID: &str = "00000000-1111-2222-3333-444444444444";
+    const HTTP_TENANT_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    const HTTP_PRIVATE_KEY: &[u8] = include_bytes!("../tests/fixtures/teams/connector-private.pem");
+    const HTTP_JWKS: &[u8] = include_bytes!("../tests/fixtures/teams/connector-jwks.json");
+
+    fn http_authorization(now: u64) -> String {
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("fixture-rsa-1".to_owned());
+        let token = encode(
+            &header,
+            &json!({
+                "iss": "https://api.botframework.com",
+                "aud": HTTP_APP_ID,
+                "exp": now + 600,
+                "serviceurl": "https://connector.test/"
+            }),
+            &EncodingKey::from_rsa_pem(HTTP_PRIVATE_KEY).expect("fixture private key"),
+        )
+        .expect("sign fixture token");
+        format!("Bearer {token}")
+    }
+
+    fn http_activity() -> Vec<u8> {
+        http_activity_with_id("http/activity")
+    }
+
+    fn http_activity_with_id(activity_id: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "type": "message",
+            "id": activity_id,
+            "serviceUrl": "https://connector.test/",
+            "channelId": "msteams",
+            "from": {"id": "sender-id"},
+            "recipient": {"id": "bot-id"},
+            "conversation": {"id": "conversation/id"},
+            "channelData": {"tenant": {"id": HTTP_TENANT_ID}},
+            "text": "direct endpoint proof"
+        }))
+        .expect("serialize HTTP Activity")
+    }
+
+    #[tokio::test]
+    async fn real_messages_endpoint_enforces_auth_availability_size_and_dedup() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs();
+        let openid = serde_json::to_vec(&json!({
+            "issuer": "https://api.botframework.com",
+            "jwks_uri": "https://login.botframework.com/v1/keys",
+            "id_token_signing_alg_values_supported": ["RS256"]
+        }))
+        .expect("serialize OpenID fixture");
+        let metadata = parse_connector_metadata(&openid, HTTP_JWKS).expect("parse metadata");
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let queue = CodexEventQueue::load(&state_path).expect("load queue");
+        let edge = TeamsEdge::with_metadata(
+            reqwest::Client::new(),
+            UnusedTokenProvider,
+            AdmissionPolicy {
+                app_id: HTTP_APP_ID.to_owned(),
+                tenant_id: HTTP_TENANT_ID.to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
+                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+                channels: std::collections::BTreeMap::from([(
+                    "msteams".to_owned(),
+                    crate::teams::ChannelPolicy {
+                        requires_key_endorsement: true,
+                    },
+                )]),
+            },
+            metadata,
+            now,
+        );
+        let bridge = Arc::new(
+            TeamsResidentBridge::load(edge, queue.clone(), &state_path)
+                .await
+                .expect("load Teams bridge"),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind endpoint fixture");
+        let address = listener.local_addr().expect("endpoint address");
+        let cancel = CancellationToken::new();
+        let server = tokio::spawn(serve_listener(
+            listener,
+            listener_app(bridge.clone()),
+            cancel.clone(),
+        ));
+        let client = reqwest::Client::new();
+        let endpoint = format!("http://{address}/api/messages");
+        let authorization = http_authorization(now);
+        let activity = http_activity();
+
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .body(activity.clone())
+                .send()
+                .await
+                .expect("missing-auth request")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .header("authorization", "Bearer malformed")
+                .body(activity.clone())
+                .send()
+                .await
+                .expect("invalid-auth request")
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .header("authorization", &authorization)
+                .body(activity.clone())
+                .send()
+                .await
+                .expect("unavailable-resident request")
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(bridge.pending_reply_count(), 0);
+
+        queue
+            .bind_live_thread(Some(
+                crate::codex::CodexThreadId::parse("thread-http").unwrap(),
+            ))
+            .await
+            .expect("bind live thread");
+        queue
+            .register_live_consumer()
+            .await
+            .expect("register live consumer");
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .header("authorization", &authorization)
+                .body(vec![b'x'; 256 * 1024 + 1])
+                .send()
+                .await
+                .expect("oversized request")
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for expected in [StatusCode::ACCEPTED, StatusCode::ACCEPTED] {
+            assert_eq!(
+                client
+                    .post(&endpoint)
+                    .header("authorization", &authorization)
+                    .body(activity.clone())
+                    .send()
+                    .await
+                    .expect("accepted request")
+                    .status(),
+                expected
+            );
+        }
+        assert_eq!(queue.status().await.queued, 1);
+        assert_eq!(bridge.pending_reply_count(), 1);
+
+        queue
+            .fill_processed_teams_capacity_for_test()
+            .await
+            .expect("fill retained Teams capacity");
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .header("authorization", &authorization)
+                .body(http_activity_with_id("http/over-capacity"))
+                .send()
+                .await
+                .expect("over-capacity request")
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            bridge.pending_reply_count(),
+            1,
+            "capacity denial must happen before minting another reply authority"
+        );
+
+        cancel.cancel();
+        server
+            .await
+            .expect("join endpoint server")
+            .expect("stop endpoint server");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reply_authority_persistence_does_not_block_the_async_worker() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let queue = CodexEventQueue::load(&state_path).expect("load queue");
+        let edge = TeamsEdge::new(
+            reqwest::Client::new(),
+            FailingTokenProvider,
+            AdmissionPolicy {
+                app_id: "app".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
+                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+                channels: Default::default(),
+            },
+        )
+        .expect("construct edge");
+        let bridge = Arc::new(
+            TeamsResidentBridge::load(edge, queue, &state_path)
+                .await
+                .expect("load bridge"),
+        );
+        bridge
+            .pending
+            .lock()
+            .expect("reply store lock")
+            .persist_delay = Some(Duration::from_millis(150));
+        let writer = tokio::spawn({
+            let bridge = bridge.clone();
+            async move {
+                bridge
+                    .with_store(move |store| {
+                        store.insert(
+                            "teams-slow".to_owned(),
+                            pending_reply("slow/activity"),
+                            DEFAULT_PENDING_LIMIT,
+                            Utc::now(),
+                        )
+                    })
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !writer.is_finished(),
+            "the single-thread Tokio worker must stay responsive while reply state persists"
+        );
+        writer.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn poisoned_reply_store_returns_a_typed_error() {
+        let state_dir = TempDir::new().expect("create state directory");
+        let state_path =
+            Utf8PathBuf::from_path_buf(state_dir.path().to_owned()).expect("UTF-8 state path");
+        let queue = CodexEventQueue::load(&state_path).expect("load queue");
+        let edge = TeamsEdge::new(
+            reqwest::Client::new(),
+            FailingTokenProvider,
+            AdmissionPolicy {
+                app_id: "app".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
+                allowed_service_hosts: BTreeSet::new(),
+                channels: Default::default(),
+            },
+        )
+        .expect("construct edge");
+        let bridge = TeamsResidentBridge::load(edge, queue, &state_path)
+            .await
+            .expect("load bridge");
+        let store = bridge.pending.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = store.lock().expect("lock reply store before poisoning");
+            panic!("intentional reply-store poison");
+        })
+        .join();
+        assert!(matches!(
+            bridge.reply("unknown", "must not send").await,
+            Err(TeamsRuntimeError::ReplyStorePoisoned)
+        ));
     }
 
     fn pending_reply(activity_id: &str) -> PendingReply {
@@ -664,6 +996,7 @@ mod tests {
         )
         .expect("construct edge");
         let bridge = TeamsResidentBridge::load(edge, queue, &state_path)
+            .await
             .expect("load Teams resident bridge");
         bridge
             .pending
@@ -729,6 +1062,7 @@ mod tests {
         )
         .expect("construct edge under replacement app identity");
         let bridge = TeamsResidentBridge::load(edge, queue, &state_path)
+            .await
             .expect("reload Teams resident bridge");
 
         assert!(matches!(
@@ -775,6 +1109,7 @@ mod tests {
         )
         .expect("construct edge under replacement conversation policy");
         let bridge = TeamsResidentBridge::load(edge, queue, &state_path)
+            .await
             .expect("reload Teams resident bridge");
 
         assert!(matches!(
@@ -976,6 +1311,7 @@ mod tests {
         let error = run_listener(
             Arc::new(
                 TeamsResidentBridge::load(edge, queue, &queue_path)
+                    .await
                     .expect("load Teams resident bridge"),
             ),
             listen,
@@ -1015,6 +1351,7 @@ mod tests {
         let mut listener = tokio::spawn(run_listener(
             Arc::new(
                 TeamsResidentBridge::load(edge, queue, &queue_path)
+                    .await
                     .expect("load Teams resident bridge"),
             ),
             listen,

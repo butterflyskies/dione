@@ -200,8 +200,9 @@ async fn run() -> Result<()> {
     // Codex owns one durable pull queue. The lifetime file lock prevents two
     // stdio-spawned Dione processes from corrupting the same inbox.
     let (codex_queue, codex_handle, codex_thread_binding) = if cli.mode == TransportMode::Codex {
-        let codex_queue =
-            CodexEventQueue::load(&state_dir).wrap_err("failed to open Codex event queue")?;
+        let codex_queue = CodexEventQueue::load_async(&state_dir)
+            .await
+            .wrap_err("failed to open Codex event queue")?;
         let mut delivery_config = CodexDeliveryConfig::resolve(cli.codex_app_server_socket)
             .wrap_err("failed to configure Codex live delivery")?;
         delivery_config.preamble_mode = config.delivery.preamble_mode;
@@ -295,7 +296,7 @@ async fn run() -> Result<()> {
                 )]),
             },
         )?;
-        let bridge = Arc::new(TeamsResidentBridge::load(edge, codex_queue, &state_dir)?);
+        let bridge = Arc::new(TeamsResidentBridge::load(edge, codex_queue, &state_dir).await?);
         let authority: Arc<dyn TeamsReplyAuthority> = bridge.clone();
         let teams_cancel = cancel.clone();
         let handle = tokio::spawn(async move {

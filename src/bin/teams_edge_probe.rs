@@ -10,7 +10,7 @@ use dione::{
     teams::{AdmissionPolicy, ChannelPolicy},
     teams_edge::{ClientSecretTokenProvider, TeamsEdge, TeamsEdgeError},
 };
-use reqwest::Client;
+use reqwest::{Client, redirect::Policy};
 use secrecy::SecretString;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,6 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = Client::builder()
         .https_only(true)
+        .redirect(Policy::none())
         .timeout(Duration::from_secs(15))
         .build()?;
     let provider =

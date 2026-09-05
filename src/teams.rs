@@ -3,7 +3,13 @@
 //! The types in this module enforce the documented Bot Connector JWT/JWKS
 //! boundary and preserve the correlated state needed to construct a reply.
 
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::Jwk};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, Validation, decode, decode_header,
+    jwk::{
+        AlgorithmParameters, CommonParameters, Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse,
+        RSAKeyParameters, RSAKeyType,
+    },
+};
 #[cfg(test)]
 use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::{Method, Url};
@@ -42,15 +48,56 @@ pub(crate) struct FrozenOpenId {
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct ConnectorSigningKey {
-    #[serde(flatten)]
     pub jwk: Jwk,
-    #[serde(default)]
     pub endorsements: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
 struct ConnectorJwks {
-    keys: Vec<ConnectorSigningKey>,
+    keys: Vec<ConnectorSigningKeyWire>,
+}
+
+/// Explicitly decode only the Connector RSA fields Dione consumes. This
+/// avoids granting authority to an open-ended flattened map while still
+/// ignoring unrelated metadata Microsoft may add to the document.
+#[derive(Deserialize)]
+struct ConnectorSigningKeyWire {
+    #[serde(rename = "kty")]
+    key_type: RSAKeyType,
+    #[serde(rename = "use", default)]
+    public_key_use: Option<PublicKeyUse>,
+    #[serde(rename = "key_ops", default)]
+    key_operations: Option<Vec<KeyOperations>>,
+    #[serde(rename = "alg", default)]
+    key_algorithm: Option<KeyAlgorithm>,
+    #[serde(rename = "kid", default)]
+    key_id: Option<String>,
+    n: String,
+    e: String,
+    #[serde(default)]
+    endorsements: BTreeSet<String>,
+}
+
+impl From<ConnectorSigningKeyWire> for ConnectorSigningKey {
+    fn from(wire: ConnectorSigningKeyWire) -> Self {
+        Self {
+            jwk: Jwk {
+                common: CommonParameters {
+                    public_key_use: wire.public_key_use,
+                    key_operations: wire.key_operations,
+                    key_algorithm: wire.key_algorithm,
+                    key_id: wire.key_id,
+                    ..CommonParameters::default()
+                },
+                algorithm: AlgorithmParameters::RSA(RSAKeyParameters {
+                    key_type: wire.key_type,
+                    n: wire.n,
+                    e: wire.e,
+                }),
+            },
+            endorsements: wire.endorsements,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -206,8 +253,24 @@ pub(crate) fn parse_connector_metadata(
         serde_json::from_slice(openid_document).map_err(ProbeError::InvalidMetadata)?;
     metadata.keys = serde_json::from_slice::<ConnectorJwks>(jwks_document)
         .map_err(ProbeError::InvalidMetadata)?
-        .keys;
+        .keys
+        .into_iter()
+        .map(ConnectorSigningKey::from)
+        .collect();
     Ok(metadata)
+}
+
+/// Reject malformed bearer traffic before any remote metadata request and
+/// return the key identifier used for cache refresh decisions.
+pub(crate) fn connector_key_id(authorization: &str) -> Result<String, ProbeError> {
+    let token = authorization
+        .strip_prefix("Bearer ")
+        .filter(|token| !token.is_empty())
+        .ok_or(ProbeError::MissingBearer)?;
+    decode_header(token)
+        .map_err(ProbeError::InvalidHeader)?
+        .kid
+        .ok_or(ProbeError::MissingKeyId)
 }
 
 pub(crate) fn authenticate_activity(

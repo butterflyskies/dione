@@ -13,18 +13,22 @@ use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, TimeDelta, Utc};
 use clap::ValueEnum;
 use fs2::FileExt;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use serenity::model::id::MessageId;
 use std::{
     collections::{HashSet, VecDeque},
+    fmt,
     fs::{File, OpenOptions},
     io::{self, Write},
     sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 const INBOX_FILE_NAME: &str = "codex-inbox.json";
 const LOCK_FILE_NAME: &str = "codex-inbox.lock";
@@ -35,6 +39,8 @@ const DEFAULT_LEASE: Duration = Duration::from_secs(2 * 60);
 const MAX_CONSUMER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PROCESSED_MESSAGE_IDS: usize = 10_000;
+const MAX_RETAINED_TEAMS_EVENT_KEYS: usize = 10_000;
+const PROCESSED_TEAMS_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const LIVE_CONSUMER_LABEL: &str = "dione-live-app-server";
 
 /// Determines how inbound Discord events are delivered to an agent harness.
@@ -215,6 +221,99 @@ pub(crate) enum EnqueueOutcome {
     Duplicate,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct ProcessedProviderEvent {
+    key: ProviderEventKey,
+    acknowledged_at: DateTime<Utc>,
+    #[serde(skip)]
+    migrated_legacy: bool,
+}
+
+impl<'de> Deserialize<'de> for ProcessedProviderEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProcessedProviderEventVisitor;
+
+        impl<'de> Visitor<'de> for ProcessedProviderEventVisitor {
+            type Value = ProcessedProviderEvent;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a current or legacy processed provider event")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut key = None;
+                let mut acknowledged_at = None;
+                let mut legacy_provider = None;
+                let mut legacy_id = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "key" => {
+                            if key.is_some() {
+                                return Err(de::Error::duplicate_field("key"));
+                            }
+                            key = Some(map.next_value()?);
+                        }
+                        "acknowledged_at" => {
+                            if acknowledged_at.is_some() {
+                                return Err(de::Error::duplicate_field("acknowledged_at"));
+                            }
+                            acknowledged_at = Some(map.next_value()?);
+                        }
+                        "provider" => {
+                            if legacy_provider.is_some() {
+                                return Err(de::Error::duplicate_field("provider"));
+                            }
+                            legacy_provider = Some(map.next_value::<String>()?);
+                        }
+                        "id" => {
+                            if legacy_id.is_some() {
+                                return Err(de::Error::duplicate_field("id"));
+                            }
+                            legacy_id = Some(map.next_value::<Value>()?);
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                match (key, acknowledged_at, legacy_provider, legacy_id) {
+                    (Some(key), Some(acknowledged_at), None, None) => Ok(ProcessedProviderEvent {
+                        key,
+                        acknowledged_at,
+                        migrated_legacy: false,
+                    }),
+                    (None, None, Some(provider), Some(id)) => {
+                        let key = serde_json::from_value(json!({
+                            "provider": provider,
+                            "id": id,
+                        }))
+                        .map_err(de::Error::custom)?;
+                        // Legacy keys have no trustworthy ACK clock, so the
+                        // upgrade itself starts their conservative retention.
+                        Ok(ProcessedProviderEvent {
+                            key,
+                            acknowledged_at: Utc::now(),
+                            migrated_legacy: true,
+                        })
+                    }
+                    _ => Err(de::Error::custom(
+                        "processed provider event mixes or omits current and legacy fields",
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(ProcessedProviderEventVisitor)
+    }
+}
+
 impl<'de> Deserialize<'de> for DiscordMessageId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -304,7 +403,7 @@ struct InboxState {
     #[serde(default)]
     processed_message_ids: VecDeque<DiscordMessageId>,
     #[serde(default)]
-    processed_provider_event_keys: VecDeque<ProviderEventKey>,
+    processed_provider_event_keys: VecDeque<ProcessedProviderEvent>,
     entries: VecDeque<QueuedEvent>,
 }
 
@@ -316,6 +415,8 @@ struct DurableInbox {
     provider_event_keys: HashSet<ProviderEventKey>,
     processed_message_ids: HashSet<DiscordMessageId>,
     processed_provider_event_keys: HashSet<ProviderEventKey>,
+    #[cfg(test)]
+    persist_delay: Option<Duration>,
 }
 
 /// A single-owner, durable queue shared by Discord ingress and MCP pull tools.
@@ -323,6 +424,7 @@ struct DurableInbox {
 pub struct CodexEventQueue {
     inbox: Arc<Mutex<DurableInbox>>,
     changed: Arc<Notify>,
+    persistence_worker: Arc<Semaphore>,
 }
 
 /// Event returned to a Codex consumer under a time-bounded lease.
@@ -405,6 +507,12 @@ pub enum CodexQueueError {
     LiveResidentUnavailable,
     #[error("delivery token is unknown or its lease expired")]
     UnknownDeliveryToken,
+    #[error("processed Teams activity retention is at capacity")]
+    ProcessedTeamsCapacity,
+    #[error("Codex inbox persistence worker is unavailable")]
+    PersistenceWorkerUnavailable,
+    #[error("Codex inbox persistence worker failed")]
+    PersistenceWorkerFailed(#[source] tokio::task::JoinError),
 }
 
 impl DurableInbox {
@@ -459,6 +567,10 @@ impl DurableInbox {
             }
             migrate_legacy_evidence_projection(&mut event.payload);
         }
+        let migrated_legacy = state
+            .processed_provider_event_keys
+            .iter()
+            .any(|event| event.migrated_legacy);
         let provider_event_keys = state
             .entries
             .iter()
@@ -468,9 +580,9 @@ impl DurableInbox {
         let processed_provider_event_keys: HashSet<_> = state
             .processed_provider_event_keys
             .iter()
-            .cloned()
+            .map(|event| event.key.clone())
             .collect();
-        Ok(Self {
+        let mut inbox = Self {
             path,
             temporary_path,
             _lock_file: lock_file,
@@ -478,7 +590,18 @@ impl DurableInbox {
             provider_event_keys,
             processed_message_ids,
             processed_provider_event_keys,
-        })
+            #[cfg(test)]
+            persist_delay: None,
+        };
+        let before_prune = inbox.state.processed_provider_event_keys.len();
+        inbox.prune_processed_provider_events(Utc::now());
+        if inbox.teams_event_capacity_used() > MAX_RETAINED_TEAMS_EVENT_KEYS {
+            return Err(CodexQueueError::ProcessedTeamsCapacity);
+        }
+        if migrated_legacy || inbox.state.processed_provider_event_keys.len() != before_prune {
+            inbox.persist()?;
+        }
+        Ok(inbox)
     }
 
     fn enqueue(&mut self, payload: Value) -> Result<bool, CodexQueueError> {
@@ -518,8 +641,7 @@ impl DurableInbox {
         provider_event_key: ProviderEventKey,
     ) -> Result<EnqueueOutcome, CodexQueueError> {
         let now = Utc::now();
-        self.expire_consumers(now);
-        if self.contains_provider_event(&provider_event_key) {
+        if self.preflight_live_event(&provider_event_key, now)? == EnqueueOutcome::Duplicate {
             return Ok(EnqueueOutcome::Duplicate);
         }
         let Some(consumer_id) = self.state.primary_consumer.clone() else {
@@ -555,6 +677,36 @@ impl DurableInbox {
             });
             Ok(EnqueueOutcome::Inserted)
         })
+    }
+
+    fn preflight_live_event(
+        &mut self,
+        provider_event_key: &ProviderEventKey,
+        now: DateTime<Utc>,
+    ) -> Result<EnqueueOutcome, CodexQueueError> {
+        self.expire_consumers(now);
+        self.prune_processed_provider_events(now);
+        if self.contains_provider_event(provider_event_key) {
+            return Ok(EnqueueOutcome::Duplicate);
+        }
+        if matches!(provider_event_key, ProviderEventKey::Teams { .. })
+            && self.teams_event_capacity_used() >= MAX_RETAINED_TEAMS_EVENT_KEYS
+        {
+            return Err(CodexQueueError::ProcessedTeamsCapacity);
+        }
+        let Some(primary) = self.state.primary_consumer.as_ref() else {
+            return Err(CodexQueueError::LiveResidentUnavailable);
+        };
+        if !self
+            .state
+            .consumers
+            .iter()
+            .any(|consumer| consumer.id == *primary && consumer.label == LIVE_CONSUMER_LABEL)
+            || self.state.live_thread_id.is_none()
+        {
+            return Err(CodexQueueError::LiveResidentUnavailable);
+        }
+        Ok(EnqueueOutcome::Inserted)
     }
 
     fn lease_next(
@@ -644,7 +796,7 @@ impl DurableInbox {
             };
             if let Some(event_key) = removed.provider_event_key {
                 inbox.provider_event_keys.remove(&event_key);
-                inbox.remember_processed_provider_event(event_key);
+                inbox.remember_processed_provider_event(event_key, now)?;
             }
             Ok(())
         })
@@ -889,7 +1041,11 @@ impl DurableInbox {
             || matches!(key, ProviderEventKey::Discord(message_id) if self.processed_message_ids.contains(message_id))
     }
 
-    fn remember_processed_provider_event(&mut self, event_key: ProviderEventKey) {
+    fn remember_processed_provider_event(
+        &mut self,
+        event_key: ProviderEventKey,
+        now: DateTime<Utc>,
+    ) -> Result<(), CodexQueueError> {
         match event_key {
             ProviderEventKey::Discord(message_id) => {
                 self.processed_message_ids.insert(message_id);
@@ -901,17 +1057,50 @@ impl DurableInbox {
                 }
             }
             event_key @ ProviderEventKey::Teams { .. } => {
-                // Acknowledged Teams identities are retained without count-based
-                // eviction. Re-admitting an evicted Activity would create fresh
-                // work and reply authority, violating one-work/one-speech. Any
-                // future compaction rule must preserve that invariant and receive
-                // separate review before processed identities may be removed.
+                self.prune_processed_provider_events(now);
+                if self.teams_event_capacity_used() >= MAX_RETAINED_TEAMS_EVENT_KEYS {
+                    return Err(CodexQueueError::ProcessedTeamsCapacity);
+                }
                 self.processed_provider_event_keys.insert(event_key.clone());
                 self.state
                     .processed_provider_event_keys
-                    .push_back(event_key);
+                    .push_back(ProcessedProviderEvent {
+                        key: event_key,
+                        acknowledged_at: now,
+                        migrated_legacy: false,
+                    });
             }
         }
+        Ok(())
+    }
+
+    fn prune_processed_provider_events(&mut self, now: DateTime<Utc>) {
+        let cutoff = now - duration_delta(PROCESSED_TEAMS_RETENTION);
+        while self
+            .state
+            .processed_provider_event_keys
+            .front()
+            .is_some_and(|event| event.acknowledged_at <= cutoff)
+        {
+            if let Some(expired) = self.state.processed_provider_event_keys.pop_front() {
+                self.processed_provider_event_keys.remove(&expired.key);
+            }
+        }
+    }
+
+    fn teams_event_capacity_used(&self) -> usize {
+        self.processed_provider_event_keys.len()
+            + self
+                .state
+                .entries
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.provider_event_key.as_ref(),
+                        Some(ProviderEventKey::Teams { .. })
+                    )
+                })
+                .count()
     }
 
     fn transaction<T>(
@@ -945,6 +1134,10 @@ impl DurableInbox {
     }
 
     fn persist(&self) -> Result<(), CodexQueueError> {
+        #[cfg(test)]
+        if let Some(delay) = self.persist_delay {
+            std::thread::sleep(delay);
+        }
         let bytes = serde_json::to_vec_pretty(&self.state).map_err(|source| {
             CodexQueueError::InboxDecode {
                 path: self.path.clone(),
@@ -990,14 +1183,45 @@ impl CodexEventQueue {
         Ok(Self {
             inbox: Arc::new(Mutex::new(DurableInbox::load(state_dir)?)),
             changed: Arc::new(Notify::new()),
+            persistence_worker: Arc::new(Semaphore::new(1)),
         })
+    }
+
+    /// Open and migrate the durable inbox without performing filesystem I/O
+    /// on an asynchronous runtime worker.
+    pub async fn load_async(state_dir: &Utf8Path) -> Result<Self, CodexQueueError> {
+        let state_dir = state_dir.to_owned();
+        tokio::task::spawn_blocking(move || Self::load(&state_dir))
+            .await
+            .map_err(CodexQueueError::PersistenceWorkerFailed)?
+    }
+
+    async fn with_inbox<T, F>(&self, operation: F) -> Result<T, CodexQueueError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut DurableInbox) -> Result<T, CodexQueueError> + Send + 'static,
+    {
+        let permit = self
+            .persistence_worker
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CodexQueueError::PersistenceWorkerUnavailable)?;
+        let inbox = self.inbox.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut inbox = inbox.blocking_lock();
+            operation(&mut inbox)
+        })
+        .await
+        .map_err(CodexQueueError::PersistenceWorkerFailed)?
     }
 
     /// Persist an event before making it visible to consumers.
     ///
     /// Returns `false` when the Discord message id is already queued.
     pub async fn enqueue(&self, payload: Value) -> Result<bool, CodexQueueError> {
-        let inserted = self.inbox.lock().await.enqueue(payload)?;
+        let inserted = self.with_inbox(move |inbox| inbox.enqueue(payload)).await?;
         if inserted {
             self.changed.notify_waiters();
         }
@@ -1014,18 +1238,21 @@ impl CodexEventQueue {
         provider_event_key: ProviderEventKey,
     ) -> Result<EnqueueOutcome, CodexQueueError> {
         let outcome = self
-            .inbox
-            .lock()
-            .await
-            .enqueue_live(payload, provider_event_key)?;
+            .with_inbox(move |inbox| inbox.enqueue_live(payload, provider_event_key))
+            .await?;
         if outcome == EnqueueOutcome::Inserted {
             self.changed.notify_waiters();
         }
         Ok(outcome)
     }
 
-    pub(crate) async fn contains_provider_event(&self, key: &ProviderEventKey) -> bool {
-        self.inbox.lock().await.contains_provider_event(key)
+    pub(crate) async fn preflight_live_event(
+        &self,
+        key: &ProviderEventKey,
+    ) -> Result<EnqueueOutcome, CodexQueueError> {
+        let key = key.clone();
+        self.with_inbox(move |inbox| inbox.preflight_live_event(&key, Utc::now()))
+            .await
     }
 
     pub async fn next_event(
@@ -1044,11 +1271,10 @@ impl CodexEventQueue {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(event) =
-                self.inbox
-                    .lock()
-                    .await
-                    .lease_next(consumer_id, Utc::now(), lease, None)?
+            let consumer_id = consumer_id.clone();
+            if let Some(event) = self
+                .with_inbox(move |inbox| inbox.lease_next(&consumer_id, Utc::now(), lease, None))
+                .await?
             {
                 return Ok(Some(event));
             }
@@ -1073,12 +1299,14 @@ impl CodexEventQueue {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(event) = self.inbox.lock().await.lease_next(
-                consumer_id,
-                Utc::now(),
-                lease,
-                Some(thread_id),
-            )? {
+            let consumer_id = consumer_id.clone();
+            let thread_id = thread_id.clone();
+            if let Some(event) = self
+                .with_inbox(move |inbox| {
+                    inbox.lease_next(&consumer_id, Utc::now(), lease, Some(&thread_id))
+                })
+                .await?
+            {
                 return Ok(Some(event));
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1092,7 +1320,8 @@ impl CodexEventQueue {
         &self,
         thread_id: Option<CodexThreadId>,
     ) -> Result<(), CodexQueueError> {
-        self.inbox.lock().await.bind_live_thread(thread_id)?;
+        self.with_inbox(move |inbox| inbox.bind_live_thread(thread_id))
+            .await?;
         self.changed.notify_waiters();
         Ok(())
     }
@@ -1102,16 +1331,38 @@ impl CodexEventQueue {
         consumer_id: &ConsumerId,
         token: &DeliveryToken,
     ) -> Result<(), CodexQueueError> {
-        self.inbox
-            .lock()
-            .await
-            .acknowledge(consumer_id, token, Utc::now())?;
+        let consumer_id = consumer_id.clone();
+        let token = token.clone();
+        self.with_inbox(move |inbox| inbox.acknowledge(&consumer_id, &token, Utc::now()))
+            .await?;
         self.changed.notify_waiters();
         Ok(())
     }
 
     pub async fn status(&self) -> QueueStatus {
         self.inbox.lock().await.status(Utc::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fill_processed_teams_capacity_for_test(
+        &self,
+    ) -> Result<(), CodexQueueError> {
+        self.with_inbox(move |inbox| {
+            let now = Utc::now();
+            let mut index = 0usize;
+            while inbox.teams_event_capacity_used() < MAX_RETAINED_TEAMS_EVENT_KEYS {
+                let key = ProviderEventKey::teams(
+                    "capacity-tenant",
+                    "capacity-bot",
+                    "capacity-conversation",
+                    &format!("capacity-activity-{index}"),
+                )?;
+                inbox.remember_processed_provider_event(key, now)?;
+                index += 1;
+            }
+            inbox.persist()
+        })
+        .await
     }
 
     pub async fn register_consumer(
@@ -1121,19 +1372,20 @@ impl CodexEventQueue {
         make_primary: bool,
         claim_unassigned: bool,
     ) -> Result<ConsumerRegistrationResult, CodexQueueError> {
-        let result = self.inbox.lock().await.register_consumer(
-            label,
-            Utc::now(),
-            ttl.min(MAX_CONSUMER_TTL),
-            make_primary,
-            claim_unassigned,
-        )?;
+        let ttl = ttl.min(MAX_CONSUMER_TTL);
+        let result = self
+            .with_inbox(move |inbox| {
+                inbox.register_consumer(label, Utc::now(), ttl, make_primary, claim_unassigned)
+            })
+            .await?;
         self.changed.notify_waiters();
         Ok(result)
     }
 
     pub(crate) async fn register_live_consumer(&self) -> Result<ConsumerId, CodexQueueError> {
-        let consumer_id = self.inbox.lock().await.register_live_consumer(Utc::now())?;
+        let consumer_id = self
+            .with_inbox(move |inbox| inbox.register_live_consumer(Utc::now()))
+            .await?;
         self.changed.notify_waiters();
         Ok(consumer_id)
     }
@@ -1144,11 +1396,11 @@ impl CodexEventQueue {
         to: &ConsumerId,
         move_pending: bool,
     ) -> Result<HandoffResult, CodexQueueError> {
+        let from = from.clone();
+        let to = to.clone();
         let result = self
-            .inbox
-            .lock()
-            .await
-            .handoff(from, to, Utc::now(), move_pending)?;
+            .with_inbox(move |inbox| inbox.handoff(&from, &to, Utc::now(), move_pending))
+            .await?;
         self.changed.notify_waiters();
         Ok(result)
     }
@@ -1158,11 +1410,10 @@ impl CodexEventQueue {
         consumer_id: &ConsumerId,
         claim_orphaned: bool,
     ) -> Result<usize, CodexQueueError> {
-        let claimed =
-            self.inbox
-                .lock()
-                .await
-                .claim_primary(consumer_id, Utc::now(), claim_orphaned)?;
+        let consumer_id = consumer_id.clone();
+        let claimed = self
+            .with_inbox(move |inbox| inbox.claim_primary(&consumer_id, Utc::now(), claim_orphaned))
+            .await?;
         self.changed.notify_waiters();
         Ok(claimed)
     }
@@ -1331,6 +1582,24 @@ mod tests {
         queue.register_live_consumer().await.unwrap()
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn durable_queue_persistence_does_not_block_the_async_worker() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        queue.inbox.lock().await.persist_delay = Some(Duration::from_millis(150));
+        let writer = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.enqueue(message("1", "slow persistence")).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !writer.is_finished(),
+            "the single-thread Tokio worker must stay responsive while persistence blocks"
+        );
+        assert!(writer.await.unwrap().unwrap());
+    }
+
     #[test]
     fn non_discord_provider_ids_do_not_enter_discord_dedup_namespace() {
         let mut payload = message("1545158063651168376", "Teams message");
@@ -1432,35 +1701,120 @@ mod tests {
     }
 
     #[test]
-    fn acknowledged_teams_id_is_not_evicted_after_the_old_count_boundary() {
+    fn acknowledged_teams_ids_fail_closed_at_capacity_and_survive_reload() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
         let first = ProviderEventKey::teams("tenant", "bot", "conversation", "activity-0")
             .expect("valid first Teams key");
+        let now = Utc::now();
         {
             let mut inbox = DurableInbox::load(&path).unwrap();
-            for index in 0..=MAX_PROCESSED_MESSAGE_IDS {
+            for index in 0..MAX_RETAINED_TEAMS_EVENT_KEYS {
+                inbox
+                    .remember_processed_provider_event(
+                        ProviderEventKey::teams(
+                            "tenant",
+                            "bot",
+                            "conversation",
+                            &format!("activity-{index}"),
+                        )
+                        .expect("valid Teams key"),
+                        now,
+                    )
+                    .expect("retain acknowledged Teams identity within capacity");
+            }
+            assert!(matches!(
                 inbox.remember_processed_provider_event(
                     ProviderEventKey::teams(
                         "tenant",
                         "bot",
                         "conversation",
-                        &format!("activity-{index}"),
+                        "activity-over-capacity",
                     )
-                    .expect("valid Teams key"),
-                );
-            }
+                    .expect("valid over-capacity key"),
+                    now,
+                ),
+                Err(CodexQueueError::ProcessedTeamsCapacity)
+            ));
             inbox.persist().expect("persist processed Teams identities");
         }
 
         let inbox = DurableInbox::load(&path).expect("reload processed Teams identities");
         assert_eq!(
             inbox.state.processed_provider_event_keys.len(),
-            MAX_PROCESSED_MESSAGE_IDS + 1
+            MAX_RETAINED_TEAMS_EVENT_KEYS
         );
         assert!(
             inbox.contains_provider_event(&first),
-            "an acknowledged Teams Activity must not become fresh after a count boundary"
+            "an unexpired acknowledged Teams Activity must remain deduplicated"
+        );
+    }
+
+    #[test]
+    fn acknowledged_teams_ids_expire_after_thirty_days_from_local_ack() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let now = Utc::now();
+        let expired = ProviderEventKey::teams("tenant", "bot", "conversation", "expired")
+            .expect("valid expired key");
+        let retained = ProviderEventKey::teams("tenant", "bot", "conversation", "retained")
+            .expect("valid retained key");
+        let mut inbox = DurableInbox::load(&path).unwrap();
+        inbox
+            .remember_processed_provider_event(
+                expired.clone(),
+                now - duration_delta(PROCESSED_TEAMS_RETENTION) - TimeDelta::seconds(1),
+            )
+            .unwrap();
+        inbox
+            .remember_processed_provider_event(retained.clone(), now)
+            .unwrap();
+        inbox.prune_processed_provider_events(now);
+        assert!(!inbox.contains_provider_event(&expired));
+        assert!(inbox.contains_provider_event(&retained));
+    }
+
+    #[test]
+    fn legacy_untimestamped_teams_ids_start_retention_at_upgrade_load() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        std::fs::write(
+            path.join(INBOX_FILE_NAME),
+            serde_json::to_vec(&json!({
+                "next_id": 0,
+                "processed_provider_event_keys": [{
+                    "provider": "teams",
+                    "id": {
+                        "tenant_id": "tenant",
+                        "bot_id": "bot",
+                        "conversation_id": "conversation",
+                        "activity_id": "legacy-activity"
+                    }
+                }],
+                "entries": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded_at = Utc::now();
+        let inbox = DurableInbox::load(&path).expect("load and migrate legacy Teams identity");
+        let migrated = inbox
+            .state
+            .processed_provider_event_keys
+            .front()
+            .expect("migrated identity");
+        assert!(migrated.acknowledged_at >= loaded_at);
+        drop(inbox);
+
+        let persisted: Value = serde_json::from_slice(
+            &std::fs::read(path.join(INBOX_FILE_NAME)).expect("read migrated inbox"),
+        )
+        .expect("decode migrated inbox");
+        assert!(
+            persisted["processed_provider_event_keys"][0]
+                .get("acknowledged_at")
+                .is_some(),
+            "upgrade load must persist the conservative local retention start"
         );
     }
 

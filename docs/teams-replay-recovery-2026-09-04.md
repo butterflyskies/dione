@@ -32,6 +32,12 @@ The inbox lock remains the single-process ownership boundary. The main process
 opens the inbox before the reply-authority store, so two Dione processes cannot
 legitimately mutate these files concurrently.
 
+Inbox and reply-authority filesystem work is dispatched through a serialized
+blocking lane per store rather than running on Tokio workers. Startup loads use
+the same blocking boundary. Worker loss, join failure, and reply-store poison
+are reported as typed failures; no persistence task is detached from its
+caller.
+
 ## Admission and crash windows
 
 Admission uses this order:
@@ -39,9 +45,12 @@ Admission uses this order:
 1. Authenticate and authorize the Activity.
 2. Derive its provider-scoped event key.
 3. Return success immediately if that key is already queued or acknowledged.
-4. Persist a new sealed reply authority.
-5. Insert the notification and event key atomically into the durable inbox.
-6. If insertion reports a race duplicate or fails, durably discard the fresh,
+4. Prune only acknowledged identities whose 30-day local retention has
+   elapsed, then require both retained-identity capacity and an exact live
+   resident route.
+5. Persist a new sealed reply authority.
+6. Insert the notification and event key atomically into the durable inbox.
+7. If insertion reports a race duplicate or fails, durably discard the fresh,
    unexposed authority.
 
 The ordering gives these failure properties:
@@ -54,16 +63,23 @@ The ordering gives these failure properties:
 | Restart before delivery | Notification and original handle survive | The original work can be leased after restart |
 | Restart after delivery, before reply | Queue lease and original handle survive | No duplicate Activity can mint another handle |
 | Duplicate while queued or leased | Existing records unchanged | HTTP admission succeeds without resident wake |
-| Duplicate after acknowledgement | Processed event key remains durable | HTTP admission succeeds without resident wake |
+| Duplicate within 30 days after local acknowledgement | Processed event key remains durable | HTTP admission succeeds without resident wake |
+| Retained-identity capacity exhausted | No new authority or notification | HTTP admission fails closed until an identity expires |
 
-Acknowledged Teams event identities have no count-based eviction in this
-slice. The processed-key portion of the inbox therefore grows monotonically
-with unique completed Teams Activities. This is the explicit storage cost of
-preserving one-work/one-speech for arbitrary delayed Microsoft retries. No
-identity may be removed until a separately reviewed compaction rule establishes
-a replay-retention contract that preserves the same invariant. Discord keeps
-its pre-existing 10,000-message dedup window; the provider namespaces remain
-separate.
+Acknowledged Teams event identities are retained for 30 days from Dione's local
+acknowledgement time. At most 10,000 retained Teams identities may exist: this
+total includes all queued or leased work regardless of age and all unexpired
+acknowledged records. A distinct Activity arriving at capacity fails before
+Dione creates reply authority or wakes the resident; duplicate Activities still
+return success. Legacy acknowledged identities that predate the timestamped
+record format receive the upgrade/load time as their conservative retention
+start, and that migration is persisted immediately.
+
+This contract bounds durable duplicate state but deliberately does not promise
+suppression of a Microsoft replay arriving more than 30 days after Dione's
+local acknowledgement. Such an Activity can be admitted as fresh work after
+its retained identity expires. Discord keeps its pre-existing 10,000-message
+dedup window; the provider namespaces remain separate.
 
 Tests exercise queued and acknowledged duplicates across reload, equal IDs in
 different providers and conversations, queue-failure cleanup, restart before
@@ -102,6 +118,12 @@ The focused acceptance set is:
 - queued and acknowledged Teams IDs remain deduplicated across reload;
 - provider and conversation scope prevent identifier collisions;
 - duplicate admission never retains a fresh opaque handle;
+- a distinct Activity at 10,000 retained Teams identities fails before reply
+  authority creation or resident wake;
+- only acknowledged identities older than 30 days are pruned, while queued and
+  leased identities remain deduplicated;
+- legacy untimestamped identities receive and persist the upgrade/load time as
+  their retention start;
 - the sealed authority survives restart without copying message text;
 - the handle is absent after durable consumption and another reload;
 - an outbound failure after consumption does not restore the handle;
@@ -110,8 +132,7 @@ The focused acceptance set is:
 - malformed or symlinked authority state fails closed;
 - non-regular, oversized, over-count, or oversized-record authority state
   fails closed; and
-- acknowledged Teams identities still deduplicate beyond the prior 10,000-key
-  count boundary.
+- the 10,000-identity capacity and 30-day expiry survive reload.
 
 This is repository evidence only. It does not supersede the earlier correlated
 live Teams receipt, and it does not claim a new Microsoft-edge canary.

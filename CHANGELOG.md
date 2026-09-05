@@ -14,9 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   The new single-tenant Azure Bot Connector edge authenticates inbound
   activities against Microsoft's OpenID/JWKS metadata and the configured app,
   tenant, service host, and exact conversation policy; provider-scoped durable
-  deduplication admits one work item per Activity. Sealed, expiring reply
-  authority survives restart and is consumed durably before one opaque
-  `teams_reply` send. Reply egress remains confined to HTTPS port 443 on the
+  deduplication admits one work item per Activity during a 30-day,
+  10,000-identity fail-closed replay window. Sealed, expiring reply authority
+  survives restart and is consumed durably before one opaque `teams_reply`
+  send. Connector metadata is shared, single-flight cached, and size- and
+  concurrency-bounded. Reply egress remains confined to HTTPS port 443 on the
   configured Bot Connector service host; callers never receive or choose the
   raw `serviceUrl`. Resident operation keeps Discord notification delivery
   alive after stdio detaches, shares bounded cancellation, and supports a
