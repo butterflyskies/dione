@@ -8,7 +8,7 @@ use dione::{
     state::SharedState,
     teams::{AdmissionPolicy, ChannelPolicy},
     teams_credentials::resolve_client_secret,
-    teams_edge::{ClientSecretTokenProvider, TeamsEdge},
+    teams_edge::{BotTokenProvider, ClientSecretTokenProvider, TeamsEdge},
     teams_runtime::{TeamsReplyAuthority, TeamsResidentBridge},
     tracing_channel::{TraceLevelController, TracingChannelLayer},
 };
@@ -67,6 +67,22 @@ fn teams_http_client_builder() -> reqwest::ClientBuilder {
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TEAMS_HTTP_TIMEOUT)
+}
+
+fn spawn_teams_listener<P: BotTokenProvider + Clone + 'static>(
+    bridge: Arc<TeamsResidentBridge<P>>,
+    listen: SocketAddr,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        match dione::teams_runtime::run_listener(bridge, listen, cancel).await {
+            Ok(()) => tracing::info!("Teams resident listener task completed normally"),
+            Err(error) => {
+                // A Teams listener failure must not take Discord down.
+                tracing::error!(%error, "Teams resident listener task failed");
+            }
+        }
+    })
 }
 
 fn main() -> Result<()> {
@@ -299,15 +315,7 @@ async fn run() -> Result<()> {
         let bridge = Arc::new(TeamsResidentBridge::load(edge, codex_queue, &state_dir).await?);
         let authority: Arc<dyn TeamsReplyAuthority> = bridge.clone();
         let teams_cancel = cancel.clone();
-        let handle = tokio::spawn(async move {
-            match dione::teams_runtime::run_listener(bridge, listen, teams_cancel).await {
-                Ok(()) => tracing::info!("Teams resident listener task completed normally"),
-                Err(error) => {
-                    // A Teams listener failure must not take Discord down.
-                    tracing::error!(%error, "Teams resident listener task failed");
-                }
-            }
-        });
+        let handle = spawn_teams_listener(bridge, listen, teams_cancel);
         (Some(authority), Some(handle))
     } else {
         (None, None)
@@ -536,6 +544,78 @@ mod runtime_shutdown_tests {
             started.elapsed() < Duration::from_millis(500),
             "runtime teardown waited for blocking work instead of honoring the bound"
         );
+    }
+}
+
+#[cfg(test)]
+mod teams_process_lifecycle_tests {
+    use super::*;
+    use dione::teams_edge::{BotAccessToken, TeamsEdgeError};
+    use tempfile::TempDir;
+
+    #[derive(Clone)]
+    struct UnusedTokenProvider;
+
+    impl BotTokenProvider for UnusedTokenProvider {
+        async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
+            panic!("bind-failure test must not acquire a token")
+        }
+    }
+
+    #[tokio::test]
+    async fn teams_bind_failure_leaves_discord_process_lifecycle_running() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("occupy Teams listener port");
+        let listen = occupied.local_addr().expect("occupied Teams address");
+        let state_dir = TempDir::new().expect("create process-lifecycle state directory");
+        let state_path = Utf8PathBuf::from_path_buf(state_dir.path().to_owned())
+            .expect("UTF-8 process-lifecycle state path");
+        let queue = CodexEventQueue::load(&state_path).expect("load process-lifecycle queue");
+        let edge = TeamsEdge::new(
+            reqwest::Client::new(),
+            UnusedTokenProvider,
+            AdmissionPolicy {
+                app_id: "app".to_owned(),
+                tenant_id: "tenant".to_owned(),
+                allowed_conversation_id: "conversation/id".to_owned(),
+                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+                channels: BTreeMap::new(),
+            },
+        )
+        .expect("construct process-lifecycle edge");
+        let bridge = Arc::new(
+            TeamsResidentBridge::load(edge, queue, &state_path)
+                .await
+                .expect("load process-lifecycle bridge"),
+        );
+        let process_cancel = CancellationToken::new();
+        let discord_cancel = process_cancel.clone();
+        let mut discord_sentinel = tokio::spawn(async move {
+            discord_cancel.cancelled().await;
+        });
+
+        let teams = spawn_teams_listener(bridge, listen, process_cancel.clone());
+        tokio::time::timeout(Duration::from_secs(1), teams)
+            .await
+            .expect("Teams bind failure returns promptly")
+            .expect("Teams wrapper task joins");
+        assert!(
+            !process_cancel.is_cancelled(),
+            "Teams bind failure must not cancel the shared process lifecycle"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut discord_sentinel)
+                .await
+                .is_err(),
+            "Discord sentinel must remain alive after the Teams task fails"
+        );
+
+        process_cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), discord_sentinel)
+            .await
+            .expect("Discord sentinel observes deliberate process cancellation")
+            .expect("Discord sentinel joins");
     }
 }
 

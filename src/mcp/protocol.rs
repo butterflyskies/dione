@@ -470,9 +470,11 @@ pub(crate) fn tools_list(
             })),
         ]
     });
-    if mode == TransportMode::Codex
-        && let Some(tools) = response["tools"].as_array_mut()
-    {
+    let mut tools = match response["tools"].take() {
+        Value::Array(tools) => tools,
+        _ => Vec::new(),
+    };
+    if mode == TransportMode::Codex {
         tools.extend([
             tool("bind_codex_thread", "Bind live inbound Discord delivery to this exact Codex thread. Call once at startup and after resuming, forking, or switching conversations. Future events move to the new binding; old backlog is not replayed.", json!({
                 "type": "object",
@@ -532,7 +534,7 @@ pub(crate) fn tools_list(
         ]);
     }
     if !evidence_markers_enabled {
-        for tool in response["tools"].as_array_mut().expect("tools is an array") {
+        for tool in &mut tools {
             if matches!(tool["name"].as_str(), Some("reply" | "send_dm")) {
                 tool["inputSchema"]["properties"]
                     .as_object_mut()
@@ -546,12 +548,9 @@ pub(crate) fn tools_list(
         }
     }
     if !teams_reply_enabled {
-        response["tools"]
-            .as_array_mut()
-            .expect("tools is an array")
-            .retain(|tool| tool["name"] != "teams_reply");
+        tools.retain(|tool| tool["name"] != "teams_reply");
     }
-    response
+    json!({ "tools": tools })
 }
 
 pub(crate) fn tool(name: &str, description: &str, input_schema: Value) -> Value {

@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 const OPENID_URL: &str = "https://login.botframework.com/v1/.well-known/openidconfiguration";
 const SCOPE: &str = "https://api.botframework.com/.default";
 const METADATA_REFRESH_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+const FAILED_METADATA_REFRESH_RETRY_SECONDS: u64 = 60;
 const UNKNOWN_KEY_REFRESH_INTERVAL_SECONDS: u64 = 60 * 60;
 const MAX_COLD_AUTHENTICATIONS: usize = 16;
 const MAX_OPENID_BYTES: usize = 64 * 1024;
@@ -125,7 +126,23 @@ pub struct TeamsEdge<P> {
 #[derive(Clone, Default)]
 struct MetadataCache {
     current: Option<CachedMetadata>,
+    last_refresh_attempt: Option<u64>,
     last_unknown_key_refresh: Option<u64>,
+}
+
+impl MetadataCache {
+    fn refresh_retry_limited(&self, now: u64) -> bool {
+        self.last_refresh_attempt.is_some_and(|attempt| {
+            now.saturating_sub(attempt) < FAILED_METADATA_REFRESH_RETRY_SECONDS
+        })
+    }
+
+    fn usable_value(&self) -> Result<crate::teams::FrozenOpenId, TeamsEdgeError> {
+        self.current
+            .clone()
+            .map(|entry| entry.value)
+            .ok_or(TeamsEdgeError::MetadataUnavailable)
+    }
 }
 
 #[derive(Clone)]
@@ -187,6 +204,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
                     value: metadata,
                     fetched_at: now,
                 }),
+                last_refresh_attempt: None,
                 last_unknown_key_refresh: None,
             })),
             metadata_refresh: Arc::new(Mutex::new(())),
@@ -230,9 +248,12 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
     }
 
     async fn metadata(&self, now: u64) -> Result<crate::teams::FrozenOpenId, TeamsEdgeError> {
-        let cached = self.metadata.read().await.current.clone();
-        if let Some(cached) = cached {
+        let cache = self.metadata.read().await.clone();
+        if let Some(cached) = cache.current.clone() {
             if now.saturating_sub(cached.fetched_at) < METADATA_REFRESH_INTERVAL_SECONDS {
+                return Ok(cached.value);
+            }
+            if cache.refresh_retry_limited(now) {
                 return Ok(cached.value);
             }
             // A caller already refreshing stale-but-usable keys must not stop
@@ -240,19 +261,29 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
             let Ok(refresh) = self.metadata_refresh.try_lock() else {
                 return Ok(cached.value);
             };
+            let cache = self.metadata.read().await.clone();
+            if cache.refresh_retry_limited(now)
+                || cache.current.as_ref().is_some_and(|entry| {
+                    now.saturating_sub(entry.fetched_at) < METADATA_REFRESH_INTERVAL_SECONDS
+                })
+            {
+                return cache.usable_value();
+            }
             return self.refresh_metadata(now, refresh).await;
         }
-
         let _cold = self
             .cold_authentication_limit
             .clone()
             .try_acquire_owned()
             .map_err(|_| TeamsEdgeError::AuthenticationLimitClosed)?;
         let refresh = self.metadata_refresh.lock().await;
-        if let Some(cached) = self.metadata.read().await.current.clone()
-            && now.saturating_sub(cached.fetched_at) < METADATA_REFRESH_INTERVAL_SECONDS
+        let cache = self.metadata.read().await.clone();
+        if cache.refresh_retry_limited(now)
+            || cache.current.as_ref().is_some_and(|entry| {
+                now.saturating_sub(entry.fetched_at) < METADATA_REFRESH_INTERVAL_SECONDS
+            })
         {
-            return Ok(cached.value);
+            return cache.usable_value();
         }
         self.refresh_metadata(now, refresh).await
     }
@@ -296,6 +327,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         now: u64,
         _refresh: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<crate::teams::FrozenOpenId, TeamsEdgeError> {
+        self.metadata.write().await.last_refresh_attempt = Some(now);
         let response = self
             .client
             .get(self.openid_url.clone())
@@ -433,7 +465,7 @@ mod tests {
         Form, Json, Router,
         body::{Body, Bytes},
         extract::{OriginalUri, State},
-        http::HeaderMap,
+        http::{HeaderMap, StatusCode},
         routing::{get, post},
     };
     use axum_server::tls_rustls::RustlsConfig;
@@ -1007,6 +1039,80 @@ mod tests {
             Err(TeamsEdgeError::Probe(ProbeError::InvalidHeader(_)))
         ));
         assert_eq!(fixture.openid_requests.load(Ordering::SeqCst), before);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_cold_metadata_refresh_is_shared_by_the_admitted_wave() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/openid",
+            get({
+                let requests = requests.clone();
+                move || {
+                    let requests = requests.clone();
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind failed-metadata fixture");
+        let address = listener.local_addr().expect("failed-metadata address");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let edge = TeamsEdge::with_openid_url(
+            Client::new(),
+            MustNotAcquireToken,
+            fixture_policy(),
+            Url::parse(&format!("http://{address}/openid")).expect("failed-metadata URL"),
+        );
+        let authorization = signed_authorization("https://connector.test/");
+
+        let mut cold = tokio::task::JoinSet::new();
+        for _ in 0..MAX_COLD_AUTHENTICATIONS {
+            let edge = edge.clone();
+            let authorization = authorization.clone();
+            cold.spawn(async move {
+                edge.authenticate(&authorization, &activity(TENANT_ID), NOW)
+                    .await
+            });
+        }
+        while let Some(result) = cold.join_next().await {
+            assert!(
+                result.expect("join failed cold authentication").is_err(),
+                "metadata outage must fail authentication"
+            );
+        }
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "one failed cold wave must produce one metadata request"
+        );
+
+        assert!(matches!(
+            edge.authenticate(&authorization, &activity(TENANT_ID), NOW + 1)
+                .await,
+            Err(TeamsEdgeError::MetadataUnavailable)
+        ));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        assert!(
+            edge.authenticate(
+                &authorization,
+                &activity(TENANT_ID),
+                NOW + FAILED_METADATA_REFRESH_RETRY_SECONDS,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "a new refresh is allowed when the bounded retry interval expires"
+        );
         server.abort();
     }
 
