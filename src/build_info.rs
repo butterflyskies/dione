@@ -4,12 +4,11 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Full git commit SHA the binary was built from, or `"unknown"` when built
-/// outside a git checkout without a `DIONE_GIT_SHA` override.
+/// outside a git checkout with no `.cargo_vcs_info.json` or `VERGEN_GIT_SHA`.
 pub const GIT_SHA: &str = env!("DIONE_GIT_SHA");
 
-/// Git-observed uncommitted or untracked changes in the named inputs at build
-/// time (see `build.rs`); also true if a git probe failed. Not an attestation
-/// of every compiled byte: git-ignored and assume-unchanged files are not seen.
+/// Uncommitted or untracked changes anywhere in the work tree at build time
+/// (`git status --porcelain`, see `build.rs`); also true if vergen failed.
 pub const GIT_DIRTY: bool = const_str_eq(env!("DIONE_GIT_DIRTY"), "true");
 
 /// Length of the abbreviated SHA shown in human-facing output.

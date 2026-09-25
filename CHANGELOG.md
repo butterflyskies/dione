@@ -10,20 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [0.46.5]
 
 ### Added
-- **Build provenance.** A new `build.rs` embeds the git commit SHA and a
-  dirty flag at compile time. `get_version` now also returns `git_sha` (full)
-  and `git_dirty` (bool); existing fields are unchanged. `--version` prints
+- **Build provenance.** `build.rs` uses `vergen-gitcl` (shells out to the
+  system `git`) to embed the git commit SHA and a dirty flag at compile time.
+  `get_version` now also returns `git_sha` (full) and `git_dirty` (bool);
+  existing fields are unchanged. `--version` prints
   `0.x.y (abcdef123456[-dirty])`, and the `dione starting` log line carries
-  `version`, short `git_sha`, and `git_dirty`. Builds outside a git checkout
-  (such as the crates.io tarball) use a `DIONE_GIT_SHA` env override when set
-  at build time, and `unknown` otherwise. `git_dirty` means Git-observed
-  uncommitted or untracked changes in the named inputs (`src`,
-  `build_support`, `build.rs`, `Cargo.toml`, `Cargo.lock`), not an
-  attestation of every compiled byte (git-ignored and assume-unchanged files
-  are not seen); if a git probe fails inside a
-  checkout, the build reports dirty (fail closed) with a cargo warning. The
-  `DIONE_GIT_SHA` override must be a full 40-hex SHA (else ignored with a
-  warning), and inherited `GIT_DIR`-style env vars are ignored.
+  `version`, short `git_sha`, and `git_dirty`. `git_dirty` is
+  `git status --porcelain` over the whole work tree, untracked files
+  included. Builds from the crates.io tarball recover the SHA from
+  `.cargo_vcs_info.json`; `VERGEN_GIT_SHA` / `VERGEN_GIT_DIRTY` set at build
+  time override; otherwise the SHA is `unknown`.
 
 ## [0.46.4]
 

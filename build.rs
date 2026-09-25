@@ -1,35 +1,69 @@
-//! Embed build provenance (git commit SHA and dirty flag) into the binary.
+//! Embed build provenance (git commit SHA and dirty flag) via `vergen-gitcl`.
 //!
-//! Emits `DIONE_GIT_SHA` (full SHA, or "unknown"), `DIONE_GIT_SHA_SHORT`, and
-//! `DIONE_GIT_DIRTY` ("true"/"false") as compile-time env vars.
+//! vergen emits `VERGEN_GIT_SHA` and `VERGEN_GIT_DIRTY` by shelling out to
+//! the system `git`. This script maps them to `DIONE_GIT_SHA`,
+//! `DIONE_GIT_SHA_SHORT`, and `DIONE_GIT_DIRTY`.
 //!
-//! `git_dirty` means Git-observed uncommitted or untracked changes in the named
-//! inputs (`GIT_DIRTY_INPUTS`: src, build_support, build.rs, Cargo.toml,
-//! Cargo.lock). It is not an attestation of every compiled byte: git-ignored
-//! and assume-unchanged files are not seen. If `.git` exists but `git rev-parse HEAD` or `git status`
-//! fails, the build fails closed and reports dirty, with a cargo warning.
+//! - `git_dirty` is `git status --porcelain` over the whole work tree,
+//!   untracked files included (vergen's definition), not a named-inputs list.
+//! - Outside a git checkout vergen emits its `VERGEN_IDEMPOTENT_OUTPUT`
+//!   placeholder; we map that to `"unknown"` / not dirty.
+//! - Override: setting `VERGEN_GIT_SHA` / `VERGEN_GIT_DIRTY` at build time
+//!   makes vergen skip git for that key and pass the value through (used for
+//!   the crates.io tarball). `VERGEN_IDEMPOTENT=1` forces the placeholder.
 //!
-//! Git runs with `-C <manifest dir>` and repo-selecting env vars (`GIT_DIR`,
-//! `GIT_WORK_TREE`, ...) removed, so an inherited git env cannot redirect it.
-//!
-//! Outside a git checkout (for example the crates.io tarball that
-//! `cargo install dione` builds), `DIONE_GIT_SHA` (a full 40-hex SHA; anything
-//! else is ignored with a warning) / `DIONE_GIT_DIRTY` env vars set at build
-//! time are used instead; otherwise the SHA is "unknown".
-//!
-//! Freshness: the script reruns when any input changes (Cargo scans the
-//! input directories recursively by mtime, so unstaged edits and new
-//! untracked files count) or when git metadata that moves HEAD changes
-//! (`HEAD`, `index`, `packed-refs`, and the whole `refs/heads` directory, so
-//! a loose ref appearing over a packed one is seen). Rerunning on every build
-//! was measured and rejected: changed-or-not, Cargo recompiles the crate
-//! after a build script run (~45s no-op rebuild), and a watch path that does
-//! not exist has the same effect, so only existing paths are watched.
+//! Freshness: vergen watches only `.git/HEAD` and the current ref. Its
+//! `rerun-if-changed=build.rs` also disables Cargo's default "any package
+//! file" rerun, so we add the inputs and the git index ourselves; otherwise
+//! an unstaged edit would not flip `git_dirty`.
 
-include!("build_support/git_state.rs");
+use vergen_gitcl::{Emitter, Gitcl};
+
+const PLACEHOLDER: &str = "VERGEN_IDEMPOTENT_OUTPUT";
 
 fn main() {
-    let manifest_dir =
-        std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    emit_cargo_directives(&manifest_dir, GIT_DIRTY_INPUTS, "DIONE");
+    let gitcl = Gitcl::builder()
+        .sha(false)
+        .dirty(true)
+        .vcs_info_fallback(true)
+        .build();
+    let mut out = Vec::new();
+    let ok = Emitter::default()
+        .add_instructions(&gitcl)
+        .and_then(|e| e.emit_to(&mut out))
+        .is_ok();
+    let out = String::from_utf8_lossy(&out);
+    let mut sha = "unknown".to_owned();
+    let mut dirty = !ok;
+    for line in out.lines() {
+        if let Some(v) = line.strip_prefix("cargo:rustc-env=VERGEN_GIT_SHA=") {
+            if v != PLACEHOLDER {
+                sha = v.to_owned();
+            }
+        } else if let Some(v) = line.strip_prefix("cargo:rustc-env=VERGEN_GIT_DIRTY=") {
+            dirty |= v == "true";
+        } else {
+            println!("{line}");
+        }
+    }
+    let short = sha.get(..12).unwrap_or(&sha);
+    println!("cargo:rustc-env=DIONE_GIT_SHA={sha}");
+    println!("cargo:rustc-env=DIONE_GIT_SHA_SHORT={short}");
+    println!("cargo:rustc-env=DIONE_GIT_DIRTY={dirty}");
+    for v in ["VERGEN_GIT_SHA", "VERGEN_GIT_DIRTY"] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
+    for p in ["src", "Cargo.toml", "Cargo.lock"] {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    if let Ok(o) = std::process::Command::new("git")
+        .args(["rev-parse", "--git-path", "index"])
+        .output()
+        && o.status.success()
+    {
+        println!(
+            "cargo:rerun-if-changed={}",
+            String::from_utf8_lossy(&o.stdout).trim()
+        );
+    }
 }
