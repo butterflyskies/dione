@@ -2,9 +2,10 @@
 // (both pull it in with `include!`). Keep it free of `use` items and of
 // Cargo-specific output so it stays a pure function of the repository.
 
-/// Paths whose uncommitted or untracked changes make a build "dirty". This is
-/// every input compiled into the binary; edits elsewhere in the checkout
-/// (docs, CI, tests) do not flip the flag.
+/// The named inputs for the dirty flag: Git-observed uncommitted or untracked
+/// changes here make a build "dirty"; edits elsewhere in the checkout (docs,
+/// CI, tests) do not. Not an attestation of every compiled byte: git-ignored
+/// and assume-unchanged files are not seen.
 #[allow(dead_code)]
 pub const GIT_DIRTY_INPUTS: &[&str] = &["src", "build_support", "build.rs", "Cargo.toml", "Cargo.lock"];
 

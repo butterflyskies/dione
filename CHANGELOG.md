@@ -16,9 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `0.x.y (abcdef123456[-dirty])`, and the `dione starting` log line carries
   `version`, short `git_sha`, and `git_dirty`. Builds outside a git checkout
   (such as the crates.io tarball) use a `DIONE_GIT_SHA` env override when set
-  at build time, and `unknown` otherwise. `git_dirty` means uncommitted or
-  untracked changes in the compiled inputs (`src`, `build_support`,
-  `build.rs`, `Cargo.toml`, `Cargo.lock`); if a git probe fails inside a
+  at build time, and `unknown` otherwise. `git_dirty` means Git-observed
+  uncommitted or untracked changes in the named inputs (`src`,
+  `build_support`, `build.rs`, `Cargo.toml`, `Cargo.lock`), not an
+  attestation of every compiled byte (git-ignored and assume-unchanged files
+  are not seen); if a git probe fails inside a
   checkout, the build reports dirty (fail closed) with a cargo warning. The
   `DIONE_GIT_SHA` override must be a full 40-hex SHA (else ignored with a
   warning), and inherited `GIT_DIR`-style env vars are ignored.

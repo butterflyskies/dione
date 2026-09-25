@@ -3,9 +3,10 @@
 //! Emits `DIONE_GIT_SHA` (full SHA, or "unknown"), `DIONE_GIT_SHA_SHORT`, and
 //! `DIONE_GIT_DIRTY` ("true"/"false") as compile-time env vars.
 //!
-//! `git_dirty` means uncommitted or untracked changes in the compiled inputs
-//! (`GIT_DIRTY_INPUTS`: src, build_support, build.rs, Cargo.toml,
-//! Cargo.lock). If `.git` exists but `git rev-parse HEAD` or `git status`
+//! `git_dirty` means Git-observed uncommitted or untracked changes in the named
+//! inputs (`GIT_DIRTY_INPUTS`: src, build_support, build.rs, Cargo.toml,
+//! Cargo.lock). It is not an attestation of every compiled byte: git-ignored
+//! and assume-unchanged files are not seen. If `.git` exists but `git rev-parse HEAD` or `git status`
 //! fails, the build fails closed and reports dirty, with a cargo warning.
 //!
 //! Git runs with `-C <manifest dir>` and repo-selecting env vars (`GIT_DIR`,

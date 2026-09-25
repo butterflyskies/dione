@@ -7,8 +7,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// outside a git checkout without a `DIONE_GIT_SHA` override.
 pub const GIT_SHA: &str = env!("DIONE_GIT_SHA");
 
-/// Whether the compiled inputs had uncommitted or untracked changes at build
-/// time (see `build.rs`); also true if `git status` failed.
+/// Git-observed uncommitted or untracked changes in the named inputs at build
+/// time (see `build.rs`); also true if a git probe failed. Not an attestation
+/// of every compiled byte: git-ignored and assume-unchanged files are not seen.
 pub const GIT_DIRTY: bool = const_str_eq(env!("DIONE_GIT_DIRTY"), "true");
 
 /// Length of the abbreviated SHA shown in human-facing output.

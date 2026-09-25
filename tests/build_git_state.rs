@@ -270,4 +270,16 @@ fn cargo_rebuild_embeds_new_sha_after_empty_commit() {
         format!("{} false", git(root, &["rev-parse", "HEAD"]))
     );
     assert_ne!(first, second);
+
+    // Source edits must rerun the build script and flip the dirty flag.
+    // Sleep past coarse mtime granularity so Cargo sees each rewrite.
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let main_rs = root.join("src/main.rs");
+    let original = fs::read_to_string(&main_rs).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(&main_rs, format!("{original}// edit\n")).unwrap();
+    assert_eq!(run(), format!("{head} true"));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    git(root, &["checkout", "--", "src/main.rs"]);
+    assert_eq!(run(), format!("{head} false"));
 }
