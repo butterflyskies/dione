@@ -139,10 +139,11 @@ pub fn emit_cargo_directives(repo_dir: &std::path::Path, inputs: &[&str], prefix
 
     let env_sha = std::env::var(&sha_var).ok();
     let env_dirty = std::env::var(&dirty_var).ok();
-    if let Some(raw) = env_sha.as_deref().filter(|s| !s.trim().is_empty()) {
-        if normalize_sha(raw).is_none() {
-            println!("cargo:warning={sha_var} is not a 40-hex SHA; ignoring it");
-        }
+    let rejected = env_sha
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty() && normalize_sha(raw).is_none());
+    if rejected {
+        println!("cargo:warning={sha_var} is not a 40-hex SHA; ignoring it");
     }
     let state = git_state(repo_dir, inputs, env_sha.as_deref(), env_dirty.as_deref());
     if state.status_failed {
