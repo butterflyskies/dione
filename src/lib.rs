@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod batch;
 pub mod bell_rings;
+pub mod build_info;
 pub mod coalesce;
 pub mod codex;
 pub mod config;

@@ -34,10 +34,29 @@ pub async fn set_stderr_level(ctx: &DiagnosticsCtx<'_>, filter: &str) -> Value {
     }
 }
 
-/// Returns the dione version (from Cargo.toml at compile time).
+/// Returns the dione version (from Cargo.toml at compile time) and the git
+/// commit it was built from.
 pub async fn get_version() -> Value {
     json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::build_info::VERSION,
         "name": "dione",
+        "git_sha": crate::build_info::GIT_SHA,
+        "git_dirty": crate::build_info::GIT_DIRTY,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn get_version_reports_git_provenance_alongside_existing_fields() {
+        let v = get_version().await;
+        assert_eq!(v["name"], "dione");
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        let sha = v["git_sha"].as_str().expect("git_sha is a string");
+        assert!(!sha.is_empty());
+        assert_eq!(sha, crate::build_info::GIT_SHA);
+        assert!(v["git_dirty"].is_boolean());
+    }
 }

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.46.5]
+
+### Added
+- **Build provenance.** A new `build.rs` embeds the git commit SHA and a
+  dirty flag at compile time. `get_version` now also returns `git_sha` (full)
+  and `git_dirty` (bool); existing fields are unchanged. `--version` prints
+  `0.x.y (abcdef123456[-dirty])`, and the `dione starting` log line carries
+  `version`, short `git_sha`, and `git_dirty`. Builds outside a git checkout
+  (such as the crates.io tarball) use a `DIONE_GIT_SHA` env override when set
+  at build time, and `unknown` otherwise.
+
 ## [0.46.4]
 
 ### Added

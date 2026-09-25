@@ -22,7 +22,7 @@ use tracing_subscriber::{EnvFilter, prelude::*, reload};
 
 /// Discord MCP channel server for Claude Code and Codex.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = dione::build_info::LONG_VERSION, about)]
 struct Cli {
     /// Tracing filter level (e.g. "info", "debug", "dione=debug,serenity=warn")
     #[arg(long, default_value = "dione=info")]
@@ -144,6 +144,9 @@ async fn main() -> Result<()> {
         .spawn_expiry_task();
 
     tracing::info!(
+        version = dione::build_info::VERSION,
+        git_sha = dione::build_info::short_sha(),
+        git_dirty = dione::build_info::GIT_DIRTY,
         ?state_dir,
         dm_policy = ?config.access.dm_policy,
         "dione starting"
