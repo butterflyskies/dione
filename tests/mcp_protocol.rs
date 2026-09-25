@@ -1278,6 +1278,12 @@ async fn test_get_version_returns_current_version() {
     let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["name"], "dione");
     assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+    let sha = parsed["git_sha"].as_str().expect("git_sha is a string");
+    assert!(
+        sha == "unknown" || (sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())),
+        "git_sha is a full hex SHA or \"unknown\": {sha}"
+    );
+    assert!(parsed["git_dirty"].is_boolean());
 }
 
 #[tokio::test]
