@@ -1,0 +1,20 @@
+{
+  "candidate": "6b323999c70b1e814e69ecb952f5cfcb5d5cd49f",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "environment_whitelist": {
+    "EVENT_NAME": "pull_request",
+    "PR_BASE": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+    "PR_HEAD": "6b323999c70b1e814e69ecb952f5cfcb5d5cd49f"
+  },
+  "files": {
+    "build-before.log": "87303e96b018644eed47344decc5a21bce8c8734a16f5bbdbbdf5b9dc2e5357e",
+    "release-targets.log": "2f3f39418686b7330f9339e21ab4cf2363d756de1dd24df0725bcebfcdaf8783",
+    "semantic-comparison.json": "e94dc8b12ffae0c2499b6842ff2997d8e4d554d82d3f9079af5fe79067fa14d8",
+    "fmt.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "xfmt-baseline.log": "d8346d2b57a4f94e83abed917c2eb297c5d7ef12de64e4ad4d35c96551b399fc",
+    "diff-check.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "release-hygiene.log": "42f0455f7c2d71712169f55ee9e1b34470cc34002693c2d0fbbbcda7b1ec36c6",
+    "candidate.patch": "aa1c6418e562792d83b9cf7bb5ae1b3549141dda6d1d6295f69493956e93a39b",
+    "report.txt": "d3cc8db980e800d9ba628ac41c2814ca6b21f70f86935d2a4418645d779cc5cd"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "result": "PASS",
+  "unchanged": "all other jobs, triggers, permissions, build command and steps",
+  "changes": "native build job name, OS matrix and cache key",
+  "parser": "PyYAML 6.0.1",
+  "runtime_limit": "No macOS or release build executed"
+}

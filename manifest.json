@@ -1,0 +1,142 @@
+{
+  "candidate": "6b323999c70b1e814e69ecb952f5cfcb5d5cd49f",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "transformations": [
+    "Only host-account path prefixes normalized in text artifacts."
+  ],
+  "files": [
+    {
+      "path": "author/build-before.log",
+      "original_sha256": "87303e96b018644eed47344decc5a21bce8c8734a16f5bbdbbdf5b9dc2e5357e",
+      "published_sha256": "87303e96b018644eed47344decc5a21bce8c8734a16f5bbdbbdf5b9dc2e5357e",
+      "bytes": 2745,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/candidate.patch",
+      "original_sha256": "aa1c6418e562792d83b9cf7bb5ae1b3549141dda6d1d6295f69493956e93a39b",
+      "published_sha256": "aa1c6418e562792d83b9cf7bb5ae1b3549141dda6d1d6295f69493956e93a39b",
+      "bytes": 1992,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/clippy-compiled.log",
+      "original_sha256": "e47f1286b1b9b9c4beda996dece9780ebc07ec8f81320100b7c459e376f476bf",
+      "published_sha256": "89701af1c2bc0d529ce77df8813632932acbff0b7ab8eb20eda30395bbf6a74e",
+      "bytes": 15390,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/compiled-manifest.json",
+      "original_sha256": "6abf608870d3d55190cd319d5500b96c2964a1d16ff9dbcd16b86334b9cea782",
+      "published_sha256": "23b87c8e0b8d1ab8294f8f4b57d9ae2d6698ae605c5c8f5121c8c290e47cdf69",
+      "bytes": 2905,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/compiled-verdict.md",
+      "original_sha256": "b2cb3337b6aebe9e746015a4eb1da4a607d55426e942090a11205e2d5bf383f7",
+      "published_sha256": "dc1943e06507f6c0c829b57dc215682a92b54cbabe8c1b062e26cbea7fba2546",
+      "bytes": 1921,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/default-nextest-compiled.log",
+      "original_sha256": "5289b3797f6929d9d19957f95a003155aff2d10362fb7cff33fefdcf68024e11",
+      "published_sha256": "dce93a83df5a84d1eff1e3f9452665a48f84cc7fed7bafaba2dbd2e87784ea28",
+      "bytes": 332640,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/default-nextest-unsandboxed.log",
+      "original_sha256": "7ac5a4348d2e81a9ff7091ccc8a9759760ef63e1f7aa57ff2c90a5e7a4b7a04d",
+      "published_sha256": "7ac5a4348d2e81a9ff7091ccc8a9759760ef63e1f7aa57ff2c90a5e7a4b7a04d",
+      "bytes": 162623,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/diff-check.log",
+      "original_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "published_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/fmt.log",
+      "original_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "published_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/manifest.json",
+      "original_sha256": "69d565c90549b7eb57ae3d6405899173db2b8a4e6bafd3d0fcec93ccaf7d0fda",
+      "published_sha256": "69d565c90549b7eb57ae3d6405899173db2b8a4e6bafd3d0fcec93ccaf7d0fda",
+      "bytes": 1143,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/public-package-compiled.log",
+      "original_sha256": "80b5c17ca6a1e6740c18d9235f58e00b844867f64fde3ade62cc784cae6d0dda",
+      "published_sha256": "acae2abaf9e727f9ec946666d66e99ca7b762c64f96f1a2732874b6580b9ce28",
+      "bytes": 18395,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/release-hygiene.log",
+      "original_sha256": "42f0455f7c2d71712169f55ee9e1b34470cc34002693c2d0fbbbcda7b1ec36c6",
+      "published_sha256": "42f0455f7c2d71712169f55ee9e1b34470cc34002693c2d0fbbbcda7b1ec36c6",
+      "bytes": 136,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/release-targets.log",
+      "original_sha256": "2f3f39418686b7330f9339e21ab4cf2363d756de1dd24df0725bcebfcdaf8783",
+      "published_sha256": "2f3f39418686b7330f9339e21ab4cf2363d756de1dd24df0725bcebfcdaf8783",
+      "bytes": 465,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/report.txt",
+      "original_sha256": "d3cc8db980e800d9ba628ac41c2814ca6b21f70f86935d2a4418645d779cc5cd",
+      "published_sha256": "2220f6847396dca5519097dde642aa08f0d13b7cfd76b3f42155dff87f0e9174",
+      "bytes": 1583,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/sandbox-proptest-regression.txt",
+      "original_sha256": "d8acc185591b50354c9174e93b5eaef1b67aab725c04bc92e91878ccea552255",
+      "published_sha256": "d8acc185591b50354c9174e93b5eaef1b67aab725c04bc92e91878ccea552255",
+      "bytes": 444,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/semantic-comparison.json",
+      "original_sha256": "e94dc8b12ffae0c2499b6842ff2997d8e4d554d82d3f9079af5fe79067fa14d8",
+      "published_sha256": "e94dc8b12ffae0c2499b6842ff2997d8e4d554d82d3f9079af5fe79067fa14d8",
+      "bytes": 252,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "author/xfmt-baseline.log",
+      "original_sha256": "d8346d2b57a4f94e83abed917c2eb297c5d7ef12de64e4ad4d35c96551b399fc",
+      "published_sha256": "d3a45823f236ffa093e7b2ddff77002aad90a21e96908a47fa9417e1d2c7f174",
+      "bytes": 1738,
+      "kind": "author raw, command, or report"
+    },
+    {
+      "path": "review/verdict.md",
+      "original_sha256": "e75e95174132980f75988a43e9d7b2ec0cbcead273f5de69e7d8fd92bdda3eb8",
+      "published_sha256": "e75e95174132980f75988a43e9d7b2ec0cbcead273f5de69e7d8fd92bdda3eb8",
+      "bytes": 2284,
+      "kind": "independent source verdict"
+    },
+    {
+      "path": "checker/combined-verdict.txt",
+      "original_sha256": "fe9d3b429616f6c4e17a5ecc06fe09ccc1e03f0983ef359372e513dc34d85c6b",
+      "published_sha256": "e7feff6be33a60c987fced8cb6d24a2bf12c74ee6c46eb7dad2e0b7f017f7444",
+      "bytes": 2109,
+      "kind": "combined construct verdict"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+# Item 18a native CI label review
+
+SOURCE PASS at `6b323999c70b1e814e69ecb952f5cfcb5d5cd49f`, base `68e6da5efbbb59546abb5acd682ba6fa13a44350`. The revised GitHub CI job name describes the two native builds it actually runs. This is a source review, not a CI run or a verdict on item 18's broader tool and feature differences.
+
+The exact diff changes only `.github/workflows/build.yml` and the corresponding assertion in `tests/public_package.rs`. The CI job changes from `cross-compile` to `native-build`, displays `Native release build` with the runner OS, lists Ubuntu and macOS runners, and keys its cache by that OS. It still runs plain `cargo build --release` with the same checkout, pinned toolchain and read-only permission. The workflow no longer labels a CI build as a universal macOS artifact.
+
+The separate `.github/workflows/release.yml` is unchanged in the candidate. Its macOS release path installs both targets, builds both target binaries and combines them with `lipo`. The package test now checks for the native job, both OS labels and absence of the universal target label in the CI workflow. Existing assertions for Forgejo's trust boundary and the GitHub release path remain in place. The author's parsed YAML comparison is consistent with the direct diff; its raw artifacts were copied and hash-checked, not treated as executable proof.
+
+A scoped repository search found the old name only in a historical changelog entry and a design requirements document. Neither is a live required-check configuration. No active code or script consumer of the old job key was found on the candidate tree. External required-check settings were not inspected or changed, consistent with the standing instruction to stop settings checks. The name change can affect such settings if they exist; the owner should carry that unresolved external dependency under the existing policy.
+
+`git diff --check` passes. `manifest.json` records exact commands, exits, candidate blob hashes and copied author artifacts; `SHA256SUMS` lists the artifact bytes. I did not run Rust tests, CI, a macOS runner or a release build. The accepted claim is truthful source naming, not that a universal artifact was produced. Any later SHA requires fresh review. No publication or merge authority follows.

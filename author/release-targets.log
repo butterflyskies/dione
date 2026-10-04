@@ -1,0 +1,6 @@
+41:          - target: x86_64-unknown-linux-gnu
+43:          - target: universal-apple-darwin
+59:          targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
+66:              cargo auditable build --release --target x86_64-unknown-linux-gnu
+70:              cargo auditable build --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+71:              lipo -create -output dione \

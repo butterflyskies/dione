@@ -1,0 +1,66 @@
+{
+  "candidate_sha": "6b323999c70b1e814e69ecb952f5cfcb5d5cd49f",
+  "exact_base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "worktree": "/home/USER/code/dione-audit-tooling/.openrig/item18/candidate",
+  "source_allowlist": [
+    {
+      "path": ".github/workflows/build.yml",
+      "sha256": "558fe08d8cd0432dfcf9b6bde0bc4540ad8c1db3abdbb208ba50f8ca68be2567"
+    },
+    {
+      "path": "tests/public_package.rs",
+      "sha256": "323f9cc9bdbfcfe8f95e64ac14ca2d796851e8f439db47055516f9937bb510fa"
+    }
+  ],
+  "env_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "/home/USER/code/dione-audit-tooling/.openrig/item18/target"
+  },
+  "commands": [
+    {
+      "id": "focused_public_package",
+      "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item18/candidate",
+      "command": "cargo nextest run --locked --offline --test public_package --no-fail-fast",
+      "raw_log": "public-package-compiled.log",
+      "raw_log_sha256": "80b5c17ca6a1e6740c18d9235f58e00b844867f64fde3ade62cc784cae6d0dda",
+      "exit_code": 0,
+      "execution": "sandboxed"
+    },
+    {
+      "id": "strict_clippy",
+      "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item18/candidate",
+      "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+      "raw_log": "clippy-compiled.log",
+      "raw_log_sha256": "e47f1286b1b9b9c4beda996dece9780ebc07ec8f81320100b7c459e376f476bf",
+      "exit_code": 0,
+      "execution": "sandboxed"
+    },
+    {
+      "id": "default_suite_initial",
+      "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item18/candidate",
+      "command": "cargo nextest run --workspace --locked --offline --no-fail-fast",
+      "raw_log": "default-nextest-compiled.log",
+      "raw_log_sha256": "5289b3797f6929d9d19957f95a003155aff2d10362fb7cff33fefdcf68024e11",
+      "exit_code": 100,
+      "execution": "sandboxed: local listener bind denied"
+    },
+    {
+      "id": "default_suite_rerun",
+      "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item18/candidate",
+      "command": "cargo nextest run --workspace --locked --offline --no-fail-fast",
+      "raw_log": "default-nextest-unsandboxed.log",
+      "raw_log_sha256": "7ac5a4348d2e81a9ff7091ccc8a9759760ef63e1f7aa57ff2c90a5e7a4b7a04d",
+      "exit_code": 0,
+      "execution": "unsandboxed after confirmed bind denial"
+    }
+  ],
+  "sandbox_generated_artifact": {
+    "path": "sandbox-proptest-regression.txt",
+    "sha256": "d8acc185591b50354c9174e93b5eaef1b67aab725c04bc92e91878ccea552255"
+  },
+  "omissions": [
+    "No native macOS/Linux runner or required-context parity claim; these need CI.",
+    "No cargo xfmt green claim: unrelated baseline src/coordination.rs formatting remains red until item21b.",
+    "No cargo package archive run: this item changes only GitHub CI labels and the source-level public_package assertion; focused package boundary tests passed."
+  ]
+}
