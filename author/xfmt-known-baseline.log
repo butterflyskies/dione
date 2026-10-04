@@ -1,0 +1,46 @@
+Diff in /home/USER/code/dione-audit-tooling/.openrig/item21a-ready/candidate/src/coordination.rs:20:
+ 
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+[31m-use std::sync::OnceLock;
+[m[31m-use std::sync::atomic::{AtomicU64, Ordering};
+[m[31m-use std::time::Duration;
+[m[31m-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+[m[31m-use tokio::net::TcpStream;
+[m[31m-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+[m[31m-use tokio::sync::broadcast;
+[m[32m+use std::{
+[m[32m+    sync::{
+[m[32m+        OnceLock,
+[m[32m+        atomic::{AtomicU64, Ordering},
+[m[32m+    },
+[m[32m+    time::Duration,
+[m[32m+};
+[m[32m+use tokio::{
+[m[32m+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+[m[32m+    net::{
+[m[32m+        TcpStream,
+[m[32m+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+[m[32m+    },
+[m[32m+    sync::broadcast,
+[m[32m+};
+[m 
+ /// Read deadline for every request/response exchange: the `hello`
+ /// handshake and the `claim`, `done` and `release` replies. The server
+Diff in /home/USER/code/dione-audit-tooling/.openrig/item21a-ready/candidate/src/coordination.rs:613:
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+[31m-    use std::collections::HashMap;
+[m[31m-    use std::sync::{Arc, Mutex};
+[m[31m-    use tokio::net::TcpListener;
+[m[31m-    use tokio::sync::mpsc;
+[m[31m-    use tokio::task::AbortHandle;
+[m[32m+    use std::{
+[m[32m+        collections::HashMap,
+[m[32m+        sync::{Arc, Mutex},
+[m[32m+    };
+[m[32m+    use tokio::{net::TcpListener, sync::mpsc, task::AbortHandle};
+[m 
+     const CHANNEL: &str = "1550955234304466985";
+     const BOT_A: &str = "111";

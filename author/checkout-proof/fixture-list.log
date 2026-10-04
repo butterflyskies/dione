@@ -1,0 +1,5 @@
+tests/fixtures/gaie-v11/README.md
+tests/fixtures/gaie-v11/cas-blobs/9ba8b09774b2212931628b425971d17ba04e7e8f7f6892bb880f602e4aba9085
+tests/fixtures/gaie-v11/golden-archive.ndjson
+tests/fixtures/gaie-v11/golden-latest-state.json
+tests/fixtures/gaie-v11/producer-expected.normalized.json

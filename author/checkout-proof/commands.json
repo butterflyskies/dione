@@ -1,0 +1,210 @@
+[
+  {
+    "command": [
+      "git",
+      "-c",
+      "core.autocrlf=true",
+      "clone",
+      "--no-hardlinks",
+      "--no-checkout",
+      "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/candidate",
+      "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq"
+    ],
+    "cwd": "None",
+    "exit": 0,
+    "log": "clone.log",
+    "sha256": "b2f15a541fa73eef59cdc39bf99c10b5b40385a933c842ee50084fb3cee23408"
+  },
+  {
+    "command": [
+      "git",
+      "-c",
+      "core.autocrlf=true",
+      "checkout",
+      "--detach",
+      "HEAD"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "checkout.log",
+    "sha256": "e1f34bd36364e2ba4e8a94dc5fbd3109e461369daee900b6c8d2c4cdd3410836"
+  },
+  {
+    "command": [
+      "sh",
+      "scripts/semver-is-greater.sh",
+      "0.48.1",
+      "0.48.0"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "semver.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "cargo",
+      "xfmt",
+      "--check"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 1,
+    "log": "xfmt-check.log",
+    "sha256": "377e4560f9087c30fd2483e234cfb096478f3f08f5847732c348b3e3d34bcc38"
+  },
+  {
+    "command": [
+      "git",
+      "ls-files",
+      "tests/fixtures"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "fixture-list.log",
+    "sha256": "008bbe1068949c0c424fa6d714eae609b1a5a57e4f0ebb0f282d7820708ca627"
+  },
+  {
+    "command": [
+      "git",
+      "ls-files",
+      "scripts/*.sh",
+      ".forgejo/scripts/*.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "script-list.log",
+    "sha256": "a4076d3738754bf034dc09bd633ceea6e826bde9ee4bee0bddeae1f8fe074858"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      ".forgejo/scripts/release-hygiene.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-0.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      "scripts/compare-crate-contents.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-1.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      "scripts/crates-io-package-state.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-2.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      "scripts/semver-is-greater.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-3.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      "scripts/tag-qualified-release.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-4.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      "scripts/verify-crates-io-owners.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-5.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      "scripts/verify-public-package-privacy.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-6.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "sh",
+      "-n",
+      "scripts/workspace-package-version.sh"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "syntax-7.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "cargo",
+      "fmt",
+      "--",
+      "--check"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "plain-fmt-check.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "git",
+      "diff",
+      "--binary"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "diff-before.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "cargo",
+      "xfmt"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "format.log",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "command": [
+      "git",
+      "diff",
+      "--binary"
+    ],
+    "cwd": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/checkout-2_0rqktq",
+    "exit": 0,
+    "log": "diff-after.log",
+    "sha256": "a79f4c1c1c34e0684359458cbcc447d882aa321b19f4992ee3542794a94ce136"
+  }
+]

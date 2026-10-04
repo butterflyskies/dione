@@ -1,0 +1,105 @@
+{
+  "candidate": "ec139f2ac449340af63919764d18d2ccd64235a3",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "privacy_note": "Allowlisted local evidence only. Normalize private absolute checkout paths in publication copies and review each copy before owner publication. No credentials are intentionally included.",
+  "files": [
+    {
+      "seat": "checker",
+      "source": "/home/USER/code/dione-refactor-checker/.openrig/item21a-ec139f2-final-verdict.txt",
+      "kind": "verdict",
+      "bytes": 2894,
+      "sha256": "d8762daa7d00a5c37c2d02be430900caa215ef1f3c3f09458bcf6468850fafc3"
+    },
+    {
+      "seat": "checker",
+      "source": "/home/USER/code/dione-refactor-checker/.openrig/item21a-final-verify.py",
+      "kind": "command-source",
+      "bytes": 2154,
+      "sha256": "2586cd6f2f00c0e6d285851c61ccd0024399c836508ff685ca4b8dd58414578e"
+    },
+    {
+      "seat": "checker",
+      "source": "/home/USER/code/dione-refactor-checker/.openrig/item21a-final-verify.json",
+      "kind": "raw-output",
+      "bytes": 602,
+      "sha256": "d4449ebe214b6ee1d637c76ba6aaef6b761269a0941c2cb2ae5973e06a5065ac"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/manifest.json",
+      "kind": "manifest",
+      "bytes": 3131,
+      "sha256": "20ce54fb50da21c50e18cd0936e3e38d29d529a2167e6b0019063acba5557cb0"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/report.txt",
+      "kind": "report",
+      "bytes": 1108,
+      "sha256": "795dd62945e71479a4ef1a34fd032aa9a14131b626c9fb542d9746ba1c55353b"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/commands.json",
+      "kind": "raw-command-record",
+      "bytes": 5993,
+      "sha256": "60012fdb371d78164c1317dfb7dfaa7f3ab4bcac61846d713d47e187fac4dcd4"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/semver.log",
+      "kind": "raw-output",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/plain-fmt-check.log",
+      "kind": "raw-output",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/xfmt-check.log",
+      "kind": "raw-output",
+      "bytes": 1796,
+      "sha256": "377e4560f9087c30fd2483e234cfb096478f3f08f5847732c348b3e3d34bcc38"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/fixture-list.log",
+      "kind": "raw-output",
+      "bytes": 286,
+      "sha256": "008bbe1068949c0c424fa6d714eae609b1a5a57e4f0ebb0f282d7820708ca627"
+    },
+    {
+      "seat": "author",
+      "source": "/home/USER/code/dione-audit-tooling/.openrig/item21a-ready/checkout-proof/script-list.log",
+      "kind": "raw-output",
+      "bytes": 280,
+      "sha256": "a4076d3738754bf034dc09bd633ceea6e826bde9ee4bee0bddeae1f8fe074858"
+    },
+    {
+      "seat": "reviewer",
+      "source": "/home/USER/code/dione-assurance-contracts/.openrig/item21a-ready-review/manifest.json",
+      "kind": "manifest",
+      "bytes": 14097,
+      "sha256": "3bf3e1b42932c72c5b1a244c47b91d842273c00ac644e944f9b22000e61de2de"
+    },
+    {
+      "seat": "reviewer",
+      "source": "/home/USER/code/dione-assurance-contracts/.openrig/item21a-ready-review/verdict.md",
+      "kind": "verdict",
+      "bytes": 1928,
+      "sha256": "90092520281cc853aef716f3dab135e0962a4e41c3a95b651e64b19d130a8e64"
+    },
+    {
+      "seat": "reviewer",
+      "source": "/home/USER/code/dione-assurance-contracts/.openrig/item21a-ready-review/SHA256SUMS",
+      "kind": "hash-record",
+      "bytes": 746,
+      "sha256": "3b54afdf49616ff6a13bd3e1c465557118ed6553c2fef7526a2f168416dad808"
+    }
+  ]
+}

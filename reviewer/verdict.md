@@ -1,0 +1,9 @@
+# Revised item 21a source review
+
+SOURCE PASS at `ec139f2ac449340af63919764d18d2ccd64235a3`, base `68e6da5efbbb59546abb5acd682ba6fa13a44350`. This review supersedes my earlier item 21a verdict at `7e35a711a772d8a334d5a2bf924f6684b2d5bee6` only for the revised proposal. The old verdict remains evidence for the old SHA and does not approve this one.
+
+The new candidate changes exactly `.gitattributes` and the README build guidance. LF attributes cover scripts and build configuration, while `tests/fixtures/** -text` preserves fixture bytes. README describes WSL development, Linux Git/Rust, pinned toolchain and the helper commands. The existing CI, justfile and Cargo alias are byte unchanged, so this diff does not introduce a new CI formatter command or touch release/tag authority, package privacy or product behavior. `git diff --check` passes in my clone.
+
+I inspected the author's fresh `core.autocrlf=true` checkout commands and verified the hashes for 18 raw command outputs, 26 author artifacts and both candidate blobs. The retained checkout shows the semver shell helper and script syntax passing, fixture bytes matching Git blobs, and ordinary format checks passing. These are author executions, not tests rerun by this reviewer. The `cargo xfmt --check` discrepancy in unchanged coordinator imports remains baseline red. The README's existing Rust 1.93 statement remains reserved for item 23. Existing checkouts are not automatically renormalized by new attributes.
+
+This source verdict does not establish that `just`, compiled tests, package gates or CI have run. Final integration must retain the chosen formatter alignment work and reconcile item 23 documentation without transferring this verdict to a new SHA. `manifest.json` records the exact reviewer commands, source blobs and hashed author evidence allowlist. No product edits, builds, production calls, credentials, publication or merge were involved.

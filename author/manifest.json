@@ -1,0 +1,41 @@
+{
+  "candidate": "ec139f2ac449340af63919764d18d2ccd64235a3",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "environment_whitelist": {
+    "EVENT_NAME": "pull_request",
+    "PR_BASE": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+    "PR_HEAD": "ec139f2ac449340af63919764d18d2ccd64235a3"
+  },
+  "source_sha256": {
+    ".gitattributes": "a05b284a694d6ca656cd04ffbdb4c160cd7453a1635154341574424a5686c3a7",
+    "README.md": "d3e23b30f78096079a06db1c0a3dbdce9894983a313a9e3330150dbe60df658d"
+  },
+  "artifact_sha256": {
+    "checks.json": "9a5d10b2afe8eb7837a2bc9896e0c15507b3c32a89f05282b616810bc93b7f2e",
+    "fmt.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "xfmt-known-baseline.log": "8d205fadbda27554a9cce087cd77e01f096b4fe8268d6568d1ad6c9accee5f38",
+    "diff-check.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "release-hygiene.log": "a43616e4956cb7bbbda21aac8aa84ebbf2ec5ea7f2d04655f6e9b6000ea6e954",
+    "candidate.patch": "d147cc557b5ebceff5602338205f2a7f76be2971b1ea15bd3ba5ea73fb2e5462",
+    "report.txt": "795dd62945e71479a4ef1a34fd032aa9a14131b626c9fb542d9746ba1c55353b",
+    "checkout-proof/clone.log": "b2f15a541fa73eef59cdc39bf99c10b5b40385a933c842ee50084fb3cee23408",
+    "checkout-proof/script-list.log": "a4076d3738754bf034dc09bd633ceea6e826bde9ee4bee0bddeae1f8fe074858",
+    "checkout-proof/checkout.log": "e1f34bd36364e2ba4e8a94dc5fbd3109e461369daee900b6c8d2c4cdd3410836",
+    "checkout-proof/plain-fmt-check.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/semver.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/syntax-6.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/diff-after.log": "a79f4c1c1c34e0684359458cbcc447d882aa321b19f4992ee3542794a94ce136",
+    "checkout-proof/format.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/syntax-3.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/syntax-7.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/syntax-1.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/syntax-4.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/xfmt-check.log": "377e4560f9087c30fd2483e234cfb096478f3f08f5847732c348b3e3d34bcc38",
+    "checkout-proof/syntax-0.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/syntax-5.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/fixture-list.log": "008bbe1068949c0c424fa6d714eae609b1a5a57e4f0ebb0f282d7820708ca627",
+    "checkout-proof/syntax-2.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/diff-before.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "checkout-proof/commands.json": "60012fdb371d78164c1317dfb7dfaa7f3ab4bcac61846d713d47e187fac4dcd4"
+  }
+}

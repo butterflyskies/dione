@@ -1,0 +1,8 @@
+.forgejo/scripts/release-hygiene.sh
+scripts/compare-crate-contents.sh
+scripts/crates-io-package-state.sh
+scripts/semver-is-greater.sh
+scripts/tag-qualified-release.sh
+scripts/verify-crates-io-owners.sh
+scripts/verify-public-package-privacy.sh
+scripts/workspace-package-version.sh

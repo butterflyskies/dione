@@ -1,0 +1,19 @@
+{
+  "candidate": "ec139f2ac449340af63919764d18d2ccd64235a3",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "changed_source_hashes_verified": 2,
+  "author_artifact_hashes_verified": 26,
+  "unchanged_gate_source_blobs_verified": [
+    "justfile",
+    ".cargo/config.toml",
+    ".forgejo/workflows/linux.yml",
+    ".github/workflows/build.yml",
+    "src/coordination.rs",
+    "Cargo.toml",
+    "Cargo.lock"
+  ],
+  "fresh_autocrlf_checkout_head": "ec139f2ac449340af63919764d18d2ccd64235a3",
+  "script_syntax_commands_passed": 8,
+  "plain_fmt_passed": true,
+  "xfmt_known_baseline_failed": true
+}
