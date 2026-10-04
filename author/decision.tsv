@@ -1,0 +1,2 @@
+ts	phase	decision	why	evidence	result
+2026-10-04T19:46:50Z	PR468	Strengthen native-build contract and correct P-03/P-13 requirements	Lain review2269 found whole-file substring assertions admit --target and moved-step mutants, while docs misattribute release targets to CI	evidence/pr468-p3/manifest.md; old-predicate-red.log; local exact94fb12d	Predicate-level red confirmed both mutants; exact source correction committed; fmt/diff-check/hygiene pass; Rust green and independent reviews pending

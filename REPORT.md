@@ -1,0 +1,13 @@
+# PR468 review 2269 P3 evidence
+
+Existing PR: https://forgejo.svc.echoes/lacuna/dione/pulls/468
+
+Canonical main/base: `6339319299711c7b87826fb943fee0dd3b8b511d`. Reviewed published parent: `d85d8b52449dd0d6e12b7c0661c431bfc42db348`. Local corrective HEAD: `94fb12d30905602be123e5bb2beb8a3c0bb323fb`. The correction patch changes only `tests/public_package.rs` and `docs/design/requirements.md`; the cumulative main-to-head patch also contains the already-reviewed `.github/workflows/build.yml` change. The workflow blob itself is unchanged from the published parent.
+
+The published whole-file predicate accepted a `--target` build and a build step moved into another job. `author/old-predicate-red.log` records those false accepts, and `source-review/predicate-probe.log` records independent old/new acceptance: baseline true/true, targeted true/false, moved true/false. At the corrective HEAD, `author/public-package.log` records 19/19 focused tests passing, including both compiled mutation regressions; `author/clippy.log` records strict all-target Clippy passing. Formatting, diff check and exact-base release hygiene exited 0. `author/build-guard.log` records exact source blobs, Rust toolchain and the two-job dedicated target. Empty process-scan output records no remaining build process on that target. Original command exits and all hashes are in `author/manifest.md` and `MANIFEST.json`.
+
+`source-review/verdict.md` is an independent scoped source PASS; `checker/technical-construct.md` is a scoped technical construct PASS. These reviews do not establish fresh Forgejo CI, final house/human review, macOS runner parity, publication or merge at `94fb12d30905602be123e5bb2beb8a3c0bb323fb`. The prior published-head CI result does not transfer. Item18b and item19 descendants still depend on the older parent and require restack and renewed checks after the final PR468 head is known.
+
+`author/manifest.md` is the original staged author record: its earlier "compiled checks pending" and "checker construct pending" sentences predate the passing command entries and checker verdict now included here. This report states the final status of this local packet; the original record is retained byte-for-byte apart from path normalization.
+
+This packet is a fixed allowlist of 20 evidence files plus this report, `MANIFEST.json` and `SHA256SUMS`. Original evidence files are preserved in their local workspaces. Exported copies have only local path normalization. Source and exported SHA256 values, byte counts and replacement counts are in `MANIFEST.json`; all exported payload hashes are in `SHA256SUMS`. No product file, managed agent/config file, credential or external publication is included.

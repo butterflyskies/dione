@@ -1,0 +1,3 @@
+baseline: old=True new=True
+target-flag: old=True new=False
+moved-step: old=True new=False

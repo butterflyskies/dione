@@ -1,0 +1,173 @@
+{
+  "base": "6339319299711c7b87826fb943fee0dd3b8b511d",
+  "entries": [
+    {
+      "bytes": 1327,
+      "export_sha256": "dd6155d19d3a1478adc4b0e138dff82c0eeba208049ef554fc14d3afa8e7d0b4",
+      "path": "author/old-predicate-probe.py",
+      "path_replacements": 0,
+      "source_label": "author/old-predicate-probe.py",
+      "source_sha256": "dd6155d19d3a1478adc4b0e138dff82c0eeba208049ef554fc14d3afa8e7d0b4"
+    },
+    {
+      "bytes": 128,
+      "export_sha256": "7d15801d01e72b88c885cb802087f9d6cadfcff6b0bac3c8de8384e536f0228b",
+      "path": "author/old-predicate-red.log",
+      "path_replacements": 0,
+      "source_label": "author/old-predicate-red.log",
+      "source_sha256": "7d15801d01e72b88c885cb802087f9d6cadfcff6b0bac3c8de8384e536f0228b"
+    },
+    {
+      "bytes": 378,
+      "export_sha256": "7ea3f37b4c802af9c8f016fd97d4e9a12c66948143fea14eaef602ff515f5782",
+      "path": "author/build-guard.log",
+      "path_replacements": 1,
+      "source_label": "author/build-guard.log",
+      "source_sha256": "bb782204cdfb4769e48d145f1334dd10e880938b5cee1bae9bd49be93620fe09"
+    },
+    {
+      "bytes": 2624,
+      "export_sha256": "60b09eb783e2f3967097974aaff4e551bc7271afebcde09fc5b951d90509aca0",
+      "path": "author/public-package.log",
+      "path_replacements": 1,
+      "source_label": "author/public-package.log",
+      "source_sha256": "4a38078138de839b78e99c48c297e58dddd3dd4bd9daa2227ebae886b31ebc08"
+    },
+    {
+      "bytes": 119,
+      "export_sha256": "19d73b08907778cf2a0247e5876acb4818af217ac4763a6fa92ee2b74a1491ff",
+      "path": "author/clippy.log",
+      "path_replacements": 1,
+      "source_label": "author/clippy.log",
+      "source_sha256": "fcc11252ce94e2851092d868489e3ec93012fc528b5e3c2a304a483f5fd32c47"
+    },
+    {
+      "bytes": 0,
+      "export_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "path": "author/fmt.log",
+      "path_replacements": 0,
+      "source_label": "author/fmt.log",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 0,
+      "export_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "path": "author/diff-check.log",
+      "path_replacements": 0,
+      "source_label": "author/diff-check.log",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 136,
+      "export_sha256": "e5a79b3431f8f10aa5e47bc13205895ac645ef9d2158a2dacc6f8a5fe06b2a7b",
+      "path": "author/hygiene.log",
+      "path_replacements": 0,
+      "source_label": "author/hygiene.log",
+      "source_sha256": "e5a79b3431f8f10aa5e47bc13205895ac645ef9d2158a2dacc6f8a5fe06b2a7b"
+    },
+    {
+      "bytes": 0,
+      "export_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "path": "author/process-scan.log",
+      "path_replacements": 0,
+      "source_label": "author/process-scan.log",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "bytes": 3999,
+      "export_sha256": "dd586b8edc1d2ff435f30c0e3c879f5b09cf058ebfcef764aa97b731d8341949",
+      "path": "author/manifest.md",
+      "path_replacements": 2,
+      "source_label": "author/manifest.md",
+      "source_sha256": "58d4d40d4ed4c8f9b6637156d06474926ebb990781d13c0bdd7a82a01d270ab4"
+    },
+    {
+      "bytes": 3220,
+      "export_sha256": "76d7806dde4c927a6e8235757d5acea9fb4815b8327eb18d12df69c39bef1ef4",
+      "path": "source-review/verdict.md",
+      "path_replacements": 0,
+      "source_label": "source-review/verdict.md",
+      "source_sha256": "76d7806dde4c927a6e8235757d5acea9fb4815b8327eb18d12df69c39bef1ef4"
+    },
+    {
+      "bytes": 91,
+      "export_sha256": "bbe8a8675cf030e2858817e0a3b5cb2d7068bd3d8d673ca1895bf50c425c871e",
+      "path": "source-review/predicate-probe.log",
+      "path_replacements": 0,
+      "source_label": "source-review/predicate-probe.log",
+      "source_sha256": "bbe8a8675cf030e2858817e0a3b5cb2d7068bd3d8d673ca1895bf50c425c871e"
+    },
+    {
+      "bytes": 175,
+      "export_sha256": "2072e7a7270c0fa430f5ae95b89a4b926a2c999212b39720692b6aa0f1daa684",
+      "path": "source-review/verify-source.log",
+      "path_replacements": 0,
+      "source_label": "source-review/verify-source.log",
+      "source_sha256": "2072e7a7270c0fa430f5ae95b89a4b926a2c999212b39720692b6aa0f1daa684"
+    },
+    {
+      "bytes": 4828,
+      "export_sha256": "70e0fd4f3a4b12e394830abc9291f0c36eafe0ad0c4a38ef683847ad6e517386",
+      "path": "source-review/verify-source.sh",
+      "path_replacements": 1,
+      "source_label": "source-review/verify-source.sh",
+      "source_sha256": "4286e75e2c085ba4811922f2d8937001276fd9cf6eeb264c7adea88c3e6626ab"
+    },
+    {
+      "bytes": 5079,
+      "export_sha256": "76f354ea54a160cabff6572c78c534143bc5b1e71c09b8ea9782b4064f7cd465",
+      "path": "source-review/correction.diff",
+      "path_replacements": 0,
+      "source_label": "source-review/correction.diff",
+      "source_sha256": "76f354ea54a160cabff6572c78c534143bc5b1e71c09b8ea9782b4064f7cd465"
+    },
+    {
+      "bytes": 349,
+      "export_sha256": "7cec61a560503b6e8bc7e0f52fa94150ed6e8ec12542e8bddd21955b498369ff",
+      "path": "source-review/boundary-blobs.txt",
+      "path_replacements": 0,
+      "source_label": "source-review/boundary-blobs.txt",
+      "source_sha256": "7cec61a560503b6e8bc7e0f52fa94150ed6e8ec12542e8bddd21955b498369ff"
+    },
+    {
+      "bytes": 2202,
+      "export_sha256": "996df85bf43a239df9a4cad9ec817de5e054a8c31b40fa21b69f53869c821f76",
+      "path": "checker/technical-construct.md",
+      "path_replacements": 2,
+      "source_label": "checker/technical-construct.md",
+      "source_sha256": "4a8da9ed073de9bd9fb30af09fbea3e69cf72163b7cf570d2f0eeb4c26588bc4"
+    },
+    {
+      "bytes": 496,
+      "export_sha256": "2f46dfc81368aaad7da452898a21cee5742b6b426055a296a0aa64441fe52da5",
+      "path": "author/decision.tsv",
+      "path_replacements": 1,
+      "source_label": "PR468 P3 decision row",
+      "source_sha256": "e45ee4b84cf0977bb905c0ad081e6bcbfa047d017dc4133d4cd2a038f2cc1674"
+    },
+    {
+      "bytes": 5079,
+      "export_sha256": "76f354ea54a160cabff6572c78c534143bc5b1e71c09b8ea9782b4064f7cd465",
+      "path": "patches/correction.diff",
+      "path_replacements": 0,
+      "source_label": "git diff d85..94fb12d",
+      "source_sha256": "76f354ea54a160cabff6572c78c534143bc5b1e71c09b8ea9782b4064f7cd465"
+    },
+    {
+      "bytes": 5988,
+      "export_sha256": "acde43d7cbbcf964833a46c2615e24f011e8943b9ee3e4ffd9a815fb39ad474f",
+      "path": "patches/main-to-head.diff",
+      "path_replacements": 0,
+      "source_label": "git diff main633..94fb12d",
+      "source_sha256": "acde43d7cbbcf964833a46c2615e24f011e8943b9ee3e4ffd9a815fb39ad474f"
+    }
+  ],
+  "evidence_file_count": 20,
+  "head": "94fb12d30905602be123e5bb2beb8a3c0bb323fb",
+  "parent": "d85d8b52449dd0d6e12b7c0661c431bfc42db348",
+  "path_replacements": 9,
+  "pr": "https://forgejo.svc.echoes/lacuna/dione/pulls/468",
+  "report_sha256": "9eea19db67cb51bdf111b881fb00dcc1a2058b29405e913a97b42df9cb6085bd",
+  "scope": "local sanitized evidence for owner publication; no fresh CI or house verdict",
+  "task_id": "dione-pr468-94fb-evidence-export"
+}

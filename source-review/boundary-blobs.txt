@@ -1,0 +1,5 @@
+.github/workflows/release.yml	8ddda41772abd8b45d96e9ca0ae928b00e595047
+.forgejo/workflows/linux.yml	e3be623f3c850d436535da2437f483e67a8ee9dc
+.forgejo/workflows/release-hygiene.yml	77a88b9b42a4d2a4dd52239e8ec6c2d135dafe2c
+scripts/tag-qualified-release.sh	09c69612b9fbbdde85359d1fa6e3e81f4d7b78e8
+CHANGELOG.md	0327f108d543e20395abee991cc9c844bfd8e039
