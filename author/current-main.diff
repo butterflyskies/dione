@@ -1,0 +1,49 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index 3a0fe03..cc4cdb6 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -36,15 +36,12 @@ jobs:
+       - run: cargo clippy -- -D warnings
+       - run: cargo nextest run --workspace --no-fail-fast
+ 
+-  cross-compile:
++  native-build:
++    name: Native release build (${{ matrix.os }})
+     strategy:
+       fail-fast: false
+       matrix:
+-        include:
+-          - target: x86_64-unknown-linux-gnu
+-            os: ubuntu-latest
+-          - target: universal-apple-darwin
+-            os: macos-latest
++        os: [ubuntu-latest, macos-latest]
+     runs-on: ${{ matrix.os }}
+     permissions:
+       contents: read
+@@ -55,7 +52,7 @@ jobs:
+           toolchain: "1.98.0"
+       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+         with:
+-          key: ${{ matrix.target }}
++          key: ${{ matrix.os }}
+       - run: cargo build --release
+ 
+   msrv:
+diff --git a/tests/public_package.rs b/tests/public_package.rs
+index 757f5c5..c998d92 100644
+--- a/tests/public_package.rs
++++ b/tests/public_package.rs
+@@ -866,8 +866,10 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
+     assert!(!std::path::Path::new(".github/workflows/tag-release.yml").exists());
+     assert!(github_release.contains("gh release create \"$TAG_NAME\" --verify-tag"));
+ 
+-    assert!(github_ci.contains("cross-compile:"));
+-    assert!(github_ci.contains("target: x86_64-unknown-linux-gnu"));
++    assert!(github_ci.contains("native-build:"));
++    assert!(github_ci.contains("name: Native release build (${{ matrix.os }})"));
++    assert!(github_ci.contains("os: [ubuntu-latest, macos-latest]"));
++    assert!(!github_ci.contains("universal-apple-darwin"));
+     assert!(github_ci.contains("cargo build --release"));
+     assert!(github_release.contains("dione-${TAG_NAME}-${{ matrix.target }}"));
+     assert!(!workflow.contains("macos-latest"));

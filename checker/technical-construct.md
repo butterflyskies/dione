@@ -1,0 +1,9 @@
+# PR468 exact-head technical construct verdict
+
+**Technical construct PASS** for published PR468 head `d85d8b52449dd0d6e12b7c0661c431bfc42db348` on main `6339319299711c7b87826fb943fee0dd3b8b511d`. This does not approve merging. The pending lain-construct review request `2259` and human review remain separate.
+
+The ordinary merge retains previous PR head `6b323999c70b1e814e69ecb952f5cfcb5d5cd49f` as a parent. Main-to-head changes only `.github/workflows/build.yml` and `tests/public_package.rs`; `git diff --check`, plain fmt, and exact-base release hygiene passed. The workflow uses native Ubuntu/macOS release builds, with package assertions matching that contract. Independent [source review](<local-workspace>/dione-assurance-contracts/.openrig/pr468-d85-review/verdict.md) found no defect in the two-file diff. Owner authenticated that the existing PR branch and PR head both point to `d85d8b5`.
+
+Owner's token-free [exact-head CI capture](<local-workspace>/dione-refactor/.openrig/ci/pr468-current-status.json) reports aggregate success. Forgejo Linux CI run 310 passed Formatting, Clippy, Tests, Public package boundary, Rust 1.98 MSRV, and Dependency audit; the annotated tag job was skipped for this PR as expected. Release Hygiene run 311 passed. These statuses explicitly name head `d85d8b5`. The old run 296 Tests failure belongs to previous head `6b32399` and remains historical evidence; the ten isolated focused passes on that older tree were never used to relabel it green.
+
+I did not independently rerun Rust tests or macOS builds at `d85d8b5`. I relied on the authenticated exact-head Forgejo checks for compiled gates and the independent Git/source review for the candidate diff. Fresh lain-construct and human review outcomes are pending. No merge or permission change occurred here.
