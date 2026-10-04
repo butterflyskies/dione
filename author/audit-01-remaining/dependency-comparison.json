@@ -1,0 +1,8 @@
+{
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "candidate": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "lockfiles_equal_except_root_version": true,
+  "deny_config_identical": true,
+  "candidate_lock_sha256": "0ddef49ddc7f8821741289d1e857ab34add6e2ef5344f5bd33d6c2dac4cf32fe",
+  "manifests_equal_except_root_version": true
+}

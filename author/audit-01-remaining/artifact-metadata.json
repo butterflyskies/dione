@@ -1,0 +1,14 @@
+{
+  "vcs": {
+    "git": {
+      "sha1": "61c1567a32fc862ffda7104dcf7361175dcf10b1"
+    },
+    "path_in_vcs": ""
+  },
+  "sha256": "2e7b9b3d523160064504885c1557dcfcd9191614661445acffa03af65dc998ea",
+  "members": 226,
+  "coordination_files_present": false,
+  "source_status_porcelain": "",
+  "source_lock_sha256": "0ddef49ddc7f8821741289d1e857ab34add6e2ef5344f5bd33d6c2dac4cf32fe",
+  "deny_binary_sha256": "b329e25933d01c36dd7c47d84ea5716694f9b7caf53a5003d45674703a8ed54a"
+}

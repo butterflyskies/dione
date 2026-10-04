@@ -1,0 +1,4 @@
+ts	phase	decision	why	evidence	result
+2026-10-04T01:17:19.124171+00:00	evidence	Publish retained run output separately from product commit	User requires inspectable proof while reviewed product SHA remains unchanged	README.md	59 artifacts selected
+2026-10-04T01:17:19.124171+00:00	evidence	Replace inaccurate supplementary checker command record with a fresh owner capture	Recorded argv did not identify actual invocation; do not invent historical provenance	owner/release-hygiene-command.json	exit 0 in clean exact candidate checkout
+2026-10-04T01:17:19.124171+00:00	review	Retain historical author and independent review evidence with explicit limits	Full author runs predate commit; independent probes and archive identity have narrower direct claims	checker/audit-01-combined-verdict.txt	construct PASS; human review pending

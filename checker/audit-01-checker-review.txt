@@ -1,0 +1,25 @@
+Audit item 1 checker review in progress
+
+Candidate 61c1567a32fc862ffda7104dcf7361175dcf10b1.
+Parent/base 68e6da5efbbb59546abb5acd682ba6fa13a44350 verified with git show after local fetch.
+Checker branch review/audit-01-candidate.
+
+Inspected full diff. Only messaging.rs and Cargo.toml/Cargo.lock/CHANGELOG.md changed. Public function signatures and saved-only JSON remain unchanged. Production helper exclusively opens destinations, retries AlreadyExists, writes and flushes through the reserved handle. There is no exists-then-write race. Other create failures are reported per attachment. Destination cleanup follows a successful exclusive open and write/flush failure; no protection against an external actor replacing that pathname is claimed.
+
+No blocking code finding from checker source inspection so far. Numeric retry cost grows with occupied names. Cancellation may leave partial unreturned files. Writes are flushed, not fsynced. Tests exercise public download_attachment with local HTTP and filesystem, not a copied filename algorithm. Mid-write/disk-full failure is untested. New tests preserve earlier saved bytes, check returned paths through outbound gate, check saved-only response and per-attachment warnings, and cover directories/dangling symlinks. Final judgment awaits both independent roles.
+
+Checker-run checks
+EVENT_NAME=pull_request PR_BASE=68e6da5efbbb59546abb5acd682ba6fa13a44350 PR_HEAD=61c1567a32fc862ffda7104dcf7361175dcf10b1 sh .forgejo/scripts/release-hygiene.sh passed with 0.48.0 to 0.48.1 and matching changelog.
+git diff --check BASE HEAD passed.
+cargo fmt -- --check passed; log .openrig/audit-01-checker-fmt.log.
+
+Author evidence inspected directly
+audit-01-checks.sh defines the seven full check commands and audit-01-checks.tsv records exit 0 for each. Actual logs show default nextest 1467 passed/1 skipped, feature nextest 1479 passed/1 skipped, production oneshot 4 passed, completed release build and completed Clippy variants. Baseline focused log reports 1 pass/4 failures and fixed focused log reports 5 passes. These are author executions, not independent checker test runs. Independent focused execution and package/privacy checks belong to review.verification.
+
+Formatting exception remains explicit. Author xfmt-check log names only coordination.rs. That file is unchanged by candidate. Comparison against worker3 baseline formatter output is recorded separately; cargo xfmt --check is not claimed passing.
+
+Review assignments
+dione-audit-01-correctness-61c1567 owns independent correctness/security review.
+dione-audit-01-verification-61c1567 owns independent behavior/release/package review and the single heavy reviewer build slot.
+Parent qitem-20261003235809-ba575ed8 remains open until combined verdict.
+No publication, merge or final construct acceptance yet.

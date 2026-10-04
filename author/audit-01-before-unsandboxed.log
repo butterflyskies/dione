@@ -1,0 +1,96 @@
+   Compiling dione v0.48.0 (/home/USER/code/dione-refactor-worker1)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 40.78s
+────────────
+ Nextest run ID bc073f3e-487b-4fea-920a-7aafd6321208 with nextest profile: default
+    Starting 5 tests across 1 binary (1238 tests skipped)
+        FAIL [   0.033s] (1/5) dione mcp::tools::messaging::tests::attachment_download_skips_existing_directories
+  stdout ───
+
+    running 1 test
+    test mcp::tools::messaging::tests::attachment_download_skips_existing_directories ... FAILED
+
+    failures:
+
+    failures:
+        mcp::tools::messaging::tests::attachment_download_skips_existing_directories
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'mcp::tools::messaging::tests::attachment_download_skips_existing_directories' (2003968) panicked at src/mcp/tools/messaging.rs:3233:9:
+    assertion `left == right` failed: {"saved":[]}
+      left: 0
+     right: 1
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 4 tests still running
+        FAIL [   0.034s] (2/5) dione mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes
+  stdout ───
+
+    running 1 test
+    test mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes ... FAILED
+
+    failures:
+
+    failures:
+        mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes' (2003967) panicked at src/mcp/tools/messaging.rs:3185:13:
+    assertion `left == right` failed: previously returned /tmp/.tmpkWvkpB/inbox/0-image.png was overwritten
+      left: "/bytes/1/0"
+     right: "/bytes/2/0"
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.034s] (3/5) dione mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks
+  stdout ───
+
+    running 1 test
+    test mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks ... FAILED
+
+    failures:
+
+    failures:
+        mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks' (2003970) panicked at src/mcp/tools/messaging.rs:3254:9:
+    publication must not follow a dangling symlink
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.035s] (4/5) dione mcp::tools::messaging::tests::attachment_download_sanitizes_names_and_keeps_partial_success
+        FAIL [   0.037s] (5/5) dione mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes
+  stdout ───
+
+    running 1 test
+    test mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes ... FAILED
+
+    failures:
+
+    failures:
+        mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.02s
+
+  stderr ───
+
+    thread 'mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes' (2003969) panicked at src/mcp/tools/messaging.rs:3161:13:
+    assertion `left == right` failed: previously returned /tmp/.tmp9j0qbF/inbox/0-image.png was overwritten
+      left: "/bytes/3/0"
+     right: "/bytes/1/0"
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.041s] 5 tests run: 1 passed, 4 failed, 1238 skipped
+        FAIL [   0.033s] (1/5) dione mcp::tools::messaging::tests::attachment_download_skips_existing_directories
+        FAIL [   0.034s] (2/5) dione mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes
+        FAIL [   0.034s] (3/5) dione mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks
+        FAIL [   0.037s] (5/5) dione mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes
+error: test run failed

@@ -1,0 +1,45 @@
+Audit item 1 remaining gate evidence
+
+Candidate 61c1567a32fc862ffda7104dcf7361175dcf10b1, version 0.48.1.
+Assignment dione-audit-01-remaining-gates. PR 463 is owner-managed.
+Source copy source/ is a no-hardlinks local clone checked out detached at the exact candidate. Initial git status --porcelain was empty. Managed AGENTS.md and .openrig in the original checkout were preserved. No source or release metadata changes are authorized or made.
+
+Build scheduling: checker granted the two-job lane at 00:26Z after correctness released its proof lane. Full package compilation started only after that grant, using the isolated clone's default target. No shared target and no extra heavy lane.
+
+Dependency audit completed with exit 0:
+PATH=<local tools/bin>:$PATH CARGO_BUILD_JOBS=2 cargo deny --locked --all-features check
+Log: deny-check.log. Results: advisories ok, bans ok, licenses ok, sources ok.
+Tool: cargo-deny 0.20.2. Official prebuilt x86_64-unknown-linux-musl release installed only beneath this evidence directory. Archive digest 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f matches both official GitHub release API digest and published .sha256 file. See tool-integrity.txt and deny-release.json.
+
+Supported install source: https://embarkstudios.github.io/cargo-deny/cli/index.html
+Release: https://github.com/EmbarkStudios/cargo-deny/releases/tag/0.20.2
+Pinned CI action 3c6349835b2b7b196a839186cb8b78e02f7b5f25 declares deny_version=0.20.2 in its Dockerfile and defaults to --all-features. Copies are deny-Dockerfile and deny-action.yml. Version matches the pinned action, but this WSL invocation is not full Docker CI runner parity. Advisory/registry data reflects the local run rather than a retained CI snapshot.
+
+Warnings retained: 56 duplicate-version warnings and one yanked-crate warning for yoke-derive 0.8.3. dependency-comparison.json proves Cargo.lock package records are equal to baseline 68e6da5efbbb59546abb5acd682ba6fa13a44350 except the Dione root version, and deny.toml is byte-identical. This finding applies to unchanged dependencies, not a new item 1 dependency. No lockfile update or policy suppression was used. Candidate lockfile digest remains 0ddef49ddc7f8821741289d1e857ab34add6e2ef5344f5bd33d6c2dac4cf32fe.
+
+Package command in progress:
+CARGO_BUILD_JOBS=2 cargo package -p dione --locked
+No --no-verify or --allow-dirty. package.log shows Packaging, 226 files, then Verifying and compilation. The package command also reports the inherited yanked-crate warning. Final .crate is not yet published; embedded VCS metadata and archive privacy remain pending until compilation succeeds.
+
+Reporting correction: an initial owner update prematurely described the archive's embedded SHA before the final archive existed. A correction immediately distinguished verified clean source identity from pending archive identity. Final evidence below will be based on the real archive.
+
+FINAL RESULTS
+
+Full package verification exited 0. Exact command:
+CARGO_BUILD_JOBS=2 cargo package -p dione --locked
+Working directory: /home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source
+The log shows compilation from source/target/package/dione-0.48.1 and successful completion of the dev profile in 7m 11s. This is actual package compilation, not --no-verify.
+
+Archive privacy exited 0. Exact command in the same source directory:
+sh scripts/verify-public-package-privacy.sh target/package/dione-0.48.1.crate
+privacy.log is empty because the script succeeded silently.
+
+Final archive: /home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source/target/package/dione-0.48.1.crate
+SHA256: 2e7b9b3d523160064504885c1557dcfcd9191614661445acffa03af65dc998ea
+226 members. The actual archived .cargo_vcs_info.json records git.sha1 61c1567a32fc862ffda7104dcf7361175dcf10b1 and no dirty flag. No .openrig members. Evidence: artifact-metadata.json.
+
+Isolated source git status --porcelain remains empty; Cargo.lock digest is unchanged. Original worker checkout remains at 61c1567 with only its preexisting AGENTS.md modification and untracked .openrig. No product source, metadata, lockfile, permission-mode, or repository configuration changes were made. No push or merge.
+
+Cargo-deny passed as recorded above, with warnings retained. The manifest is also equal to baseline after normalizing only the root version, recorded in dependency-comparison.json. A separate baseline audit was unnecessary because dependency records, manifest feature/dependency settings, and deny policy are unchanged. The known baseline xfmt mismatch remains outside this assignment and is not resolved by these successful gates.
+
+All package, privacy, and audit processes have exited. The granted build lane is released back to checker coordination. Owner receives these results for PR 463; full CI runner parity is not claimed.

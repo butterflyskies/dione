@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.87s
+────────────
+ Nextest run ID 40e7465a-6e40-42ad-9517-e15a811e8ebb with nextest profile: default
+    Starting 4 tests across 1 binary
+        PASS [   0.017s] (1/4) dione::oneshot_send malformed_config_refuses_without_echoing_token_bytes
+        PASS [   0.034s] (2/4) dione::oneshot_send production_binary_has_no_endpoint_override
+        PASS [   0.034s] (3/4) dione::oneshot_send binary_never_leaks_token_bytes_on_either_stream
+        PASS [   0.038s] (4/4) dione::oneshot_send binary_never_logs_config_values_from_a_valid_config
+────────────
+     Summary [   0.038s] 4 tests run: 4 passed, 0 skipped

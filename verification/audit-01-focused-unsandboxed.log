@@ -1,0 +1,11 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.76s
+────────────
+ Nextest run ID 6b34b46a-dee3-45c3-a14b-052bfa5e4441 with nextest profile: default
+    Starting 5 tests across 1 binary (1238 tests skipped)
+        PASS [   0.048s] (1/5) dione mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes
+        PASS [   0.049s] (2/5) dione mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks
+        PASS [   0.049s] (3/5) dione mcp::tools::messaging::tests::attachment_download_skips_existing_directories
+        PASS [   0.050s] (4/5) dione mcp::tools::messaging::tests::attachment_download_sanitizes_names_and_keeps_partial_success
+        PASS [   0.056s] (5/5) dione mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes
+────────────
+     Summary [   0.062s] 5 tests run: 5 passed, 1238 skipped

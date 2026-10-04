@@ -1,0 +1,19 @@
+{
+  "archive": "/home/USER/code/dione-review-verification/.openrig/audit-01/package-source/target/package/dione-0.48.1.crate",
+  "members": 226,
+  "vcs": {
+    "git": {
+      "sha1": "61c1567a32fc862ffda7104dcf7361175dcf10b1"
+    },
+    "path_in_vcs": ""
+  },
+  "clean_git_status": true,
+  "checked_source_bytes": [
+    "AGENTS.md",
+    "src/mcp/tools/messaging.rs",
+    "Cargo.lock",
+    "Cargo.toml.orig",
+    "CHANGELOG.md"
+  ],
+  "openrig_or_target_members": false
+}

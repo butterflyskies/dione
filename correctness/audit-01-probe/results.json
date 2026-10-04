@@ -1,0 +1,16 @@
+[
+  {
+    "mode": "concurrent",
+    "fixture": "/home/USER/code/dione-review-correctness/.openrig/audit-01-probe/concurrent-j8u5lgnz",
+    "exit_code": 0,
+    "stdout": "PASS: 32 concurrent saves have unique paths and exact bytes; prior file, directory, live and dangling symlinks preserved\n",
+    "stderr": ""
+  },
+  {
+    "mode": "write-failure",
+    "fixture": "/home/USER/code/dione-review-correctness/.openrig/audit-01-probe/write-failure-wil6exom",
+    "exit_code": 0,
+    "stdout": "CONTROL: write_all returned Ok; flush returned EFBIG; partial file contains 8 bytes\nPASS: post-open EFBIG propagates, partial file removed, prior bytes preserved, later write succeeds\n",
+    "stderr": ""
+  }
+]

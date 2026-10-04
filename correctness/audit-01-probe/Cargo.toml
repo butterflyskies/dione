@@ -1,0 +1,8 @@
+[package]
+name = "audit-01-probe"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[dependencies]
+camino = "=1.2.6"
+tokio = { version = "=1.53.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync"] }

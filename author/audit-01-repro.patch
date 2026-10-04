@@ -1,0 +1,196 @@
+diff --git a/src/mcp/tools/messaging.rs b/src/mcp/tools/messaging.rs
+index d5df480..0ab1a41 100644
+--- a/src/mcp/tools/messaging.rs
++++ b/src/mcp/tools/messaging.rs
+@@ -2209,6 +2209,7 @@ mod tests {
+         state::new_state,
+     };
+     use std::sync::atomic::{AtomicUsize, Ordering};
++    use tracing::instrument::WithSubscriber;
+     use tokio::{
+         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+         net::TcpListener,
+@@ -3079,6 +3080,183 @@ mod tests {
+         )
+     }
+ 
++    async fn attachment_download_fixture(
++        filenames: Vec<String>,
++        concurrent_downloads: bool,
++    ) -> (MessagingCtx, tempfile::TempDir, tokio::task::JoinHandle<()>) {
++        let directory = tempfile::tempdir().expect("attachment inbox fixture");
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        let barrier = concurrent_downloads.then(|| Arc::new(tokio::sync::Barrier::new(2)));
++        let server = tokio::spawn(async move {
++            let mut requests = tokio::task::JoinSet::new();
++            loop {
++                let (stream, _) = listener.accept().await.unwrap();
++                let filenames = filenames.clone();
++                let barrier = barrier.clone();
++                requests.spawn(async move {
++                    let mut reader = tokio::io::BufReader::new(stream);
++                    let mut request_line = String::new();
++                    reader.read_line(&mut request_line).await.unwrap();
++                    loop {
++                        let mut header = String::new();
++                        if reader.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
++                            break;
++                        }
++                    }
++                    let path = request_line.split_whitespace().nth(1).unwrap();
++                    let (status, body) = if path.contains("/messages/") {
++                        let message_id = path.rsplit('/').next().unwrap().parse::<u64>().unwrap();
++                        let attachments = filenames.iter().enumerate().map(|(index, filename)| {
++                            let url = format!("http://{address}/bytes/{message_id}/{index}");
++                            json!({
++                                "id": (index + 1).to_string(),
++                                "filename": filename,
++                                "size": 3,
++                                "url": url,
++                                "proxy_url": url,
++                            })
++                        }).collect::<Vec<_>>();
++                        ("200 OK", wire_message(message_id, "", "2026-08-15T09:00:00.000000+00:00", json!(attachments)).to_string())
++                    } else {
++                        if let Some(barrier) = barrier {
++                            barrier.wait().await;
++                        }
++                        let index = path.rsplit('/').next().unwrap().parse::<usize>().unwrap();
++                        if filenames[index] == "missing.png" {
++                            ("404 Not Found", "missing".to_owned())
++                        } else {
++                            ("200 OK", path.to_owned())
++                        }
++                    };
++                    let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
++                    reader.get_mut().write_all(response.as_bytes()).await.unwrap();
++                });
++                while requests.try_join_next().is_some() {}
++            }
++        });
++        let http = serenity::http::HttpBuilder::new("fake")
++            .proxy(format!("http://{address}"))
++            .ratelimiter_disabled(true)
++            .build();
++        let mut raw = Config::default();
++        raw.channels.push(ChannelConfig { id: "42".into(), ..Default::default() });
++        let mut ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), Arc::new(http));
++        ctx.state_dir = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
++        (ctx, directory, server)
++    }
++
++    #[tokio::test]
++    async fn attachment_download_repeated_names_preserve_returned_bytes() {
++        let (ctx, _directory, server) = attachment_download_fixture(vec!["image.png".into()], false).await;
++        let mut saved = Vec::new();
++        for message_id in [1, 1, 2, 3] {
++            let result = download_attachment(&ctx, ChannelId::new(42), MessageId::new(message_id)).await;
++            let paths = result["saved"].as_array().expect("saved array");
++            assert_eq!(paths.len(), 1, "{result}");
++            saved.push((paths[0].as_str().unwrap().to_owned(), format!("/bytes/{message_id}/0")));
++        }
++        for (path, expected) in &saved {
++            assert!(OutboundGate::check_file_send(camino::Utf8Path::new(path), &ctx.state_dir));
++            assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), *expected, "previously returned {path} was overwritten");
++        }
++        let distinct = saved.iter().map(|(path, _)| path).collect::<std::collections::HashSet<_>>();
++        assert_eq!(distinct.len(), saved.len(), "repeated downloads are independent copies");
++        server.abort();
++    }
++
++    #[tokio::test]
++    async fn attachment_download_concurrent_names_preserve_returned_bytes() {
++        let (ctx, _directory, server) = attachment_download_fixture(vec!["image.png".into()], true).await;
++        let inbox = ctx.state_dir.join("inbox");
++        tokio::fs::create_dir_all(&inbox).await.unwrap();
++        tokio::fs::write(inbox.join("image.png"), b"existing").await.unwrap();
++        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
++            tokio::join!(
++                download_attachment(&ctx, ChannelId::new(42), MessageId::new(1)),
++                download_attachment(&ctx, ChannelId::new(42), MessageId::new(2)),
++            )
++        }).await.expect("concurrent fixture requests completed");
++        for (result, message_id) in [(&first, 1), (&second, 2)] {
++            let paths = result["saved"].as_array().expect("saved array");
++            assert_eq!(paths.len(), 1, "{result}");
++            let path = paths[0].as_str().unwrap();
++            assert!(OutboundGate::check_file_send(camino::Utf8Path::new(path), &ctx.state_dir));
++            assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), format!("/bytes/{message_id}/0"), "previously returned {path} was overwritten");
++        }
++        assert_ne!(first["saved"][0], second["saved"][0]);
++        assert_eq!(tokio::fs::read_to_string(inbox.join("image.png")).await.unwrap(), "existing");
++        server.abort();
++    }
++
++    #[tokio::test]
++    async fn attachment_download_sanitizes_names_and_keeps_partial_success() {
++        let (ctx, _directory, server) = attachment_download_fixture(vec!["../[image];.png".into(), "missing.png".into(), "x".repeat(300), "image.png".into()], false).await;
++        let log_path = ctx.state_dir.join("failures.log");
++        let subscriber = tracing_subscriber::fmt()
++            .without_time()
++            .with_ansi(false)
++            .with_max_level(tracing::Level::WARN)
++            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log_path).unwrap()))
++            .finish();
++        let result = download_attachment(&ctx, ChannelId::new(42), MessageId::new(1))
++            .with_subscriber(subscriber)
++            .await;
++        let warnings = tokio::fs::read_to_string(log_path).await.unwrap();
++        assert!(warnings.contains("failed to download attachment"), "{warnings}");
++        assert!(warnings.contains("/bytes/1/1"), "download warning identifies its attachment: {warnings}");
++        assert!(warnings.contains("failed to write attachment to inbox"), "{warnings}");
++        assert!(warnings.contains(&"x".repeat(300)), "write warning identifies its attachment: {warnings}");
++        assert_eq!(result.as_object().unwrap().len(), 1, "saved-only response contract");
++        let paths = result["saved"].as_array().expect("saved array");
++        assert_eq!(paths.len(), 2, "{result}");
++        for (path, index) in paths.iter().zip([0, 3]) {
++            let path = camino::Utf8Path::new(path.as_str().unwrap());
++            assert_eq!(path.parent(), Some(ctx.state_dir.join("inbox").as_path()));
++            assert!(path.file_name().unwrap().ends_with("image.png"));
++            assert!(OutboundGate::check_file_send(path, &ctx.state_dir));
++            assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), format!("/bytes/1/{index}"));
++        }
++        server.abort();
++    }
++
++    #[tokio::test]
++    async fn attachment_download_skips_existing_directories() {
++        let (ctx, _directory, server) = attachment_download_fixture(vec!["image.png".into()], false).await;
++        let inbox = ctx.state_dir.join("inbox");
++        for name in ["image.png", "0-image.png", "1-image.png"] {
++            let occupied = inbox.join(name);
++            tokio::fs::create_dir_all(&occupied).await.unwrap();
++            tokio::fs::write(occupied.join("keep"), b"existing").await.unwrap();
++        }
++        let result = download_attachment(&ctx, ChannelId::new(42), MessageId::new(1)).await;
++        assert_eq!(result["saved"].as_array().unwrap().len(), 1, "{result}");
++        let path = camino::Utf8Path::new(result["saved"][0].as_str().unwrap());
++        assert!(OutboundGate::check_file_send(path, &ctx.state_dir));
++        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "/bytes/1/0");
++        for name in ["image.png", "0-image.png", "1-image.png"] {
++            assert_eq!(tokio::fs::read_to_string(inbox.join(name).join("keep")).await.unwrap(), "existing");
++        }
++        server.abort();
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn attachment_download_does_not_follow_existing_symlinks() {
++        let (ctx, _directory, server) = attachment_download_fixture(vec!["image.png".into()], false).await;
++        let inbox = ctx.state_dir.join("inbox");
++        tokio::fs::create_dir_all(&inbox).await.unwrap();
++        let outside = ctx.state_dir.join("outside.png");
++        std::os::unix::fs::symlink(&outside, inbox.join("image.png")).unwrap();
++        std::os::unix::fs::symlink(&outside, inbox.join("1-image.png")).unwrap();
++        let result = download_attachment(&ctx, ChannelId::new(42), MessageId::new(1)).await;
++        assert_eq!(result["saved"].as_array().unwrap().len(), 1, "{result}");
++        assert!(!outside.exists(), "publication must not follow a dangling symlink");
++        assert!(OutboundGate::check_file_send(camino::Utf8Path::new(result["saved"][0].as_str().unwrap()), &ctx.state_dir));
++        assert_eq!(tokio::fs::read_to_string(result["saved"][0].as_str().unwrap()).await.unwrap(), "/bytes/1/0");
++        server.abort();
++    }
++
+     async fn fake_discord_http() -> (
+         Arc<serenity::http::Http>,
+         Arc<std::sync::Mutex<Vec<(String, String)>>>,

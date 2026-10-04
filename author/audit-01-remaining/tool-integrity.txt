@@ -1,0 +1,3 @@
+cargo-deny archive SHA256 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+Matches GitHub release API digest and published checksum.
+Binary extracted from cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny.

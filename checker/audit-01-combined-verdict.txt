@@ -1,0 +1,36 @@
+Audit item 1 combined construct verdict
+
+PASS for the scoped attachment-collision construct review at exact candidate 61c1567a32fc862ffda7104dcf7361175dcf10b1, base 68e6da5efbbb59546abb5acd682ba6fa13a44350. No confirmed candidate-specific correctness, security, behavior or compatibility defect remains from the two independent reviewer roles and checker inspection. Release metadata 0.48.1 is included in the reviewed SHA. This is not an all-gates-green claim, human review, publication action or merge authorization. Any new SHA invalidates this verdict.
+
+Reviewer records
+Correctness row dione-audit-01-correctness-61c1567 is done with PASS. Report /home/USER/code/dione-review-correctness/.openrig/audit-01-correctness-review.md.
+Verification row dione-audit-01-verification-61c1567 handed off scoped PASS through qitem-20261004001708-83b88b61, absorbed by checker. Report /home/USER/code/dione-review-verification/.openrig/audit-01/review.md.
+Checker evidence /home/USER/code/dione-refactor-checker/.openrig/audit-01-checker-review.txt.
+
+Independent evidence checked
+Verification ran the actual download_attachment HTTP/filesystem fixtures on this SHA. All five passed after an authorized loopback rerun. Initial sandbox failures were fixture-bind failures, not behavioral results. The successful log is /home/USER/code/dione-review-verification/.openrig/audit-01-focused-unsandboxed.log.
+Correctness extracted the exact candidate helper, checked byte identity and candidate-locked dependency versions, and ran 32 concurrent saves plus an actual child-scoped RLIMIT_FSIZE write failure. The raw Tokio control returned Ok from write_all then EFBIG from flush. The candidate helper returned the error, removed its partial destination, preserved prior bytes and allowed a later successful save. Both child processes exited 0. Results /home/USER/code/dione-review-correctness/.openrig/audit-01-probe/results.json were read by checker.
+Verification built a clean exact-SHA package archive with --no-verify and ran archive privacy checks. Archive VCS metadata names this exact SHA, selected source bytes match Git, and no .openrig or target members occur. Checker read archive-evidence.json and review commands. This establishes packaging/privacy, not compilation of the packaged crate.
+Checker independently ran release-hygiene against exact base/head, git diff --check and plain cargo fmt -- --check successfully. Full four-file diff and consumer behavior inspected.
+
+Author evidence read, not independently repeated in full
+Default nextest 1467 passed/1 skipped; feature nextest 1479 passed/1 skipped; default production oneshot 4 passed; standard and both CI Clippy variants completed; optimized release build completed. Checker and verification inspected actual logs and the command/status script. Original baseline focused run recorded 1 pass/4 failures. These are author-run records, not independent reruns or cryptographic proof of source at invocation.
+
+Outstanding repository-gate evidence
+1. cargo xfmt --check still fails on unchanged coordination.rs. Candidate output is identical after path normalization to independently checked baseline output. Plain CI formatting passes. The baseline failure is not waived or labeled passing.
+2. Full cargo package --locked archive compilation was not run. Clean package creation with --no-verify and privacy checks do not replace it.
+3. cargo-deny is absent locally; dependency audit was not run. The unchanged locked yoke-derive 0.8.3 is yanked, which is not by itself a vulnerability finding.
+4. Independent nextest is 0.9.144, while CI pins 0.9.136. CI parity is not claimed.
+Owner must carry these limitations into the finished PR and obtain required gate results. Construct PASS does not make absent checks pass or waive repository requirements.
+
+Residual scope
+No crash/fsync durability, cancellation cleanup, hostile local pathname replacement protection, bounded collision-search cost, external downstream compilation or non-Linux behavior is established. Partial files can remain after cancellation or cleanup failure. Mid-write ordinary failure is now independently exercised. Saved-only response and warning-based per-attachment diagnostics are preserved by the approved compatibility choice. Streamed byte limits belong to item 3.
+
+Disposition
+Return exact reviewed SHA to owner for the authorized PR workflow and item3 base planning. Owner owns publication. Human review of finished PR remains required. DO NOT MERGE. Reviewers performed no product edits or publication.
+
+Prove It Works shaped the verdict by requiring actual handler tests, exact-helper failure evidence and real archive inspection. Make Operations Idempotent shaped repeated-download and retry review while keeping intentional independent-copy semantics explicit.
+
+00:35Z gate evidence addendum
+
+Worker1 completed the owner-assigned remaining gates at the unchanged exact candidate. Checker read /home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/report.txt and actual package/audit log completion lines plus artifact-metadata.json. Full cargo package -p dione --locked compiled the packaged crate successfully in a clean isolated exact-SHA clone, without --no-verify or --allow-dirty; archive privacy passed. cargo deny --locked --all-features check with verified local cargo-deny 0.20.2 passed advisories, bans, licenses and sources. These author-run results close missing local gate evidence items 2 and 3 above; they are not independent checker reruns. Existing duplicate-version and yoke-derive yanked warnings remain, with unchanged dependencies and policy documented. Baseline xfmt failure and lack of full CI-runner parity remain explicit. Candidate SHA and construct verdict unchanged. Owner manages PR 463; no merge.

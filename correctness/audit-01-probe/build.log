@@ -1,0 +1,12 @@
+     Locking 9 packages to latest Rust 1.98.0 compatible versions
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.26
+   Compiling quote v1.0.47
+   Compiling camino v1.2.6
+   Compiling syn v3.0.6
+   Compiling pin-project-lite v0.2.17
+   Compiling bytes v1.12.1
+   Compiling tokio-macros v2.7.2
+   Compiling tokio v1.53.1
+   Compiling audit-01-probe v0.0.0 (/home/USER/code/dione-review-correctness/.openrig/audit-01-probe)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.62s

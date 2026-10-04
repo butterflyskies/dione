@@ -1,0 +1,6 @@
+{
+  "candidate": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "source": "src/mcp/tools/messaging.rs",
+  "helper_sha256": "235386052cf43d28989f1480c36b3a637aa4b0364cacca298c7f59fca5b4763d",
+  "method": "verbatim extraction; no edits"
+}

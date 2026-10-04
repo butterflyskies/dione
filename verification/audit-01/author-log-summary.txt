@@ -1,0 +1,10 @@
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-oneshot-production.log:1:    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.87s
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-oneshot-production.log:10:     Summary [   0.038s] 4 tests run: 4 passed, 0 skipped
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-release.log:480:    Finished `release` profile [optimized] target(s) in 20m 37s
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-clippy-feature.log:2:    Finished `dev` profile [unoptimized + debuginfo] target(s) in 29.79s
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-clippy-ci.log:69:    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 21s
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-clippy.log:460:    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5m 23s
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-nextest-feature.log:2:    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 34s
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-nextest-feature.log:1486:     Summary [  55.339s] 1479 tests run: 1479 passed, 1 skipped
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-nextest.log:2:    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 07s
+/home/USER/code/dione-refactor-worker1/.openrig/audit-01-nextest.log:1482:     Summary [ 559.311s] 1467 tests run: 1467 passed (1 slow), 1 skipped

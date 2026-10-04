@@ -1,0 +1,5 @@
+   Packaging dione v0.48.1 (/home/USER/code/dione-review-verification/.openrig/audit-01/package-source)
+warning: package `yoke-derive v0.8.3` in Cargo.lock is yanked in registry `crates-io`
+  |
+  = help: consider updating to a version that is not yanked
+    Packaged 226 files, 3.8MiB (841.1KiB compressed)

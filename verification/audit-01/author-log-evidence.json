@@ -1,0 +1,47 @@
+{
+  "clippy": {
+    "finished": [
+      "Finished `dev` profile [unoptimized + debuginfo] target(s) in 5m 23s"
+    ],
+    "warning_or_error_lines": []
+  },
+  "clippy-ci": {
+    "finished": [
+      "Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 21s"
+    ],
+    "warning_or_error_lines": []
+  },
+  "clippy-feature": {
+    "finished": [
+      "Finished `dev` profile [unoptimized + debuginfo] target(s) in 29.79s"
+    ],
+    "warning_or_error_lines": []
+  },
+  "release": {
+    "finished": [
+      "Finished `release` profile [optimized] target(s) in 20m 37s"
+    ],
+    "warning_or_error_lines": []
+  },
+  "nextest": {
+    "finished": [
+      "Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 07s",
+      "Summary [ 559.311s] 1467 tests run: 1467 passed (1 slow), 1 skipped"
+    ],
+    "warning_or_error_lines": []
+  },
+  "nextest-feature": {
+    "finished": [
+      "Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 34s",
+      "Summary [  55.339s] 1479 tests run: 1479 passed, 1 skipped"
+    ],
+    "warning_or_error_lines": []
+  },
+  "oneshot-production": {
+    "finished": [
+      "Finished `test` profile [unoptimized + debuginfo] target(s) in 0.87s",
+      "Summary [   0.038s] 4 tests run: 4 passed, 0 skipped"
+    ],
+    "warning_or_error_lines": []
+  }
+}

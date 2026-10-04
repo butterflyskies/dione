@@ -1,0 +1,10 @@
+{
+  "exit_code": 0,
+  "tool_version": "0.20.2",
+  "command": "cargo deny --locked --all-features check",
+  "warning_counts": {
+    "duplicate": 56,
+    "yanked": 1
+  },
+  "checks": "advisories ok, bans ok, licenses ok, sources ok"
+}

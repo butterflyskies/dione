@@ -1,0 +1,16 @@
+{
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "candidate": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "unchanged_public_declaration_lines": true,
+  "unchanged_check_outbound_and_download_url": true,
+  "manifest_only_root_version_changed": true,
+  "lock_only_root_version_changed": true,
+  "unchanged_files": [
+    "src/mcp/dispatch.rs",
+    "src/mcp/protocol.rs",
+    "src/gate.rs",
+    "src/lib.rs",
+    "deny.toml"
+  ],
+  "limits": "Source-level compatibility check; no external downstream compilation."
+}
