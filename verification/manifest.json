@@ -1,0 +1,100 @@
+{
+  "created_at": "2026-10-04T02:20:01.506348+00:00",
+  "candidate": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "base": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "publisher": "dev.owner; reviewer has not published",
+  "allowlist_only": true,
+  "sanitization": "Export copies replace /home/syn with /home/reviewer. Original logs are unchanged and their hashes retained. No stdout content is rewritten otherwise.",
+  "inspection_limits": "Known credential patterns checked only in explicitly allowlisted files. No credential files, broad environment dumps, Git config, raw runtime transcripts, targets, or whole .openrig trees are included. Pattern absence is not a universal secret detector.",
+  "private_data_flags": [
+    "Original local account paths redacted in exports.",
+    "Clone names and temporary fixture paths remain as evidence context."
+  ],
+  "gaps": [
+    "Author raw red/full gate/package logs are in a separate author bundle and must be published alongside reviewer evidence.",
+    "Independent tests cover mock HTTP on Linux and seven attachment cases; no live service or every filesystem behavior was tested.",
+    "Accessible immutable publication links are owner-owned and pending."
+  ],
+  "artifacts": [
+    {
+      "artifact": "house-p3-verification/review.md",
+      "source_relative_to_review_checkout": ".openrig/house-p3-verification/review.md",
+      "kind": "review_or_derived_evidence",
+      "source_sha256": "59b8d9941d2d857b9be5e913b39e1e0d89b1d1c6cae358f04b2533213d6503ee",
+      "artifact_sha256": "59b8d9941d2d857b9be5e913b39e1e0d89b1d1c6cae358f04b2533213d6503ee",
+      "bytes": 4211,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "house-p3-verification/focused-command.sh",
+      "source_relative_to_review_checkout": ".openrig/house-p3-verification/focused-command.sh",
+      "kind": "rerunnable_command_or_check",
+      "source_sha256": "29eccb74d65c73fada6a64b777b7e9a29b8f7b68e486b8c9eefc41fae57aa968",
+      "artifact_sha256": "29eccb74d65c73fada6a64b777b7e9a29b8f7b68e486b8c9eefc41fae57aa968",
+      "bytes": 320,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "house-p3-verification/focused-raw.log",
+      "source_relative_to_review_checkout": ".openrig/house-p3-verification/focused-raw.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "c096a0e5046ba00a090d8ce9893244a7c42a2e579808e3d022a0a8de2830962e",
+      "artifact_sha256": "c72a709db5bc605916e6abaf7c2a84dfdc5b96a21d50e004d222b003379832b5",
+      "bytes": 1302,
+      "path_redaction_applied": true,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "house-p3-verification/fmt.log",
+      "source_relative_to_review_checkout": ".openrig/house-p3-verification/fmt.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "artifact_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "house-p3-verification/check-package.py",
+      "source_relative_to_review_checkout": ".openrig/house-p3-verification/check-package.py",
+      "kind": "rerunnable_command_or_check",
+      "source_sha256": "058687cd61671706529bf45309d1cd13fab82d49a76e99066e3bec3e23b47bd9",
+      "artifact_sha256": "1df66637c825a7836f552aaba7f1c766b06b661605361b29f9ccdc0b030c88d1",
+      "bytes": 1195,
+      "path_redaction_applied": true,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "house-p3-verification/package-check.log",
+      "source_relative_to_review_checkout": ".openrig/house-p3-verification/package-check.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "6c41d2790783e70e882b3462fcb063fd5d8fb1de5dc2e2a2bb8b7944f296b2ab",
+      "artifact_sha256": "6c41d2790783e70e882b3462fcb063fd5d8fb1de5dc2e2a2bb8b7944f296b2ab",
+      "bytes": 68,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "house-p3-verification/package-check.json",
+      "source_relative_to_review_checkout": ".openrig/house-p3-verification/package-check.json",
+      "kind": "review_or_derived_evidence",
+      "source_sha256": "42c9f29dcabe7945e04f9bc43014ed0db85935732f126b7226c73bb054417e5c",
+      "artifact_sha256": "42c9f29dcabe7945e04f9bc43014ed0db85935732f126b7226c73bb054417e5c",
+      "bytes": 515,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "evidence-readme.md",
+      "source_relative_to_review_checkout": ".openrig/evidence-readme.md",
+      "kind": "review_or_derived_evidence",
+      "source_sha256": "b176a7676e2da65915e9e4f921824468f9af356e09b6da72bbcfe2eefe6fad94",
+      "artifact_sha256": "8c9a827272433a7587861201734debbc0b7c480a4e8162d0f142c57d83d130f3",
+      "bytes": 2390,
+      "path_redaction_applied": true,
+      "credential_pattern_flags": []
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "candidate": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "scope": "source-only reviewer report and sanitized author evidence; not reviewer runtime execution",
+  "privacy": "allowlisted source diff, report, hashes, author fixture logs; home paths redacted; no credentials or transcripts",
+  "files": [
+    {
+      "path": ".openrig/item1-p3-correctness/candidate.json",
+      "sha256": "c7053b471068fdaedfd95407ed0a55f77e75776dd6cf4a2e265807026baa3b6a"
+    },
+    {
+      "path": ".openrig/item1-p3-correctness/green-source.json",
+      "sha256": "e61a7c078a3d657b43e161245bfd453350273f0c6841bd37c3b738a01ceb624f"
+    },
+    {
+      "path": ".openrig/item1-p3-correctness/green.log",
+      "sha256": "2fafa093ea7a440e159512373f356cf3b50edf0254e73f35a8109c5a4df48398"
+    },
+    {
+      "path": ".openrig/item1-p3-correctness/red-command.json",
+      "sha256": "c1b8e8d459c9237f950b41bb05e406affd29d03642605afa956cf9c6f49da4cf"
+    },
+    {
+      "path": ".openrig/item1-p3-correctness/red.log",
+      "sha256": "ac70b8c213e4786003f29a5abb75a2b5a13a77741db77d2dc7c58aebb76bc67d"
+    },
+    {
+      "path": ".openrig/item1-p3-correctness/review.md",
+      "sha256": "911eec4beb0fead150f669fbde1a7e7c5c2e79c5f2ddf25c0be17b75989087c7"
+    },
+    {
+      "path": ".openrig/item1-p3-correctness/reviewed.diff",
+      "sha256": "6373b1ec586d1ccc1c51238f15cea35545357d9918d651590087ef74754540ac"
+    },
+    {
+      "path": ".openrig/item1-p3-correctness/source-verification.json",
+      "sha256": "0855d06dbe041883cc2f93abd9b0552bc7c7c11c848c83631a206b7ddbc511a6"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "cwd": "/home/USER/code/dione-refactor-worker1",
+  "CARGO_BUILD_JOBS": "2",
+  "CARGO_TARGET_DIR": "unset; own checkout target default",
+  "DIONE_LIVE_TEST_THREAD_ID": "explicitly unset for full checks",
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+  "nextest": "cargo-nextest 0.9.144 (9718c77af 2026-09-10)\nrelease: 0.9.144\ncommit-hash: 9718c77afbc4b18f6e96b89acd7ce3e86c00b7e5\ncommit-date: 2026-09-10\nhost: x86_64-unknown-linux-gnu",
+  "platform": "Linux 6.6.87.2-microsoft-standard-WSL2 x86_64"
+}

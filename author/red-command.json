@@ -1,0 +1,9 @@
+{
+  "parent_sha": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "branch": "fix/audit-01-attachment-collisions",
+  "cwd": "/home/USER/code/dione-refactor-worker1",
+  "test_source_sha256": "18f21fb11749931305ee0bb55740f79b2ab3fc64916d4f3a865ef03f689ccc59",
+  "test_patch_sha256": "cdea16f196a476f62ded65947e61430829c0b33bafc91f2589e8f7a937764ac0",
+  "command": "CARGO_BUILD_JOBS=2 cargo nextest run --lib -E 'test(mcp::tools::messaging::tests::attachment_download_long_names_)'",
+  "state": "prepared, not executed; waiting for explicit build-lane grant"
+}

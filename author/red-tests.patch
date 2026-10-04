@@ -1,0 +1,84 @@
+diff --git a/src/mcp/tools/messaging.rs b/src/mcp/tools/messaging.rs
+index 9118e43..ff833ad 100644
+--- a/src/mcp/tools/messaging.rs
++++ b/src/mcp/tools/messaging.rs
+@@ -3256,6 +3256,79 @@ mod tests {
+         server.abort();
+     }
+ 
++    #[tokio::test]
++    async fn attachment_download_long_names_preserve_returned_bytes() {
++        for filename in [
++            format!("{}.png", "a".repeat(250)),
++            format!("{}.png", "a".repeat(251)),
++            "a".repeat(255),
++            format!("a{}.png", "猫".repeat(83)),
++            format!("{}.rs", "猫".repeat(84)),
++            format!("a.{}", "x".repeat(253)),
++        ] {
++            let (ctx, _directory, server) =
++                attachment_download_fixture(vec![filename.clone()], false).await;
++            let mut saved = Vec::new();
++            for message_id in 1..=12 {
++                let result =
++                    download_attachment(&ctx, ChannelId::new(42), MessageId::new(message_id)).await;
++                let paths = result["saved"].as_array().expect("saved array");
++                assert_eq!(paths.len(), 1, "download {message_id}, filename {filename}: {result}");
++                let path = Utf8PathBuf::from(paths[0].as_str().unwrap());
++                let name = path.file_name().unwrap();
++                assert!(name.len() <= 255, "{name}");
++                if message_id == 1 {
++                    assert_eq!(name, filename);
++                } else {
++                    assert!(name.starts_with(&format!("{}-", message_id - 1)), "{name}");
++                }
++                if filename.ends_with(".png") || filename.ends_with(".rs") {
++                    assert_eq!(path.extension(), Utf8Path::new(&filename).extension());
++                }
++                assert!(OutboundGate::check_file_send(&path, &ctx.state_dir));
++                saved.push((path, format!("/bytes/{message_id}/0")));
++            }
++            assert_eq!(
++                saved.iter().map(|(path, _)| path).collect::<std::collections::HashSet<_>>().len(),
++                saved.len()
++            );
++            for (path, expected) in saved {
++                assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), expected, "{path}");
++            }
++            server.abort();
++        }
++    }
++
++    #[tokio::test]
++    async fn attachment_download_long_names_preserve_concurrent_and_existing_bytes() {
++        let filename = format!("{}.png", "a".repeat(251));
++        let (ctx, _directory, server) =
++            attachment_download_fixture(vec![filename.clone()], true).await;
++        let inbox = ctx.state_dir.join("inbox");
++        tokio::fs::create_dir_all(&inbox).await.unwrap();
++        tokio::fs::write(inbox.join(&filename), b"existing").await.unwrap();
++        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
++            tokio::join!(
++                download_attachment(&ctx, ChannelId::new(42), MessageId::new(1)),
++                download_attachment(&ctx, ChannelId::new(42), MessageId::new(2)),
++            )
++        })
++        .await
++        .expect("concurrent fixture requests completed");
++        for (result, message_id) in [(&first, 1), (&second, 2)] {
++            let paths = result["saved"].as_array().expect("saved array");
++            assert_eq!(paths.len(), 1, "{result}");
++            let path = Utf8Path::new(paths[0].as_str().unwrap());
++            assert!(path.file_name().unwrap().len() <= 255);
++            assert_eq!(path.extension(), Some("png"));
++            assert!(OutboundGate::check_file_send(path, &ctx.state_dir));
++            assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), format!("/bytes/{message_id}/0"));
++        }
++        assert_ne!(first["saved"][0], second["saved"][0]);
++        assert_eq!(tokio::fs::read_to_string(inbox.join(filename)).await.unwrap(), "existing");
++        server.abort();
++    }
++
+     #[tokio::test]
+     async fn attachment_download_sanitizes_names_and_keeps_partial_success() {
+         let (ctx, _directory, server) = attachment_download_fixture(

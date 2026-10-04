@@ -1,0 +1,14 @@
+{
+  "candidate": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "archive_sha256": "574095c8bb898c709d16a76a44fd50de84c18b0f9d9062739427b27d4a576012",
+  "vcs": {
+    "git": {
+      "sha1": "64e3618913099745d4dcddb94988ff4dbac9b6f7"
+    },
+    "path_in_vcs": ""
+  },
+  "member_count": 226,
+  "selected_source_bytes_match_exact_sha": true,
+  "note": "Cargo.toml is normalized by cargo package; raw manifest byte equality is not expected.",
+  "provenance": "author archive, reviewer read-only exact-byte verification"
+}

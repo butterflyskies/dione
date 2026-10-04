@@ -1,0 +1,3 @@
+Supplemental filesystem mechanism probe only; does not replace actual download_attachment red test.
+original_bytes=254; collision_bytes=256; errno=36; error=File name too long; original=b'existing'
+original_bytes=255; collision_bytes=257; errno=36; error=File name too long; original=b'existing'

@@ -1,0 +1,1 @@
+Initial preservation command incorrectly named src/codex/coordination.rs and failed. Actual file is src/coordination.rs. Prior clean product diff established it unchanged. Captured xfmt-only patch and restored HEAD baseline bytes. Earlier xfmt-check status0 was before restoring baseline formatting, not final state. Final check logged separately.

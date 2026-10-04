@@ -1,0 +1,131 @@
+{
+  "candidate": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "artifacts": [
+    {
+      "path": "verification/manifest.json",
+      "original_sha256": "7b05038857926ee83749c67b949710569f931a5bd0b3dc5f215bd7b6b53d5951",
+      "published_sha256": "7b05038857926ee83749c67b949710569f931a5bd0b3dc5f215bd7b6b53d5951",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "verification/house-p3-verification/review.md",
+      "original_sha256": "59b8d9941d2d857b9be5e913b39e1e0d89b1d1c6cae358f04b2533213d6503ee",
+      "published_sha256": "59b8d9941d2d857b9be5e913b39e1e0d89b1d1c6cae358f04b2533213d6503ee",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "verification/house-p3-verification/focused-command.sh",
+      "original_sha256": "29eccb74d65c73fada6a64b777b7e9a29b8f7b68e486b8c9eefc41fae57aa968",
+      "published_sha256": "29eccb74d65c73fada6a64b777b7e9a29b8f7b68e486b8c9eefc41fae57aa968",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "verification/house-p3-verification/focused-raw.log",
+      "original_sha256": "c72a709db5bc605916e6abaf7c2a84dfdc5b96a21d50e004d222b003379832b5",
+      "published_sha256": "c72a709db5bc605916e6abaf7c2a84dfdc5b96a21d50e004d222b003379832b5",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "verification/house-p3-verification/package-check.log",
+      "original_sha256": "6c41d2790783e70e882b3462fcb063fd5d8fb1de5dc2e2a2bb8b7944f296b2ab",
+      "published_sha256": "6c41d2790783e70e882b3462fcb063fd5d8fb1de5dc2e2a2bb8b7944f296b2ab",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "verification/house-p3-verification/package-check.json",
+      "original_sha256": "42c9f29dcabe7945e04f9bc43014ed0db85935732f126b7226c73bb054417e5c",
+      "published_sha256": "42c9f29dcabe7945e04f9bc43014ed0db85935732f126b7226c73bb054417e5c",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "verification/house-p3-verification/check-package.py",
+      "original_sha256": "1df66637c825a7836f552aaba7f1c766b06b661605361b29f9ccdc0b030c88d1",
+      "published_sha256": "1df66637c825a7836f552aaba7f1c766b06b661605361b29f9ccdc0b030c88d1",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "correctness/review.md",
+      "original_sha256": "911eec4beb0fead150f669fbde1a7e7c5c2e79c5f2ddf25c0be17b75989087c7",
+      "published_sha256": "911eec4beb0fead150f669fbde1a7e7c5c2e79c5f2ddf25c0be17b75989087c7",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "correctness/manifest.json",
+      "original_sha256": "daf1de115eb1d10406f26f30f3fa903d87b84f19b342e085cfc2125ab12f20eb",
+      "published_sha256": "daf1de115eb1d10406f26f30f3fa903d87b84f19b342e085cfc2125ab12f20eb",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "correctness/red.log",
+      "original_sha256": "ac70b8c213e4786003f29a5abb75a2b5a13a77741db77d2dc7c58aebb76bc67d",
+      "published_sha256": "ac70b8c213e4786003f29a5abb75a2b5a13a77741db77d2dc7c58aebb76bc67d",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "correctness/green.log",
+      "original_sha256": "2fafa093ea7a440e159512373f356cf3b50edf0254e73f35a8109c5a4df48398",
+      "published_sha256": "2fafa093ea7a440e159512373f356cf3b50edf0254e73f35a8109c5a4df48398",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "correctness/source-verification.json",
+      "original_sha256": "0855d06dbe041883cc2f93abd9b0552bc7c7c11c848c83631a206b7ddbc511a6",
+      "published_sha256": "0855d06dbe041883cc2f93abd9b0552bc7c7c11c848c83631a206b7ddbc511a6",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "correctness/reviewed.diff",
+      "original_sha256": "6373b1ec586d1ccc1c51238f15cea35545357d9918d651590087ef74754540ac",
+      "published_sha256": "6373b1ec586d1ccc1c51238f15cea35545357d9918d651590087ef74754540ac",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/verdict.md",
+      "original_sha256": "7324ab0065e85eaba1a50057143f6c97e4c86ea0ca0cdb40009ecdfaf4f1df08",
+      "published_sha256": "7324ab0065e85eaba1a50057143f6c97e4c86ea0ca0cdb40009ecdfaf4f1df08",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/manifest.json",
+      "original_sha256": "155ba90b85b943b7e1498e7eedaa2dcf8823ba04b7d343fa0ceb48db39b0ef55",
+      "published_sha256": "155ba90b85b943b7e1498e7eedaa2dcf8823ba04b7d343fa0ceb48db39b0ef55",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/00.log",
+      "original_sha256": "c81af9289ac65648e157f6a65ab08dce9f661b4485519a75d536cfed110b6e92",
+      "published_sha256": "c81af9289ac65648e157f6a65ab08dce9f661b4485519a75d536cfed110b6e92",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/01.log",
+      "original_sha256": "d95b527b7655630490daca0fa0fcdedfe4d04422c0a32e42211b0352181a2837",
+      "published_sha256": "d95b527b7655630490daca0fa0fcdedfe4d04422c0a32e42211b0352181a2837",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/02.log",
+      "original_sha256": "3676feff1c24f687dc29bf6bdc41ecc2f00ceb0dc8f76c3fe8ef6668f4c89506",
+      "published_sha256": "3676feff1c24f687dc29bf6bdc41ecc2f00ceb0dc8f76c3fe8ef6668f4c89506",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/03.log",
+      "original_sha256": "a9f982d8cb8dbc81e6965814c7d33f2249d63fbd3467f8331ddca475f7e4377e",
+      "published_sha256": "a9f982d8cb8dbc81e6965814c7d33f2249d63fbd3467f8331ddca475f7e4377e",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/04.log",
+      "original_sha256": "4bf0334ae80095f0fa99a90efa0a5d0414514d5d3a89a0e798b31c1cd82fbda6",
+      "published_sha256": "4bf0334ae80095f0fa99a90efa0a5d0414514d5d3a89a0e798b31c1cd82fbda6",
+      "kind": "independent review raw or verdict"
+    },
+    {
+      "path": "contracts/05.log",
+      "original_sha256": "4223bc50bc1be87ca8747be762e80a772811b404676c046d8534cdea10139546",
+      "published_sha256": "4223bc50bc1be87ca8747be762e80a772811b404676c046d8534cdea10139546",
+      "kind": "independent review raw or verdict"
+    }
+  ]
+}

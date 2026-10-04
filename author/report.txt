@@ -1,0 +1,42 @@
+P3 correction verified and committed locally. Fresh independent review and owner publication remain required.
+
+Candidate 64e3618913099745d4dcddb94988ff4dbac9b6f7
+Previous reviewed candidate / parent 61c1567a32fc862ffda7104dcf7361175dcf10b1
+Original PR base 68e6da5efbbb59546abb5acd682ba6fa13a44350
+Version 0.48.1 unchanged. Branch fix/audit-01-attachment-collisions.
+Changed only src/mcp/tools/messaging.rs and the existing CHANGELOG.md Fixed entry. Existing AGENTS.md projection and local evidence remain uncommitted.
+
+The defect and change
+A sanitized 254/255-byte filename saves once, but its numeric collision prefix exceeds the common 255-byte component limit. Actual download_attachment HTTP regression returned saved[] for the second download and for concurrent collisions. red.log records both failures. The separate filesystem-mechanism.log confirms errno36 and is supplemental evidence only.
+Collision construction now reserves the actual decimal prefix bytes, truncates at a UTF-8 character boundary, and retains the full final extension when it fits with stem space. An extension that exceeds the available budget is treated as filename text and shortened. Initial names remain unchanged, including the prior overlength create-failure behavior. The exclusive create handle, AlreadyExists-only retry, write/flush cleanup, saved-only response, and file-send gate are unchanged.
+Two new HTTP tests cover six 254/255-byte ASCII/UTF-8/no-extension/pathological-extension names, 12 repeated saves including prefix9-to10 growth, concurrent collisions, original-byte preservation, unique returned paths, and check_file_send acceptance. Existing five attachment tests remain passing, including warning/partial-success failures, directories, and symlinks.
+
+Actual verification
+- HTTP red: exit100, 0 passed / 2 failed. Test-only patch applies cleanly to parent Git source.
+- Focused HTTP green: exit0, 7 passed.
+- Plain cargo fmt -- --check: exit0.
+- cargo xfmt --check: exit1, exact byte-identical inherited coordination.rs mismatch. This is a failing baseline check, not waived or called green. cargo xfmt ran; its unrelated patch was recorded and coordination.rs restored to exact parent bytes.
+- Standard Clippy: exit0, no warnings.
+- Default nextest: exit0, 1469 passed / 1 skipped.
+- cargo build --release: exit0, 13m20s.
+- Both CI Clippy configurations: exit0, no warnings.
+- oneshot-test-seam nextest: exit0, 1481 passed / 1 skipped.
+- Production oneshot: exit0, 4 passed.
+- Explicit cargo +1.98.0 check --workspace --all-targets --locked: exit0.
+- Release hygiene against original PR base and exact candidate: exit0.
+- Clean exact-candidate cargo package -p dione --locked: exit0, including package compilation. No allow-dirty or no-verify flag.
+- Package privacy check: exit0, empty output.
+- cargo-deny0.20.2 --locked --all-features check: exit0, advisories/bans/licenses/sources all ok; 56 duplicate warnings and 1 yanked warning retained. Cargo.toml/Cargo.lock/deny.toml unchanged from parent.
+
+Archive
+226 members, exact candidate .cargo_vcs_info without dirty flag, no .openrig members, archived messaging.rs byte-identical to Git candidate. SHA256 574095c8bb898c709d16a76a44fd50de84c18b0f9d9062739427b27d4a576012. Original parent archive retained separately. See archive-metadata.json.
+
+Evidence and limits
+Raw logs, actual commands, selected environment, source hashes, statuses and patches are retained here. An initial formatting-preservation command used the wrong path; formatting-correction.txt explains the correction and final authoritative logs. Preliminary xfmt-check0 predates restoring the unchanged baseline and does not claim final success.
+Run environment is Rust/Cargo1.98.0, nextest0.9.144 (CI pins0.9.136), Linux/WSL, CARGO_BUILD_JOBS=2, own isolated targets. Full-check commands explicitly unset DIONE_LIVE_TEST_THREAD_ID. No production-service test, live credential read, push, merge, restart, permission or model change.
+Earlier standard runs used precommit source. green-source.json and candidate.json bind identical tracked source bytes; archive build directly verifies exact committed source. These are author records, not independent review. Previous approvals apply only to parent61c1567 and do not approve this SHA. No non-Linux or smaller-NAME_MAX filesystem behavior, hostile directory replacement, cancellation cleanup, or crash durability is established.
+
+Principles
+Model the Domain kept prefix/stem/extension representation local. Laziness Protocol avoided a new filename abstraction or dependencies. Prove It Works required actual HTTP red/green and exact-SHA package evidence. Manual sequential diff/comment review added no comments or suppressions; new agents were prohibited. Fresh correctness and verification roles must review this candidate.
+
+Lane3 released after remaining runner exit0 and process inspection found no heavy processes with cwd in this clone; see lane-release.json. Owner owns remote publication and accessible-link verification.

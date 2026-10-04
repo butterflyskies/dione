@@ -1,0 +1,7 @@
+From /home/USER/code/dione-refactor-worker1
+ * branch            64e3618913099745d4dcddb94988ff4dbac9b6f7 -> FETCH_HEAD
+Previous HEAD position was 61c1567 fix(mcp): preserve attachments across filename collisions
+HEAD is now at 64e3618 Fix attachment collision names at the filename byte limit
+package exited 0
+package-privacy exited 0
+deny exited 0

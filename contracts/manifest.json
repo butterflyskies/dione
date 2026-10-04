@@ -1,0 +1,142 @@
+{
+  "candidate": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "base": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "commands": [
+    {
+      "argv": [
+        "git",
+        "show",
+        "--no-patch",
+        "--format=%H%n%P",
+        "64e3618913099745d4dcddb94988ff4dbac9b6f7"
+      ],
+      "exit": 0,
+      "log": "00.log",
+      "sha256": "c81af9289ac65648e157f6a65ab08dce9f661b4485519a75d536cfed110b6e92"
+    },
+    {
+      "argv": [
+        "git",
+        "diff",
+        "--name-status",
+        "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+        "64e3618913099745d4dcddb94988ff4dbac9b6f7"
+      ],
+      "exit": 0,
+      "log": "01.log",
+      "sha256": "d95b527b7655630490daca0fa0fcdedfe4d04422c0a32e42211b0352181a2837"
+    },
+    {
+      "argv": [
+        "git",
+        "diff",
+        "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+        "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+        "--",
+        "src/mcp/tools/messaging.rs",
+        "CHANGELOG.md"
+      ],
+      "exit": 0,
+      "log": "02.log",
+      "sha256": "3676feff1c24f687dc29bf6bdc41ecc2f00ceb0dc8f76c3fe8ef6668f4c89506"
+    },
+    {
+      "argv": [
+        "git",
+        "diff",
+        "--check",
+        "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+        "64e3618913099745d4dcddb94988ff4dbac9b6f7"
+      ],
+      "exit": 0,
+      "log": "03.log",
+      "sha256": "a9f982d8cb8dbc81e6965814c7d33f2249d63fbd3467f8331ddca475f7e4377e"
+    },
+    {
+      "argv": [
+        "git",
+        "show",
+        "64e3618913099745d4dcddb94988ff4dbac9b6f7:src/gate.rs"
+      ],
+      "exit": 0,
+      "log": "04.log",
+      "sha256": "4bf0334ae80095f0fa99a90efa0a5d0414514d5d3a89a0e798b31c1cd82fbda6"
+    },
+    {
+      "argv": [
+        "git",
+        "show",
+        "64e3618913099745d4dcddb94988ff4dbac9b6f7:src/mcp/protocol.rs"
+      ],
+      "exit": 0,
+      "log": "05.log",
+      "sha256": "4223bc50bc1be87ca8747be762e80a772811b404676c046d8534cdea10139546"
+    }
+  ],
+  "source_blobs": [
+    {
+      "path": "src/mcp/tools/messaging.rs",
+      "sha256": "1dd6af372dba6d85e0ec532d78fd9c83733ccec40759e5b7f0defca003652a2f",
+      "matches_author_manifest": true
+    },
+    {
+      "path": "src/coordination.rs",
+      "sha256": "5d59f4e3ef5a2b7cb2d387b289159cd400c7855c8f53e5e82c1dac66ba485c8e",
+      "matches_author_manifest": true
+    },
+    {
+      "path": "CHANGELOG.md",
+      "sha256": "741931854bc8b7cd062e9666f2af66f3d7cf8c3fb526e2dfe8f6ee4cf57528bf",
+      "matches_author_manifest": true
+    },
+    {
+      "path": "Cargo.toml",
+      "sha256": "f65022b896f600fdfb9b249b29ea34cbb5937cd44b69176b1b4a3ffe9c4fd0db",
+      "matches_author_manifest": true
+    },
+    {
+      "path": "Cargo.lock",
+      "sha256": "0ddef49ddc7f8821741289d1e857ab34add6e2ef5344f5bd33d6c2dac4cf32fe",
+      "matches_author_manifest": true
+    }
+  ],
+  "author_artifacts": [
+    {
+      "name": "author-red.log",
+      "sha256": "f1e5140a09f7f5227f680579476837e05cc8981f98741b4ae5c4dc52f529712c",
+      "provenance": "author retained artifact, read-only copy"
+    },
+    {
+      "name": "author-green.log",
+      "sha256": "ad37778643763014e9b9123549671aa19f4a706e05bf3d91dbe112f808aff6ec",
+      "provenance": "author retained artifact, read-only copy"
+    },
+    {
+      "name": "author-filesystem-mechanism.log",
+      "sha256": "d711ca042314de2a9aeda6d2ed73f862a0a8a309123c2388d91e2c1ab75d7106",
+      "provenance": "author retained artifact, read-only copy"
+    },
+    {
+      "name": "author-red-command.json",
+      "sha256": "a428322a52cd36d0e79512088485f5a83b8a53c53c973016f79f44309405c5e7",
+      "provenance": "author retained artifact, read-only copy"
+    },
+    {
+      "name": "author-green-source.json",
+      "sha256": "e61a7c078a3d657b43e161245bfd453350273f0c6841bd37c3b738a01ceb624f",
+      "provenance": "author retained artifact, read-only copy"
+    },
+    {
+      "name": "author-candidate.json",
+      "sha256": "c7053b471068fdaedfd95407ed0a55f77e75776dd6cf4a2e265807026baa3b6a",
+      "provenance": "author retained artifact, read-only copy"
+    },
+    {
+      "name": "author-status.tsv",
+      "sha256": "7ce3233defc2f59e797ba4d5f5301c239e9af2f719bfe09ae608de41d6ccc9a8",
+      "provenance": "author retained artifact, read-only copy"
+    }
+  ],
+  "explicit_env_overrides": {},
+  "reviewer_builds_or_tests": false
+}

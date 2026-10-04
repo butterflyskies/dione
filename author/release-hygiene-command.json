@@ -1,0 +1,16 @@
+{
+  "candidate_sha": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "argv": [
+    "sh",
+    ".forgejo/scripts/release-hygiene.sh"
+  ],
+  "cwd": "/home/USER/code/dione-refactor-worker1",
+  "environment_allowlist": {
+    "EVENT_NAME": "pull_request",
+    "PR_BASE": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+    "PR_HEAD": "64e3618913099745d4dcddb94988ff4dbac9b6f7"
+  },
+  "script_sha256": "19eaa08362eb3e9a7a8517bd165e8878f7d14c082ee1508f7cd164af75438ad7",
+  "started_at": "2026-10-04T02:08:13.793215+00:00",
+  "exit_code": 0
+}

@@ -1,0 +1,27 @@
+{
+  "candidate": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "base": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "method": "git object sha256 compared with author green-source.json; no reviewer build",
+  "checks": {
+    "src/mcp/tools/messaging.rs": {
+      "sha256": "1dd6af372dba6d85e0ec532d78fd9c83733ccec40759e5b7f0defca003652a2f",
+      "matches_author_green": true
+    },
+    "src/coordination.rs": {
+      "sha256": "5d59f4e3ef5a2b7cb2d387b289159cd400c7855c8f53e5e82c1dac66ba485c8e",
+      "matches_author_green": true
+    },
+    "CHANGELOG.md": {
+      "sha256": "741931854bc8b7cd062e9666f2af66f3d7cf8c3fb526e2dfe8f6ee4cf57528bf",
+      "matches_author_green": true
+    },
+    "Cargo.toml": {
+      "sha256": "f65022b896f600fdfb9b249b29ea34cbb5937cd44b69176b1b4a3ffe9c4fd0db",
+      "matches_author_green": true
+    },
+    "Cargo.lock": {
+      "sha256": "0ddef49ddc7f8821741289d1e857ab34add6e2ef5344f5bd33d6c2dac4cf32fe",
+      "matches_author_green": true
+    }
+  }
+}

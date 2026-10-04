@@ -1,0 +1,9 @@
+   Packaging dione v0.48.1 (/home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source)
+    Updating crates.io index
+warning: package `yoke-derive v0.8.3` in Cargo.lock is yanked in registry `crates-io`
+  |
+  = help: consider updating to a version that is not yanked
+    Packaged 226 files, 3.8MiB (841.8KiB compressed)
+   Verifying dione v0.48.1 (/home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source)
+   Compiling dione v0.48.1 (/home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source/target/package/dione-0.48.1)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 45.57s

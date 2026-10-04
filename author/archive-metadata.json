@@ -1,0 +1,15 @@
+{
+  "candidate_sha": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "archive_sha256": "574095c8bb898c709d16a76a44fd50de84c18b0f9d9062739427b27d4a576012",
+  "archive_bytes": 861973,
+  "members": 226,
+  "vcs_info": {
+    "git": {
+      "sha1": "64e3618913099745d4dcddb94988ff4dbac9b6f7"
+    },
+    "path_in_vcs": ""
+  },
+  "messaging_sha256": "1dd6af372dba6d85e0ec532d78fd9c83733ccec40759e5b7f0defca003652a2f",
+  "source_status_porcelain": "",
+  "openrig_members": []
+}

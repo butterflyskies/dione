@@ -1,0 +1,13 @@
+{
+  "parent_sha": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "command": "CARGO_BUILD_JOBS=2 cargo nextest run --lib -E 'test(mcp::tools::messaging::tests::attachment_download_)'",
+  "source_hashes": {
+    "src/mcp/tools/messaging.rs": "1dd6af372dba6d85e0ec532d78fd9c83733ccec40759e5b7f0defca003652a2f",
+    "src/coordination.rs": "5d59f4e3ef5a2b7cb2d387b289159cd400c7855c8f53e5e82c1dac66ba485c8e",
+    "CHANGELOG.md": "741931854bc8b7cd062e9666f2af66f3d7cf8c3fb526e2dfe8f6ee4cf57528bf",
+    "Cargo.toml": "f65022b896f600fdfb9b249b29ea34cbb5937cd44b69176b1b4a3ffe9c4fd0db",
+    "Cargo.lock": "0ddef49ddc7f8821741289d1e857ab34add6e2ef5344f5bd33d6c2dac4cf32fe"
+  },
+  "coordination_matches_parent": true,
+  "baseline_xfmt_log_identical": true
+}
