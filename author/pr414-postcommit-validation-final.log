@@ -1,0 +1,171 @@
+BASE 6339319299711c7b87826fb943fee0dd3b8b511d
+SOURCE_PR414 5523d28e0e1da8174d6fd144d57070b3df11b953
+COMMAND git rev-parse HEAD
+d735b0967c6e1f3475292f6e5fbd8e14f3b2865e
+HEAD d735b0967c6e1f3475292f6e5fbd8e14f3b2865e
+ENV task-specific variables: none
+COMMAND git rev-parse HEAD^
+6339319299711c7b87826fb943fee0dd3b8b511d
+COMMAND git diff --name-only 6339319299711c7b87826fb943fee0dd3b8b511d d735b0967c6e1f3475292f6e5fbd8e14f3b2865e
+ARCHITECTURE.md
+CLAUDE.md
+docs/design/README.md
+docs/design/architecture.md
+docs/design/refactor-plan.md
+COMMAND git diff --check 6339319299711c7b87826fb943fee0dd3b8b511d d735b0967c6e1f3475292f6e5fbd8e14f3b2865e
+COMMAND git diff --stat 6339319299711c7b87826fb943fee0dd3b8b511d d735b0967c6e1f3475292f6e5fbd8e14f3b2865e
+ ARCHITECTURE.md              |   3 +
+ CLAUDE.md                    |   8 +-
+ docs/design/README.md        |  37 ++-
+ docs/design/architecture.md  | 602 +++++++------------------------------------
+ docs/design/refactor-plan.md |  74 ++++++
+ 5 files changed, 190 insertions(+), 534 deletions(-)
+COMMAND git diff --name-only
+COMMAND git diff --cached --name-only
+PRODUCT_ALLOWLIST PASS ARCHITECTURE.md, CLAUDE.md, docs/design/README.md, docs/design/architecture.md, docs/design/refactor-plan.md
+PRODUCT_SHA256 c5237097a3a0fad9c3fed5df66912bb4c6069dcbd0068ed6c302e1e12f618387 ARCHITECTURE.md
+LOCAL_LINK_PASS ARCHITECTURE.md src/main.rs
+LOCAL_LINK_PASS ARCHITECTURE.md docs/design/architecture.md
+LOCAL_LINK_PASS ARCHITECTURE.md Cargo.toml
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/server.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/codex/app_server.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/codex.rs
+LOCAL_LINK_PASS ARCHITECTURE.md README.md#codex-mode
+LOCAL_LINK_PASS ARCHITECTURE.md src/bin/dione-send.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/bin/gaie_archive.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/discord/client.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/discord/events.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/gate.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/queue.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mute_store.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/discord/verified_action_runtime.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/discord/verified_action.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/principal_policy.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/ingress_ledger.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/server.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/delivery_buffer.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/coalesce.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/batch.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/attention/mod.rs
+LOCAL_LINK_PASS ARCHITECTURE.md docs/attention.md
+LOCAL_LINK_PASS ARCHITECTURE.md src/bell_rings.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/protocol.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/dispatch.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/tools
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/tools/messaging.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/gate.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/pre_send.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/no_rly/consent.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/permissions.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/oneshot.rs
+LOCAL_LINK_PASS ARCHITECTURE.md docs/oneshot-send.md
+LOCAL_LINK_PASS ARCHITECTURE.md src/config.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/config.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/config_store.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/queue.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/codex.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mute_store.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/attention/runtime.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/attention/store.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/no_rly/journal.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/no_rly/queue.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/tools/messaging.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/state.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/ingress_ledger.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/gaie/archive.rs
+LOCAL_LINK_PASS ARCHITECTURE.md docs/gaie-archive.md
+LOCAL_LINK_PASS ARCHITECTURE.md src/config_watcher.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/main.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/discord/client.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/discord/events.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/tools
+LOCAL_LINK_PASS ARCHITECTURE.md src/codex/app_server.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/pluralkit.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/pronouns.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/nameplates.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/bell_rings.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/attention/provider.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/vaelii.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/evidence.rs
+LOCAL_LINK_PASS ARCHITECTURE.md Cargo.toml
+LOCAL_LINK_PASS ARCHITECTURE.md src/mcp/tools/render.rs
+LOCAL_LINK_PASS ARCHITECTURE.md justfile
+LOCAL_LINK_PASS ARCHITECTURE.md CODING_STANDARDS.md#task-completion-checklist
+LOCAL_LINK_PASS ARCHITECTURE.md src/main.rs
+LOCAL_LINK_PASS ARCHITECTURE.md src/tracing_channel.rs
+PRODUCT_SHA256 c9b654c6b7f7093e03433786a758196648f1067ac12d7d27696bbc3123e1f2bc CLAUDE.md
+LOCAL_LINK_PASS CLAUDE.md ARCHITECTURE.md
+LOCAL_LINK_PASS CLAUDE.md docs/design/architecture.md
+LOCAL_LINK_PASS CLAUDE.md AGENTS.md
+LOCAL_LINK_PASS CLAUDE.md CODING_STANDARDS.md
+LOCAL_LINK_PASS CLAUDE.md ARCHITECTURE.md
+PRODUCT_SHA256 0f8d0937506d0ad4e606850d30e1658fdc5afd9606ab81b62fef48c28b6e4667 docs/design/README.md
+LOCAL_LINK_PASS docs/design/README.md ../../ARCHITECTURE.md
+LOCAL_LINK_PASS docs/design/README.md problem.md
+LOCAL_LINK_PASS docs/design/README.md requirements.md
+LOCAL_LINK_PASS docs/design/README.md architecture.md
+LOCAL_LINK_PASS docs/design/README.md threat-model.md
+LOCAL_LINK_PASS docs/design/README.md test-plan.md
+LOCAL_LINK_PASS docs/design/README.md architecture.md
+LOCAL_LINK_PASS docs/design/README.md refactor-plan.md
+LOCAL_LINK_PASS docs/design/README.md ../../Cargo.toml
+LOCAL_LINK_PASS docs/design/README.md ../../src/mcp/server.rs
+LOCAL_LINK_PASS docs/design/README.md ../../ARCHITECTURE.md
+PRODUCT_SHA256 d805f49f59f90ca1c4debeeaed357bad55e8f35060c30db0bec647e583673d44 docs/design/architecture.md
+LOCAL_LINK_PASS docs/design/architecture.md ../../ARCHITECTURE.md
+LOCAL_LINK_PASS docs/design/architecture.md refactor-plan.md
+LOCAL_LINK_PASS docs/design/architecture.md ../../src/mcp/tools/messaging.rs
+LOCAL_LINK_PASS docs/design/architecture.md refactor-plan.md
+LOCAL_LINK_PASS docs/design/architecture.md ../../ARCHITECTURE.md
+PRODUCT_SHA256 ae6b476faa4347a4d85fcf8b6b6f96cbe5d04e4e424cbfdd016c955b143933aa docs/design/refactor-plan.md
+LOCAL_LINK_PASS docs/design/refactor-plan.md architecture.md
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/dispatch.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/server.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/tools/messaging.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/tools/management.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/tools/render.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/tools/search.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/discord/events.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/pre_send.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/no_rly/consent.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/evidence.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../ARCHITECTURE.md
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/tools/management.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/tools/messaging.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/mcp/tools/messaging.rs
+LOCAL_LINK_PASS docs/design/refactor-plan.md ../../src/state.rs
+MSRV_PASS 1.98
+SOURCE_TOKEN_PASS src/mcp/server.rs Manual MCP JSON-RPC server over stdio
+SOURCE_TOKEN_PASS src/mcp/server.rs pub struct DioneServer
+SOURCE_SHA256 f94cc05299972d9c248235ccca8491c80622332433ef8a68985c1b9d10e26712 src/mcp/server.rs
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs async fn verify_message_target(
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs async fn prepare_outbound(
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs async fn deliver_prepared_reply(
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs async fn deliver_reply(
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs pub async fn fetch_pins(
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs pub async fn download_attachment(
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs fn ingress_rejections_route_alerts_by_verdict(
+SOURCE_TOKEN_PASS src/mcp/tools/messaging.rs fn own_send_exemption_covers_unknown_and_never_a_spoof(
+SOURCE_SHA256 b5355643941af77c66758799b1dbf0b65964417b2a81b80b05faf7ed8f940567 src/mcp/tools/messaging.rs
+SOURCE_TOKEN_PASS src/mcp/tools/management.rs messaging::{TargetPolicy, verify_message_target}
+SOURCE_TOKEN_PASS src/mcp/tools/management.rs pub async fn pin_message(
+SOURCE_TOKEN_PASS src/mcp/tools/management.rs pub async fn unpin_message(
+SOURCE_TOKEN_PASS src/mcp/tools/management.rs pub async fn create_thread(
+SOURCE_TOKEN_PASS src/mcp/tools/management.rs pub async fn delete_message(
+SOURCE_SHA256 f62da1f78ee85b99a8bbe1d96d93cc8f4f5b9a2c2996799a10ca61b22134e9ca src/mcp/tools/management.rs
+SOURCE_TOKEN_PASS src/mcp/tools/search.rs pub async fn search_messages(
+SOURCE_SHA256 32ec722c63d0b1f55de8c54663df867e215a473f5e65fb39fce490f01387db16 src/mcp/tools/search.rs
+SOURCE_TOKEN_PASS src/mcp/tools/render.rs send_attachment_with_hook_overrides(
+SOURCE_SHA256 ca1cd276ce9fd4c8707910c7b412fc10b026c9439bc5adde76d4b4ddf949f712 src/mcp/tools/render.rs
+SOURCE_TOKEN_PASS src/discord/events.rs messaging::create_dm_channel
+SOURCE_SHA256 61f5df1f2e63d4b0f9c78a779259d312912284c318845e85244f47cb19087a6d src/discord/events.rs
+SOURCE_TOKEN_PASS src/no_rly/consent.rs pub async fn release<
+SOURCE_TOKEN_PASS src/no_rly/consent.rs pub async fn rephrase<
+SOURCE_SHA256 61b6041455a30671ec3a7d818187e1df464ab130714897298c2738ebb7e3cece src/no_rly/consent.rs
+SOURCE_TOKEN_PASS src/state.rs fn is_own_send_reads_only_recorded_ids(
+SOURCE_SHA256 9d8527494e1cd076e5e3fe77020f92b58045aed036318eb5e37b8b2f33fd53b4 src/state.rs
+COMMAND git show 5523d28e0e1da8174d6fd144d57070b3df11b953:docs/design/architecture.md
+PR414_SOURCE_SHA256 2b491a6a337f4c340ce0dd0be2ec94698e318e8c4d0b06bcd182d21f9b277561 docs/design/architecture.md
+TARGET_AND_SCOPE_PASS PR414 target retained, root map preserved, stale description removed, old metadata excluded
+PASS candidate documentation source, links, anchors, MSRV, allowlist, whitespace
+LIMIT no Rust build; PR414 web page inaccessible via web tool, local exact commit object and owner disposition inspected; independent review pending

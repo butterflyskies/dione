@@ -1,0 +1,7 @@
+# PR414 documentation salvage — checker source verdict
+
+**PASS, documentation source only** for exact `d735b0967c6e1f3475292f6e5fbd8e14f3b2865e` on exact main base `6339319299711c7b87826fb943fee0dd3b8b511d`. This is the separate salvage candidate; original [PR414](https://forgejo.svc.echoes/lacuna/dione/pulls/414) remains at historical `5523d28e0e1da8174d6fd144d57070b3df11b953` and is not approved by this verdict.
+
+Direct checker Git inspection confirmed the exact parent, five changed documentation paths, and `git diff --check` success. Author postcommit source/link/anchor/allowlist checks passed with nine-payload hashed packet; owner independently verified its nine hashes and 12 tar members. [Assurance contracts' exact-SHA report](../independent/verdict.md) independently checked source/caller fidelity, current-versus-target wording, R1's distinct lookup and management rules, MSRV and 106 relative links with zero missing targets/headings. It found no concrete source defect. No Rust build is warranted for this docs-only scoped verdict.
+
+Publication still requires owner live-main/ancestry and evidence recheck; a later candidate or base requires renewed review. This verdict covers no historical PR414 metadata, root redirect, package-test deletion, OMP policy, CI, push or merge. Poteto Orchestrate/Babysit + Prove It Works + Show Me Your Work applied; task chain `dione-pr414-docs-review` → `qitem-20261004200556-d1144521` is complete.

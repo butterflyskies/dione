@@ -1,0 +1,62 @@
+cwd=<reviewer-checkout>
+base=6339319299711c7b87826fb943fee0dd3b8b511d
+head=d735b0967c6e1f3475292f6e5fbd8e14f3b2865e
+env_whitelist=none (read-only Git and Python; no Cargo/network)
+commit=d735b0967c6e1f3475292f6e5fbd8e14f3b2865e parent=6339319299711c7b87826fb943fee0dd3b8b511d subject=docs(design): preserve adopted architecture target
+M	ARCHITECTURE.md
+M	CLAUDE.md
+M	docs/design/README.md
+M	docs/design/architecture.md
+A	docs/design/refactor-plan.md
+diff_check=PASS
+f43cc1358912af3d6efa05b2f149d8f003656b29fed786542cf1e9b7e37b4d40  .openrig/pr414-d735-review/candidate.diff
+candidate=d735b0967c6e1f3475292f6e5fbd8e14f3b2865e checked_links=106 failures=0
+version = "0.49.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "http", "rustls_backend", "cache"] }
+rmcp = { version = "1.1", features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
+//! Manual MCP JSON-RPC server over stdio.
+//!
+//! We implement the MCP protocol by hand rather than using rmcp's stdio
+//! transport. This gives us full control of stdout so we can interleave
+//! custom `notifications/channel` JSON-RPC notifications alongside normal
+//! tool responses without fighting rmcp's transport ownership.
+//!
+//! Protocol: line-delimited JSON-RPC 2.0.
+//! - Request  → `{"jsonrpc":"2.0","id":N,"method":"...","params":{...}}`
+72:pub(crate) enum TargetPolicy {
+142:        TargetPolicy::CanonicalReplyOrReact(own_send)
+143:        | TargetPolicy::IngressOrOwnSend(own_send) => own_send,
+590:async fn prepare_outbound(
+845:            TargetPolicy::CanonicalReplyOrReact(own_send),
+1487:pub async fn release_held(ctx: &MessagingCtx, handle: &str) -> Value {
+1511:pub async fn rephrase_held(ctx: &MessagingCtx, handle: &str, content: &str) -> Value {
+1671:        TargetPolicy::CanonicalReplyOrReact(own_send),
+1694:pub async fn edit_message(
+1703:pub async fn edit_message_with_hook_overrides(
+1769:pub async fn fetch_messages(
+1797:pub async fn fetch_pins(ctx: &MessagingCtx, channel_id: ChannelId) -> Value {
+1906:pub async fn download_attachment(
+2062:pub async fn send_file(
+2071:pub async fn send_file_with_hook_overrides(
+2132:pub async fn send_dm(ctx: &MessagingCtx, user_id: UserId, content: &str) -> Value {
+2136:pub async fn send_dm_with_hook_overrides(
+2305:pub async fn get_message(
+5:    mcp::tools::messaging::{TargetPolicy, verify_message_target},
+50:    if let Err(e) = verify_message_target(
+57:        TargetPolicy::IngressOrOwnSend(own_send),
+80:    if let Err(e) = verify_message_target(
+87:        TargetPolicy::IngressOrOwnSend(own_send),
+112:        if let Err(e) = verify_message_target(
+119:            TargetPolicy::IngressOrOwnSend(own_send),
+171:    if let Err(e) = verify_message_target(
+178:        TargetPolicy::IngressOrOwnSend(own_send),
+1:use crate::mcp::tools::messaging::MessagingCtx;
+131:    if let Err(e) = crate::mcp::tools::messaging::check_outbound(ctx, channel_id).await {
+141:    crate::mcp::tools::messaging::send_attachment_with_hook_overrides(
+157:        mcp::tools::messaging::MessagingCtx,
+3:use super::messaging::{MessagingCtx, message_json};
+16:    mcp::tools::{bot_state::DiscordCommand, messaging::create_dm_channel},
+source_check=PASS
