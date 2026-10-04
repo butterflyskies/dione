@@ -1,0 +1,47 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000..691b488
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,10 @@
++*.sh text eol=lf
++*.rs text eol=lf
++*.toml text eol=lf
++*.yml text eol=lf
++*.yaml text eol=lf
++/justfile text eol=lf
++/.githooks/pre-commit text eol=lf
++/tests/fixtures/** -text
++/tests/ui/verified_action/*.stderr -text
++*.snap -text
+diff --git a/README.md b/README.md
+index 38951a8..e538ef0 100644
+--- a/README.md
++++ b/README.md
+@@ -224,6 +224,10 @@ dione-send --channel 123 --expect-identity 456 --message "drumbeat" \
+ 
+ ## Building from source
+ 
++On Windows, develop inside WSL with Linux Git and Rust. Clone into the WSL
++filesystem and run the commands below from the WSL shell. Dione uses Unix
++sockets and process APIs; native Windows builds are not supported.
++
+ ```bash
+ git clone https://github.com/butterflyskies/dione
+ cd dione
+@@ -231,6 +235,15 @@ just check   # fmt, clippy, test
+ just install # cargo install --path .
+ ```
+ 
++Use the toolchain pinned in `rust-toolchain.toml`. Install `just` and
++`cargo-nextest` to run `just check`.
++
++The repository keeps shell scripts, the pre-commit hook, and build configuration
++in LF format through `.gitattributes`. Fixtures in `tests/fixtures/`, trybuild
++expected outputs in `tests/ui/verified_action/`, and snapshots in
++`tests/snapshots/` retain their exact committed bytes. Avoid manual line-ending
++conversion of these files, especially content-addressed blobs.
++
+ Requires Rust 1.98+.
+ 
+ ## License

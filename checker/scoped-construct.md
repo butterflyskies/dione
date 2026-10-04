@@ -1,0 +1,9 @@
+# PR466 snapshot checkout correction, scoped construct verdict
+
+**PASS for the source and checkout correction** at local merge `0f0163dc0ca718630ce8cf830374f18e118834c0` on main `6339319299711c7b87826fb943fee0dd3b8b511d`. This is not a final PR or CI verdict. The currently published head `9a391f66ded11e558560788ef2929530c93d4b3e` still has a failed Forgejo Tests run 302/job 4153, and the corrected merge is not yet published.
+
+The merge parents are corrective commit `8d21c4f968c8f6a59230745e5bff69cc6cd9ee7a` and main `6339319`. Main-to-head changes only `.gitattributes` and `README.md`; `git diff --check` passes. Relative to the published head, the correction changes only `/tests/snapshots/*.snap -text` to `*.snap -text`. I read the exact diff, verified the author's four script/log hashes, and ran the snapshot byte checker against the clean exact-merge checkout: `snapshot_paths=21 byte_mismatches=0`, exit 0.
+
+Independent [correctness](<local-workspace>/dione-review-correctness/.openrig/pr466-0f0163d-correctness-source.md) and [contracts](<local-workspace>/dione-assurance-contracts/.openrig/pr466-0f0163d-review/verdict.md) reviews found no source defect. Contracts used fresh `core.autocrlf=true` clones and reproduced four mismatches among 21 files at published `9a391f6` (exit 1), then 21/21 byte matches at `0f0163d` (exit 0). Both reviews confirmed the global attribute covers source-tree and test snapshots while LF rules remain on scripts, Rust, TOML, YAML, `justfile`, and the hook. The README omits source-tree snapshot locations but does not assert they are excluded; this is a nonblocking discoverability detail.
+
+Owner next action is publication of this exact merge on the existing PR466 branch, then authenticated exact-head CI and fresh house review. Preserve the old Tests timeout as a separate gate. No Cargo, push, merge, permission, or settings change was performed by checker.

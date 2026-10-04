@@ -1,0 +1,5 @@
+MISMATCH src/mcp/tools/snapshots/dione__mcp__tools__messaging__tests__bounce_json_wire_shape_chained.snap: blob_lf=21 blob_crlf=0 checkout_lf=21 checkout_crlf=21 src/mcp/tools/snapshots/dione__mcp__tools__messaging__tests__bounce_json_wire_shape_chained.snap: text: unspecified
+MISMATCH src/mcp/tools/snapshots/dione__mcp__tools__messaging__tests__bounce_json_wire_shape_plain.snap: blob_lf=20 blob_crlf=0 checkout_lf=20 checkout_crlf=20 src/mcp/tools/snapshots/dione__mcp__tools__messaging__tests__bounce_json_wire_shape_plain.snap: text: unspecified
+MISMATCH src/no_rly/snapshots/dione__no_rly__journal__tests__bounce_record_wire_shape.snap: blob_lf=23 blob_crlf=0 checkout_lf=23 checkout_crlf=23 src/no_rly/snapshots/dione__no_rly__journal__tests__bounce_record_wire_shape.snap: text: unspecified
+MISMATCH src/no_rly/snapshots/dione__no_rly__journal__tests__summary_record_wire_shape.snap: blob_lf=14 blob_crlf=0 checkout_lf=14 checkout_crlf=14 src/no_rly/snapshots/dione__no_rly__journal__tests__summary_record_wire_shape.snap: text: unspecified
+snapshot_paths=21 byte_mismatches=4

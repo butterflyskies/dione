@@ -1,0 +1,67 @@
+{
+  "pr": 466,
+  "head": "0f0163dc0ca718630ce8cf830374f18e118834c0",
+  "base": "6339319299711c7b87826fb943fee0dd3b8b511d",
+  "files": [
+    {
+      "path": "author/baseline-red.log",
+      "original_sha256": "1390351b638f05ab4221b8cef1b431a395b8f32f1c9fd7a65d40991f5632cde6",
+      "published_sha256": "1390351b638f05ab4221b8cef1b431a395b8f32f1c9fd7a65d40991f5632cde6",
+      "bytes": 1086
+    },
+    {
+      "path": "author/candidate-green.log",
+      "original_sha256": "22a7c7ec70f221f30e939172e3ff8779764ebbebef109791d4d73f89395f9e22",
+      "published_sha256": "22a7c7ec70f221f30e939172e3ff8779764ebbebef109791d4d73f89395f9e22",
+      "bytes": 36
+    },
+    {
+      "path": "author/merged-green.log",
+      "original_sha256": "22a7c7ec70f221f30e939172e3ff8779764ebbebef109791d4d73f89395f9e22",
+      "published_sha256": "22a7c7ec70f221f30e939172e3ff8779764ebbebef109791d4d73f89395f9e22",
+      "bytes": 36
+    },
+    {
+      "path": "author/check-snapshot-bytes.py",
+      "original_sha256": "484664e0a1425b6ee93aadc80a2376f8fb10cdd8e1d11dc01345c3e2b0d7e3b1",
+      "published_sha256": "484664e0a1425b6ee93aadc80a2376f8fb10cdd8e1d11dc01345c3e2b0d7e3b1",
+      "bytes": 978
+    },
+    {
+      "path": "author/manifest.md",
+      "original_sha256": "16d25955cd50b636fe2ff21ecb83d32de06959695880172e00f04f519fbe9c04",
+      "published_sha256": "16d25955cd50b636fe2ff21ecb83d32de06959695880172e00f04f519fbe9c04",
+      "bytes": 2288
+    },
+    {
+      "path": "author/release-hygiene.log",
+      "original_sha256": "8479a2f333250a71259938339ea8b721487e452be55b0e391b4e857c371fda43",
+      "published_sha256": "8479a2f333250a71259938339ea8b721487e452be55b0e391b4e857c371fda43",
+      "bytes": 136
+    },
+    {
+      "path": "checker/scoped-construct.md",
+      "original_sha256": "8842382d927136883663c79f10ea7fc425bd46a5101d7e6046e31720bd1d0b00",
+      "published_sha256": "93162cb8bd4cb3e0b1d342fbacb0f2d9142df0a47effab5e39c3285f20ac339f",
+      "bytes": 1911
+    },
+    {
+      "path": "correctness/source-review.md",
+      "original_sha256": "5754e16ebcb712cfb8a87c7a1d6bf0df74729401a3e7ce2c23eafcb0a2509271",
+      "published_sha256": "7e6cc302d58c8bd9b044632d4eaab2f2d2a39af8d58bf1337631e90eb3d0e5ac",
+      "bytes": 2817
+    },
+    {
+      "path": "contracts/source-review.md",
+      "original_sha256": "3efabb65a1ea20c70c28c8ad43d36593c81a80e157cca5f23582f527bcf0d6db",
+      "published_sha256": "8b202285703863bcb86ce549c6da3dffca83b139fc731a444ca4b2e14ccbc366",
+      "bytes": 3200
+    },
+    {
+      "path": "current-main.diff",
+      "original_sha256": "eaf1e5b684d6f3978bca5fac407699fc7c3984afcd6b45362e84ead49a2f10f4",
+      "published_sha256": "eaf1e5b684d6f3978bca5fac407699fc7c3984afcd6b45362e84ead49a2f10f4",
+      "bytes": 1507
+    }
+  ]
+}
