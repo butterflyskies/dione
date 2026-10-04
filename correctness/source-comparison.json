@@ -1,0 +1,68 @@
+{
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "base": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "prior_review": "c3f11f47c70c531a89865e855c94cfe62f25339e",
+  "files": [
+    {
+      "file": "CHANGELOG.md",
+      "candidate_blob": "eb2988ab951e5b47d93068ff47f9eb1082eeb2b8",
+      "base_blob": "fca7287f1b48a91888c137684f20a08f86996ed4",
+      "prior_c3_blob": "440e6a5d8698fabccf08d6da3febd9ce6f703d1c",
+      "matches_prior_c3": false,
+      "matches_corrected_parent": false
+    },
+    {
+      "file": "Cargo.lock",
+      "candidate_blob": "b19f5a3bccb717cbaf2d2e782f3c3e9a81b82180",
+      "base_blob": "8dad757aabc6c83fcd1a54db62dd4df0adfe8cc0",
+      "prior_c3_blob": "b19f5a3bccb717cbaf2d2e782f3c3e9a81b82180",
+      "matches_prior_c3": true,
+      "matches_corrected_parent": false
+    },
+    {
+      "file": "Cargo.toml",
+      "candidate_blob": "e70ecc6c84f1b42574bcf109c604ac28b90842c6",
+      "base_blob": "d07bc4521c9407c5398950504f10a098bb5e3592",
+      "prior_c3_blob": "e70ecc6c84f1b42574bcf109c604ac28b90842c6",
+      "matches_prior_c3": true,
+      "matches_corrected_parent": false
+    },
+    {
+      "file": "src/codex.rs",
+      "candidate_blob": "e39998ad95019257e4c381ab7e78f018d3ec2c7e",
+      "base_blob": "b6cfc34d4046ececb7ca36186868f10414c22dea",
+      "prior_c3_blob": "e39998ad95019257e4c381ab7e78f018d3ec2c7e",
+      "matches_prior_c3": true,
+      "matches_corrected_parent": false
+    },
+    {
+      "file": "src/codex/app_server.rs",
+      "candidate_blob": "bf477e698fa8e31ee55e605f541abaa514d883a3",
+      "base_blob": "02238ece1bf6baaf70e4e2d45c9b543c9dd28907",
+      "prior_c3_blob": "bf477e698fa8e31ee55e605f541abaa514d883a3",
+      "matches_prior_c3": true,
+      "matches_corrected_parent": false
+    },
+    {
+      "file": "src/mcp/dispatch.rs",
+      "candidate_blob": "aa7f376452652e73bbdd2d162605794663d1c6b8",
+      "base_blob": "5bfed19f9c5b02a4e730fdca84395e4000fdb0df",
+      "prior_c3_blob": "aa7f376452652e73bbdd2d162605794663d1c6b8",
+      "matches_prior_c3": true,
+      "matches_corrected_parent": false
+    },
+    {
+      "file": "src/mcp/tools/messaging.rs",
+      "candidate_blob": "f3e313f8296b6ad15f7f629c8fd287ff0ecd189d",
+      "base_blob": "f3e313f8296b6ad15f7f629c8fd287ff0ecd189d",
+      "prior_c3_blob": "9118e43450344c98da1da5ba5c29b2e65df5b155",
+      "matches_prior_c3": false,
+      "matches_corrected_parent": true
+    }
+  ],
+  "ancestry": [
+    "ac1220b chore: release inbox durability fixes as 0.48.2",
+    "371288c fix(codex): publish retained live binding on uncertain commits",
+    "cbc86af fix(codex): preserve inbox commits when directory sync fails"
+  ]
+}

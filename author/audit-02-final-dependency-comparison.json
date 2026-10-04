@@ -1,0 +1,6 @@
+{
+  "base": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "lockfiles_equal_except_root_version": true,
+  "manifests_equal_except_root_version": true,
+  "deny_config_identical": true
+}

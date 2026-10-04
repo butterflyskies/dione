@@ -1,0 +1,24 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.65s
+────────────
+ Nextest run ID 0a3968ce-03f9-465a-8780-a7ff5cbe4f67 with nextest profile: default
+    Starting 18 tests across 1 binary
+        PASS [   0.017s] ( 1/18) dione::public_package every_ci_workflow_pins_rust_toolchains_exactly
+        PASS [   0.026s] ( 2/18) dione::public_package public_package_graph_has_no_private_adapter_dependency
+        PASS [   0.050s] ( 3/18) dione::public_package release_preserves_tokenless_dione_verification_and_reconciliation
+        PASS [   0.063s] ( 4/18) dione::public_package forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main
+        PASS [   0.082s] ( 5/18) dione::public_package package_privacy_verifier_fails_closed_for_missing_or_empty_marker_source
+        PASS [   0.113s] ( 6/18) dione::public_package release_version_helper_reads_dione_package
+        PASS [   0.328s] ( 7/18) dione::public_package package_privacy_verifier_fails_closed_without_logging_on_grep_read_error
+        PASS [   0.437s] ( 8/18) dione::public_package source_stable_crate_comparison_ignores_only_generated_vcs_info
+        PASS [   0.542s] ( 9/18) dione::public_package package_privacy_verifier_allows_public_name_and_binary_payloads
+        PASS [   0.618s] (10/18) dione::public_package package_privacy_verifier_uses_external_forbidden_markers_without_echoing_them
+        PASS [   1.171s] (11/18) dione::public_package package_privacy_verifier_rejects_consented_name_canaries_case_insensitively
+        PASS [   1.281s] (12/18) dione::public_package package_privacy_verifier_scans_cargo_newline_member_names_without_logging_them
+        PASS [   1.602s] (13/18) dione::public_package release_hygiene_checks_the_event_change_set_in_real_git_dags
+        PASS [   1.683s] (14/18) dione::public_package dione_no_longer_resolves_or_packages_the_extracted_crate
+        PASS [   1.967s] (15/18) dione::public_package package_privacy_verifier_rejects_private_cargo_member_component_without_logging_it
+        PASS [   2.939s] (16/18) dione::public_package package_privacy_verifier_rejects_each_private_material_class
+        PASS [   5.868s] (17/18) dione::public_package public_rust_sources_have_no_private_adapter_or_wiring
+        PASS [   5.931s] (18/18) dione::public_package public_package_graph_has_no_git_dependencies
+────────────
+     Summary [   5.966s] 18 tests run: 18 passed, 0 skipped

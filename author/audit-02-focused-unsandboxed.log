@@ -1,0 +1,66 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.50s
+────────────
+ Nextest run ID 5a987e50-bace-4bf8-8781-9b1d0d58a7a7 with nextest profile: default
+    Starting 60 tests across 1 binary (1183 tests skipped)
+        PASS [   0.029s] ( 1/60) dione codex::app_server::tests::live_app_server_probe_when_thread_is_configured
+        PASS [   0.035s] ( 2/60) dione codex::app_server::tests::finds_in_progress_turn
+        PASS [   0.035s] ( 3/60) dione codex::app_server::tests::event_input_without_preamble_equals_raw_event
+        PASS [   0.043s] ( 4/60) dione codex::app_server::tests::delivers_over_unix_websocket_and_starts_idle_turn
+        PASS [   0.044s] ( 5/60) dione codex::app_server::tests::lost_turn_start_response_reports_uncertain_receipt
+        PASS [   0.046s] ( 6/60) dione codex::app_server::tests::explicit_turn_start_rejection_is_not_an_uncertain_receipt
+        PASS [   0.050s] ( 7/60) dione codex::app_server::tests::active_delivery_lists_only_newest_turn_without_items_and_steers_it
+        PASS [   0.054s] ( 8/60) dione codex::app_server::tests::managed_turn_identity_survives_reconstructed_queue_event_ids
+        PASS [   0.043s] ( 9/60) dione codex::app_server::tests::oversized_1mb_preamble_template_is_clamped
+        PASS [   0.044s] (10/60) dione codex::app_server::tests::preamble_template_toml_deserialize_clamps
+        PASS [   0.049s] (11/60) dione codex::app_server::tests::preamble_1025_bytes_clamped_to_exactly_1024
+        PASS [   0.043s] (12/60) dione codex::app_server::tests::refuses_active_thread_without_turn_id
+        PASS [   0.050s] (13/60) dione codex::app_server::tests::idle_attention_delivery_checks_guard_then_starts_turn
+        PASS [   0.051s] (14/60) dione codex::app_server::tests::preamble_truncation_respects_multibyte_char_boundary
+        PASS [   0.049s] (15/60) dione codex::app_server::tests::refuses_incoherent_multi_turn_bounded_response
+        PASS [   0.056s] (16/60) dione codex::app_server::tests::active_attention_delivery_defers_without_turn_mutation
+        PASS [   0.100s] (17/60) dione codex::app_server::tests::incoherent_bounded_state_fails_closed_before_turn_mutation
+        PASS [   0.131s] (18/60) dione codex::app_server::tests::acknowledgement_retry_waits_for_committed_directory_sync
+        PASS [   0.147s] (19/60) dione codex::app_server::tests::delivery_does_not_reach_available_history_larger_than_64_mib
+        PASS [   0.172s] (20/60) dione codex::app_server::tests::deferred_attention_allows_direct_event_to_bypass_active_turn
+        PASS [   1.032s] (21/60) dione codex::app_server::tests::accepts_single_frame_larger_than_tungstenite_default
+        PASS [   1.165s] (22/60) dione codex::app_server::tests::first_mode_preamble_survives_reconnect
+        PASS [   1.080s] (23/60) dione codex::app_server::tests::reset_peer_reacquires_expired_lease_and_retries_before_later_events
+        PASS [   0.027s] (24/60) dione codex::app_server::tests::stale_turn_mismatch_discriminator_fails_closed
+        PASS [   0.027s] (25/60) dione codex::app_server::tests::thread_rebind_interrupts_retry_backoff
+        PASS [   0.033s] (26/60) dione codex::app_server::tests::resolve_preamble_never_mode_returns_none
+        PASS [   0.033s] (27/60) dione codex::app_server::tests::second_stale_turn_mismatch_fails_closed_after_one_retry
+        PASS [   0.033s] (28/60) dione codex::app_server::tests::resolve_preamble_first_mode_emits_once
+        PASS [   0.034s] (29/60) dione codex::app_server::tests::stale_active_turn_retries_once_with_server_reported_turn
+        PASS [   0.035s] (30/60) dione codex::app_server::tests::stale_attention_guard_rejects_before_idle_dispatch
+        PASS [   0.066s] (31/60) dione codex::app_server::tests::stale_acknowledgement_token_does_not_retry_forever
+        PASS [   0.133s] (32/60) dione codex::app_server::tests::times_out_stalled_websocket_handshake
+        PASS [   0.428s] (33/60) dione codex::app_server::tests::times_out_when_upgraded_peer_stops_reading
+        PASS [   1.060s] (34/60) dione codex::app_server::tests::transient_rejection_retries_same_event_before_later_events
+        PASS [   0.034s] (35/60) dione codex::app_server::tests::websocket_limits_are_bounded_above_tungstenite_frame_default
+        PASS [   0.057s] (36/60) dione codex::tests::existing_v1_inbox_is_backward_compatible
+        PASS [   0.031s] (37/60) dione codex::tests::legacy_consumer_without_stored_ttl_uses_the_default
+        PASS [   0.065s] (38/60) dione codex::tests::duplicate_discord_message_is_not_enqueued_twice
+        PASS [   0.075s] (39/60) dione codex::tests::lease_ack_removes_event_durably
+        PASS [   0.020s] (40/60) dione codex::tests::legacy_evidence_projection_merges_without_overwriting_v2_citations
+        PASS [   0.081s] (41/60) dione codex::tests::expired_live_consumer_keeps_routed_events_after_long_outage
+        PASS [   0.084s] (42/60) dione codex::tests::failed_ack_persistence_rolls_back_in_memory_state
+        PASS [   0.083s] (43/60) dione codex::tests::expired_lease_is_redelivered_with_new_token
+        PASS [   0.086s] (44/60) dione codex::tests::lease_and_ack_refresh_the_registered_consumer_ttl
+        PASS [   0.086s] (45/60) dione codex::tests::acknowledged_discord_message_remains_deduplicated
+        PASS [   0.092s] (46/60) dione codex::tests::durable_payload_migrates_legacy_evidence_projection_to_citations
+        PASS [   0.045s] (47/60) dione codex::tests::live_consumer_is_reused_after_process_restart
+        PASS [   0.024s] (48/60) dione codex::tests::second_process_owner_is_rejected
+        PASS [   0.036s] (49/60) dione codex::tests::malformed_attention_markers_are_rejected_at_enqueue
+        PASS [   0.036s] (50/60) dione codex::tests::registered_consumer_ttl_survives_restart
+        PASS [   0.046s] (51/60) dione codex::tests::post_rename_enqueue_keeps_memory_consistent_with_disk
+        PASS [   0.130s] (52/60) dione codex::tests::handoff_moves_future_and_pending_events_to_new_consumer
+        PASS [   0.132s] (53/60) dione codex::tests::attention_invalidation_revokes_leases_and_preserves_unrelated_queue
+        PASS [   0.076s] (54/60) dione codex::tests::live_rebind_does_not_replay_leased_event_into_new_thread
+        PASS [   0.058s] (55/60) dione codex::tests::registered_consumer_can_claim_after_primary_expires
+        PASS [   0.150s] (56/60) dione codex::tests::durable_lifecycle_events_are_not_deduplicated_as_duplicate_creates
+        PASS [   0.081s] (57/60) dione codex::tests::live_rebind_does_not_replay_unleased_event_into_new_thread
+        PASS [   0.176s] (58/60) dione codex::tests::enqueue_persistence_failure_outcomes
+        PASS [   0.186s] (59/60) dione codex::tests::acknowledgement_persistence_failure_outcomes
+        PASS [   3.100s] (60/60) dione codex::app_server::tests::uncertain_enqueue_recovers_without_another_notification
+────────────
+     Summary [   6.836s] 60 tests run: 60 passed, 1183 skipped

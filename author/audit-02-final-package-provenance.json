@@ -1,0 +1,14 @@
+{
+  "archive_sha256": "e44b526f93d0bc5977c7f7c68a96583c92dbbb93f8d6c021b335249027dd9f0a",
+  "members": 226,
+  "vcs": {
+    "git": {
+      "sha1": "c3f11f47c70c531a89865e855c94cfe62f25339e"
+    },
+    "path_in_vcs": ""
+  },
+  "openrig_members": false,
+  "source_status": "clean",
+  "privacy_check": "passed",
+  "package_compile": "passed_9m10s"
+}

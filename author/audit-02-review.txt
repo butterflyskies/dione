@@ -1,0 +1,17 @@
+Review audit item 2 in /workspace/user/code/dione-refactor-worker2 on fix/audit-02-inbox-durability.
+
+Base is 68e6da5efbbb59546abb5acd682ba6fa13a44350. Candidate is 10d9ceaab40358c7e54cf9db3e660a82a27647e3. All required heavy checks finished. Full feature suite passed 1479 tests, default oneshot suite passed 4, focused Codex suite passed 60. Standard Clippy and both CI all-target Clippy configurations passed. Release build passed in 19m23s. Plain fmt passed; baseline-only xfmt mismatch remains as documented.
+
+Only src/codex.rs and src/codex/app_server.rs change. Fetch the exact local candidate into the checker clone. Review truthful commit outcomes, recovery before duplicate/token early returns, restart recovery, pending and processed ID indexes, unchanged serialized schema, and live worker polling/acknowledgement behavior.
+
+The reproduced defect restores old memory on a directory-sync error after rename even though the new file is visible. The patch retains committed memory, returns additive InboxDurabilityUncertain, and retries directory sync before later mutations or duplicate success. Existing files require a sync after reopening. Uncertain enqueue wakes consumers, and the live worker retries uncertainty during polling, lease renewal, and acknowledgement.
+
+The original regression failed with disk entries=1 and memory queued=0. Evidence is .openrig/audit-02-red.log. The exact candidate tests include before-write, before-rename and post-rename faults for enqueue and acknowledgement, visible-file comparison, reopen, duplicate/token recovery, subsequent mutations, and live worker recovery after repeated failures without another enqueue. The production error mapper handles injected directory-sync IO failures too.
+
+Compatibility. Public signatures and inbox serialization are unchanged. CodexQueueError was already non_exhaustive. Its new additive variant does not create an exhaustive-match source break, but callers classifying only InboxIo as retryable need the new outcome. MCP string errors remain errors, including UnknownDeliveryToken on manual ack retry after a committed removal. Missing/invalid-ID, lifecycle and reaction events are not generally deduplicated; retry after uncertainty can add another entry. A lease or consumer registration can commit without returning its identifier. This change does not promise exactly-once delivery or physical power-loss durability from an ordinary reopen test.
+
+Known baseline check difference. cargo xfmt alters unrelated coordination.rs import grouping. That diff was recorded then restored. Plain CI fmt passes. xfmt --check remains a baseline-only mismatch, not a passing formatter result.
+
+Owner reserved release metadata. This code candidate stays at 0.48.0 and is not publication-ready. Owner plans the final item 2 publication branch after item 1 and will provide a changed SHA with release metadata for renewed review. No pushes or merges are authorized for this handoff. DO NOT MERGE.
+
+Full working report is /workspace/user/code/dione-refactor-worker2/.openrig/audit-02.md. Logs and verification script are in the same directory. The owner's existing checker dispatches the correctness and verification reviews.

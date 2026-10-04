@@ -1,0 +1,16 @@
+{
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "base": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "started_utc": "2026-10-04T02:43:20.388167+00:00",
+  "cwd": "/LOCAL_HOME/code/dione-review-correctness",
+  "cargo_build_jobs": 2,
+  "cargo_target": "probe own default target",
+  "live_test_thread": "unset by verify.sh",
+  "command": [
+    "sh",
+    ".openrig/audit-02-ac1220-probe/verify.sh"
+  ],
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+  "source_proof_sha256": "ccba3e7d2d4ca09505e6edafe7bc65345bd1896ed0478b204481bd07c75ea0cc"
+}

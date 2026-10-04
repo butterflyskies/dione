@@ -1,0 +1,10 @@
+{
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "base": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "prior_reviewed_item2": "c3f11f47c70c531a89865e855c94cfe62f25339e",
+  "item2_source_and_manifest_lock_equal_prior": true,
+  "inherited_item1_p3_source_equal_base": true,
+  "six_file_diff": true,
+  "diff_check": "passed",
+  "scope": "static only; runtime pending grant"
+}

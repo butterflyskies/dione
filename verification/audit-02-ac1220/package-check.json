@@ -1,0 +1,15 @@
+{
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "archive_sha256": "4f01f869cb2221b3d89a79c3c3dff553532370b0373dc96388c2879d4f6342e6",
+  "vcs": {
+    "git": {
+      "sha1": "ac1220bb06d6544316b26fee75ad49ff764a98bd"
+    },
+    "path_in_vcs": ""
+  },
+  "member_count": 226,
+  "selected_source_bytes_match_exact_sha": true,
+  "privacy_script": "exit0 on own copied archive; raw stdout in package-privacy-local.log",
+  "note": "Cargo.toml normalized by cargo package; byte equality is not asserted",
+  "provenance": "author-built archive, reviewer copied and checked"
+}

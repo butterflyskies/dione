@@ -1,0 +1,214 @@
+   Compiling audit-02-corrective-probe v0.0.0 (/LOCAL_HOME/code/dione-review-correctness/.openrig/audit-02-ac1220-probe)
+warning: constant `DEFAULT_WAIT` is never used
+  --> src/codex_mutant.rs:31:7
+   |
+31 | const DEFAULT_WAIT: Duration = Duration::from_secs(45);
+   |       ^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MIN_ATTENTION_DEFER` is never used
+  --> src/codex_mutant.rs:39:7
+   |
+39 | const MIN_ATTENTION_DEFER: Duration = Duration::from_millis(100);
+   |       ^^^^^^^^^^^^^^^^^^^
+
+warning: constant `MAX_ATTENTION_DEFER` is never used
+  --> src/codex_mutant.rs:40:7
+   |
+40 | const MAX_ATTENTION_DEFER: Duration = Duration::from_secs(30);
+   |       ^^^^^^^^^^^^^^^^^^^
+
+warning: associated function `parse` is never used
+  --> src/codex_mutant.rs:58:12
+   |
+57 | impl DeliveryToken {
+   | ------------------ associated function in this implementation
+58 |     pub fn parse(value: &str) -> Result<Self, CodexQueueError> {
+   |            ^^^^^
+
+warning: method `as_str` is never used
+   --> src/codex_mutant.rs:111:12
+    |
+102 | impl CodexThreadId {
+    | ------------------ method in this implementation
+...
+111 |     pub fn as_str(&self) -> &str {
+    |            ^^^^^^
+
+warning: associated function `parse` is never used
+   --> src/codex_mutant.rs:187:12
+    |
+186 | impl ConsumerId {
+    | --------------- associated function in this implementation
+187 |     pub fn parse(value: &str) -> Result<Self, CodexQueueError> {
+    |            ^^^^^
+
+warning: field `attention` is never read
+   --> src/codex_mutant.rs:301:16
+    |
+293 | pub struct LeasedEvent {
+    |            ----------- field in this struct
+...
+301 |     pub(crate) attention: Option<AttentionScheduling>,
+    |                ^^^^^^^^^
+    |
+    = note: `LeasedEvent` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: struct `AttentionInvalidationResult` is never constructed
+   --> src/codex_mutant.rs:312:12
+    |
+312 | pub struct AttentionInvalidationResult {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `ConsumerRegistrationResult` is never constructed
+   --> src/codex_mutant.rs:337:12
+    |
+337 | pub struct ConsumerRegistrationResult {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `HandoffResult` is never constructed
+   --> src/codex_mutant.rs:344:12
+    |
+344 | pub struct HandoffResult {
+    |            ^^^^^^^^^^^^^
+
+warning: variants `InvalidDeliveryToken`, `InvalidConsumerId`, `NotPrimaryConsumer`, `AttentionSelectorRequired`, and `NotAttentionManaged` are never constructed
+   --> src/codex_mutant.rs:383:5
+    |
+353 | pub enum CodexQueueError {
+    |          --------------- variants in this enum
+...
+383 |     InvalidDeliveryToken,
+    |     ^^^^^^^^^^^^^^^^^^^^
+384 |     #[error("invalid consumer id")]
+385 |     InvalidConsumerId,
+    |     ^^^^^^^^^^^^^^^^^
+...
+391 |     NotPrimaryConsumer,
+    |     ^^^^^^^^^^^^^^^^^^
+...
+399 |     AttentionSelectorRequired,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+400 |     #[error("delivery token does not identify an attention-managed event")]
+401 |     NotAttentionManaged,
+    |     ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `CodexQueueError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: methods `defer_attention`, `invalidate_attention`, `register_consumer`, `handoff`, and `claim_primary` are never used
+   --> src/codex_mutant.rs:630:8
+    |
+404 | impl DurableInbox {
+    | ----------------- methods in this implementation
+...
+630 |     fn defer_attention(
+    |        ^^^^^^^^^^^^^^^
+...
+658 |     fn invalidate_attention(
+    |        ^^^^^^^^^^^^^^^^^^^^
+...
+743 |     fn register_consumer(
+    |        ^^^^^^^^^^^^^^^^^
+...
+825 |     fn handoff(
+    |        ^^^^^^^
+...
+861 |     fn claim_primary(
+    |        ^^^^^^^^^^^^^
+
+warning: methods `next_event`, `defer_attention`, `invalidate_attention`, `register_consumer`, `handoff`, and `claim_primary` are never used
+    --> src/codex_mutant.rs:1075:18
+     |
+1049 | impl CodexEventQueue {
+     | -------------------- methods in this implementation
+...
+1075 |     pub async fn next_event(
+     |                  ^^^^^^^^^^
+...
+1184 |     pub(crate) async fn defer_attention(
+     |                         ^^^^^^^^^^^^^^^
+...
+1202 |     pub async fn invalidate_attention(
+     |                  ^^^^^^^^^^^^^^^^^^^^
+...
+1228 |     pub async fn register_consumer(
+     |                  ^^^^^^^^^^^^^^^^^
+...
+1252 |     pub async fn handoff(
+     |                  ^^^^^^^
+...
+1267 |     pub async fn claim_primary(
+     |                  ^^^^^^^^^^^^^
+
+warning: function `wait_duration` is never used
+    --> src/codex_mutant.rs:1282:8
+     |
+1282 | pub fn wait_duration(seconds: Option<u64>) -> Duration {
+     |        ^^^^^^^^^^^^^
+
+warning: function `lease_duration` is never used
+    --> src/codex_mutant.rs:1289:8
+     |
+1289 | pub fn lease_duration(seconds: Option<u64>) -> Duration {
+     |        ^^^^^^^^^^^^^^
+
+warning: function `consumer_ttl` is never used
+    --> src/codex_mutant.rs:1296:8
+     |
+1296 | pub fn consumer_ttl(seconds: Option<u64>) -> Duration {
+     |        ^^^^^^^^^^^^
+
+warning: function `timeout_response` is never used
+    --> src/codex_mutant.rs:1412:8
+     |
+1412 | pub fn timeout_response() -> Value {
+     |        ^^^^^^^^^^^^^^^^
+
+warning: methods `get`, `channel`, `user`, and `guild` are never used
+  --> src/ids.rs:20:12
+   |
+13 | impl Snowflake {
+   | -------------- methods in this implementation
+...
+20 |     pub fn get(self) -> u64 {
+   |            ^^^
+...
+25 |     pub fn channel(self) -> ChannelId {
+   |            ^^^^^^^
+...
+35 |     pub fn user(self) -> UserId {
+   |            ^^^^
+...
+40 |     pub fn guild(self) -> GuildId {
+   |            ^^^^^
+
+warning: `audit-02-corrective-probe` (lib test) generated 18 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.08s
+────────────
+ Nextest run ID 76fb9500-af41-421a-bee5-cb0e754159bd with nextest profile: default
+    Starting 1 test across 1 binary (4 tests skipped)
+        FAIL [   0.058s] (1/1) audit-02-corrective-probe codex::binding_tests::publication_holds_inbox_lock_until_watch_write_completes
+  stdout ───
+
+    running 1 test
+    test codex::binding_tests::publication_holds_inbox_lock_until_watch_write_completes ... FAILED
+
+    failures:
+
+    failures:
+        codex::binding_tests::publication_holds_inbox_lock_until_watch_write_completes
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.05s
+
+  stderr ───
+
+    thread 'codex::binding_tests::publication_holds_inbox_lock_until_watch_write_completes' (2324) panicked at src/binding_tests.rs:26:5:
+    inbox mutex released before blocked watch publication completed
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 
+────────────
+     Summary [   0.060s] 1 test run: 0 passed, 1 failed, 4 skipped
+        FAIL [   0.058s] (1/1) audit-02-corrective-probe codex::binding_tests::publication_holds_inbox_lock_until_watch_write_completes
+error: test run failed

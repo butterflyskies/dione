@@ -1,0 +1,50 @@
+   Compiling dione v0.48.0 (/workspace/user/code/dione-refactor-worker2)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 35s
+────────────
+ Nextest run ID d8c57c5e-6ca2-4cd5-954e-6616732f3a03 with nextest profile: default
+    Starting 3 tests across 16 binaries (1468 tests skipped)
+        FAIL [   0.043s] (1/3) dione codex::tests::dispatch_binding_publishes_retained_commit_on_failure
+  stdout ───
+
+    running 1 test
+    test codex::tests::dispatch_binding_publishes_retained_commit_on_failure ... FAILED
+
+    failures:
+
+    failures:
+        codex::tests::dispatch_binding_publishes_retained_commit_on_failure
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1245 filtered out; finished in 0.02s
+
+  stderr ───
+
+    thread 'codex::tests::dispatch_binding_publishes_retained_commit_on_failure' (2780345) panicked at src/codex.rs:2078:50:
+    called `Result::unwrap()` on an `Err` value: InboxLocked { path: "/tmp/.tmptprroG/codex-inbox.lock" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 2 tests still running
+        PASS [   0.049s] (2/3) dione codex::tests::dispatch_binding_recovery_barrier_publishes_actual_binding
+        FAIL [   0.123s] (3/3) dione codex::tests::dispatch_binding_concurrent_publication_matches_commit_order
+  stdout ───
+
+    running 1 test
+    test codex::tests::dispatch_binding_concurrent_publication_matches_commit_order ... FAILED
+
+    failures:
+
+    failures:
+        codex::tests::dispatch_binding_concurrent_publication_matches_commit_order
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1245 filtered out; finished in 0.10s
+
+  stderr ───
+
+    thread 'codex::tests::dispatch_binding_concurrent_publication_matches_commit_order' (2780346) panicked at src/codex.rs:2155:46:
+    called `Result::unwrap()` on an `Err` value: InboxLocked { path: "/tmp/.tmpLKmUH2/codex-inbox.lock" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+────────────
+     Summary [   0.128s] 3 tests run: 1 passed, 2 failed, 1468 skipped
+        FAIL [   0.043s] (1/3) dione codex::tests::dispatch_binding_publishes_retained_commit_on_failure
+        FAIL [   0.123s] (3/3) dione codex::tests::dispatch_binding_concurrent_publication_matches_commit_order
+error: test run failed

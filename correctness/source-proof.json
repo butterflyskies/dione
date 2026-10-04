@@ -1,0 +1,15 @@
+{
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "pr_base": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "core_transform": "Excluded app_server declaration/reexports and original tests only; queue implementation unchanged; appended isolated tests.",
+  "dispatch_transform": "Verbatim candidate bind arm and parse_str in two-field FixtureServer.",
+  "mutation": "Explicit feature publication-outside-lock selects separate mutant releasing inbox mutex before watch publication. Not candidate code.",
+  "hashes": {
+    "codex_mutant.rs": "f4eae39ae104dedd4b3f962f4e44d97c51ce3cda214bad54bd6630a50649a2a5",
+    "record_id.rs": "87770d3f3d70068dbb4677d8ea039e557e665cca1c9f051725fce0df1e663f12",
+    "lib.rs": "ce2a110c7bcd857c0e1bbe908f742f9122e4190db9655663d52f7c0efb399c67",
+    "binding_tests.rs": "08dab0b9857aa397d01ef2515a67930807dcd0509c0de1e8a93f31c6da1bf3bf",
+    "codex.rs": "2b8c9824f3cba73d323893c4a4e45ea5f7763dbd6d3210634a74b8dc6e954c55",
+    "ids.rs": "db1fbd9ebefa56f08487b0e3895cf2b959f34c03f2c74d29f0d4d43f746e989a"
+  }
+}

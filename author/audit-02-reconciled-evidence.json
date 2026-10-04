@@ -1,0 +1,22 @@
+{
+  "candidate_sha": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "base_sha": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "branch": "fix/audit-02-inbox-durability-reconciled-prep",
+  "status": "verified_ready_for_exact_review",
+  "focused_passed": 62,
+  "default_passed": 1476,
+  "feature_passed": 1488,
+  "oneshot_passed": 4,
+  "public_package_passed": 18,
+  "clippy": "passed_standard_default_feature",
+  "msrv": "passed",
+  "deny": "passed_with_baseline_warnings",
+  "fmt": "passed",
+  "xfmt": "baseline_coordination_mismatch_only",
+  "release": "passed_10m57s",
+  "package_provenance": "audit-02-reconciled-package-provenance.json",
+  "worker2_heavy_processes": "all_exited_lane_released",
+  "raw_commands": "audit-02-reconciled-commands.log",
+  "report": "audit-02-reconciled-review.txt",
+  "pending": "renewed exact-SHA reviewer verdicts; owner immutable evidence publication and separate stacked PR"
+}

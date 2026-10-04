@@ -1,0 +1,55 @@
+--- a/src/codex.rs
++++ b/src/codex.rs
+@@ -265,6 +265,8 @@
+ }
+ 
+ struct DurableInbox {
++    #[cfg(test)]
++    fail_directory_sync: bool,
+     path: Utf8PathBuf,
+     temporary_path: Utf8PathBuf,
+     _lock_file: File,
+@@ -439,6 +441,8 @@
+             path,
+             temporary_path,
+             _lock_file: lock_file,
++            #[cfg(test)]
++            fail_directory_sync: false,
+             state,
+             message_ids,
+             processed_message_ids,
+@@ -960,6 +964,13 @@
+                 source,
+             },
+         )?;
++        #[cfg(test)]
++        if self.fail_directory_sync {
++            return Err(CodexQueueError::InboxIo {
++                path: self.path.clone(),
++                source: io::Error::other("injected persistence failure"),
++            });
++        }
+         let Some(parent) = self.path.parent() else {
+             return Ok(());
+         };
+@@ -1927,6 +1938,20 @@
+     }
+ 
+     #[tokio::test]
++    async fn post_rename_enqueue_keeps_memory_consistent_with_disk() {
++        let dir = TempDir::new().unwrap();
++        let path = temp_path(&dir);
++        let queue = CodexEventQueue::load(&path).unwrap();
++        queue.inbox.lock().await.fail_directory_sync = true;
++        assert!(queue.enqueue(message("1", "committed")).await.is_err());
++        let persisted: Value = serde_json::from_slice(
++            &std::fs::read(path.join(INBOX_FILE_NAME)).unwrap(),
++        ).unwrap();
++        assert_eq!(persisted["entries"].as_array().unwrap().len(), 1);
++        assert_eq!(queue.status().await.queued, 1);
++    }
++
++    #[tokio::test]
+     async fn failed_ack_persistence_rolls_back_in_memory_state() {
+         let dir = TempDir::new().unwrap();
+         let path = temp_path(&dir);

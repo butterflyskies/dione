@@ -1,0 +1,181 @@
+{
+  "created_at": "2026-10-04T02:52:30.247908+00:00",
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "base": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "publisher": "dev.owner; reviewer has not published",
+  "allowlist_only": true,
+  "sanitization": "Export copies replace /home/USER with /home/reviewer. Original logs are unchanged and their hashes retained. No stdout content is rewritten otherwise.",
+  "inspection_limits": "Known credential patterns checked only in explicitly allowlisted files. No credential files, broad environment dumps, Git config, raw runtime transcripts, targets, or whole .openrig trees are included. Pattern absence is not a universal secret detector.",
+  "private_data_flags": [
+    "Original local account paths redacted in exports.",
+    "Clone names and temporary fixture paths remain as evidence context."
+  ],
+  "gaps": [
+    "Exact restack independent focused69/69 passed and lane released.",
+    "Exact archive privacy/VCS/source checks and final author broad gates/release were inspected and passed; author raw logs require separate owner publication.",
+    "Prior c3f11f4 and 64e3618 runtime results do not approve ac1220b.",
+    "Accessible immutable publication links are owner-owned and pending."
+  ],
+  "artifacts": [
+    {
+      "artifact": "audit-02-ac1220/review.md",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/review.md",
+      "kind": "review_or_derived_evidence",
+      "source_sha256": "9626f77599449e91061af0b0c4365897e3af425540a2f113d45281c74b20599d",
+      "artifact_sha256": "9626f77599449e91061af0b0c4365897e3af425540a2f113d45281c74b20599d",
+      "bytes": 4536,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/focused-command.sh",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/focused-command.sh",
+      "kind": "rerunnable_command_or_check",
+      "source_sha256": "addc7857c7541543d43b33c72035d2ee2423ab43eeff5b7f58556667f0659123",
+      "artifact_sha256": "addc7857c7541543d43b33c72035d2ee2423ab43eeff5b7f58556667f0659123",
+      "bytes": 339,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/focused-raw.log",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/focused-raw.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "d3e9cbe24da7f648092e3482c35d382534b97f6c8c099fece8442b5766ff03cc",
+      "artifact_sha256": "dcedab56736811dd80503821bcd15ebb45d5a87570cec5aad177e1e8decf84e4",
+      "bytes": 8193,
+      "path_redaction_applied": true,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/check-package.py",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/check-package.py",
+      "kind": "rerunnable_command_or_check",
+      "source_sha256": "ed23bada7728a5dd22a707a548e3421181f1922db4ff5e8956c96d8958d26fe2",
+      "artifact_sha256": "ed23bada7728a5dd22a707a548e3421181f1922db4ff5e8956c96d8958d26fe2",
+      "bytes": 1281,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/package-check.log",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/package-check.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "cfa7c0cc779d6301402e554bf4b82ff62aaf9a41712bed7f5b20d4e6d5c354b1",
+      "artifact_sha256": "cfa7c0cc779d6301402e554bf4b82ff62aaf9a41712bed7f5b20d4e6d5c354b1",
+      "bytes": 78,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/package-check.json",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/package-check.json",
+      "kind": "review_or_derived_evidence",
+      "source_sha256": "a8cf4b676abec4942b61bfd20eedf51a799d82500e263486fbe012d3c164a338",
+      "artifact_sha256": "a8cf4b676abec4942b61bfd20eedf51a799d82500e263486fbe012d3c164a338",
+      "bytes": 581,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/package-privacy-local.log",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/package-privacy-local.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "artifact_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/fmt.log",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/fmt.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "artifact_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/inspect-author-logs.py",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/inspect-author-logs.py",
+      "kind": "derived_author_log_summary_not_raw_evidence",
+      "source_sha256": "2d5d8f4860f22800e97e82d68950d3c4a50821e0d9eca85316ac61a28ed6d50c",
+      "artifact_sha256": "05f0f5aed786a58f595f2eabc9356f4b0e936a023dc2a2ea3772e594260029d7",
+      "bytes": 1694,
+      "path_redaction_applied": true,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/author-log-inspection.log",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/author-log-inspection.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "5a2b62219c34d6924f82fb7ab83ab2902acc067b8e24d0b498f45249c2aa74c5",
+      "artifact_sha256": "5a2b62219c34d6924f82fb7ab83ab2902acc067b8e24d0b498f45249c2aa74c5",
+      "bytes": 65,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/author-log-evidence.json",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/author-log-evidence.json",
+      "kind": "derived_author_log_summary_not_raw_evidence",
+      "source_sha256": "8a1df5aacd35eff65ebe5765088a17337335ee050ec2e8033bfe6178a8695b18",
+      "artifact_sha256": "9e8babd0c5c832c649e110ce6c02dd6373ad5e5ed9e8fa1694d17f346f6de113",
+      "bytes": 7088,
+      "path_redaction_applied": true,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/static-checks.py",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/static-checks.py",
+      "kind": "rerunnable_command_or_check",
+      "source_sha256": "23c8a369d2ee87b4a55b53e485e72a5e9035c3bb5d514434b490872057321d40",
+      "artifact_sha256": "23c8a369d2ee87b4a55b53e485e72a5e9035c3bb5d514434b490872057321d40",
+      "bytes": 1264,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/static-checks.log",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/static-checks.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "865a945b61c0d75bdbed20e3ccf2d1ec33ac48a6a24f586492ac026f7b0ee1d7",
+      "artifact_sha256": "865a945b61c0d75bdbed20e3ccf2d1ec33ac48a6a24f586492ac026f7b0ee1d7",
+      "bytes": 58,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/static-results.json",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/static-results.json",
+      "kind": "review_or_derived_evidence",
+      "source_sha256": "a21173482b95733bdd7eaac417f4737ce242a11de62f813158d732851a29fd73",
+      "artifact_sha256": "a21173482b95733bdd7eaac417f4737ce242a11de62f813158d732851a29fd73",
+      "bytes": 388,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "audit-02-ac1220/release-hygiene.log",
+      "source_relative_to_review_checkout": ".openrig/audit-02-ac1220/release-hygiene.log",
+      "kind": "sanitized_raw_command_output",
+      "source_sha256": "a436e779132979cae30ff548e07afee80b5b6e181579a6b155b85dcd3493b6ec",
+      "artifact_sha256": "a436e779132979cae30ff548e07afee80b5b6e181579a6b155b85dcd3493b6ec",
+      "bytes": 76,
+      "path_redaction_applied": false,
+      "credential_pattern_flags": []
+    },
+    {
+      "artifact": "evidence-readme.md",
+      "source_relative_to_review_checkout": ".openrig/evidence-readme.md",
+      "kind": "review_or_derived_evidence",
+      "source_sha256": "b176a7676e2da65915e9e4f921824468f9af356e09b6da72bbcfe2eefe6fad94",
+      "artifact_sha256": "8c9a827272433a7587861201734debbc0b7c480a4e8162d0f142c57d83d130f3",
+      "bytes": 2390,
+      "path_redaction_applied": true,
+      "credential_pattern_flags": []
+    }
+  ]
+}

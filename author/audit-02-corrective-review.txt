@@ -1,0 +1,32 @@
+Audit item 2 corrective candidate ready for renewed review
+
+Candidate: 7648cc111d18399b8748dbe0e756ca724c197fa8
+Audit base: 68e6da5efbbb59546abb5acd682ba6fa13a44350
+Parent candidate: 10d9ceaab40358c7e54cf9db3e660a82a27647e3
+Checkout: /workspace/user/code/dione-refactor-worker2
+Branch: fix/audit-02-inbox-durability
+Corrective row: qitem-20261004002710-8526131b
+
+The MCP binding caller now publishes the actual retained inbox binding while holding the same mutex that orders binding mutations. A postrename uncertainty publishes committed B while returning the original uncertainty; a pending recovery barrier publishes retained A/B instead of an unapplied request B/C. Precommit rollback and unchanged-binding watch behavior remain. Public bind_live_thread signature and inbox serialization are unchanged. The new helper is crate-private. Live polling/ack retry fixes in parent commit remain included.
+
+Three tests invoke actual DioneServer / mcp::dispatch::call_tool. They cover all three persistence failure stages, retained memory/disk/watch agreement, pending barrier rejection, delivery without another rebind, pending enqueue recovery without another enqueue, and 16 concurrent binds on a four-thread runtime with watch/commit agreement. Existing public protocol normal-bind/unchanged-watch tests pass in full suites.
+
+Red captured before production correction: 2 controls passed, postrename dispatch test failed because watch was thread-a instead of retained thread-b. See audit-02-corrective-red.log. An earlier test-fixture error attempted to reopen an exclusively locked inbox; it was corrected to read persisted JSON and is preserved separately in audit-02-corrective-fixture-failure.log. Do not count that initial fixture error as regression proof.
+
+Final verification, CARGO_BUILD_JOBS=2, own default target, DIONE_LIVE_TEST_THREAD_ID unset and live_app_server_probe_when_thread_is_configured excluded:
+- Focused: 62 passed, audit-02-corrective-green-final.log.
+- cargo fmt -- --check: pass, audit-02-corrective-fmt-check.log.
+- cargo xfmt ran. Unrelated baseline coordination.rs import changes recorded in audit-02-corrective-coordination-xfmt.diff and removed. cargo xfmt --check remains FAIL only for baseline coordination.rs imports at lines20/613; audit-02-corrective-xfmt-check.log. This is not a new corrective mismatch.
+- cargo clippy -- -W clippy::all: pass, audit-02-corrective-clippy-standard.log.
+- cargo clippy --workspace --all-targets --locked -- -D warnings: pass, audit-02-corrective-clippy-default.log.
+- Full-default cargo nextest run --workspace --locked --no-fail-fast with live-probe exclusion: 1469 passed, 2 skipped, audit-02-corrective-tests-default.log. This fills the original full-default gap.
+- cargo clippy --workspace --all-targets --locked --features oneshot-test-seam -- -D warnings: pass, audit-02-corrective-clippy-feature.log.
+- Feature nextest same workspace/locked/no-fail-fast with --features oneshot-test-seam and live-probe exclusion: 1481 passed, 2 skipped, audit-02-corrective-tests-feature.log.
+- Default --test oneshot_send: 4 passed, audit-02-corrective-tests-oneshot-default.log.
+- cargo build --release: pass, 8m53s, audit-02-corrective-release.log.
+- git diff --check and staged diff check: pass.
+Exact full commands: audit-02-corrective-checks.sh. Wrapper exit0, stage complete; all worker2 heavy processes exited. Checker/owner/worker3 notified lane release. Remaining cargo/rustc processes observed belonged to worker3.
+
+The original public InboxDurabilityUncertain addition is additive to an already non_exhaustive enum at audit base; no new claim of a breaking change solely from standards prose. Retrying events without deduplication IDs can still duplicate a committed event, as documented in enqueue API notes. Caller-visible uncertainty is retained. Owner coordinates ordered item1 base and tentative 0.48.2 metadata; no Cargo/changelog edits here. Final stacked/metadata SHA needs renewed exact-head review. No push, merge, publication, credentials or production probes. Only src/codex.rs and src/mcp/dispatch.rs are in the corrective commit. Managed AGENTS.md and .openrig remain unstaged.
+
+Please fetch this exact local candidate and dispatch renewed correctness and verification review. Review the full item2 diff against audit base and corrective delta against parent10d9cea. Independent findings and runtime proof are in the prior corrective row.

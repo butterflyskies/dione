@@ -1,0 +1,37 @@
+{
+  "candidate_sha": "c3f11f47c70c531a89865e855c94cfe62f25339e",
+  "base_sha": "61c1567a32fc862ffda7104dcf7361175dcf10b1",
+  "branch": "fix/audit-02-inbox-durability-final",
+  "status": "verified_current_base_reconciliation_required",
+  "release_hygiene": "passed_exact_base",
+  "commands": "audit-02-final-checks.sh",
+  "original_branch_preserved_at": "7648cc111d18399b8748dbe0e756ca724c197fa8",
+  "focused_passed": 62,
+  "default_passed": 1474,
+  "feature_passed": 1486,
+  "oneshot_passed": 4,
+  "default_skipped": 2,
+  "feature_skipped": 2,
+  "clippy": "passed_standard_default_feature",
+  "msrv": "passed_1.98.0",
+  "dependency_audit": "passed_with_baseline_warnings",
+  "package": {
+    "archive_sha256": "e44b526f93d0bc5977c7f7c68a96583c92dbbb93f8d6c021b335249027dd9f0a",
+    "members": 226,
+    "vcs": {
+      "git": {
+        "sha1": "c3f11f47c70c531a89865e855c94cfe62f25339e"
+      },
+      "path_in_vcs": ""
+    },
+    "openrig_members": false,
+    "source_status": "clean",
+    "privacy_check": "passed",
+    "package_compile": "passed_9m10s"
+  },
+  "release": "passed_12m45s",
+  "fmt": "passed",
+  "xfmt": "known_baseline_coordination_mismatch",
+  "heavy_processes": "all_exited_lane_released",
+  "pending": "Owner requires corrected reviewed item1 NAME_MAX parent reconciliation and renewed final exact-SHA reviews before publication."
+}

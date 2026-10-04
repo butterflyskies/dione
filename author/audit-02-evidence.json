@@ -1,0 +1,70 @@
+{
+  "audit_item": 2,
+  "base_sha": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "branch": "fix/audit-02-inbox-durability",
+  "candidate_sha": "10d9ceaab40358c7e54cf9db3e660a82a27647e3",
+  "status": "handed_off_for_construct_review",
+  "product_files": [
+    "src/codex.rs",
+    "src/codex/app_server.rs"
+  ],
+  "checks": {
+    "baseline_reproduction": {
+      "outcome": "expected_failure",
+      "disk_entries": 1,
+      "memory_queued": 0,
+      "log": "audit-02-red.log"
+    },
+    "focused_final": {
+      "passed": 60,
+      "failed": 0,
+      "log": "audit-02-focused-final.log"
+    },
+    "fmt": {
+      "outcome": "passed",
+      "log": "audit-02-fmt-check.log"
+    },
+    "xfmt": {
+      "outcome": "known_baseline_mismatch",
+      "file": "src/coordination.rs",
+      "log": "audit-02-xfmt-check.log"
+    },
+    "clippy_standard": {
+      "outcome": "passed",
+      "log": "audit-02-clippy.log"
+    },
+    "clippy_all_targets": {
+      "outcome": "passed",
+      "log": "audit-02-clippy-all-targets.log"
+    },
+    "clippy_oneshot_feature": {
+      "outcome": "passed",
+      "log": "audit-02-clippy-feature.log"
+    },
+    "nextest_ci_feature": {
+      "passed": 1479,
+      "failed": 0,
+      "skipped": 1,
+      "log": "audit-02-tests-feature.log"
+    },
+    "nextest_oneshot_default": {
+      "passed": 4,
+      "failed": 0,
+      "log": "audit-02-tests-oneshot-default.log"
+    },
+    "release_build": {
+      "outcome": "passed",
+      "log": "audit-02-release.log",
+      "duration": "19m 23s"
+    }
+  },
+  "compatibility": "Additive variant on existing non_exhaustive CodexQueueError. Public signatures and serialized inbox schema unchanged.",
+  "publication": "Owner coordinates release metadata, stacking after item 1, final SHA review and publication. No push or merge from this seat.",
+  "limitations": [
+    "Ordinary reopen does not prove physical power-loss durability.",
+    "Retries without eligible Discord message IDs can duplicate entries.",
+    "Lease or consumer registration may commit without returning its ID.",
+    "Manual MCP ack retry can return UnknownDeliveryToken after committed removal."
+  ],
+  "review_qitem": "qitem-20261004001422-b0bdc985"
+}

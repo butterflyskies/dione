@@ -1,0 +1,50 @@
+diff --git a/src/coordination.rs b/src/coordination.rs
+index 561237c..bc069e4 100644
+--- a/src/coordination.rs
++++ b/src/coordination.rs
+@@ -20,13 +20,21 @@
+ 
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+-use std::sync::OnceLock;
+-use std::sync::atomic::{AtomicU64, Ordering};
+-use std::time::Duration;
+-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+-use tokio::net::TcpStream;
+-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+-use tokio::sync::broadcast;
++use std::{
++    sync::{
++        OnceLock,
++        atomic::{AtomicU64, Ordering},
++    },
++    time::Duration,
++};
++use tokio::{
++    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
++    net::{
++        TcpStream,
++        tcp::{OwnedReadHalf, OwnedWriteHalf},
++    },
++    sync::broadcast,
++};
+ 
+ /// Read deadline for every request/response exchange: the `hello`
+ /// handshake and the `claim`, `done` and `release` replies. The server
+@@ -613,11 +621,11 @@ impl Session {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use std::collections::HashMap;
+-    use std::sync::{Arc, Mutex};
+-    use tokio::net::TcpListener;
+-    use tokio::sync::mpsc;
+-    use tokio::task::AbortHandle;
++    use std::{
++        collections::HashMap,
++        sync::{Arc, Mutex},
++    };
++    use tokio::{net::TcpListener, sync::mpsc, task::AbortHandle};
+ 
+     const CHANNEL: &str = "1550955234304466985";
+     const BOT_A: &str = "111";

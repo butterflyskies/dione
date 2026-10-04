@@ -1,0 +1,120 @@
+{
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "base": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "created_utc": "2026-10-04T02:45:29.657049+00:00",
+  "privacy": "synthetic thread IDs only; local paths redacted in evidence copies; no credentials, transcripts, runtime config, or target artifacts",
+  "files": [
+    {
+      "source": ".openrig/audit-02-ac1220-probe/candidate-rerun.log",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/candidate-rerun.log",
+      "raw_sha256": "81a40b4bc1b7eecdfb195bb9ca6b808090305f59754dffd4e8f0333a5b4eba2b",
+      "copy_sha256": "e9d1d2916da55e1565de7695e218e5d1bef85e76ca8b788658364df802e41c82",
+      "kind": "raw probe log"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/mutant-rerun.log",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/mutant-rerun.log",
+      "raw_sha256": "125f61b3bc298b7f3d52f39d14da6eda71e81d1ab71b7cbd1b85af89d21310d2",
+      "copy_sha256": "dc1878173a7b5d440f14c16f48a4fce01e2498d065d51ec1f76e98fea97e7f47",
+      "kind": "raw probe log"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/execution-record.json",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/execution-record.json",
+      "raw_sha256": "2babd6387462ef7c485c36d0089f3081cd4b3b65a1856d7025536566838e9d1e",
+      "copy_sha256": "265c468684930efd65ab25c5021853c77c7e367ad0cc05e73cb1d6aec5bc7c33",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/source-proof.json",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/source-proof.json",
+      "raw_sha256": "ccba3e7d2d4ca09505e6edafe7bc65345bd1896ed0478b204481bd07c75ea0cc",
+      "copy_sha256": "ccba3e7d2d4ca09505e6edafe7bc65345bd1896ed0478b204481bd07c75ea0cc",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/source-comparison.json",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/source-comparison.json",
+      "raw_sha256": "32e9d4cb84c965da19c6c2be3b02037e07e57e1a9370b65b6b342fb3d5ba91b0",
+      "copy_sha256": "32e9d4cb84c965da19c6c2be3b02037e07e57e1a9370b65b6b342fb3d5ba91b0",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/regenerate.py",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/regenerate.py",
+      "raw_sha256": "6e98f473179afa95911802cc4dca216648161a4bbda227f01eb3930d274717a3",
+      "copy_sha256": "6e98f473179afa95911802cc4dca216648161a4bbda227f01eb3930d274717a3",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/verify.sh",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/verify.sh",
+      "raw_sha256": "ec9ccc34fc0e72100ed0417fc8ed7b60f62bbd5c3af6bd8c5df18218d2dfc8ad",
+      "copy_sha256": "ec9ccc34fc0e72100ed0417fc8ed7b60f62bbd5c3af6bd8c5df18218d2dfc8ad",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/Cargo.toml",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/Cargo.toml",
+      "raw_sha256": "c1afdea47e9eb95af7e73637c09b506bc53078ae16480fcb9f3060675c2213f9",
+      "copy_sha256": "c1afdea47e9eb95af7e73637c09b506bc53078ae16480fcb9f3060675c2213f9",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/Cargo.lock",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/Cargo.lock",
+      "raw_sha256": "a36926752f13762eb87fd758869f6ad65da0a2b922cf4ff0c2b73094b9c6abc3",
+      "copy_sha256": "a36926752f13762eb87fd758869f6ad65da0a2b922cf4ff0c2b73094b9c6abc3",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/src/lib.rs",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/src/lib.rs",
+      "raw_sha256": "ce2a110c7bcd857c0e1bbe908f742f9122e4190db9655663d52f7c0efb399c67",
+      "copy_sha256": "ce2a110c7bcd857c0e1bbe908f742f9122e4190db9655663d52f7c0efb399c67",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/src/codex.rs",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/src/codex.rs",
+      "raw_sha256": "2b8c9824f3cba73d323893c4a4e45ea5f7763dbd6d3210634a74b8dc6e954c55",
+      "copy_sha256": "2b8c9824f3cba73d323893c4a4e45ea5f7763dbd6d3210634a74b8dc6e954c55",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/src/codex_mutant.rs",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/src/codex_mutant.rs",
+      "raw_sha256": "f4eae39ae104dedd4b3f962f4e44d97c51ce3cda214bad54bd6630a50649a2a5",
+      "copy_sha256": "f4eae39ae104dedd4b3f962f4e44d97c51ce3cda214bad54bd6630a50649a2a5",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/src/binding_tests.rs",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/src/binding_tests.rs",
+      "raw_sha256": "08dab0b9857aa397d01ef2515a67930807dcd0509c0de1e8a93f31c6da1bf3bf",
+      "copy_sha256": "08dab0b9857aa397d01ef2515a67930807dcd0509c0de1e8a93f31c6da1bf3bf",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/src/ids.rs",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/src/ids.rs",
+      "raw_sha256": "db1fbd9ebefa56f08487b0e3895cf2b959f34c03f2c74d29f0d4d43f746e989a",
+      "copy_sha256": "db1fbd9ebefa56f08487b0e3895cf2b959f34c03f2c74d29f0d4d43f746e989a",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-probe/src/record_id.rs",
+      "published_copy": ".openrig/audit-02-ac1220-public-evidence/src/record_id.rs",
+      "raw_sha256": "87770d3f3d70068dbb4677d8ea039e557e665cca1c9f051725fce0df1e663f12",
+      "copy_sha256": "87770d3f3d70068dbb4677d8ea039e557e665cca1c9f051725fce0df1e663f12",
+      "kind": "rerunnable source or record"
+    },
+    {
+      "source": ".openrig/audit-02-ac1220-source-review.md",
+      "published_copy": ".openrig/audit-02-ac1220-source-review.md",
+      "raw_sha256": "da64046c68c0957ab79a2af922fe6a2479bb0dd47b8125f1e89111ecb6f351ac",
+      "copy_sha256": "da64046c68c0957ab79a2af922fe6a2479bb0dd47b8125f1e89111ecb6f351ac",
+      "kind": "review report"
+    }
+  ]
+}

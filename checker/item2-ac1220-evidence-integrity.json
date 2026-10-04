@@ -1,0 +1,11 @@
+{
+  "candidate": "ac1220bb06d6544316b26fee75ad49ff764a98bd",
+  "base": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "author_manifest_sha256": "f084caf45e79145c08232707939937c742ffb8114ae0d238b1385ec30abf9a9f",
+  "author_sanitized_files_verified": 103,
+  "author_original_files_verified": 103,
+  "verification_manifest_sha256": "710ab74652b3f1bbb199ba05c22e8d4a2446a0f40e3e2feeeb37626053a2d2c4",
+  "verification_copy_and_source_files_verified": 16,
+  "correctness_manifest_sha256": "fe4b1589aa45c3a6b3145217939d28a4992e0fabe762c760a6086694a1c22a46",
+  "correctness_copy_and_source_files_verified": 16
+}

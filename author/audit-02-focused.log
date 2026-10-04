@@ -1,0 +1,254 @@
+   Compiling dione v0.48.0 (/workspace/user/code/dione-refactor-worker2)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 04s
+────────────
+ Nextest run ID 7d4804c9-74ba-492f-81a5-f967f634509e with nextest profile: default
+    Starting 60 tests across 1 binary (1183 tests skipped)
+        FAIL [   0.046s] ( 1/60) dione codex::app_server::tests::explicit_turn_start_rejection_is_not_an_uncertain_receipt
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::explicit_turn_start_rejection_is_not_an_uncertain_receipt ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::explicit_turn_start_rejection_is_not_an_uncertain_receipt
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::explicit_turn_start_rejection_is_not_an_uncertain_receipt' (398) panicked at src/codex/app_server.rs:1620:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 15 tests still running
+        FAIL [   0.049s] ( 2/60) dione codex::app_server::tests::first_mode_preamble_survives_reconnect
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::first_mode_preamble_survives_reconnect ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::first_mode_preamble_survives_reconnect
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::first_mode_preamble_survives_reconnect' (400) panicked at src/codex/app_server.rs:2817:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.052s] ( 3/60) dione codex::app_server::tests::idle_attention_delivery_checks_guard_then_starts_turn
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::idle_attention_delivery_checks_guard_then_starts_turn ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::idle_attention_delivery_checks_guard_then_starts_turn
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::idle_attention_delivery_checks_guard_then_starts_turn' (397) panicked at src/codex/app_server.rs:1412:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.053s] ( 4/60) dione codex::app_server::tests::delivers_over_unix_websocket_and_starts_idle_turn
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::delivers_over_unix_websocket_and_starts_idle_turn ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::delivers_over_unix_websocket_and_starts_idle_turn
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::delivers_over_unix_websocket_and_starts_idle_turn' (401) panicked at src/codex/app_server.rs:1209:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.053s] ( 5/60) dione codex::app_server::tests::finds_in_progress_turn
+        FAIL [   0.061s] ( 6/60) dione codex::app_server::tests::incoherent_bounded_state_fails_closed_before_turn_mutation
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::incoherent_bounded_state_fails_closed_before_turn_mutation ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::incoherent_bounded_state_fails_closed_before_turn_mutation
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::incoherent_bounded_state_fails_closed_before_turn_mutation' (403) panicked at src/codex/app_server.rs:1956:74:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.062s] ( 7/60) dione codex::app_server::tests::accepts_single_frame_larger_than_tungstenite_default
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::accepts_single_frame_larger_than_tungstenite_default ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::accepts_single_frame_larger_than_tungstenite_default
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::accepts_single_frame_larger_than_tungstenite_default' (402) panicked at src/codex/app_server.rs:1169:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.063s] ( 8/60) dione codex::app_server::tests::active_attention_delivery_defers_without_turn_mutation
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::active_attention_delivery_defers_without_turn_mutation ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::active_attention_delivery_defers_without_turn_mutation
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::active_attention_delivery_defers_without_turn_mutation' (406) panicked at src/codex/app_server.rs:1354:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.067s] ( 9/60) dione codex::app_server::tests::managed_turn_identity_survives_reconstructed_queue_event_ids
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::managed_turn_identity_survives_reconstructed_queue_event_ids ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::managed_turn_identity_survives_reconstructed_queue_event_ids
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::managed_turn_identity_survives_reconstructed_queue_event_ids' (407) panicked at src/codex/app_server.rs:1478:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.067s] (10/60) dione codex::app_server::tests::deferred_attention_allows_direct_event_to_bypass_active_turn
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::deferred_attention_allows_direct_event_to_bypass_active_turn ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::deferred_attention_allows_direct_event_to_bypass_active_turn
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.02s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::deferred_attention_allows_direct_event_to_bypass_active_turn' (404) panicked at src/codex/app_server.rs:2109:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.068s] (11/60) dione codex::app_server::tests::event_input_without_preamble_equals_raw_event
+        FAIL [   0.069s] (12/60) dione codex::app_server::tests::active_delivery_lists_only_newest_turn_without_items_and_steers_it
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::active_delivery_lists_only_newest_turn_without_items_and_steers_it ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::active_delivery_lists_only_newest_turn_without_items_and_steers_it
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.02s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::active_delivery_lists_only_newest_turn_without_items_and_steers_it' (405) panicked at src/codex/app_server.rs:1278:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.072s] (13/60) dione codex::app_server::tests::live_app_server_probe_when_thread_is_configured
+        FAIL [   0.042s] (14/60) dione codex::app_server::tests::delivery_does_not_reach_available_history_larger_than_64_mib
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::delivery_does_not_reach_available_history_larger_than_64_mib ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::delivery_does_not_reach_available_history_larger_than_64_mib
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::delivery_does_not_reach_available_history_larger_than_64_mib' (411) panicked at src/codex/app_server.rs:2049:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.076s] (15/60) dione codex::app_server::tests::lost_turn_start_response_reports_uncertain_receipt
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::lost_turn_start_response_reports_uncertain_receipt ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::lost_turn_start_response_reports_uncertain_receipt
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1242 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::lost_turn_start_response_reports_uncertain_receipt' (412) panicked at src/codex/app_server.rs:1554:70:
+    called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.103s] (16/60) dione codex::app_server::tests::acknowledgement_retry_waits_for_committed_directory_sync
+────────────
+     Summary [   0.107s] 16/60 tests run: 4 passed, 12 failed, 1183 skipped
+        FAIL [   0.046s] ( 1/60) dione codex::app_server::tests::explicit_turn_start_rejection_is_not_an_uncertain_receipt
+        FAIL [   0.049s] ( 2/60) dione codex::app_server::tests::first_mode_preamble_survives_reconnect
+        FAIL [   0.052s] ( 3/60) dione codex::app_server::tests::idle_attention_delivery_checks_guard_then_starts_turn
+        FAIL [   0.053s] ( 4/60) dione codex::app_server::tests::delivers_over_unix_websocket_and_starts_idle_turn
+        FAIL [   0.061s] ( 6/60) dione codex::app_server::tests::incoherent_bounded_state_fails_closed_before_turn_mutation
+        FAIL [   0.062s] ( 7/60) dione codex::app_server::tests::accepts_single_frame_larger_than_tungstenite_default
+        FAIL [   0.063s] ( 8/60) dione codex::app_server::tests::active_attention_delivery_defers_without_turn_mutation
+        FAIL [   0.067s] ( 9/60) dione codex::app_server::tests::managed_turn_identity_survives_reconstructed_queue_event_ids
+        FAIL [   0.067s] (10/60) dione codex::app_server::tests::deferred_attention_allows_direct_event_to_bypass_active_turn
+        FAIL [   0.069s] (12/60) dione codex::app_server::tests::active_delivery_lists_only_newest_turn_without_items_and_steers_it
+        FAIL [   0.042s] (14/60) dione codex::app_server::tests::delivery_does_not_reach_available_history_larger_than_64_mib
+        FAIL [   0.076s] (15/60) dione codex::app_server::tests::lost_turn_start_response_reports_uncertain_receipt
+warning: 44/60 tests were not run due to test failure (run with --no-fail-fast to run all tests, or run with --max-fail)
+error: test run failed

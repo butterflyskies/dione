@@ -1,0 +1,11 @@
+   Compiling dione v0.48.0 (/workspace/user/code/dione-refactor-worker2)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 43.40s
+────────────
+ Nextest run ID d5f8ef17-27d6-4074-a112-2f15fdd32193 with nextest profile: default
+    Starting 4 tests across 1 binary
+        PASS [   0.015s] (1/4) dione::oneshot_send malformed_config_refuses_without_echoing_token_bytes
+        PASS [   0.026s] (2/4) dione::oneshot_send binary_never_leaks_token_bytes_on_either_stream
+        PASS [   0.026s] (3/4) dione::oneshot_send production_binary_has_no_endpoint_override
+        PASS [   0.027s] (4/4) dione::oneshot_send binary_never_logs_config_values_from_a_valid_config
+────────────
+     Summary [   0.028s] 4 tests run: 4 passed, 0 skipped

@@ -1,0 +1,20 @@
+{
+  "candidate_sha": "7648cc111d18399b8748dbe0e756ca724c197fa8",
+  "base_sha": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "parent_sha": "10d9ceaab40358c7e54cf9db3e660a82a27647e3",
+  "status": "handed_off_for_renewed_review",
+  "focused_passed": 62,
+  "default_passed": 1469,
+  "feature_passed": 1481,
+  "oneshot_passed": 4,
+  "default_skipped": 2,
+  "feature_skipped": 2,
+  "clippy": "passed_standard_default_feature",
+  "release": "passed",
+  "fmt": "passed",
+  "xfmt": "known_baseline_coordination_mismatch",
+  "heavy_processes": "exited_lane_released",
+  "report": "audit-02-corrective-review.txt",
+  "commands": "audit-02-corrective-checks.sh",
+  "checker_qitem": "qitem-20261004010517-846f5397"
+}

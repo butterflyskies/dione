@@ -1,0 +1,12 @@
+Provisional corrected-parent item2 candidate
+
+New local branch fix/audit-02-inbox-durability-reconciled-prep
+Candidate ac1220bb06d6544316b26fee75ad49ff764a98bd
+Parent/base64e3618913099745d4dcddb94988ff4dbac9b6f7 (worker1 item1 NAME_MAX correction; checker review pending at preparation)
+Previous verified snapshot c3f11f47c70c531a89865e855c94cfe62f25339e on base61c1567a32fc862ffda7104dcf7361175dcf10b1 is preserved with full raw evidence.
+
+Fetch exact64e3618 from worker1 local clone; cleanly replay original item2 source commits10d9cea and7648cc plus metadata commitc3f11f4. New resulting commits cbc86af,371288c,ac1220b. No conflicts. The final item2-only diff against corrected parent has the same six files and 664 insertions/43 deletions as against original item1 parent. Byte comparison: codex.rs, codex/app_server.rs, mcp/dispatch.rs, Cargo.toml, Cargo.lock are identical between c3f11f4 and ac1220b; only item1's0.48.1 CHANGELOG entry differs because of its P3 correction.
+
+Plain cargo fmt check passes. Release hygiene against exact64e3618 passes version0.48.1 ->0.48.2. No heavy combined-tree tests launched; original verification logs are c3f11f4-base evidence, not ac1220b-base evidence. Do not treat this as final reviewed/published SHA until checker accepts corrected item1 parent and renewed exact item2 reviews/verification finish. No push, merge, credential access or modified original branches. Managed AGENTS/.openrig remain unstaged.
+
+Owner02:45Z assigned separate PR410 Teams repair to audit.lifecycle, touching Codex delivery/codex.rs. After current ac1220b checks finish, coordinate durable enqueue/pending-sync/uncertainty semantics with lifecycle before any later overlapping edit; do not modify current candidate mid-build. Current release stage active after package verification passed.

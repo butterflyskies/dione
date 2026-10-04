@@ -1,0 +1,43 @@
++ set -eu
++ unset DIONE_LIVE_TEST_THREAD_ID
++ export CARGO_BUILD_JOBS=2
++ git rev-parse HEAD
++ [ ac1220bb06d6544316b26fee75ad49ff764a98bd = ac1220bb06d6544316b26fee75ad49ff764a98bd ]
++ stage focused
++ printf %s\n focused
++ cargo nextest run --workspace --locked --no-fail-fast -E test(codex::) and not test(live_app_server_probe_when_thread_is_configured)
++ stage clippy-standard
++ printf %s\n clippy-standard
++ cargo clippy -- -W clippy::all
++ stage clippy-default
++ printf %s\n clippy-default
++ cargo clippy --workspace --all-targets --locked -- -D warnings
++ stage tests-default
++ printf %s\n tests-default
++ cargo nextest run --workspace --locked --no-fail-fast -E not test(live_app_server_probe_when_thread_is_configured)
++ stage clippy-feature
++ printf %s\n clippy-feature
++ cargo clippy --workspace --all-targets --locked --features oneshot-test-seam -- -D warnings
++ stage tests-feature
++ printf %s\n tests-feature
++ cargo nextest run --workspace --locked --no-fail-fast --features oneshot-test-seam -E not test(live_app_server_probe_when_thread_is_configured)
++ stage tests-oneshot-default
++ printf %s\n tests-oneshot-default
++ cargo nextest run --workspace --locked --no-fail-fast --test oneshot_send
++ stage msrv
++ printf %s\n msrv
++ cargo +1.98.0 check --workspace --all-targets --locked
++ stage deny
++ printf %s\n deny
++ .openrig/audit-02-reconciled-tools/cargo-deny --locked --all-features check
++ stage public-package-boundary
++ printf %s\n public-package-boundary
++ cargo nextest run --workspace --locked --no-fail-fast --test public_package
++ stage package
++ printf %s\n package
++ sh .openrig/audit-02-reconciled-package.sh
++ stage release
++ printf %s\n release
++ cargo build --release
++ stage complete
++ printf %s\n complete

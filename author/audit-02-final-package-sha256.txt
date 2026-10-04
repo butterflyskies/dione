@@ -1,0 +1,1 @@
+e44b526f93d0bc5977c7f7c68a96583c92dbbb93f8d6c021b335249027dd9f0a  target/package/dione-0.48.2.crate

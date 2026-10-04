@@ -1,0 +1,339 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling stable_deref_trait v1.2.1
+   Compiling serde_core v1.0.229
+   Compiling syn v3.0.6
+   Compiling litemap v0.8.3
+   Compiling serde v1.0.229
+   Compiling writeable v0.6.4
+   Compiling icu_properties_data v2.3.0
+   Compiling icu_normalizer_data v2.3.0
+   Compiling synstructure v0.14.0
+   Compiling utf8_iter v1.0.4
+   Compiling pin-project-lite v0.2.17
+   Compiling smallvec v1.16.1
+   Compiling libc v0.2.189
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.3
+   Compiling zerofrom v0.1.8
+   Compiling zerovec-derive v0.11.6
+   Compiling yoke v0.8.3
+   Compiling displaydoc v0.2.7
+   Compiling zerovec v0.11.8
+   Compiling zerotrie v0.2.5
+   Compiling serde_derive v1.0.229
+   Compiling tinystr v0.8.4
+   Compiling icu_locale_core v2.3.0
+   Compiling potential_utf v0.1.6
+   Compiling icu_collections v2.3.0
+   Compiling icu_provider v2.3.1
+   Compiling icu_normalizer v2.3.0
+   Compiling icu_properties v2.3.0
+   Compiling futures-core v0.3.34
+   Compiling once_cell v1.21.4
+   Compiling memchr v2.8.3
+   Compiling utf8parse v0.2.2
+   Compiling futures-sink v0.3.34
+   Compiling autocfg v1.5.1
+   Compiling zmij v1.0.23
+   Compiling num-traits v0.2.19
+   Compiling futures-channel v0.3.34
+   Compiling anstyle-parse v1.0.0
+   Compiling idna_adapter v1.2.2
+   Compiling syn v2.0.119
+   Compiling futures-io v0.3.34
+   Compiling bitflags v2.13.2
+   Compiling futures-task v0.3.34
+   Compiling anstyle v1.0.14
+   Compiling anstyle-query v1.1.5
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling rustix v1.1.5
+   Compiling slab v0.4.12
+   Compiling serde_json v1.0.151
+   Compiling percent-encoding v2.3.2
+   Compiling colorchoice v1.0.5
+   Compiling getrandom v0.4.3
+   Compiling anstream v1.0.0
+   Compiling form_urlencoded v1.2.2
+   Compiling futures-util v0.3.34
+   Compiling tracing-attributes v0.1.31
+   Compiling idna v1.1.0
+   Compiling tracing-core v0.1.36
+   Compiling tokio-macros v2.7.2
+   Compiling deranged v0.5.8
+   Compiling zeroize v1.9.0
+   Compiling powerfmt v0.2.0
+   Compiling strsim v0.11.1
+   Compiling bytes v1.12.1
+   Compiling time-core v0.1.9
+   Compiling heck v0.5.0
+   Compiling linux-raw-sys v0.12.1
+   Compiling itoa v1.0.18
+   Compiling serenity v0.12.5
+   Compiling camino v1.2.6
+   Compiling num-conv v0.2.2
+   Compiling clap_lex v1.1.1
+   Compiling cfg-if v1.0.5
+   Compiling thiserror v2.0.21
+   Compiling log v0.4.34
+   Compiling tracing v0.1.44
+   Compiling clap_builder v4.6.7
+   Compiling time v0.3.55
+   Compiling tokio v1.53.1
+   Compiling clap_derive v4.6.7
+   Compiling secrecy v0.8.0
+   Compiling futures v0.3.34
+   Compiling url v2.5.8
+   Compiling serde_cow v0.1.2
+   Compiling arrayvec v0.7.8
+   Compiling thiserror-impl v2.0.21
+   Compiling async-trait v0.1.92
+   Compiling fastrand v2.5.0
+   Compiling iana-time-zone v0.1.65
+   Compiling base64 v0.22.1
+   Compiling chrono v0.4.45
+   Compiling tempfile v3.27.0
+   Compiling clap v4.6.7
+   Compiling fs2 v0.4.3
+   Compiling audit-02-corrective-probe v0.0.0 (/LOCAL_HOME/code/dione-review-correctness/.openrig/audit-02-ac1220-probe)
+warning: constant `DEFAULT_WAIT` is never used
+  --> src/codex.rs:31:7
+   |
+31 | const DEFAULT_WAIT: Duration = Duration::from_secs(45);
+   |       ^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MIN_ATTENTION_DEFER` is never used
+  --> src/codex.rs:39:7
+   |
+39 | const MIN_ATTENTION_DEFER: Duration = Duration::from_millis(100);
+   |       ^^^^^^^^^^^^^^^^^^^
+
+warning: constant `MAX_ATTENTION_DEFER` is never used
+  --> src/codex.rs:40:7
+   |
+40 | const MAX_ATTENTION_DEFER: Duration = Duration::from_secs(30);
+   |       ^^^^^^^^^^^^^^^^^^^
+
+warning: associated function `parse` is never used
+  --> src/codex.rs:58:12
+   |
+57 | impl DeliveryToken {
+   | ------------------ associated function in this implementation
+58 |     pub fn parse(value: &str) -> Result<Self, CodexQueueError> {
+   |            ^^^^^
+
+warning: method `as_str` is never used
+   --> src/codex.rs:111:12
+    |
+102 | impl CodexThreadId {
+    | ------------------ method in this implementation
+...
+111 |     pub fn as_str(&self) -> &str {
+    |            ^^^^^^
+
+warning: associated function `parse` is never used
+   --> src/codex.rs:187:12
+    |
+186 | impl ConsumerId {
+    | --------------- associated function in this implementation
+187 |     pub fn parse(value: &str) -> Result<Self, CodexQueueError> {
+    |            ^^^^^
+
+warning: field `attention` is never read
+   --> src/codex.rs:301:16
+    |
+293 | pub struct LeasedEvent {
+    |            ----------- field in this struct
+...
+301 |     pub(crate) attention: Option<AttentionScheduling>,
+    |                ^^^^^^^^^
+    |
+    = note: `LeasedEvent` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: struct `AttentionInvalidationResult` is never constructed
+   --> src/codex.rs:312:12
+    |
+312 | pub struct AttentionInvalidationResult {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `ConsumerRegistrationResult` is never constructed
+   --> src/codex.rs:337:12
+    |
+337 | pub struct ConsumerRegistrationResult {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `HandoffResult` is never constructed
+   --> src/codex.rs:344:12
+    |
+344 | pub struct HandoffResult {
+    |            ^^^^^^^^^^^^^
+
+warning: variants `InvalidDeliveryToken`, `InvalidConsumerId`, `NotPrimaryConsumer`, `AttentionSelectorRequired`, and `NotAttentionManaged` are never constructed
+   --> src/codex.rs:383:5
+    |
+353 | pub enum CodexQueueError {
+    |          --------------- variants in this enum
+...
+383 |     InvalidDeliveryToken,
+    |     ^^^^^^^^^^^^^^^^^^^^
+384 |     #[error("invalid consumer id")]
+385 |     InvalidConsumerId,
+    |     ^^^^^^^^^^^^^^^^^
+...
+391 |     NotPrimaryConsumer,
+    |     ^^^^^^^^^^^^^^^^^^
+...
+399 |     AttentionSelectorRequired,
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+400 |     #[error("delivery token does not identify an attention-managed event")]
+401 |     NotAttentionManaged,
+    |     ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `CodexQueueError` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+
+warning: methods `defer_attention`, `invalidate_attention`, `register_consumer`, `handoff`, and `claim_primary` are never used
+   --> src/codex.rs:630:8
+    |
+404 | impl DurableInbox {
+    | ----------------- methods in this implementation
+...
+630 |     fn defer_attention(
+    |        ^^^^^^^^^^^^^^^
+...
+658 |     fn invalidate_attention(
+    |        ^^^^^^^^^^^^^^^^^^^^
+...
+743 |     fn register_consumer(
+    |        ^^^^^^^^^^^^^^^^^
+...
+825 |     fn handoff(
+    |        ^^^^^^^
+...
+861 |     fn claim_primary(
+    |        ^^^^^^^^^^^^^
+
+warning: methods `next_event`, `defer_attention`, `invalidate_attention`, `register_consumer`, `handoff`, and `claim_primary` are never used
+    --> src/codex.rs:1075:18
+     |
+1049 | impl CodexEventQueue {
+     | -------------------- methods in this implementation
+...
+1075 |     pub async fn next_event(
+     |                  ^^^^^^^^^^
+...
+1183 |     pub(crate) async fn defer_attention(
+     |                         ^^^^^^^^^^^^^^^
+...
+1201 |     pub async fn invalidate_attention(
+     |                  ^^^^^^^^^^^^^^^^^^^^
+...
+1227 |     pub async fn register_consumer(
+     |                  ^^^^^^^^^^^^^^^^^
+...
+1251 |     pub async fn handoff(
+     |                  ^^^^^^^
+...
+1266 |     pub async fn claim_primary(
+     |                  ^^^^^^^^^^^^^
+
+warning: function `wait_duration` is never used
+    --> src/codex.rs:1281:8
+     |
+1281 | pub fn wait_duration(seconds: Option<u64>) -> Duration {
+     |        ^^^^^^^^^^^^^
+
+warning: function `lease_duration` is never used
+    --> src/codex.rs:1288:8
+     |
+1288 | pub fn lease_duration(seconds: Option<u64>) -> Duration {
+     |        ^^^^^^^^^^^^^^
+
+warning: function `consumer_ttl` is never used
+    --> src/codex.rs:1295:8
+     |
+1295 | pub fn consumer_ttl(seconds: Option<u64>) -> Duration {
+     |        ^^^^^^^^^^^^
+
+warning: function `timeout_response` is never used
+    --> src/codex.rs:1411:8
+     |
+1411 | pub fn timeout_response() -> Value {
+     |        ^^^^^^^^^^^^^^^^
+
+warning: methods `get`, `channel`, `user`, and `guild` are never used
+  --> src/ids.rs:20:12
+   |
+13 | impl Snowflake {
+   | -------------- methods in this implementation
+...
+20 |     pub fn get(self) -> u64 {
+   |            ^^^
+...
+25 |     pub fn channel(self) -> ChannelId {
+   |            ^^^^^^^
+...
+35 |     pub fn user(self) -> UserId {
+   |            ^^^^
+...
+40 |     pub fn guild(self) -> GuildId {
+   |            ^^^^^
+
+warning: `audit-02-corrective-probe` (lib test) generated 18 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 04s
+────────────
+ Nextest run ID 0ff5393c-b651-4941-9c9d-e97ec30376eb with nextest profile: default
+    Starting 5 tests across 1 binary
+        PASS [   0.048s] (1/5) audit-02-corrective-probe codex::binding_tests::unchanged_binding_does_not_send_watch_notification
+  stdout ───
+
+    running 1 test
+    test codex::binding_tests::unchanged_binding_does_not_send_watch_notification ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.04s
+
+
+        PASS [   0.081s] (2/5) audit-02-corrective-probe codex::binding_tests::prior_uncertainty_rejects_bind_before_mutation_and_keeps_a
+  stdout ───
+
+    running 1 test
+    PASS: prior uncertainty barrier rejects requested B before mutation; disk/inbox/watch correctly stay A
+    test codex::binding_tests::prior_uncertainty_rejects_bind_before_mutation_and_keeps_a ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.06s
+
+
+        PASS [   0.095s] (3/5) audit-02-corrective-probe codex::binding_tests::publication_holds_inbox_lock_until_watch_write_completes
+  stdout ───
+
+    running 1 test
+    PASS: committed B retains inbox mutex while watch write is blocked by a reader
+    test codex::binding_tests::publication_holds_inbox_lock_until_watch_write_completes ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.07s
+
+
+        PASS [   0.104s] (4/5) audit-02-corrective-probe codex::binding_tests::precommit_bind_failures_preserve_queue_watch_and_disk_a
+  stdout ───
+
+    running 1 test
+    PASS: before-write and before-rename failures preserve disk/inbox/watch A
+    test codex::binding_tests::precommit_bind_failures_preserve_queue_watch_and_disk_a ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.08s
+
+
+        PASS [   0.132s] (5/5) audit-02-corrective-probe codex::binding_tests::committed_uncertain_bind_publishes_b_and_delivers_without_rebind
+  stdout ───
+
+    running 1 test
+    PASS: uncertainty retained and published B; recovered storage permits delivery without another bind or enqueue
+    test codex::binding_tests::committed_uncertain_bind_publishes_b_and_delivers_without_rebind ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.11s
+
+
+────────────
+     Summary [   0.138s] 5 tests run: 5 passed, 0 skipped

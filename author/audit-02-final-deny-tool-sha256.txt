@@ -1,0 +1,1 @@
+b329e25933d01c36dd7c47d84ea5716694f9b7caf53a5003d45674703a8ed54a  copied cargo-deny binary (same bytes as worker1 verified tool)
