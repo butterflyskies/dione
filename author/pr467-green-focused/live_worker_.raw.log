@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.51s
+     Running unittests src/lib.rs (<AUTHOR_CLONE>/.openrig/target-pr467/debug/deps/dione-04a26ac6dcb543b6)
+
+running 3 tests
+test codex::app_server::tests::live_worker_waits_for_pending_sync_at_registration ... ok
+test codex::app_server::tests::live_worker_retries_invalidation_after_real_pending_sync ... ok
+test codex::app_server::tests::live_worker_retries_defer_after_real_pending_sync ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1255 filtered out; finished in 1.07s
+

@@ -1,0 +1,18 @@
+UTC 2026-10-04T05:56:27Z
+ac1220bb06d6544316b26fee75ad49ff764a98bd
+## fix/pr467-review2255
+ M CHANGELOG.md
+ M src/codex.rs
+ M src/codex/app_server.rs
+?? tests/codex_error_exhaustive.rs
+047da06128428bbf9a48ffd1f2ab9ae2f33caa028ec0a2ed78085f50fbdbc1f4  CHANGELOG.md
+0af58dea4f8a95e8101e52950b8d1ce0e5fb62bc6415999a9026aefc65506e22  src/codex.rs
+6164dc161508ca5fd17f6903075076f14b1ee599b66a7723a1f49858d931a31c  src/codex/app_server.rs
+7b0832a9c4045fe4e7d0c7eb49cffb4c496359dcb3f3fa86b4fb8875a0c1a47c  tests/codex_error_exhaustive.rs
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command1: cargo test --test codex_error_exhaustive -- --nocapture
+command2: cargo test --lib codex:: -- --nocapture
+command1 exit=0
+command2 exit=0

@@ -1,0 +1,24 @@
+{
+  "name": "release",
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "command": [
+    "cargo",
+    "build",
+    "--release",
+    "--locked"
+  ],
+  "cwd": "<PR467_WORKTREE>",
+  "environment_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "<AUTHOR_CLONE>/.openrig/target-pr467",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset"
+  },
+  "started_utc": "2026-10-04T17:05:44.935567+00:00",
+  "ended_utc": "2026-10-04T17:17:37.145745+00:00",
+  "exit_code": 0,
+  "raw_sha256": "67437a748cf095a283e57a1ef35d65dc073cece9f0983fa05b72e12b69f5a8ef",
+  "raw_bytes": 168,
+  "expected_exit_codes": [
+    0
+  ]
+}

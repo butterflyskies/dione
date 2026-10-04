@@ -1,0 +1,162 @@
+{
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "source_head_matches": true,
+  "source_clean_status": true,
+  "source_hash_matches": {
+    "Cargo.toml": true,
+    "Cargo.lock": true,
+    "CHANGELOG.md": true,
+    "src/codex.rs": true,
+    "src/codex/app_server.rs": true,
+    "src/mcp/dispatch.rs": true,
+    "src/mcp/tools/messaging.rs": true,
+    "tests/codex_error_exhaustive.rs": true
+  },
+  "records": {
+    "default_nextest": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "deny": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "feature_clippy": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "feature_nextest": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "fmt_plain": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "fmt_repo_configured": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 1,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "fmt_scoped_configured": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "focused_live_worker": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "focused_renewal": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "focused_uncertain_lease": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "msrv": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "package": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "privacy": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "production_oneshot": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "release": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    },
+    "strict_clippy": {
+      "head_matches": true,
+      "raw_sha256_matches": true,
+      "raw_bytes_match": true,
+      "exit_code": 0,
+      "jobs": "2",
+      "live_test_thread_id": "unset",
+      "timed": true
+    }
+  },
+  "all_record_hashes_match": true
+}

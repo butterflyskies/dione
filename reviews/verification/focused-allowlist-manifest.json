@@ -1,0 +1,18 @@
+{
+  "pr": 467,
+  "candidate_sha": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "base_sha": "6339319299711c7b87826fb943fee0dd3b8b511d",
+  "result": "focused-independent-15-of-15-pass",
+  "allowlisted_files": [
+    "focused-command.sh",
+    "run-focused.py",
+    "focused-run.json",
+    "focused-raw.log",
+    "focused-review.md",
+    "source-review.md",
+    "source-check.json",
+    "source-check-raw.log"
+  ],
+  "raw_log_sha256": "f57e7559875dd089baaf9f93654b7f9145ee3656e6a3c35e60fbb4fe3bfd9114",
+  "privacy": "Reviewer-generated command, metadata, report and test log only. Inspect the allowlisted files again before external publication; .openrig target and worktree are excluded."
+}

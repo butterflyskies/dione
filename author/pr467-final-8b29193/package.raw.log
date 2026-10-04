@@ -1,0 +1,45 @@
+   Packaging dione v0.48.2 (<PR467_WORKTREE>)
+    Updating crates.io index
+warning: package `yoke-derive v0.8.3` in Cargo.lock is yanked in registry `crates-io`
+  |
+  = help: consider updating to a version that is not yanked
+    Packaged 227 files, 3.8MiB (851.1KiB compressed)
+   Verifying dione v0.48.2 (<PR467_WORKTREE>)
+   Compiling tokio v1.53.1
+   Compiling bit-vec v0.8.0
+   Compiling bit-set v0.8.0
+   Compiling fancy-regex v0.16.2
+   Compiling syntect v5.3.0
+   Compiling two-face v0.4.5
+   Compiling typst-library v0.14.2
+   Compiling serde_json v1.0.151
+   Compiling hyper v1.11.1
+   Compiling psm v0.1.32
+   Compiling hyper-util v0.1.20
+   Compiling tower v0.5.3
+   Compiling tokio-rustls v0.26.5
+   Compiling hyper-rustls v0.27.10
+   Compiling mitex-spec v0.2.4
+   Compiling tower-http v0.6.11
+   Compiling tokio-util v0.7.19
+   Compiling mitex-spec-gen v0.2.4
+   Compiling stacker v0.1.25
+   Compiling tokio-rustls v0.25.0
+   Compiling reqwest v0.12.28
+   Compiling tokio-tungstenite v0.21.0
+   Compiling reqwest v0.13.5
+   Compiling rmcp-macros v1.8.0
+   Compiling tokio-stream v0.1.19
+   Compiling rmcp v1.8.0
+   Compiling typst-svg v0.14.2
+   Compiling typst-html v0.14.2
+   Compiling typst-eval v0.14.2
+   Compiling typst-realize v0.14.2
+   Compiling typst-layout v0.14.2
+   Compiling typst-render v0.14.2
+   Compiling serenity v0.12.5
+   Compiling typst v0.14.2
+   Compiling typst-as-lib v0.15.5
+   Compiling mitex v0.2.4
+   Compiling dione v0.48.2 (<AUTHOR_CLONE>/.openrig/target-pr467/package/dione-0.48.2)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3m 02s

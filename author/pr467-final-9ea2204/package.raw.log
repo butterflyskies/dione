@@ -1,0 +1,9 @@
+   Packaging dione v0.50.0 (<PR467_WORKTREE>)
+    Updating crates.io index
+warning: package `yoke-derive v0.8.3` in Cargo.lock is yanked in registry `crates-io`
+  |
+  = help: consider updating to a version that is not yanked
+    Packaged 227 files, 3.9MiB (868.1KiB compressed)
+   Verifying dione v0.50.0 (<PR467_WORKTREE>)
+   Compiling dione v0.50.0 (<AUTHOR_CLONE>/.openrig/target-pr467/package/dione-0.50.0)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 16s

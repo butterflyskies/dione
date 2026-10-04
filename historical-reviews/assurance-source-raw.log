@@ -1,0 +1,1037 @@
+COMMAND ['git', 'show', '-s', '--format=%H %P %s', '8b29193bad535b419fe970226dc399be6696d450']
+8b29193bad535b419fe970226dc399be6696d450 6e4238411e1e9efcb9e1fb691f361e29ac28ce62 401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79 Merge commit '401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79' of <MAIN_OBJECT_SOURCE_CLONE> into fix/pr467-review2255
+COMMAND ['git', 'diff', '--stat', '401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79', '8b29193bad535b419fe970226dc399be6696d450']
+ CHANGELOG.md                    |  16 +
+ Cargo.lock                      |   2 +-
+ Cargo.toml                      |   2 +-
+ src/codex.rs                    | 657 +++++++++++++++++++++++++++++++++++--
+ src/codex/app_server.rs         | 694 ++++++++++++++++++++++++++++++++++++++--
+ src/mcp/dispatch.rs             |  10 +-
+ tests/codex_error_exhaustive.rs |  25 ++
+ 7 files changed, 1340 insertions(+), 66 deletions(-)
+COMMAND ['git', 'diff', '--check', '401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79', '8b29193bad535b419fe970226dc399be6696d450']
+COMMAND ['git', 'show', '8b29193bad535b419fe970226dc399be6696d450:src/codex.rs'] NUMBERED_EXCERPTS [(300, 321), (360, 390), (525, 612), (974, 997), (1032, 1080), (1135, 1160), (1180, 1210), (2245, 2345)]
+src/codex.rs:300:     reached: tokio::sync::oneshot::Sender<()>,
+src/codex.rs:301:     release: tokio::sync::oneshot::Receiver<()>,
+src/codex.rs:302: }
+src/codex.rs:303: 
+src/codex.rs:304: /// Event returned to a Codex consumer under a time-bounded lease.
+src/codex.rs:305: #[derive(Debug, Clone, Serialize)]
+src/codex.rs:306: pub struct LeasedEvent {
+src/codex.rs:307:     pub event_id: EventId,
+src/codex.rs:308:     pub delivery_token: DeliveryToken,
+src/codex.rs:309:     pub lease_expires_at: DateTime<Utc>,
+src/codex.rs:310:     pub consumer_id: ConsumerId,
+src/codex.rs:311:     /// Structured MCP notification. User-authored content remains data.
+src/codex.rs:312:     pub event: Value,
+src/codex.rs:313:     #[serde(skip)]
+src/codex.rs:314:     pub(crate) attention: Option<AttentionScheduling>,
+src/codex.rs:315: }
+src/codex.rs:316: 
+src/codex.rs:317: #[derive(Debug, Clone)]
+src/codex.rs:318: struct LeasePoll {
+src/codex.rs:319:     event: Option<LeasedEvent>,
+src/codex.rs:320:     deferred_for: Option<Duration>,
+src/codex.rs:321: }
+src/codex.rs:360:     pub moved_pending: usize,
+src/codex.rs:361:     pub invalidated_leases: usize,
+src/codex.rs:362: }
+src/codex.rs:363: 
+src/codex.rs:364: #[derive(Debug, Error)]
+src/codex.rs:365: pub enum CodexQueueError {
+src/codex.rs:366:     #[error("failed to access Codex inbox `{path}`")]
+src/codex.rs:367:     InboxIo {
+src/codex.rs:368:         path: Utf8PathBuf,
+src/codex.rs:369:         #[source]
+src/codex.rs:370:         source: io::Error,
+src/codex.rs:371:     },
+src/codex.rs:372:     /// A visible commit remains in memory, but its crash durability is unconfirmed.
+src/codex.rs:373:     ///
+src/codex.rs:374:     /// Further mutations and duplicate checks retry the directory sync first.
+src/codex.rs:375:     /// This error can also reject a new operation before mutation while a
+src/codex.rs:376:     /// previous commit still needs its directory sync.
+src/codex.rs:377:     /// Retrying an acknowledgement can then return `UnknownDeliveryToken` because
+src/codex.rs:378:     /// its original removal committed. Inspect queue state before retrying a
+src/codex.rs:379:     /// non-idempotent operation such as consumer registration.
+src/codex.rs:380:     #[error("visible Codex inbox commit at `{path}` has unconfirmed crash durability")]
+src/codex.rs:381:     InboxDurabilityUncertain {
+src/codex.rs:382:         path: Utf8PathBuf,
+src/codex.rs:383:         #[source]
+src/codex.rs:384:         source: io::Error,
+src/codex.rs:385:     },
+src/codex.rs:386:     #[error("failed to decode Codex inbox `{path}`")]
+src/codex.rs:387:     InboxDecode {
+src/codex.rs:388:         path: Utf8PathBuf,
+src/codex.rs:389:         #[source]
+src/codex.rs:390:         source: serde_json::Error,
+src/codex.rs:525:     fn lease_next(
+src/codex.rs:526:         &mut self,
+src/codex.rs:527:         consumer_id: &ConsumerId,
+src/codex.rs:528:         now: DateTime<Utc>,
+src/codex.rs:529:         lease_duration: Duration,
+src/codex.rs:530:         live_thread_id: Option<&CodexThreadId>,
+src/codex.rs:531:     ) -> Result<LeasePoll, CodexQueueError> {
+src/codex.rs:532:         let mut retained_lease = None;
+src/codex.rs:533:         let result = self.transaction(|inbox| {
+src/codex.rs:534:             inbox.touch_consumer(consumer_id, now)?;
+src/codex.rs:535:             for event in &mut inbox.state.entries {
+src/codex.rs:536:                 if event
+src/codex.rs:537:                     .lease
+src/codex.rs:538:                     .as_ref()
+src/codex.rs:539:                     .is_some_and(|lease| lease.expires_at <= now)
+src/codex.rs:540:                 {
+src/codex.rs:541:                     event.lease = None;
+src/codex.rs:542:                 }
+src/codex.rs:543:             }
+src/codex.rs:544: 
+src/codex.rs:545:             let matches_consumer = |event: &QueuedEvent| {
+src/codex.rs:546:                 event.lease.is_none()
+src/codex.rs:547:                     && event.consumer_id.as_ref() == Some(consumer_id)
+src/codex.rs:548:                     && live_thread_id
+src/codex.rs:549:                         .is_none_or(|thread_id| event.live_thread_id.as_ref() == Some(thread_id))
+src/codex.rs:550:             };
+src/codex.rs:551:             let index = inbox.state.entries.iter().position(|event| {
+src/codex.rs:552:                 matches_consumer(event)
+src/codex.rs:553:                     && event
+src/codex.rs:554:                         .deferred_until
+src/codex.rs:555:                         .is_none_or(|available| available <= now)
+src/codex.rs:556:             });
+src/codex.rs:557:             let Some(index) = index else {
+src/codex.rs:558:                 let deferred_for = inbox
+src/codex.rs:559:                     .state
+src/codex.rs:560:                     .entries
+src/codex.rs:561:                     .iter()
+src/codex.rs:562:                     .filter(|event| matches_consumer(event))
+src/codex.rs:563:                     .filter_map(|event| event.deferred_until)
+src/codex.rs:564:                     .filter(|available| *available > now)
+src/codex.rs:565:                     .min()
+src/codex.rs:566:                     .and_then(|available| available.signed_duration_since(now).to_std().ok());
+src/codex.rs:567:                 return Ok(LeasePoll {
+src/codex.rs:568:                     event: None,
+src/codex.rs:569:                     deferred_for,
+src/codex.rs:570:                 });
+src/codex.rs:571:             };
+src/codex.rs:572: 
+src/codex.rs:573:             let generation = inbox.state.next_lease_generation;
+src/codex.rs:574:             inbox.state.next_lease_generation = generation.saturating_add(1);
+src/codex.rs:575:             let event = &mut inbox.state.entries[index];
+src/codex.rs:576:             event.deferred_until = None;
+src/codex.rs:577:             let token = DeliveryToken::new(event.id, generation);
+src/codex.rs:578:             let expires_at = now + duration_delta(lease_duration);
+src/codex.rs:579:             event.lease = Some(Lease {
+src/codex.rs:580:                 token: token.clone(),
+src/codex.rs:581:                 consumer_id: Some(consumer_id.clone()),
+src/codex.rs:582:                 expires_at,
+src/codex.rs:583:             });
+src/codex.rs:584:             let poll = LeasePoll {
+src/codex.rs:585:                 event: Some(LeasedEvent {
+src/codex.rs:586:                     event_id: event.id,
+src/codex.rs:587:                     delivery_token: token,
+src/codex.rs:588:                     lease_expires_at: expires_at,
+src/codex.rs:589:                     consumer_id: consumer_id.clone(),
+src/codex.rs:590:                     event: event.payload.clone(),
+src/codex.rs:591:                     attention: event.attention.clone(),
+src/codex.rs:592:                 }),
+src/codex.rs:593:                 deferred_for: None,
+src/codex.rs:594:             };
+src/codex.rs:595:             retained_lease = Some(poll.clone());
+src/codex.rs:596:             Ok(poll)
+src/codex.rs:597:         });
+src/codex.rs:598:         match result {
+src/codex.rs:599:             Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => {
+src/codex.rs:600:                 let Some(poll) = retained_lease else {
+src/codex.rs:601:                     // A pending prior directory sync failed before this
+src/codex.rs:602:                     // operation could mutate the inbox.
+src/codex.rs:603:                     return Err(error);
+src/codex.rs:604:                 };
+src/codex.rs:605:                 if let Some(event) = &poll.event {
+src/codex.rs:606:                     tracing::warn!(
+src/codex.rs:607:                         event_id = %event.event_id,
+src/codex.rs:608:                         error = %error,
+src/codex.rs:609:                         "Codex lease is visible with unconfirmed crash durability; delivery may replay after a crash"
+src/codex.rs:610:                     );
+src/codex.rs:611:                 }
+src/codex.rs:612:                 Ok(poll)
+src/codex.rs:974:     fn transaction<T>(
+src/codex.rs:975:         &mut self,
+src/codex.rs:976:         mutate: impl FnOnce(&mut Self) -> Result<T, CodexQueueError>,
+src/codex.rs:977:     ) -> Result<T, CodexQueueError> {
+src/codex.rs:978:         self.sync_directory()?;
+src/codex.rs:979:         let state = self.state.clone();
+src/codex.rs:980:         let message_ids = self.message_ids.clone();
+src/codex.rs:981:         let processed_message_ids = self.processed_message_ids.clone();
+src/codex.rs:982:         let result = mutate(self);
+src/codex.rs:983:         match result {
+src/codex.rs:984:             Ok(value) => match self.persist() {
+src/codex.rs:985:                 Ok(()) => Ok(value),
+src/codex.rs:986:                 Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => Err(error),
+src/codex.rs:987:                 Err(error) => {
+src/codex.rs:988:                     self.state = state;
+src/codex.rs:989:                     self.message_ids = message_ids;
+src/codex.rs:990:                     self.processed_message_ids = processed_message_ids;
+src/codex.rs:991:                     Err(error)
+src/codex.rs:992:                 }
+src/codex.rs:993:             },
+src/codex.rs:994:             Err(error) => {
+src/codex.rs:995:                 self.state = state;
+src/codex.rs:996:                 self.message_ids = message_ids;
+src/codex.rs:997:                 self.processed_message_ids = processed_message_ids;
+src/codex.rs:1032:             })?;
+src/codex.rs:1033:         temporary
+src/codex.rs:1034:             .write_all(&bytes)
+src/codex.rs:1035:             .and_then(|()| temporary.sync_all())
+src/codex.rs:1036:             .map_err(|source| CodexQueueError::InboxIo {
+src/codex.rs:1037:                 path: self.temporary_path.clone(),
+src/codex.rs:1038:                 source,
+src/codex.rs:1039:             })?;
+src/codex.rs:1040:         #[cfg(test)]
+src/codex.rs:1041:         self.fail_persist_at(PersistFailure::BeforeRename)
+src/codex.rs:1042:             .map_err(|source| CodexQueueError::InboxIo {
+src/codex.rs:1043:                 path: self.path.clone(),
+src/codex.rs:1044:                 source,
+src/codex.rs:1045:             })?;
+src/codex.rs:1046:         std::fs::rename(self.temporary_path.as_std_path(), self.path.as_std_path()).map_err(
+src/codex.rs:1047:             |source| CodexQueueError::InboxIo {
+src/codex.rs:1048:                 path: self.path.clone(),
+src/codex.rs:1049:                 source,
+src/codex.rs:1050:             },
+src/codex.rs:1051:         )?;
+src/codex.rs:1052:         self.directory_sync_pending = true;
+src/codex.rs:1053:         self.sync_directory()
+src/codex.rs:1054:     }
+src/codex.rs:1055: 
+src/codex.rs:1056:     fn sync_directory(&mut self) -> Result<(), CodexQueueError> {
+src/codex.rs:1057:         if !self.directory_sync_pending {
+src/codex.rs:1058:             return Ok(());
+src/codex.rs:1059:         }
+src/codex.rs:1060:         #[cfg(test)]
+src/codex.rs:1061:         {
+src/codex.rs:1062:             self.directory_sync_attempts += 1;
+src/codex.rs:1063:         }
+src/codex.rs:1064:         let Some(parent) = self.path.parent() else {
+src/codex.rs:1065:             return Ok(());
+src/codex.rs:1066:         };
+src/codex.rs:1067:         let sync = || File::open(parent.as_std_path()).and_then(|directory| directory.sync_all());
+src/codex.rs:1068:         #[cfg(test)]
+src/codex.rs:1069:         let sync = || {
+src/codex.rs:1070:             self.fail_persist_at(PersistFailure::AfterRename)
+src/codex.rs:1071:                 .and_then(|()| sync())
+src/codex.rs:1072:         };
+src/codex.rs:1073:         sync().map_err(|source| CodexQueueError::InboxDurabilityUncertain {
+src/codex.rs:1074:             path: self.path.clone(),
+src/codex.rs:1075:             source,
+src/codex.rs:1076:         })?;
+src/codex.rs:1077:         self.directory_sync_pending = false;
+src/codex.rs:1078:         Ok(())
+src/codex.rs:1079:     }
+src/codex.rs:1080: }
+src/codex.rs:1135:         wait: Duration,
+src/codex.rs:1136:         lease: Duration,
+src/codex.rs:1137:     ) -> Result<Option<LeasedEvent>, CodexQueueError> {
+src/codex.rs:1138:         let wait = wait.min(MAX_WAIT);
+src/codex.rs:1139:         let lease = lease.min(MAX_LEASE);
+src/codex.rs:1140:         let deadline = tokio::time::Instant::now() + wait;
+src/codex.rs:1141:         loop {
+src/codex.rs:1142:             // Register before checking. Notify does not retain a permit when
+src/codex.rs:1143:             // no waiter exists, so registering later creates a lost-wake gap.
+src/codex.rs:1144:             let notified = self.changed.notified();
+src/codex.rs:1145:             tokio::pin!(notified);
+src/codex.rs:1146:             notified.as_mut().enable();
+src/codex.rs:1147:             let LeasePoll {
+src/codex.rs:1148:                 event,
+src/codex.rs:1149:                 deferred_for,
+src/codex.rs:1150:             } = self
+src/codex.rs:1151:                 .inbox
+src/codex.rs:1152:                 .lock()
+src/codex.rs:1153:                 .await
+src/codex.rs:1154:                 .lease_next(consumer_id, Utc::now(), lease, thread_id)?;
+src/codex.rs:1155:             if event.is_some() {
+src/codex.rs:1156:                 return Ok(event);
+src/codex.rs:1157:             }
+src/codex.rs:1158: 
+src/codex.rs:1159:             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+src/codex.rs:1160:             if remaining.is_zero() {
+src/codex.rs:1180:     pub(crate) async fn bind_live_thread_and_publish(
+src/codex.rs:1181:         &self,
+src/codex.rs:1182:         thread_id: Option<CodexThreadId>,
+src/codex.rs:1183:         binding: &tokio::sync::watch::Sender<Option<CodexThreadId>>,
+src/codex.rs:1184:     ) -> Result<(), CodexQueueError> {
+src/codex.rs:1185:         let mut inbox = self.inbox.lock().await;
+src/codex.rs:1186:         let result = inbox.bind_live_thread(thread_id);
+src/codex.rs:1187:         #[cfg(test)]
+src/codex.rs:1188:         let gate = self.binding_publish_gate.lock().unwrap().take();
+src/codex.rs:1189:         #[cfg(test)]
+src/codex.rs:1190:         if let Some(BindingPublishGate { reached, release }) = gate {
+src/codex.rs:1191:             let _ = reached.send(());
+src/codex.rs:1192:             let _ = release.await;
+src/codex.rs:1193:         }
+src/codex.rs:1194:         binding.send_if_modified(|current| {
+src/codex.rs:1195:             if *current == inbox.state.live_thread_id {
+src/codex.rs:1196:                 false
+src/codex.rs:1197:             } else {
+src/codex.rs:1198:                 *current = inbox.state.live_thread_id.clone();
+src/codex.rs:1199:                 true
+src/codex.rs:1200:             }
+src/codex.rs:1201:         });
+src/codex.rs:1202:         drop(inbox);
+src/codex.rs:1203:         if matches!(
+src/codex.rs:1204:             result,
+src/codex.rs:1205:             Ok(()) | Err(CodexQueueError::InboxDurabilityUncertain { .. })
+src/codex.rs:1206:         ) {
+src/codex.rs:1207:             self.changed.notify_waiters();
+src/codex.rs:1208:         }
+src/codex.rs:1209:         result
+src/codex.rs:1210:     }
+src/codex.rs:2245:     }
+src/codex.rs:2246: 
+src/codex.rs:2247:     #[tokio::test]
+src/codex.rs:2248:     async fn post_rename_enqueue_keeps_memory_consistent_with_disk() {
+src/codex.rs:2249:         let dir = TempDir::new().unwrap();
+src/codex.rs:2250:         let path = temp_path(&dir);
+src/codex.rs:2251:         let queue = CodexEventQueue::load(&path).unwrap();
+src/codex.rs:2252:         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
+src/codex.rs:2253:         assert!(queue.enqueue(message("1", "committed")).await.is_err());
+src/codex.rs:2254:         let persisted: Value =
+src/codex.rs:2255:             serde_json::from_slice(&std::fs::read(path.join(INBOX_FILE_NAME)).unwrap()).unwrap();
+src/codex.rs:2256:         assert_eq!(persisted["entries"].as_array().unwrap().len(), 1);
+src/codex.rs:2257:         assert_eq!(queue.status().await.queued, 1);
+src/codex.rs:2258:         queue.inbox.lock().await.persist_failure = None;
+src/codex.rs:2259:         assert!(queue.enqueue(message("2", "later")).await.unwrap());
+src/codex.rs:2260:         drop(queue);
+src/codex.rs:2261:         let queue = CodexEventQueue::load(&path).unwrap();
+src/codex.rs:2262:         assert_eq!(queue.status().await.queued, 2);
+src/codex.rs:2263:         assert!(!queue.enqueue(message("1", "duplicate")).await.unwrap());
+src/codex.rs:2264:     }
+src/codex.rs:2265: 
+src/codex.rs:2266:     #[tokio::test]
+src/codex.rs:2267:     async fn uncertain_lease_does_not_hide_first_event_behind_second() {
+src/codex.rs:2268:         let dir = TempDir::new().unwrap();
+src/codex.rs:2269:         let path = temp_path(&dir);
+src/codex.rs:2270:         let queue = CodexEventQueue::load(&path).unwrap();
+src/codex.rs:2271:         let consumer = primary_consumer(&queue).await;
+src/codex.rs:2272:         queue.enqueue(message("1", "first")).await.unwrap();
+src/codex.rs:2273:         queue.enqueue(message("2", "second")).await.unwrap();
+src/codex.rs:2274: 
+src/codex.rs:2275:         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
+src/codex.rs:2276:         let first_attempt = queue
+src/codex.rs:2277:             .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
+src/codex.rs:2278:             .await;
+src/codex.rs:2279:         queue.inbox.lock().await.persist_failure = None;
+src/codex.rs:2280:         let first = match first_attempt {
+src/codex.rs:2281:             Ok(Some(event)) => event,
+src/codex.rs:2282:             Err(CodexQueueError::InboxDurabilityUncertain { .. }) => queue
+src/codex.rs:2283:                 .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
+src/codex.rs:2284:                 .await
+src/codex.rs:2285:                 .unwrap()
+src/codex.rs:2286:                 .expect("first event after directory sync recovery"),
+src/codex.rs:2287:             other => panic!("unexpected first lease outcome: {other:?}"),
+src/codex.rs:2288:         };
+src/codex.rs:2289:         assert_eq!(
+src/codex.rs:2290:             first.event["params"]["content"], "first",
+src/codex.rs:2291:             "a retained uncertain lease must not let a later event pass first"
+src/codex.rs:2292:         );
+src/codex.rs:2293: 
+src/codex.rs:2294:         let visible: InboxState =
+src/codex.rs:2295:             serde_json::from_slice(&std::fs::read(path.join(INBOX_FILE_NAME)).unwrap()).unwrap();
+src/codex.rs:2296:         let visible_first = visible.entries.front().unwrap();
+src/codex.rs:2297:         assert_eq!(
+src/codex.rs:2298:             visible_first.lease.as_ref().unwrap().token,
+src/codex.rs:2299:             first.delivery_token
+src/codex.rs:2300:         );
+src/codex.rs:2301:         drop(queue);
+src/codex.rs:2302:         let restarted = CodexEventQueue::load(&path).unwrap();
+src/codex.rs:2303:         restarted
+src/codex.rs:2304:             .acknowledge(&consumer, &first.delivery_token)
+src/codex.rs:2305:             .await
+src/codex.rs:2306:             .unwrap();
+src/codex.rs:2307:         let second = restarted
+src/codex.rs:2308:             .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
+src/codex.rs:2309:             .await
+src/codex.rs:2310:             .unwrap()
+src/codex.rs:2311:             .expect("second event after first is settled");
+src/codex.rs:2312:         assert_eq!(second.event["params"]["content"], "second");
+src/codex.rs:2313:     }
+src/codex.rs:2314: 
+src/codex.rs:2315:     #[tokio::test]
+src/codex.rs:2316:     async fn pending_directory_sync_rejects_lease_before_mutation() {
+src/codex.rs:2317:         let dir = TempDir::new().unwrap();
+src/codex.rs:2318:         let path = temp_path(&dir);
+src/codex.rs:2319:         let queue = CodexEventQueue::load(&path).unwrap();
+src/codex.rs:2320:         let consumer = primary_consumer(&queue).await;
+src/codex.rs:2321:         queue.enqueue(message("1", "first")).await.unwrap();
+src/codex.rs:2322:         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
+src/codex.rs:2323:         assert!(matches!(
+src/codex.rs:2324:             queue.enqueue(message("2", "second")).await,
+src/codex.rs:2325:             Err(CodexQueueError::InboxDurabilityUncertain { .. })
+src/codex.rs:2326:         ));
+src/codex.rs:2327:         let before = std::fs::read(path.join(INBOX_FILE_NAME)).unwrap();
+src/codex.rs:2328:         let generation = queue.inbox.lock().await.state.next_lease_generation;
+src/codex.rs:2329:         assert!(matches!(
+src/codex.rs:2330:             queue
+src/codex.rs:2331:                 .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
+src/codex.rs:2332:                 .await,
+src/codex.rs:2333:             Err(CodexQueueError::InboxDurabilityUncertain { .. })
+src/codex.rs:2334:         ));
+src/codex.rs:2335:         let inbox = queue.inbox.lock().await;
+src/codex.rs:2336:         assert_eq!(inbox.state.next_lease_generation, generation);
+src/codex.rs:2337:         assert!(
+src/codex.rs:2338:             inbox
+src/codex.rs:2339:                 .state
+src/codex.rs:2340:                 .entries
+src/codex.rs:2341:                 .iter()
+src/codex.rs:2342:                 .all(|event| event.lease.is_none())
+src/codex.rs:2343:         );
+src/codex.rs:2344:         drop(inbox);
+src/codex.rs:2345:         assert_eq!(std::fs::read(path.join(INBOX_FILE_NAME)).unwrap(), before);
+EXIT 0
+COMMAND ['git', 'show', '8b29193bad535b419fe970226dc399be6696d450:src/codex/app_server.rs'] NUMBERED_EXCERPTS [(575, 670), (755, 845), (870, 910), (950, 1080), (1247, 1378)]
+src/codex/app_server.rs:575:     queue: CodexEventQueue,
+src/codex/app_server.rs:576:     config: CodexDeliveryConfig,
+src/codex/app_server.rs:577:     mut thread_binding: tokio::sync::watch::Receiver<Option<CodexThreadId>>,
+src/codex/app_server.rs:578:     cancel: CancellationToken,
+src/codex/app_server.rs:579:     event_lease: Duration,
+src/codex/app_server.rs:580: ) -> Result<(), CodexDeliveryError> {
+src/codex/app_server.rs:581:     let mut registration_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:582:     let consumer_id = loop {
+src/codex/app_server.rs:583:         match queue.register_live_consumer().await {
+src/codex/app_server.rs:584:             Ok(consumer_id) => break consumer_id,
+src/codex/app_server.rs:585:             Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => {
+src/codex/app_server.rs:586:                 tracing::warn!(%error, "Codex live consumer registration awaits inbox directory sync");
+src/codex/app_server.rs:587:                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, registration_delay)
+src/codex/app_server.rs:588:                     .await
+src/codex/app_server.rs:589:                 {
+src/codex/app_server.rs:590:                     RetryWait::Stopped => return Ok(()),
+src/codex/app_server.rs:591:                     RetryWait::BindingChanged => registration_delay = INITIAL_RETRY_DELAY,
+src/codex/app_server.rs:592:                     RetryWait::Elapsed => {
+src/codex/app_server.rs:593:                         registration_delay = (registration_delay * 2).min(MAX_RETRY_DELAY);
+src/codex/app_server.rs:594:                     }
+src/codex/app_server.rs:595:                 }
+src/codex/app_server.rs:596:             }
+src/codex/app_server.rs:597:             Err(error) => return Err(error.into()),
+src/codex/app_server.rs:598:         }
+src/codex/app_server.rs:599:     };
+src/codex/app_server.rs:600:     let mut client = None;
+src/codex/app_server.rs:601:     let mut retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:602:     let mut attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:603:     // Track first-mode preamble state outside the disposable WebSocket
+src/codex/app_server.rs:604:     // client so it survives reconnects within the same thread binding.
+src/codex/app_server.rs:605:     // Reset when the thread binding changes.
+src/codex/app_server.rs:606:     let mut preamble_sent = false;
+src/codex/app_server.rs:607: 
+src/codex/app_server.rs:608:     loop {
+src/codex/app_server.rs:609:         let Some(thread_id) = thread_binding.borrow_and_update().clone() else {
+src/codex/app_server.rs:610:             tokio::select! {
+src/codex/app_server.rs:611:                 biased;
+src/codex/app_server.rs:612:                 _ = cancel.cancelled() => return Ok(()),
+src/codex/app_server.rs:613:                 changed = thread_binding.changed() => {
+src/codex/app_server.rs:614:                     if changed.is_err() {
+src/codex/app_server.rs:615:                         return Ok(());
+src/codex/app_server.rs:616:                     }
+src/codex/app_server.rs:617:                     continue;
+src/codex/app_server.rs:618:                 }
+src/codex/app_server.rs:619:             }
+src/codex/app_server.rs:620:         };
+src/codex/app_server.rs:621:         let event = tokio::select! {
+src/codex/app_server.rs:622:             biased;
+src/codex/app_server.rs:623:             _ = cancel.cancelled() => return Ok(()),
+src/codex/app_server.rs:624:             changed = thread_binding.changed() => {
+src/codex/app_server.rs:625:                 if changed.is_err() {
+src/codex/app_server.rs:626:                     return Ok(());
+src/codex/app_server.rs:627:                 }
+src/codex/app_server.rs:628:                 client = None;
+src/codex/app_server.rs:629:                 preamble_sent = false;
+src/codex/app_server.rs:630:                 attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:631:                 continue;
+src/codex/app_server.rs:632:             },
+src/codex/app_server.rs:633:             event = queue.next_live_event(&consumer_id, &thread_id, EVENT_WAIT, event_lease) => event,
+src/codex/app_server.rs:634:         };
+src/codex/app_server.rs:635:         let event = match event {
+src/codex/app_server.rs:636:             Ok(event) => event,
+src/codex/app_server.rs:637:             Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => {
+src/codex/app_server.rs:638:                 tracing::error!(error = %error, "Codex inbox durability is unconfirmed; retrying before delivery");
+src/codex/app_server.rs:639:                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, retry_delay).await {
+src/codex/app_server.rs:640:                     RetryWait::Stopped => return Ok(()),
+src/codex/app_server.rs:641:                     RetryWait::BindingChanged => {
+src/codex/app_server.rs:642:                         client = None;
+src/codex/app_server.rs:643:                         preamble_sent = false;
+src/codex/app_server.rs:644:                         retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:645:                         attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:646:                     }
+src/codex/app_server.rs:647:                     RetryWait::Elapsed => {
+src/codex/app_server.rs:648:                         retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+src/codex/app_server.rs:649:                     }
+src/codex/app_server.rs:650:                 }
+src/codex/app_server.rs:651:                 continue;
+src/codex/app_server.rs:652:             }
+src/codex/app_server.rs:653:             Err(error) => return Err(error.into()),
+src/codex/app_server.rs:654:         };
+src/codex/app_server.rs:655:         let Some(mut event) = event else { continue };
+src/codex/app_server.rs:656: 
+src/codex/app_server.rs:657:         loop {
+src/codex/app_server.rs:658:             if event.lease_expires_at <= chrono::Utc::now() {
+src/codex/app_server.rs:659:                 let replacement = match queue
+src/codex/app_server.rs:660:                     .next_live_event(&consumer_id, &thread_id, Duration::ZERO, event_lease)
+src/codex/app_server.rs:661:                     .await
+src/codex/app_server.rs:662:                 {
+src/codex/app_server.rs:663:                     Ok(event) => event,
+src/codex/app_server.rs:664:                     Err(CodexQueueError::InboxDurabilityUncertain { .. }) => break,
+src/codex/app_server.rs:665:                     Err(error) => return Err(error.into()),
+src/codex/app_server.rs:666:                 };
+src/codex/app_server.rs:667:                 let Some(replacement) = replacement else {
+src/codex/app_server.rs:668:                     // The event may have been acknowledged or rerouted while
+src/codex/app_server.rs:669:                     // its lease expired. Return to the durable queue instead
+src/codex/app_server.rs:670:                     // of retrying a token that can no longer be acknowledged.
+src/codex/app_server.rs:755:                     }
+src/codex/app_server.rs:756:                     acknowledge_with_retry(&queue, &consumer_id, &event, &cancel).await?;
+src/codex/app_server.rs:757:                     retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:758:                     if event.attention.is_some() {
+src/codex/app_server.rs:759:                         attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:760:                     }
+src/codex/app_server.rs:761:                     break;
+src/codex/app_server.rs:762:                 }
+src/codex/app_server.rs:763:                 Ok(DeliveryOutcome::DeferredAttention) => {
+src/codex/app_server.rs:764:                     let Some(attention) = event.attention.as_ref() else {
+src/codex/app_server.rs:765:                         return Err(CodexQueueError::NotAttentionManaged.into());
+src/codex/app_server.rs:766:                     };
+src/codex/app_server.rs:767:                     let mut settlement_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:768:                     let deferred = loop {
+src/codex/app_server.rs:769:                         match queue
+src/codex/app_server.rs:770:                             .defer_attention(
+src/codex/app_server.rs:771:                                 &consumer_id,
+src/codex/app_server.rs:772:                                 &event.delivery_token,
+src/codex/app_server.rs:773:                                 attention_retry_delay,
+src/codex/app_server.rs:774:                             )
+src/codex/app_server.rs:775:                             .await
+src/codex/app_server.rs:776:                         {
+src/codex/app_server.rs:777:                             Ok(()) => break true,
+src/codex/app_server.rs:778:                             Err(CodexQueueError::UnknownDeliveryToken) => {
+src/codex/app_server.rs:779:                                 tracing::debug!(
+src/codex/app_server.rs:780:                                     event_id = %event.event_id,
+src/codex/app_server.rs:781:                                     "attention-managed Codex event was already settled while being deferred"
+src/codex/app_server.rs:782:                                 );
+src/codex/app_server.rs:783:                                 break false;
+src/codex/app_server.rs:784:                             }
+src/codex/app_server.rs:785:                             Err(
+src/codex/app_server.rs:786:                                 error @ (CodexQueueError::InboxIo { .. }
+src/codex/app_server.rs:787:                                 | CodexQueueError::InboxDurabilityUncertain { .. }),
+src/codex/app_server.rs:788:                             ) => {
+src/codex/app_server.rs:789:                                 tracing::warn!(event_id = %event.event_id, %error, "retrying attention deferral after inbox persistence failure");
+src/codex/app_server.rs:790:                                 wait_to_retry(&cancel, settlement_delay).await;
+src/codex/app_server.rs:791:                                 if cancel.is_cancelled() {
+src/codex/app_server.rs:792:                                     return Ok(());
+src/codex/app_server.rs:793:                                 }
+src/codex/app_server.rs:794:                                 settlement_delay = (settlement_delay * 2).min(MAX_RETRY_DELAY);
+src/codex/app_server.rs:795:                             }
+src/codex/app_server.rs:796:                             Err(error) => return Err(error.into()),
+src/codex/app_server.rs:797:                         }
+src/codex/app_server.rs:798:                     };
+src/codex/app_server.rs:799:                     if !deferred {
+src/codex/app_server.rs:800:                         retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:801:                         attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:802:                         break;
+src/codex/app_server.rs:803:                     }
+src/codex/app_server.rs:804:                     tracing::debug!(
+src/codex/app_server.rs:805:                         event_id = %event.event_id,
+src/codex/app_server.rs:806:                         scheduling = ?attention.delivery,
+src/codex/app_server.rs:807:                         retry_after_ms = attention_retry_delay.as_millis(),
+src/codex/app_server.rs:808:                         "deferred attention-managed Codex event while its thread is active"
+src/codex/app_server.rs:809:                     );
+src/codex/app_server.rs:810:                     attention_retry_delay = (attention_retry_delay * 2).min(MAX_RETRY_DELAY);
+src/codex/app_server.rs:811:                     retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:812:                     break;
+src/codex/app_server.rs:813:                 }
+src/codex/app_server.rs:814:                 Ok(DeliveryOutcome::RejectedAttention { reason }) => {
+src/codex/app_server.rs:815:                     let Some(attention) = event.attention.as_ref() else {
+src/codex/app_server.rs:816:                         return Err(CodexQueueError::NotAttentionManaged.into());
+src/codex/app_server.rs:817:                     };
+src/codex/app_server.rs:818:                     let mut settlement_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:819:                     let invalidated = loop {
+src/codex/app_server.rs:820:                         match queue
+src/codex/app_server.rs:821:                             .invalidate_attention(None, Some(&attention.record_id))
+src/codex/app_server.rs:822:                             .await
+src/codex/app_server.rs:823:                         {
+src/codex/app_server.rs:824:                             Ok(invalidated) => break invalidated,
+src/codex/app_server.rs:825:                             Err(
+src/codex/app_server.rs:826:                                 error @ (CodexQueueError::InboxIo { .. }
+src/codex/app_server.rs:827:                                 | CodexQueueError::InboxDurabilityUncertain { .. }),
+src/codex/app_server.rs:828:                             ) => {
+src/codex/app_server.rs:829:                                 tracing::warn!(event_id = %event.event_id, %error, "retrying attention invalidation after inbox persistence failure");
+src/codex/app_server.rs:830:                                 wait_to_retry(&cancel, settlement_delay).await;
+src/codex/app_server.rs:831:                                 if cancel.is_cancelled() {
+src/codex/app_server.rs:832:                                     return Ok(());
+src/codex/app_server.rs:833:                                 }
+src/codex/app_server.rs:834:                                 settlement_delay = (settlement_delay * 2).min(MAX_RETRY_DELAY);
+src/codex/app_server.rs:835:                             }
+src/codex/app_server.rs:836:                             Err(error) => return Err(error.into()),
+src/codex/app_server.rs:837:                         }
+src/codex/app_server.rs:838:                     };
+src/codex/app_server.rs:839:                     tracing::warn!(
+src/codex/app_server.rs:840:                         event_id = %event.event_id,
+src/codex/app_server.rs:841:                         record_id = %attention.record_id,
+src/codex/app_server.rs:842:                         removed = invalidated.removed,
+src/codex/app_server.rs:843:                         invalidated_leases = invalidated.invalidated_leases,
+src/codex/app_server.rs:844:                         reason,
+src/codex/app_server.rs:845:                         "rejected stale attention-managed Codex event before dispatch"
+src/codex/app_server.rs:870: }
+src/codex/app_server.rs:871: 
+src/codex/app_server.rs:872: async fn acknowledge_with_retry(
+src/codex/app_server.rs:873:     queue: &CodexEventQueue,
+src/codex/app_server.rs:874:     consumer_id: &super::ConsumerId,
+src/codex/app_server.rs:875:     event: &LeasedEvent,
+src/codex/app_server.rs:876:     cancel: &CancellationToken,
+src/codex/app_server.rs:877: ) -> Result<(), CodexDeliveryError> {
+src/codex/app_server.rs:878:     let mut delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:879:     loop {
+src/codex/app_server.rs:880:         match queue.acknowledge(consumer_id, &event.delivery_token).await {
+src/codex/app_server.rs:881:             Ok(()) => return Ok(()),
+src/codex/app_server.rs:882:             Err(CodexQueueError::UnknownDeliveryToken) => {
+src/codex/app_server.rs:883:                 // The durable event may already have been acknowledged, or a
+src/codex/app_server.rs:884:                 // newer lease may own it. In either case this token can never
+src/codex/app_server.rs:885:                 // succeed. Return to the queue; a still-pending event will be
+src/codex/app_server.rs:886:                 // redelivered with the same clientUserMessageId.
+src/codex/app_server.rs:887:                 tracing::warn!(
+src/codex/app_server.rs:888:                     event_id = %event.event_id,
+src/codex/app_server.rs:889:                     "Codex live-delivery acknowledgement token is no longer current"
+src/codex/app_server.rs:890:                 );
+src/codex/app_server.rs:891:                 return Ok(());
+src/codex/app_server.rs:892:             }
+src/codex/app_server.rs:893:             Err(error)
+src/codex/app_server.rs:894:                 if !matches!(
+src/codex/app_server.rs:895:                     error,
+src/codex/app_server.rs:896:                     CodexQueueError::InboxIo { .. }
+src/codex/app_server.rs:897:                         | CodexQueueError::InboxDurabilityUncertain { .. }
+src/codex/app_server.rs:898:                 ) =>
+src/codex/app_server.rs:899:             {
+src/codex/app_server.rs:900:                 return Err(error.into());
+src/codex/app_server.rs:901:             }
+src/codex/app_server.rs:902:             Err(error) => {
+src/codex/app_server.rs:903:                 tracing::error!(event_id = %event.event_id, error = %error, "failed to persist live Codex acknowledgement; retrying");
+src/codex/app_server.rs:904:                 wait_to_retry(cancel, delay).await;
+src/codex/app_server.rs:905:                 if cancel.is_cancelled() {
+src/codex/app_server.rs:906:                     return Ok(());
+src/codex/app_server.rs:907:                 }
+src/codex/app_server.rs:908:                 delay = (delay * 2).min(MAX_RETRY_DELAY);
+src/codex/app_server.rs:909:             }
+src/codex/app_server.rs:910:         }
+src/codex/app_server.rs:950:     use crate::codex::{
+src/codex/app_server.rs:951:         AttentionDelivery, AttentionScheduling, ConsumerId, DeliveryToken, PersistFailure,
+src/codex/app_server.rs:952:     };
+src/codex/app_server.rs:953:     use std::sync::{
+src/codex/app_server.rs:954:         Arc, Mutex as StdMutex,
+src/codex/app_server.rs:955:         atomic::{AtomicBool, AtomicUsize, Ordering},
+src/codex/app_server.rs:956:     };
+src/codex/app_server.rs:957:     use tempfile::TempDir;
+src/codex/app_server.rs:958:     use tokio::{net::UnixListener, sync::mpsc};
+src/codex/app_server.rs:959:     use tokio_tungstenite::accept_async;
+src/codex/app_server.rs:960: 
+src/codex/app_server.rs:961:     #[tokio::test]
+src/codex/app_server.rs:962:     async fn live_worker_waits_for_pending_sync_at_registration() {
+src/codex/app_server.rs:963:         let dir = TempDir::new().unwrap();
+src/codex/app_server.rs:964:         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+src/codex/app_server.rs:965:         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+src/codex/app_server.rs:966:         let queue = CodexEventQueue::load(&state_path).unwrap();
+src/codex/app_server.rs:967:         let thread_id = CodexThreadId::parse("thread-startup-recovery").unwrap();
+src/codex/app_server.rs:968:         queue
+src/codex/app_server.rs:969:             .bind_live_thread(Some(thread_id.clone()))
+src/codex/app_server.rs:970:             .await
+src/codex/app_server.rs:971:             .unwrap();
+src/codex/app_server.rs:972:         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
+src/codex/app_server.rs:973:         assert!(matches!(
+src/codex/app_server.rs:974:             queue
+src/codex/app_server.rs:975:                 .enqueue(managed_notification("201", "pending-sync"))
+src/codex/app_server.rs:976:                 .await,
+src/codex/app_server.rs:977:             Err(CodexQueueError::InboxDurabilityUncertain { .. })
+src/codex/app_server.rs:978:         ));
+src/codex/app_server.rs:979: 
+src/codex/app_server.rs:980:         let cancel = CancellationToken::new();
+src/codex/app_server.rs:981:         let (_binding_tx, binding_rx) = tokio::sync::watch::channel(Some(thread_id));
+src/codex/app_server.rs:982:         let mut worker = tokio::spawn(run_delivery_worker_with_lease(
+src/codex/app_server.rs:983:             queue.clone(),
+src/codex/app_server.rs:984:             test_delivery_config(socket_path, Duration::from_secs(1)),
+src/codex/app_server.rs:985:             binding_rx,
+src/codex/app_server.rs:986:             cancel.clone(),
+src/codex/app_server.rs:987:             Duration::from_secs(30),
+src/codex/app_server.rs:988:         ));
+src/codex/app_server.rs:989:         assert!(
+src/codex/app_server.rs:990:             tokio::time::timeout(Duration::from_millis(50), &mut worker)
+src/codex/app_server.rs:991:                 .await
+src/codex/app_server.rs:992:                 .is_err(),
+src/codex/app_server.rs:993:             "pending directory sync must keep the live worker retrying"
+src/codex/app_server.rs:994:         );
+src/codex/app_server.rs:995:         queue.inbox.lock().await.persist_failure = None;
+src/codex/app_server.rs:996:         tokio::time::timeout(Duration::from_secs(3), async {
+src/codex/app_server.rs:997:             while queue.status().await.primary_consumer.is_none() {
+src/codex/app_server.rs:998:                 tokio::time::sleep(Duration::from_millis(10)).await;
+src/codex/app_server.rs:999:             }
+src/codex/app_server.rs:1000:         })
+src/codex/app_server.rs:1001:         .await
+src/codex/app_server.rs:1002:         .expect("live worker should register after directory sync recovery");
+src/codex/app_server.rs:1003:         cancel.cancel();
+src/codex/app_server.rs:1004:         worker.await.unwrap().unwrap();
+src/codex/app_server.rs:1005:     }
+src/codex/app_server.rs:1006: 
+src/codex/app_server.rs:1007:     #[tokio::test]
+src/codex/app_server.rs:1008:     async fn live_worker_retries_defer_after_real_pending_sync() {
+src/codex/app_server.rs:1009:         let dir = TempDir::new().unwrap();
+src/codex/app_server.rs:1010:         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+src/codex/app_server.rs:1011:         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+src/codex/app_server.rs:1012:         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+src/codex/app_server.rs:1013:         let queue = CodexEventQueue::load(&state_path).unwrap();
+src/codex/app_server.rs:1014:         let thread_id = CodexThreadId::parse("thread-defer-recovery").unwrap();
+src/codex/app_server.rs:1015:         queue
+src/codex/app_server.rs:1016:             .bind_live_thread(Some(thread_id.clone()))
+src/codex/app_server.rs:1017:             .await
+src/codex/app_server.rs:1018:             .unwrap();
+src/codex/app_server.rs:1019:         let server_queue = queue.clone();
+src/codex/app_server.rs:1020:         let (injected_tx, mut injected_rx) = mpsc::channel(1);
+src/codex/app_server.rs:1021:         let (dispatched_tx, mut dispatched_rx) = mpsc::channel(1);
+src/codex/app_server.rs:1022:         let server = tokio::spawn(async move {
+src/codex/app_server.rs:1023:             let (stream, _) = listener.accept().await.unwrap();
+src/codex/app_server.rs:1024:             let mut websocket = accept_async(stream).await.unwrap();
+src/codex/app_server.rs:1025:             let mut first_read = true;
+src/codex/app_server.rs:1026:             while let Some(message) = websocket.next().await {
+src/codex/app_server.rs:1027:                 let Ok(Message::Text(text)) = message else {
+src/codex/app_server.rs:1028:                     continue;
+src/codex/app_server.rs:1029:                 };
+src/codex/app_server.rs:1030:                 let request: Value = serde_json::from_str(&text).unwrap();
+src/codex/app_server.rs:1031:                 let Some(id) = request.get("id").and_then(Value::as_u64) else {
+src/codex/app_server.rs:1032:                     continue;
+src/codex/app_server.rs:1033:                 };
+src/codex/app_server.rs:1034:                 let result = match request["method"].as_str().unwrap() {
+src/codex/app_server.rs:1035:                     "thread/read" if first_read => {
+src/codex/app_server.rs:1036:                         first_read = false;
+src/codex/app_server.rs:1037:                         server_queue.inbox.lock().await.persist_failure =
+src/codex/app_server.rs:1038:                             Some(PersistFailure::AfterRename);
+src/codex/app_server.rs:1039:                         assert!(matches!(
+src/codex/app_server.rs:1040:                             server_queue
+src/codex/app_server.rs:1041:                                 .enqueue(json!({
+src/codex/app_server.rs:1042:                                     "method": "notifications/claude/channel",
+src/codex/app_server.rs:1043:                                     "params": { "content": "second", "meta": { "message_id": "202" } }
+src/codex/app_server.rs:1044:                                 }))
+src/codex/app_server.rs:1045:                                 .await,
+src/codex/app_server.rs:1046:                             Err(CodexQueueError::InboxDurabilityUncertain { .. })
+src/codex/app_server.rs:1047:                         ));
+src/codex/app_server.rs:1048:                         injected_tx.send(()).await.unwrap();
+src/codex/app_server.rs:1049:                         json!({ "thread": { "status": { "type": "active" } } })
+src/codex/app_server.rs:1050:                     }
+src/codex/app_server.rs:1051:                     "thread/read" => json!({ "thread": { "status": { "type": "idle" } } }),
+src/codex/app_server.rs:1052:                     "turn/start" => {
+src/codex/app_server.rs:1053:                         let first_deferred = server_queue
+src/codex/app_server.rs:1054:                             .inbox
+src/codex/app_server.rs:1055:                             .lock()
+src/codex/app_server.rs:1056:                             .await
+src/codex/app_server.rs:1057:                             .state
+src/codex/app_server.rs:1058:                             .entries
+src/codex/app_server.rs:1059:                             .front()
+src/codex/app_server.rs:1060:                             .is_some_and(|event| event.deferred_until.is_some());
+src/codex/app_server.rs:1061:                         dispatched_tx.send(first_deferred).await.unwrap();
+src/codex/app_server.rs:1062:                         json!({})
+src/codex/app_server.rs:1063:                     }
+src/codex/app_server.rs:1064:                     _ => json!({}),
+src/codex/app_server.rs:1065:                 };
+src/codex/app_server.rs:1066:                 if websocket
+src/codex/app_server.rs:1067:                     .send(Message::Text(
+src/codex/app_server.rs:1068:                         json!({ "id": id, "result": result }).to_string(),
+src/codex/app_server.rs:1069:                     ))
+src/codex/app_server.rs:1070:                     .await
+src/codex/app_server.rs:1071:                     .is_err()
+src/codex/app_server.rs:1072:                 {
+src/codex/app_server.rs:1073:                     break;
+src/codex/app_server.rs:1074:                 }
+src/codex/app_server.rs:1075:             }
+src/codex/app_server.rs:1076:         });
+src/codex/app_server.rs:1077: 
+src/codex/app_server.rs:1078:         let cancel = CancellationToken::new();
+src/codex/app_server.rs:1079:         let (_binding_tx, binding_rx) = tokio::sync::watch::channel(Some(thread_id));
+src/codex/app_server.rs:1080:         let mut worker = tokio::spawn(run_delivery_worker_with_lease(
+src/codex/app_server.rs:1247:     async fn uncertain_live_renewal_keeps_first_event_ahead_of_second() {
+src/codex/app_server.rs:1248:         let dir = TempDir::new().unwrap();
+src/codex/app_server.rs:1249:         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+src/codex/app_server.rs:1250:         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+src/codex/app_server.rs:1251:         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+src/codex/app_server.rs:1252:         let queue = CodexEventQueue::load(&state_path).unwrap();
+src/codex/app_server.rs:1253:         let thread_id = CodexThreadId::parse("thread-renewal-recovery").unwrap();
+src/codex/app_server.rs:1254:         queue
+src/codex/app_server.rs:1255:             .bind_live_thread(Some(thread_id.clone()))
+src/codex/app_server.rs:1256:             .await
+src/codex/app_server.rs:1257:             .unwrap();
+src/codex/app_server.rs:1258:         let release_initialize = Arc::new(tokio::sync::Notify::new());
+src/codex/app_server.rs:1259:         let server_release = Arc::clone(&release_initialize);
+src/codex/app_server.rs:1260:         let (initialize_tx, mut initialize_rx) = mpsc::channel(1);
+src/codex/app_server.rs:1261:         let (dispatch_tx, mut dispatch_rx) = mpsc::channel(2);
+src/codex/app_server.rs:1262:         let server = tokio::spawn(async move {
+src/codex/app_server.rs:1263:             let (stream, _) = listener.accept().await.unwrap();
+src/codex/app_server.rs:1264:             let mut websocket = accept_async(stream).await.unwrap();
+src/codex/app_server.rs:1265:             let mut first_initialize = true;
+src/codex/app_server.rs:1266:             while let Some(message) = websocket.next().await {
+src/codex/app_server.rs:1267:                 let Ok(Message::Text(text)) = message else {
+src/codex/app_server.rs:1268:                     continue;
+src/codex/app_server.rs:1269:                 };
+src/codex/app_server.rs:1270:                 let request: Value = serde_json::from_str(&text).unwrap();
+src/codex/app_server.rs:1271:                 let Some(id) = request.get("id").and_then(Value::as_u64) else {
+src/codex/app_server.rs:1272:                     continue;
+src/codex/app_server.rs:1273:                 };
+src/codex/app_server.rs:1274:                 let result = match request["method"].as_str().unwrap() {
+src/codex/app_server.rs:1275:                     "initialize" if first_initialize => {
+src/codex/app_server.rs:1276:                         first_initialize = false;
+src/codex/app_server.rs:1277:                         initialize_tx.send(()).await.unwrap();
+src/codex/app_server.rs:1278:                         server_release.notified().await;
+src/codex/app_server.rs:1279:                         json!({})
+src/codex/app_server.rs:1280:                     }
+src/codex/app_server.rs:1281:                     "thread/read" => json!({ "thread": { "status": { "type": "idle" } } }),
+src/codex/app_server.rs:1282:                     "turn/start" => {
+src/codex/app_server.rs:1283:                         dispatch_tx
+src/codex/app_server.rs:1284:                             .send(
+src/codex/app_server.rs:1285:                                 request["params"]["clientUserMessageId"]
+src/codex/app_server.rs:1286:                                     .as_str()
+src/codex/app_server.rs:1287:                                     .unwrap()
+src/codex/app_server.rs:1288:                                     .to_owned(),
+src/codex/app_server.rs:1289:                             )
+src/codex/app_server.rs:1290:                             .await
+src/codex/app_server.rs:1291:                             .unwrap();
+src/codex/app_server.rs:1292:                         json!({})
+src/codex/app_server.rs:1293:                     }
+src/codex/app_server.rs:1294:                     _ => json!({}),
+src/codex/app_server.rs:1295:                 };
+src/codex/app_server.rs:1296:                 if websocket
+src/codex/app_server.rs:1297:                     .send(Message::Text(
+src/codex/app_server.rs:1298:                         json!({ "id": id, "result": result }).to_string(),
+src/codex/app_server.rs:1299:                     ))
+src/codex/app_server.rs:1300:                     .await
+src/codex/app_server.rs:1301:                     .is_err()
+src/codex/app_server.rs:1302:                 {
+src/codex/app_server.rs:1303:                     break;
+src/codex/app_server.rs:1304:                 }
+src/codex/app_server.rs:1305:             }
+src/codex/app_server.rs:1306:         });
+src/codex/app_server.rs:1307: 
+src/codex/app_server.rs:1308:         let cancel = CancellationToken::new();
+src/codex/app_server.rs:1309:         let (_binding_tx, binding_rx) = tokio::sync::watch::channel(Some(thread_id));
+src/codex/app_server.rs:1310:         let worker = tokio::spawn(run_delivery_worker_with_lease(
+src/codex/app_server.rs:1311:             queue.clone(),
+src/codex/app_server.rs:1312:             test_delivery_config(socket_path, Duration::from_secs(5)),
+src/codex/app_server.rs:1313:             binding_rx,
+src/codex/app_server.rs:1314:             cancel.clone(),
+src/codex/app_server.rs:1315:             Duration::from_secs(2),
+src/codex/app_server.rs:1316:         ));
+src/codex/app_server.rs:1317:         tokio::time::timeout(Duration::from_secs(2), async {
+src/codex/app_server.rs:1318:             while queue.status().await.primary_consumer.is_none() {
+src/codex/app_server.rs:1319:                 tokio::time::sleep(Duration::from_millis(10)).await;
+src/codex/app_server.rs:1320:             }
+src/codex/app_server.rs:1321:         })
+src/codex/app_server.rs:1322:         .await
+src/codex/app_server.rs:1323:         .unwrap();
+src/codex/app_server.rs:1324:         queue
+src/codex/app_server.rs:1325:             .enqueue(json!({
+src/codex/app_server.rs:1326:                 "method": "notifications/claude/channel",
+src/codex/app_server.rs:1327:                 "params": { "content": "first", "meta": { "message_id": "101" } }
+src/codex/app_server.rs:1328:             }))
+src/codex/app_server.rs:1329:             .await
+src/codex/app_server.rs:1330:             .unwrap();
+src/codex/app_server.rs:1331:         queue
+src/codex/app_server.rs:1332:             .enqueue(json!({
+src/codex/app_server.rs:1333:                 "method": "notifications/claude/channel",
+src/codex/app_server.rs:1334:                 "params": { "content": "second", "meta": { "message_id": "102" } }
+src/codex/app_server.rs:1335:             }))
+src/codex/app_server.rs:1336:             .await
+src/codex/app_server.rs:1337:             .unwrap();
+src/codex/app_server.rs:1338:         tokio::time::timeout(Duration::from_secs(3), initialize_rx.recv())
+src/codex/app_server.rs:1339:             .await
+src/codex/app_server.rs:1340:             .unwrap()
+src/codex/app_server.rs:1341:             .unwrap();
+src/codex/app_server.rs:1342:         assert_eq!(queue.status().await.leased, 1);
+src/codex/app_server.rs:1343:         tokio::time::sleep(Duration::from_millis(2200)).await;
+src/codex/app_server.rs:1344:         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
+src/codex/app_server.rs:1345:         release_initialize.notify_one();
+src/codex/app_server.rs:1346:         tokio::time::timeout(Duration::from_secs(3), async {
+src/codex/app_server.rs:1347:             loop {
+src/codex/app_server.rs:1348:                 let inbox = queue.inbox.lock().await;
+src/codex/app_server.rs:1349:                 let first = inbox.state.entries.front().unwrap();
+src/codex/app_server.rs:1350:                 let renewed = inbox.directory_sync_pending
+src/codex/app_server.rs:1351:                     && first
+src/codex/app_server.rs:1352:                         .lease
+src/codex/app_server.rs:1353:                         .as_ref()
+src/codex/app_server.rs:1354:                         .is_some_and(|lease| lease.expires_at > chrono::Utc::now());
+src/codex/app_server.rs:1355:                 drop(inbox);
+src/codex/app_server.rs:1356:                 if renewed {
+src/codex/app_server.rs:1357:                     break;
+src/codex/app_server.rs:1358:                 }
+src/codex/app_server.rs:1359:                 tokio::time::sleep(Duration::from_millis(10)).await;
+src/codex/app_server.rs:1360:             }
+src/codex/app_server.rs:1361:         })
+src/codex/app_server.rs:1362:         .await
+src/codex/app_server.rs:1363:         .expect("first lease should renew with visible but uncertain durability");
+src/codex/app_server.rs:1364:         queue.inbox.lock().await.persist_failure = None;
+src/codex/app_server.rs:1365:         let first_dispatch = tokio::time::timeout(Duration::from_secs(5), dispatch_rx.recv())
+src/codex/app_server.rs:1366:             .await
+src/codex/app_server.rs:1367:             .unwrap()
+src/codex/app_server.rs:1368:             .unwrap();
+src/codex/app_server.rs:1369:         assert_eq!(
+src/codex/app_server.rs:1370:             first_dispatch, "dione-0",
+src/codex/app_server.rs:1371:             "renewal must not let second pass first"
+src/codex/app_server.rs:1372:         );
+src/codex/app_server.rs:1373:         let second_dispatch = tokio::time::timeout(Duration::from_secs(5), dispatch_rx.recv())
+src/codex/app_server.rs:1374:             .await
+src/codex/app_server.rs:1375:             .unwrap()
+src/codex/app_server.rs:1376:             .unwrap();
+src/codex/app_server.rs:1377:         assert_eq!(second_dispatch, "dione-1");
+src/codex/app_server.rs:1378:         cancel.cancel();
+EXIT 0
+COMMAND ['git', 'show', '8b29193bad535b419fe970226dc399be6696d450:src/mcp/dispatch.rs'] NUMBERED_EXCERPTS [(91, 130)]
+src/mcp/dispatch.rs:91:             server
+src/mcp/dispatch.rs:92:                 .codex_queue
+src/mcp/dispatch.rs:93:                 .as_ref()
+src/mcp/dispatch.rs:94:                 .ok_or_else(|| "Codex queue is unavailable".to_string())?
+src/mcp/dispatch.rs:95:                 .bind_live_thread_and_publish(Some(thread_id.clone()), binding)
+src/mcp/dispatch.rs:96:                 .await
+src/mcp/dispatch.rs:97:                 .map_err(|error| error.to_string())?;
+src/mcp/dispatch.rs:98:             if binding.receiver_count() == 0 {
+src/mcp/dispatch.rs:99:                 return Err("Codex live delivery worker is unavailable".to_string());
+src/mcp/dispatch.rs:100:             }
+src/mcp/dispatch.rs:101:             json!({ "bound": true, "thread_id": thread_id })
+src/mcp/dispatch.rs:102:         }
+src/mcp/dispatch.rs:103:         "next_event" => {
+src/mcp/dispatch.rs:104:             let queue = server
+src/mcp/dispatch.rs:105:                 .codex_queue
+src/mcp/dispatch.rs:106:                 .as_ref()
+src/mcp/dispatch.rs:107:                 .ok_or_else(|| "next_event is only available in Codex mode".to_string())?;
+src/mcp/dispatch.rs:108:             let consumer_id = ConsumerId::parse(parse_str(&args, "consumer_id")?)
+src/mcp/dispatch.rs:109:                 .map_err(|error| error.to_string())?;
+src/mcp/dispatch.rs:110:             let wait = wait_duration(args.get("wait_seconds").and_then(Value::as_u64));
+src/mcp/dispatch.rs:111:             let lease = lease_duration(args.get("lease_seconds").and_then(Value::as_u64));
+src/mcp/dispatch.rs:112:             match queue
+src/mcp/dispatch.rs:113:                 .next_event(&consumer_id, wait, lease)
+src/mcp/dispatch.rs:114:                 .await
+src/mcp/dispatch.rs:115:                 .map_err(|error| error.to_string())?
+src/mcp/dispatch.rs:116:             {
+src/mcp/dispatch.rs:117:                 Some(event) => serde_json::to_value(event)
+src/mcp/dispatch.rs:118:                     .map_err(|error| format!("failed to serialize leased event: {error}"))?,
+src/mcp/dispatch.rs:119:                 None => timeout_response(),
+src/mcp/dispatch.rs:120:             }
+src/mcp/dispatch.rs:121:         }
+src/mcp/dispatch.rs:122:         "ack_event" => {
+src/mcp/dispatch.rs:123:             let queue = server
+src/mcp/dispatch.rs:124:                 .codex_queue
+src/mcp/dispatch.rs:125:                 .as_ref()
+src/mcp/dispatch.rs:126:                 .ok_or_else(|| "ack_event is only available in Codex mode".to_string())?;
+src/mcp/dispatch.rs:127:             let consumer_id = ConsumerId::parse(parse_str(&args, "consumer_id")?)
+src/mcp/dispatch.rs:128:                 .map_err(|error| error.to_string())?;
+src/mcp/dispatch.rs:129:             let raw_token = parse_str(&args, "delivery_token")?;
+src/mcp/dispatch.rs:130:             let token = DeliveryToken::parse(raw_token).map_err(|error| error.to_string())?;
+EXIT 0
+COMMAND ['git', 'show', '8b29193bad535b419fe970226dc399be6696d450:tests/codex_error_exhaustive.rs'] NUMBERED_EXCERPTS [(1, 28)]
+tests/codex_error_exhaustive.rs:1: use dione::codex::CodexQueueError;
+tests/codex_error_exhaustive.rs:2: 
+tests/codex_error_exhaustive.rs:3: // This integration crate checks the public enum from a downstream caller's
+tests/codex_error_exhaustive.rs:4: // perspective. New variants require an explicit compatibility/version decision.
+tests/codex_error_exhaustive.rs:5: #[test]
+tests/codex_error_exhaustive.rs:6: fn codex_queue_error_can_be_matched_exhaustively() {
+tests/codex_error_exhaustive.rs:7:     let error = CodexQueueError::InvalidDeliveryToken;
+tests/codex_error_exhaustive.rs:8:     let description = match error {
+tests/codex_error_exhaustive.rs:9:         CodexQueueError::InboxIo { .. }
+tests/codex_error_exhaustive.rs:10:         | CodexQueueError::InboxDurabilityUncertain { .. }
+tests/codex_error_exhaustive.rs:11:         | CodexQueueError::InboxDecode { .. }
+tests/codex_error_exhaustive.rs:12:         | CodexQueueError::InboxLocked { .. }
+tests/codex_error_exhaustive.rs:13:         | CodexQueueError::InvalidDeliveryToken
+tests/codex_error_exhaustive.rs:14:         | CodexQueueError::InvalidConsumerId
+tests/codex_error_exhaustive.rs:15:         | CodexQueueError::InvalidThreadId
+tests/codex_error_exhaustive.rs:16:         | CodexQueueError::UnknownConsumer
+tests/codex_error_exhaustive.rs:17:         | CodexQueueError::NotPrimaryConsumer
+tests/codex_error_exhaustive.rs:18:         | CodexQueueError::PrimaryConsumerExists
+tests/codex_error_exhaustive.rs:19:         | CodexQueueError::UnknownDeliveryToken
+tests/codex_error_exhaustive.rs:20:         | CodexQueueError::MalformedAttentionMetadata { .. }
+tests/codex_error_exhaustive.rs:21:         | CodexQueueError::AttentionSelectorRequired
+tests/codex_error_exhaustive.rs:22:         | CodexQueueError::NotAttentionManaged => "Codex queue error",
+tests/codex_error_exhaustive.rs:23:     };
+tests/codex_error_exhaustive.rs:24:     assert_eq!(description, "Codex queue error");
+tests/codex_error_exhaustive.rs:25: }
+EXIT 0
+COMMAND ['git', 'show', '8b29193bad535b419fe970226dc399be6696d450:CHANGELOG.md'] NUMBERED_EXCERPTS [(1, 30)]
+CHANGELOG.md:1: # Changelog
+CHANGELOG.md:2: 
+CHANGELOG.md:3: All notable changes to this project will be documented in this file.
+CHANGELOG.md:4: 
+CHANGELOG.md:5: The format is based on [Keep a Changelog](https://keepachangelog.com/),
+CHANGELOG.md:6: and this project adheres to [Semantic Versioning](https://semver.org/).
+CHANGELOG.md:7: 
+CHANGELOG.md:8: ## [Unreleased]
+CHANGELOG.md:9: 
+CHANGELOG.md:10: ## [0.48.2] - 2026-10-03
+CHANGELOG.md:11: 
+CHANGELOG.md:12: ### Fixed
+CHANGELOG.md:13: - Retain visible Codex inbox commits when directory synchronization fails and
+CHANGELOG.md:14:   report `InboxDurabilityUncertain` for affected writes. Return a retained
+CHANGELOG.md:15:   uncertain lease with its original token and a warning so the next event
+CHANGELOG.md:16:   cannot pass it. Retry pending directory synchronization before further
+CHANGELOG.md:17:   mutations or duplicate checks; a later successful sync does not prove that
+CHANGELOG.md:18:   the failed call was crash durable at return. Keep live delivery retrying and
+CHANGELOG.md:19:   reconcile the thread binding with the retained commit. Retrying events
+CHANGELOG.md:20:   without deduplication IDs can still create duplicates.
+CHANGELOG.md:21: 
+CHANGELOG.md:22: ### Changed
+CHANGELOG.md:23: - Make `CodexQueueError` exhaustively matchable by removing its pre-existing
+CHANGELOG.md:24:   `#[non_exhaustive]` attribute, as required by the project coding standards.
+CHANGELOG.md:25: 
+CHANGELOG.md:26: ## [0.48.1] - 2026-10-03
+CHANGELOG.md:27: 
+CHANGELOG.md:28: ### Fixed
+CHANGELOG.md:29: - Preserve downloaded attachment files when later or concurrent downloads use
+CHANGELOG.md:30:   the same sanitized filename. Each download saves an independent copy without
+EXIT 0
+COMMAND ['git', 'show', '8b29193bad535b419fe970226dc399be6696d450:Cargo.toml'] NUMBERED_EXCERPTS [(1, 10)]
+Cargo.toml:1: [workspace]
+Cargo.toml:2: members = ["."]
+Cargo.toml:3: 
+Cargo.toml:4: [package]
+Cargo.toml:5: name = "dione"
+Cargo.toml:6: version = "0.48.2"
+Cargo.toml:7: edition = "2024"
+Cargo.toml:8: rust-version = "1.98"
+Cargo.toml:9: license = "MIT OR Apache-2.0"
+Cargo.toml:10: description = "Discord MCP channel server for Claude Code and Codex"
+EXIT 0
+AUTHOR_PROOF_FILE command.txt SHA256 6dde3ad2fecafc5f8d2dd1ad12e34347ab23f346026c7119c508565ef5c1932e
+UTC 2026-10-04T06:41:39Z
+8b29193bad535b419fe970226dc399be6696d450
+6e4238411e1e9efcb9e1fb691f361e29ac28ce62 401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79
+## fix/pr467-review2255
+ad1d2d7489b430f85afd5beaa550fb69793c096c8e3db9f23f319c3e68ff7f57  CHANGELOG.md
+c5bdde39eadc185e656dfa754e1f2921b05f8bd327728951c823956178e9cdd4  Cargo.toml
+65e028a65c1010fcf1d3365f928f278c66d032bfde92eccc24b97fe31e7f962a  Cargo.lock
+0af58dea4f8a95e8101e52950b8d1ce0e5fb62bc6415999a9026aefc65506e22  src/codex.rs
+6164dc161508ca5fd17f6903075076f14b1ee599b66a7723a1f49858d931a31c  src/codex/app_server.rs
+f025f71da384c1905de8d929a0a931b36299b61bdea0f253b441f55ed0b931e6  src/mcp/dispatch.rs
+2dc8d188ca39d26bf0e031377b4fbcfd25b4dd495fc736fedf715b7147dbb441  src/mcp/tools/messaging.rs
+7b0832a9c4045fe4e7d0c7eb49cffb4c496359dcb3f3fa86b4fb8875a0c1a47c  tests/codex_error_exhaustive.rs
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command1: cargo clippy -- -W clippy::all
+command2: cargo nextest run
+command3: cargo build --release
+clippy_exit=0
+nextest_exit=0
+release_exit=0
+
+AUTHOR_PROOF_FILE SHA256SUMS SHA256 20de1122619d54c60c8c57a31e33a612db4e8d9bf4b0a54794b52a4746ee3640
+6dde3ad2fecafc5f8d2dd1ad12e34347ab23f346026c7119c508565ef5c1932e  command.txt
+c700dcf7ee1a3f87aece1b969fdb96d69c2445a361dfd855fb3f0e41488f5cb6  clippy.raw.log
+d965f6796174ac54b34f17ec8d45b5ba1789830fb73e279848951ac6fc9c6d91  nextest.raw.log
+9da00a8cb5319325ecd46e335188ed35f17e710942f84c136d1a6c0e53bc8357  release.raw.log
+a28dbcd1798731d3182970b495d77ec49c56cb671a65da9bda32393c3122da42  fmt-command.txt
+bd92409032b0b683414b8efc9e3f510814a649fdbeaad68f69d5ae2ab61294ee  fmt-repo.raw.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  fmt-scoped.raw.log
+63fca69cfb6cafa0248ae4e969c1c1b6c48c4ca7d7e14c2c909997e86e620843  package-command.txt
+ea72fcac6a5804338be8563a518f6189f7322ee638d96c309b91d5052e943156  package.raw.log
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  privacy.raw.log
+
+AUTHOR_PROOF_LOG nextest.raw.log SHA256 d965f6796174ac54b34f17ec8d45b5ba1789830fb73e279848951ac6fc9c6d91
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 46s
+     Summary [  61.142s] 1484 tests run: 1484 passed, 1 skipped
+AUTHOR_PROOF_LOG clippy.raw.log SHA256 c700dcf7ee1a3f87aece1b969fdb96d69c2445a361dfd855fb3f0e41488f5cb6
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.49s
+AUTHOR_PROOF_LOG release.raw.log SHA256 9da00a8cb5319325ecd46e335188ed35f17e710942f84c136d1a6c0e53bc8357
+    Finished `release` profile [optimized] target(s) in 11m 35s
+AUTHOR_PROOF_LOG package.raw.log SHA256 ea72fcac6a5804338be8563a518f6189f7322ee638d96c309b91d5052e943156
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3m 02s
+Source-only independent review; author test output inspected but not independently rerun.

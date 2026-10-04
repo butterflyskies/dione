@@ -1,0 +1,12 @@
+UTC 2026-10-04T05:52:17Z
+ac1220bb06d6544316b26fee75ad49ff764a98bd
+## fix/pr467-review2255
+ M src/codex.rs
+ M src/codex/app_server.rs
+e357e36e4bfe2d1a38de7e6a7204d218f38bbb9c57a2c4ec1adf187f67e82630  src/codex.rs
+6164dc161508ca5fd17f6903075076f14b1ee599b66a7723a1f49858d931a31c  src/codex/app_server.rs
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command: cargo test --lib pending_directory_sync_rejects_lease_before_mutation -- --nocapture
+exit=0

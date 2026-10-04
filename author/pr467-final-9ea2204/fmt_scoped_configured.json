@@ -1,0 +1,34 @@
+{
+  "name": "fmt_scoped_configured",
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "command": [
+    "rustfmt",
+    "--edition",
+    "2024",
+    "--check",
+    "--config",
+    "imports_granularity=Crate",
+    "--config",
+    "group_imports=One",
+    "--config",
+    "format_code_in_doc_comments=true",
+    "src/codex.rs",
+    "src/codex/app_server.rs",
+    "src/mcp/dispatch.rs",
+    "tests/codex_error_exhaustive.rs"
+  ],
+  "cwd": "<PR467_WORKTREE>",
+  "environment_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "<AUTHOR_CLONE>/.openrig/target-pr467",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset"
+  },
+  "started_utc": "2026-10-04T16:56:07.832568+00:00",
+  "ended_utc": "2026-10-04T16:56:08.145501+00:00",
+  "exit_code": 0,
+  "raw_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "raw_bytes": 0,
+  "expected_exit_codes": [
+    0
+  ]
+}

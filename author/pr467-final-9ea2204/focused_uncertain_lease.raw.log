@@ -1,0 +1,9 @@
+   Compiling dione v0.50.0 (<PR467_WORKTREE>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 59s
+     Running unittests src/lib.rs (<AUTHOR_CLONE>/.openrig/target-pr467/debug/deps/dione-d33e30f17d18a902)
+
+running 1 test
+test codex::tests::uncertain_lease_does_not_hide_first_event_behind_second ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1282 filtered out; finished in 0.03s
+

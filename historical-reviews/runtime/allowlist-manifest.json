@@ -1,0 +1,47 @@
+{
+  "head": "8b29193bad535b419fe970226dc399be6696d450",
+  "base": "401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79",
+  "verdict": "scoped-pass-supplemental-gates-pending",
+  "files": [
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/review.md",
+      "bytes": 5345,
+      "sha256": "f9b4325df0ea87ed9b22f2997f66e2693983e6de97cd9beb98fe32e22733f46b"
+    },
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/archive-check.py",
+      "bytes": 2109,
+      "sha256": "a4cb89158b502b757130a63f6d5e13968f80ec5e1aee09c59805a6bd875d5b5b"
+    },
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/archive-check.json",
+      "bytes": 512,
+      "sha256": "477b8b53b06a0b6eab2f38fb8e70acaa9d3073fecc26966e57d38b84bf25918d"
+    },
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/archive-check-raw.log",
+      "bytes": 512,
+      "sha256": "477b8b53b06a0b6eab2f38fb8e70acaa9d3073fecc26966e57d38b84bf25918d"
+    },
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/focused-command.sh",
+      "bytes": 1601,
+      "sha256": "b026944237d337b495bd63a59aaccb3f5d5d42fcee07beafd59d2b6ff7a4e83f"
+    },
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/run-focused.py",
+      "bytes": 1447,
+      "sha256": "f033e8a7e4ae4a2f2c0838bd4aafb5f643aa4e559af5a7f85442d69a017749d6"
+    },
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/focused-run.json",
+      "bytes": 1127,
+      "sha256": "0b05bf653507e1701e037bfe5aa7a9ea8f692f42e944fdc64af90da5f1f2311d"
+    },
+    {
+      "path": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/focused-raw.log",
+      "bytes": 17966,
+      "sha256": "b20376bd9da9183c6ddc06cd242e8135ad3bd0b922e57e7902d7b2fafba37f00"
+    }
+  ]
+}

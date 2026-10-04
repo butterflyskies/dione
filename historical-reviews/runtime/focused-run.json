@@ -1,0 +1,25 @@
+{
+  "head": "8b29193bad535b419fe970226dc399be6696d450",
+  "base": "401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79",
+  "command": [
+    "sh",
+    "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/focused-command.sh"
+  ],
+  "cwd": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/worktree",
+  "environment": {
+    "CARGO_BUILD_JOBS": "2",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset",
+    "CARGO_TARGET_DIR": "unset"
+  },
+  "source_sha256": {
+    "src/codex.rs": "0af58dea4f8a95e8101e52950b8d1ce0e5fb62bc6415999a9026aefc65506e22",
+    "src/codex/app_server.rs": "6164dc161508ca5fd17f6903075076f14b1ee599b66a7723a1f49858d931a31c",
+    "src/mcp/dispatch.rs": "f025f71da384c1905de8d929a0a931b36299b61bdea0f253b441f55ed0b931e6",
+    "tests/codex_error_exhaustive.rs": "7b0832a9c4045fe4e7d0c7eb49cffb4c496359dcb3f3fa86b4fb8875a0c1a47c"
+  },
+  "started_unix": 1791131763.5217385,
+  "finished_unix": 1791132250.0929308,
+  "exit_code": 0,
+  "log": "<RUNTIME_REVIEW_CLONE>/.openrig/pr467-8b29193/focused-raw.log",
+  "log_sha256": "b20376bd9da9183c6ddc06cd242e8135ad3bd0b922e57e7902d7b2fafba37f00"
+}

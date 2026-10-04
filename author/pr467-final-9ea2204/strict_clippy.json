@@ -1,0 +1,28 @@
+{
+  "name": "strict_clippy",
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "command": [
+    "cargo",
+    "clippy",
+    "--workspace",
+    "--all-targets",
+    "--locked",
+    "--",
+    "-D",
+    "warnings"
+  ],
+  "cwd": "<PR467_WORKTREE>",
+  "environment_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "<AUTHOR_CLONE>/.openrig/target-pr467",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset"
+  },
+  "started_utc": "2026-10-04T16:56:08.164222+00:00",
+  "ended_utc": "2026-10-04T16:56:46.755070+00:00",
+  "exit_code": 0,
+  "raw_sha256": "1f59813954afe7f23fc3ff399141aa0acccf7de6ba4ed51def60a796bc059fa7",
+  "raw_bytes": 177,
+  "expected_exit_codes": [
+    0
+  ]
+}

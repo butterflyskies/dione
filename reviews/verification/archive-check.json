@@ -1,0 +1,18 @@
+{
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "archive": "<AUTHOR_CLONE>/.openrig/target-pr467/package/dione-0.50.0.crate",
+  "archive_sha256": "541611e656e8ce46cd8e0e032c5aacdada53ebd2c55d9428ea31408cdb991226",
+  "members": 227,
+  "git_byte_matches": 225,
+  "generated_members": [
+    ".cargo_vcs_info.json",
+    "Cargo.toml"
+  ],
+  "missing_git_paths": [],
+  "mismatched_git_paths": [],
+  "private_paths": [],
+  "vcs_sha1": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "vcs_path_in_vcs": "",
+  "manifest_package_name": true,
+  "manifest_package_version": true
+}

@@ -1,0 +1,12 @@
+UTC 2026-10-04T05:34:24Z
+ac1220bb06d6544316b26fee75ad49ff764a98bd
+## fix/pr467-review2255
+ M src/codex.rs
+ M src/codex/app_server.rs
+8befed7d5394c3286c9e3c216dc6a299a30288aa6dd25148ad3c8933a646d993  src/codex.rs
+9808bb91093913d8665723dc02e4f96694d6a1c286a97006e54c0b9ad24472d1  src/codex/app_server.rs
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command: cargo test --lib live_worker_waits_for_pending_sync_at_registration -- --nocapture
+exit=101

@@ -1,0 +1,31 @@
+{
+  "name": "fmt_repo_configured",
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "command": [
+    "cargo",
+    "fmt",
+    "--",
+    "--config",
+    "imports_granularity=Crate",
+    "--config",
+    "group_imports=One",
+    "--config",
+    "format_code_in_doc_comments=true",
+    "--check"
+  ],
+  "cwd": "<PR467_WORKTREE>",
+  "environment_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "<AUTHOR_CLONE>/.openrig/target-pr467",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset"
+  },
+  "started_utc": "2026-10-04T16:56:06.580464+00:00",
+  "ended_utc": "2026-10-04T16:56:07.816799+00:00",
+  "exit_code": 1,
+  "raw_sha256": "d10fc4db1d93cab2651eaef93800159f30db9bef5e31b87c9e106f4983ec9616",
+  "raw_bytes": 1764,
+  "expected_exit_codes": [
+    0,
+    1
+  ]
+}

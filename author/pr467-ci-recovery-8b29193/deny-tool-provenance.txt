@@ -1,0 +1,6 @@
+UTC 2026-10-04T16:37:15Z
+b329e25933d01c36dd7c47d84ea5716694f9b7caf53a5003d45674703a8ed54a  <PINNED_TOOL_SOURCE_CLONE>/.openrig/audit-01-remaining/tools/bin/cargo-deny
+cargo-deny 0.20.2
+          Equivalent to specifying both `--locked` and `--offline`.
+      --offline
+      --locked

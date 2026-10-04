@@ -1,0 +1,13 @@
+UTC 2026-10-04T16:40:08Z
+8b29193bad535b419fe970226dc399be6696d450
+## fix/pr467-review2255
+c5bdde39eadc185e656dfa754e1f2921b05f8bd327728951c823956178e9cdd4  Cargo.toml
+65e028a65c1010fcf1d3365f928f278c66d032bfde92eccc24b97fe31e7f962a  Cargo.lock
+22893ff5fbe8c4195f9fce117e49a75172164ee8151de6c12a659db9350a780e  deny.toml
+b329e25933d01c36dd7c47d84ea5716694f9b7caf53a5003d45674703a8ed54a  <PINNED_TOOL_SOURCE_CLONE>/.openrig/audit-01-remaining/tools/bin/cargo-deny
+cargo-deny 0.20.2
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command: <PINNED_TOOL_SOURCE_CLONE>/.openrig/audit-01-remaining/tools/bin/cargo-deny --locked --all-features check
+exit=0

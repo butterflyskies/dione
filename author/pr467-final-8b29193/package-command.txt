@@ -1,0 +1,11 @@
+UTC 2026-10-04T06:57:34Z
+8b29193bad535b419fe970226dc399be6696d450
+## fix/pr467-review2255
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command1: cargo package -p dione --locked
+command2: scripts/verify-public-package-privacy.sh <AUTHOR_CLONE>/.openrig/target-pr467/package/dione-0.48.2.crate
+command1 exit=0
+command2 exit=0
+53888132826c2472d1844a395686eefce22fb803c8ae707414df620341bdecff  <AUTHOR_CLONE>/.openrig/target-pr467/package/dione-0.48.2.crate

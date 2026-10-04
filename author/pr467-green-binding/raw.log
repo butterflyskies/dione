@@ -1,0 +1,9 @@
+   Compiling dione v0.48.2 (<PR467_WORKTREE>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 18s
+     Running unittests src/lib.rs (<AUTHOR_CLONE>/.openrig/target-pr467/debug/deps/dione-04a26ac6dcb543b6)
+
+running 1 test
+test codex::tests::dispatch_binding_concurrent_publication_matches_commit_order ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1258 filtered out; finished in 0.13s
+

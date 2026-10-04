@@ -1,0 +1,28 @@
+{
+  "name": "feature_nextest",
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "command": [
+    "cargo",
+    "nextest",
+    "run",
+    "--workspace",
+    "--locked",
+    "--no-fail-fast",
+    "--features",
+    "oneshot-test-seam"
+  ],
+  "cwd": "<PR467_WORKTREE>",
+  "environment_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "<AUTHOR_CLONE>/.openrig/target-pr467",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset"
+  },
+  "started_utc": "2026-10-04T17:01:54.981289+00:00",
+  "ended_utc": "2026-10-04T17:05:09.856789+00:00",
+  "exit_code": 0,
+  "raw_sha256": "181275629b7fc3f0802c55e62f84ec58d7cfe30bf841b7eec91db28e5d2d8923",
+  "raw_bytes": 169187,
+  "expected_exit_codes": [
+    0
+  ]
+}

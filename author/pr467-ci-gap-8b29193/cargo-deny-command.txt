@@ -1,0 +1,4 @@
+UTC 2026-10-04T07:09:24Z
+8b29193bad535b419fe970226dc399be6696d450
+command: cargo deny --version
+exit=101

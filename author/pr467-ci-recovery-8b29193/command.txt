@@ -1,0 +1,19 @@
+UTC 2026-10-04T16:37:31Z
+8b29193bad535b419fe970226dc399be6696d450
+6e4238411e1e9efcb9e1fb691f361e29ac28ce62 401767ddd2ffcfadbc9c5926be84dfc0e8a8ad79
+## fix/pr467-review2255
+c5bdde39eadc185e656dfa754e1f2921b05f8bd327728951c823956178e9cdd4  Cargo.toml
+65e028a65c1010fcf1d3365f928f278c66d032bfde92eccc24b97fe31e7f962a  Cargo.lock
+0af58dea4f8a95e8101e52950b8d1ce0e5fb62bc6415999a9026aefc65506e22  src/codex.rs
+6164dc161508ca5fd17f6903075076f14b1ee599b66a7723a1f49858d931a31c  src/codex/app_server.rs
+f025f71da384c1905de8d929a0a931b36299b61bdea0f253b441f55ed0b931e6  src/mcp/dispatch.rs
+7b0832a9c4045fe4e7d0c7eb49cffb4c496359dcb3f3fa86b4fb8875a0c1a47c  tests/codex_error_exhaustive.rs
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command1: cargo nextest run --workspace --locked --no-fail-fast --features oneshot-test-seam
+command2: cargo nextest run --workspace --locked --no-fail-fast --test oneshot_send
+command3: cargo +1.98.0 check --workspace --all-targets --locked
+feature_nextest_exit=0
+production_oneshot_exit=0
+msrv_exit=0

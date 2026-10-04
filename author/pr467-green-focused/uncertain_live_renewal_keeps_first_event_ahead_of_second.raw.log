@@ -1,0 +1,8 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.56s
+     Running unittests src/lib.rs (<AUTHOR_CLONE>/.openrig/target-pr467/debug/deps/dione-04a26ac6dcb543b6)
+
+running 1 test
+test codex::app_server::tests::uncertain_live_renewal_keeps_first_event_ahead_of_second ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1257 filtered out; finished in 3.26s
+

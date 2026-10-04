@@ -1,0 +1,16 @@
+UTC 2026-10-04T05:47:39Z
+ac1220bb06d6544316b26fee75ad49ff764a98bd
+## fix/pr467-review2255
+ M src/codex.rs
+ M src/codex/app_server.rs
+1ea9f7614bb75a9b93ddac8d093a3e66c640f608e8e0bfacc4646f28b4192042  src/codex.rs
+6164dc161508ca5fd17f6903075076f14b1ee599b66a7723a1f49858d931a31c  src/codex/app_server.rs
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<AUTHOR_CLONE>/.openrig/target-pr467
+DIONE_LIVE_TEST_THREAD_ID=unset
+command: cargo test --lib uncertain_lease_does_not_hide_first_event_behind_second -- --nocapture
+uncertain_lease_does_not_hide_first_event_behind_second_exit=0
+command: cargo test --lib live_worker_ -- --nocapture
+live_worker__exit=0
+command: cargo test --lib uncertain_live_renewal_keeps_first_event_ahead_of_second -- --nocapture
+uncertain_live_renewal_keeps_first_event_ahead_of_second_exit=0

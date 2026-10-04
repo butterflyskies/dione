@@ -1,0 +1,114 @@
+{
+  "head": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "prior": "8b29193bad535b419fe970226dc399be6696d450",
+  "main": "6339319299711c7b87826fb943fee0dd3b8b511d",
+  "commands": [
+    {
+      "args": [
+        "git",
+        "show",
+        "-s",
+        "--format=%H%n%P%n%s",
+        "HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "9ea2204ca18e90d2cb46c385f13e83efac5506f6\n8b29193bad535b419fe970226dc399be6696d450 6339319299711c7b87826fb943fee0dd3b8b511d\nMerge current main for PR467 0.50.0 correction\n",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "git",
+        "merge-base",
+        "6339319299711c7b87826fb943fee0dd3b8b511d",
+        "HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "6339319299711c7b87826fb943fee0dd3b8b511d\n",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "git",
+        "diff",
+        "--name-status",
+        "6339319299711c7b87826fb943fee0dd3b8b511d..HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "M\tCHANGELOG.md\nM\tCargo.lock\nM\tCargo.toml\nM\tsrc/codex.rs\nM\tsrc/codex/app_server.rs\nM\tsrc/mcp/dispatch.rs\nA\ttests/codex_error_exhaustive.rs\n",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "git",
+        "diff",
+        "--check",
+        "6339319299711c7b87826fb943fee0dd3b8b511d..HEAD"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "args": [
+        "git",
+        "status",
+        "--short"
+      ],
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    }
+  ],
+  "blob_ids": {
+    "CHANGELOG.md": {
+      "HEAD": "70bab603a1fcd2895cc2b00baadc8d308ed3fe7c",
+      "8b29193bad535b419fe970226dc399be6696d450": "608c7fc68ee10c6056b88afda9e767f6a88e171b",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": "0327f108d543e20395abee991cc9c844bfd8e039"
+    },
+    "Cargo.toml": {
+      "HEAD": "714d25a98261fc50afc859171b378eed367b3eeb",
+      "8b29193bad535b419fe970226dc399be6696d450": "e70ecc6c84f1b42574bcf109c604ac28b90842c6",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": "d667480bab71865016989e66b6b0eea75e343d1c"
+    },
+    "Cargo.lock": {
+      "HEAD": "9a0fa660a039f05ed725392fb05180d90f194c2a",
+      "8b29193bad535b419fe970226dc399be6696d450": "b19f5a3bccb717cbaf2d2e782f3c3e9a81b82180",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": "884808ffa0a59be0da2bcb9cca5d2dd1dbbe6a68"
+    },
+    "src/codex.rs": {
+      "HEAD": "cb7483eb929bf9f50888191544123266baf7e8ca",
+      "8b29193bad535b419fe970226dc399be6696d450": "cb7483eb929bf9f50888191544123266baf7e8ca",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": "b6cfc34d4046ececb7ca36186868f10414c22dea"
+    },
+    "src/codex/app_server.rs": {
+      "HEAD": "7f7c3a077978e89985e3268840214a18bb4b1c43",
+      "8b29193bad535b419fe970226dc399be6696d450": "7f7c3a077978e89985e3268840214a18bb4b1c43",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": "02238ece1bf6baaf70e4e2d45c9b543c9dd28907"
+    },
+    "src/mcp/dispatch.rs": {
+      "HEAD": "aa7f376452652e73bbdd2d162605794663d1c6b8",
+      "8b29193bad535b419fe970226dc399be6696d450": "aa7f376452652e73bbdd2d162605794663d1c6b8",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": "5bfed19f9c5b02a4e730fdca84395e4000fdb0df"
+    },
+    "src/mcp/tools/messaging.rs": {
+      "HEAD": "3020b467df8c65ac0a139269a621fa13cd91a713",
+      "8b29193bad535b419fe970226dc399be6696d450": "aa976d8506935cfeca0be3758f7ed0d60b0f9f59",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": "3020b467df8c65ac0a139269a621fa13cd91a713"
+    },
+    "tests/codex_error_exhaustive.rs": {
+      "HEAD": "744e15f9091495dc0eedae6bb29c5415226d68a4",
+      "8b29193bad535b419fe970226dc399be6696d450": "744e15f9091495dc0eedae6bb29c5415226d68a4",
+      "6339319299711c7b87826fb943fee0dd3b8b511d": null
+    }
+  },
+  "source_sha256": {
+    "CHANGELOG.md": "37d5f0c697b64d5eaf483a24946754d4169a50ed4a5df2300de58c7f8f4b7d66",
+    "Cargo.toml": "1a26bc078c6936c87ea6949e445c338a2a5fd233c4b4d76ccb84e29bcff8e3fc",
+    "Cargo.lock": "73afd61acb3bf7b1da28deafe1ef11fd829da72072e4d22d18e9550a7c551030",
+    "src/codex.rs": "0af58dea4f8a95e8101e52950b8d1ce0e5fb62bc6415999a9026aefc65506e22",
+    "src/codex/app_server.rs": "6164dc161508ca5fd17f6903075076f14b1ee599b66a7723a1f49858d931a31c",
+    "src/mcp/dispatch.rs": "f025f71da384c1905de8d929a0a931b36299b61bdea0f253b441f55ed0b931e6",
+    "src/mcp/tools/messaging.rs": "b5355643941af77c66758799b1dbf0b65964417b2a81b80b05faf7ed8f940567",
+    "tests/codex_error_exhaustive.rs": "7b0832a9c4045fe4e7d0c7eb49cffb4c496359dcb3f3fa86b4fb8875a0c1a47c"
+  }
+}
