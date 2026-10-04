@@ -1,0 +1,10 @@
+{
+  "task": "dione-pr467-review2270-p3",
+  "candidate": "70bec96f921266ab26da6fd163315b16c00243fb",
+  "state": "public export v2 sealed; scoped technical PASS; owner publication/CI/house pending",
+  "original_author_archive_sha256": "2e1020a8d95b84d34c92c2fbb1feef0ce54169250ef03097496e54090bb19519",
+  "original_author_archive": "omitted from public export because embedded local paths",
+  "privacy": "see privacy-screen.json",
+  "original_package_crate_sha256": "7a9f5c0945b176e2db023e2a9efee7a38f7444eab3832f30387abc1494031ce6",
+  "original_package_crate": "omitted from public export because source examples trigger conservative Authorization-token pattern"
+}

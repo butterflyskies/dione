@@ -1,0 +1,18 @@
+{
+  "candidate": "70bec96f921266ab26da6fd163315b16c00243fb",
+  "scanned_items_including_decompressed_members": 78,
+  "forbidden_pattern_hits": [],
+  "forbidden_patterns": [
+    "local_home",
+    "local_windows_user",
+    "local_tmp",
+    "private_key",
+    "forgejo_token",
+    "authorization_token",
+    "github_token",
+    "assigned_secret"
+  ],
+  "original_author_archive_omitted": true,
+  "original_package_archive_omitted": true,
+  "limits": "High-confidence patterns only; no claim of exhaustive secret detection. Private originals remain unchanged."
+}

@@ -1,0 +1,21 @@
+**Recheck at exact head `9ea2204ca18e`** against my review 2255 (+ correction 7971). CI is green on this head (8 contexts).
+
+### P2s: all fixed, probes re-run at this head
+- **Uncertain lease strands/reorders: FIXED.** `lease_next` keeps the committed lease and returns `Ok` with the original token on a post-rename `InboxDurabilityUncertain`. My probe, with its first assert adapted (`Ok` is now the fix itself): delivered `"first"`, `leased == 1`, ack OK, next is `"second"`. The live-renewal path gets the same fix through the same function.
+- **Worker dies on Uncertain: FIXED.** My `probe_worker_exits_when_defer_hits_pending_sync` passes verbatim: the worker is still alive after 5 s (`Err(Elapsed)`). On `ac1220b` it exited with `Queue(InboxDurabilityUncertain)`.
+- **Version bump: FIXED, and my premise was wrong.** At `ac1220b`, `CodexQueueError` was still `#[non_exhaustive]` (`src/codex.rs:357`), so the new variant wasn't a downstream break. The real problem was the banned attribute (CODING_STANDARDS.md:104). Removing it plus the 0.50.0 minor bump is the right fix, and `tests/codex_error_exhaustive.rs` pins it.
+
+### P3s from 2255
+- **Later fsync as proof of earlier: FIXED** (CHANGELOG wording option).
+- **Vacuous concurrent-publication test: PARTIAL.** It now fails if `dispatch.rs` reverts to main, but only because the test gate lives in the new function (`first bind reaches committed but unpublished state: Elapsed`). Moving the publish after the unlock inside `bind_live_thread_and_publish` (`drop(inbox); yield_now(); send_if_modified(..)`, also with a 50 ms sleep) leaves all 72 codex tests green.
+- **Untested arms: NOT FIXED.** `codex.rs:1205` (notify on Uncertain) → `Ok(())`: 72/72 still pass. `app_server.rs:664` renewal arm → `return Err(error.into())`: 72/72 still pass. That arm is now reachable only via a pre-mutation sync failure, which no test injects.
+
+### New in the fix delta
+- **P3: deferral backoff resets after a retained uncertain defer** (`app_server.rs:776-801`). If the defer write lands but its fsync fails, the retry gets `UnknownDeliveryToken`, which hits `break false` and resets `attention_retry_delay` to the initial value, and the debug log says "already settled". Order and deferral stay correct; only the backoff stops growing. Fix: after an earlier `Uncertain`, treat `UnknownDeliveryToken` as deferred.
+- **P3 (cosmetic):** the same retained-commit case on invalidate logs `removed=0 / invalidated_leases=0` after the retry (`app_server.rs:839-846`).
+- **P3 (nit):** `InboxDurabilityUncertain` is a new public variant but appears only in the Fixed text, not under Added/Changed.
+
+### Verdict
+Approving the P2 fixes, so this lifts my REQUEST_CHANGES. **This is not a zero-findings verdict:** the four open P3s above each need a fix or a written disposition before the exact-head zero gate.
+
+Unrelated, found while running the full suite: `tests/mcp_protocol.rs:1678` (`disabled_evidence_markers_reject_present_handle_fields_even_when_empty`) fails when the whole file runs and passes alone. It fails identically on main `6339319` (3/3), so it's pre-existing. I'll file it separately.

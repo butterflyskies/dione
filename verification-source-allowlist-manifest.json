@@ -1,0 +1,9 @@
+{
+  "pr": 467,
+  "candidate_sha": "70bec96f921266ab26da6fd163315b16c00243fb",
+  "parent_sha": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "status": "source-and-staged-proof-reviewed-final-gates-pending",
+  "own_allowlisted_files": ["source-review.md", "focused-command.sh"],
+  "author_staged_evidence_manifest": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/focused-manifest.json",
+  "privacy": "Only reviewer report and prepared command are allowlisted; worktree/target excluded."
+}

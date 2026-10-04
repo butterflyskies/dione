@@ -1,0 +1,370 @@
+commit 70bec96f921266ab26da6fd163315b16c00243fb
+Author:     syn <1563043+synscott@users.noreply.github.com>
+AuthorDate: Sun Oct 4 15:10:36 2026 -0500
+Commit:     syn <1563043+synscott@users.noreply.github.com>
+CommitDate: Sun Oct 4 15:10:36 2026 -0500
+
+    fix(codex): preserve attention backoff after uncertain inbox writes
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 70bab60..a824611 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -9,15 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
+ 
+ ## [0.50.0] - 2026-10-04
+ 
++### Added
++- Add the public `CodexQueueError::InboxDurabilityUncertain` variant for inbox
++  writes whose visible commit has unconfirmed crash durability.
++
+ ### Fixed
+ - Retain visible Codex inbox commits when directory synchronization fails and
+-  report `InboxDurabilityUncertain` for affected writes. Return a retained
+-  uncertain lease with its original token and a warning so the next event
+-  cannot pass it. Retry pending directory synchronization before further
+-  mutations or duplicate checks; a later successful sync does not prove that
+-  the failed call was crash durable at return. Keep live delivery retrying and
+-  reconcile the thread binding with the retained commit. Retrying events
+-  without deduplication IDs can still create duplicates.
++  report the uncertainty for affected writes. Return a retained uncertain
++  lease with its original token and a warning so the next event cannot pass
++  it. Retry pending directory synchronization before further mutations or
++  duplicate checks; a later successful sync does not prove that the failed
++  call was crash durable at return. Keep live delivery retrying, preserve
++  attention backoff after a retained uncertain deferral, and reconcile the
++  thread binding with the retained commit. Retrying events without
++  deduplication IDs can still create duplicates.
+ 
+ ### Changed
+ - Make `CodexQueueError` exhaustively matchable by removing its pre-existing
+diff --git a/src/codex.rs b/src/codex.rs
+index cb7483e..880c61d 100644
+--- a/src/codex.rs
++++ b/src/codex.rs
+@@ -1192,6 +1192,11 @@ impl CodexEventQueue {
+             let _ = release.await;
+         }
+         binding.send_if_modified(|current| {
++            #[cfg(test)]
++            assert!(
++                self.inbox.try_lock().is_err(),
++                "watch publication must still hold the inbox guard"
++            );
+             if *current == inbox.state.live_thread_id {
+                 false
+             } else {
+@@ -1200,12 +1205,9 @@ impl CodexEventQueue {
+             }
+         });
+         drop(inbox);
+-        if matches!(
+-            result,
+-            Ok(()) | Err(CodexQueueError::InboxDurabilityUncertain { .. })
+-        ) {
+-            self.changed.notify_waiters();
+-        }
++        // The watch publication wakes the live worker when the binding changes.
++        // This operation changes no queued event; enqueue and queue mutations
++        // provide their own queue notifications.
+         result
+     }
+ 
+diff --git a/src/codex/app_server.rs b/src/codex/app_server.rs
+index 7f7c3a0..3408fb8 100644
+--- a/src/codex/app_server.rs
++++ b/src/codex/app_server.rs
+@@ -765,6 +765,7 @@ async fn run_delivery_worker_with_lease(
+                         return Err(CodexQueueError::NotAttentionManaged.into());
+                     };
+                     let mut settlement_delay = INITIAL_RETRY_DELAY;
++                    let mut uncertain_deferral = false;
+                     let deferred = loop {
+                         match queue
+                             .defer_attention(
+@@ -776,6 +777,13 @@ async fn run_delivery_worker_with_lease(
+                         {
+                             Ok(()) => break true,
+                             Err(CodexQueueError::UnknownDeliveryToken) => {
++                                if uncertain_deferral {
++                                    tracing::debug!(
++                                        event_id = %event.event_id,
++                                        "reconciled retained uncertain Codex attention deferral"
++                                    );
++                                    break true;
++                                }
+                                 tracing::debug!(
+                                     event_id = %event.event_id,
+                                     "attention-managed Codex event was already settled while being deferred"
+@@ -786,6 +794,10 @@ async fn run_delivery_worker_with_lease(
+                                 error @ (CodexQueueError::InboxIo { .. }
+                                 | CodexQueueError::InboxDurabilityUncertain { .. }),
+                             ) => {
++                                uncertain_deferral |= matches!(
++                                    &error,
++                                    CodexQueueError::InboxDurabilityUncertain { .. }
++                                );
+                                 tracing::warn!(event_id = %event.event_id, %error, "retrying attention deferral after inbox persistence failure");
+                                 wait_to_retry(&cancel, settlement_delay).await;
+                                 if cancel.is_cancelled() {
+@@ -816,6 +828,7 @@ async fn run_delivery_worker_with_lease(
+                         return Err(CodexQueueError::NotAttentionManaged.into());
+                     };
+                     let mut settlement_delay = INITIAL_RETRY_DELAY;
++                    let mut uncertain_invalidation = false;
+                     let invalidated = loop {
+                         match queue
+                             .invalidate_attention(None, Some(&attention.record_id))
+@@ -826,6 +839,10 @@ async fn run_delivery_worker_with_lease(
+                                 error @ (CodexQueueError::InboxIo { .. }
+                                 | CodexQueueError::InboxDurabilityUncertain { .. }),
+                             ) => {
++                                uncertain_invalidation |= matches!(
++                                    &error,
++                                    CodexQueueError::InboxDurabilityUncertain { .. }
++                                );
+                                 tracing::warn!(event_id = %event.event_id, %error, "retrying attention invalidation after inbox persistence failure");
+                                 wait_to_retry(&cancel, settlement_delay).await;
+                                 if cancel.is_cancelled() {
+@@ -836,14 +853,23 @@ async fn run_delivery_worker_with_lease(
+                             Err(error) => return Err(error.into()),
+                         }
+                     };
+-                    tracing::warn!(
+-                        event_id = %event.event_id,
+-                        record_id = %attention.record_id,
+-                        removed = invalidated.removed,
+-                        invalidated_leases = invalidated.invalidated_leases,
+-                        reason,
+-                        "rejected stale attention-managed Codex event before dispatch"
+-                    );
++                    if uncertain_invalidation {
++                        tracing::warn!(
++                            event_id = %event.event_id,
++                            record_id = %attention.record_id,
++                            reason,
++                            "rejected stale attention-managed Codex event; counts unavailable after uncertain persistence"
++                        );
++                    } else {
++                        tracing::warn!(
++                            event_id = %event.event_id,
++                            record_id = %attention.record_id,
++                            removed = invalidated.removed,
++                            invalidated_leases = invalidated.invalidated_leases,
++                            reason,
++                            "rejected stale attention-managed Codex event before dispatch"
++                        );
++                    }
+                     retry_delay = INITIAL_RETRY_DELAY;
+                     attention_retry_delay = INITIAL_RETRY_DELAY;
+                     break;
+@@ -1118,6 +1144,122 @@ mod tests {
+         server.abort();
+     }
+ 
++    #[tokio::test]
++    async fn uncertain_deferral_keeps_attention_backoff_after_token_reconciliation() {
++        let dir = TempDir::new().unwrap();
++        let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
++        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
++        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
++        let queue = CodexEventQueue::load(&state_path).unwrap();
++        let thread_id = CodexThreadId::parse("thread-uncertain-defer-backoff").unwrap();
++        queue
++            .bind_live_thread(Some(thread_id.clone()))
++            .await
++            .unwrap();
++        let server_queue = queue.clone();
++        let server = tokio::spawn(async move {
++            let (stream, _) = listener.accept().await.unwrap();
++            let mut websocket = accept_async(stream).await.unwrap();
++            let mut first_read = true;
++            while let Some(message) = websocket.next().await {
++                let Ok(Message::Text(text)) = message else {
++                    continue;
++                };
++                let request: Value = serde_json::from_str(&text).unwrap();
++                let Some(id) = request.get("id").and_then(Value::as_u64) else {
++                    continue;
++                };
++                if request["method"] == "thread/read" && first_read {
++                    first_read = false;
++                    server_queue.inbox.lock().await.persist_failure =
++                        Some(PersistFailure::AfterRename);
++                }
++                let result = if request["method"] == "thread/read" {
++                    json!({ "thread": { "status": { "type": "active" } } })
++                } else {
++                    json!({})
++                };
++                if websocket
++                    .send(Message::Text(
++                        json!({ "id": id, "result": result }).to_string(),
++                    ))
++                    .await
++                    .is_err()
++                {
++                    break;
++                }
++            }
++        });
++        let cancel = CancellationToken::new();
++        let (_binding_tx, binding_rx) = tokio::sync::watch::channel(Some(thread_id));
++        let worker = tokio::spawn(run_delivery_worker_with_lease(
++            queue.clone(),
++            test_delivery_config(socket_path, Duration::from_secs(1)),
++            binding_rx,
++            cancel.clone(),
++            Duration::from_secs(30),
++        ));
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while queue.status().await.primary_consumer.is_none() {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .unwrap();
++        queue
++            .enqueue(managed_notification("301", "record-backoff"))
++            .await
++            .unwrap();
++        let first_deadline = tokio::time::timeout(Duration::from_secs(3), async {
++            loop {
++                let inbox = queue.inbox.lock().await;
++                let deadline = inbox
++                    .state
++                    .entries
++                    .front()
++                    .and_then(|event| event.deferred_until);
++                let pending = inbox.directory_sync_pending;
++                drop(inbox);
++                if let (Some(deadline), true) = (deadline, pending) {
++                    break deadline;
++                }
++                assert!(!worker.is_finished(), "live worker stopped during deferral");
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("first deferral is visibly committed but not confirmed durable");
++        queue.inbox.lock().await.persist_failure = None;
++        let second_remaining = tokio::time::timeout(Duration::from_secs(6), async {
++            loop {
++                let inbox = queue.inbox.lock().await;
++                let deadline = inbox
++                    .state
++                    .entries
++                    .front()
++                    .and_then(|event| event.deferred_until);
++                drop(inbox);
++                if let Some(deadline) = deadline.filter(|deadline| *deadline > first_deadline) {
++                    break deadline - chrono::Utc::now();
++                }
++                assert!(
++                    !worker.is_finished(),
++                    "live worker stopped before second deferral"
++                );
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("same event is deferred again after uncertainty recovery");
++        assert!(
++            second_remaining > chrono::Duration::milliseconds(1500),
++            "second deferral should retain exponential backoff, got {second_remaining}"
++        );
++        cancel.cancel();
++        worker.await.unwrap().unwrap();
++        server.abort();
++    }
++
+     #[tokio::test]
+     async fn live_worker_retries_invalidation_after_real_pending_sync() {
+         let dir = TempDir::new().unwrap();
+@@ -1245,6 +1387,15 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn uncertain_live_renewal_keeps_first_event_ahead_of_second() {
++        exercise_live_renewal_recovery(false).await;
++    }
++
++    #[tokio::test]
++    async fn pending_sync_live_renewal_keeps_first_event_ahead_of_second() {
++        exercise_live_renewal_recovery(true).await;
++    }
++
++    async fn exercise_live_renewal_recovery(prior_sync_failure: bool) {
+         let dir = TempDir::new().unwrap();
+         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+@@ -1306,8 +1457,8 @@ mod tests {
+         });
+ 
+         let cancel = CancellationToken::new();
+-        let (_binding_tx, binding_rx) = tokio::sync::watch::channel(Some(thread_id));
+-        let worker = tokio::spawn(run_delivery_worker_with_lease(
++        let (_binding_tx, binding_rx) = tokio::sync::watch::channel(Some(thread_id.clone()));
++        let mut worker = tokio::spawn(run_delivery_worker_with_lease(
+             queue.clone(),
+             test_delivery_config(socket_path, Duration::from_secs(5)),
+             binding_rx,
+@@ -1342,16 +1493,45 @@ mod tests {
+         assert_eq!(queue.status().await.leased, 1);
+         tokio::time::sleep(Duration::from_millis(2200)).await;
+         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
++        let attempts_before = if prior_sync_failure {
++            assert!(matches!(
++                queue.bind_live_thread(Some(thread_id)).await,
++                Err(CodexQueueError::InboxDurabilityUncertain { .. })
++            ));
++            Some(queue.inbox.lock().await.directory_sync_attempts)
++        } else {
++            None
++        };
+         release_initialize.notify_one();
++        if let Some(attempts_before) = attempts_before {
++            tokio::time::timeout(Duration::from_secs(3), async {
++                while queue.inbox.lock().await.directory_sync_attempts <= attempts_before {
++                    assert!(!worker.is_finished(), "renewal must retry a pending sync");
++                    tokio::time::sleep(Duration::from_millis(10)).await;
++                }
++            })
++            .await
++            .expect("renewal reaches the pending-sync barrier");
++            assert!(
++                tokio::time::timeout(Duration::from_millis(50), &mut worker)
++                    .await
++                    .is_err(),
++                "pending sync must not stop live delivery"
++            );
++            queue.inbox.lock().await.persist_failure = None;
++        }
+         tokio::time::timeout(Duration::from_secs(3), async {
+             loop {
+                 let inbox = queue.inbox.lock().await;
+                 let first = inbox.state.entries.front().unwrap();
+-                let renewed = inbox.directory_sync_pending
+-                    && first
+-                        .lease
+-                        .as_ref()
+-                        .is_some_and(|lease| lease.expires_at > chrono::Utc::now());
++                let renewed = (if prior_sync_failure {
++                    !inbox.directory_sync_pending
++                } else {
++                    inbox.directory_sync_pending
++                }) && first
++                    .lease
++                    .as_ref()
++                    .is_some_and(|lease| lease.expires_at > chrono::Utc::now());
+                 drop(inbox);
+                 if renewed {
+                     break;
+@@ -1360,7 +1540,7 @@ mod tests {
+             }
+         })
+         .await
+-        .expect("first lease should renew with visible but uncertain durability");
++        .expect("first lease should renew without letting the second event pass");
+         queue.inbox.lock().await.persist_failure = None;
+         let first_dispatch = tokio::time::timeout(Duration::from_secs(5), dispatch_rx.recv())
+             .await

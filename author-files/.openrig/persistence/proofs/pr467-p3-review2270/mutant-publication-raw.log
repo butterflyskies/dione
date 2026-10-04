@@ -1,0 +1,29 @@
+   Compiling dione v0.50.0 (<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/pr467-worktree)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 41.83s
+────────────
+ Nextest run ID 8611e6a9-0ca4-4968-8e7f-384bfd46ee64 with nextest profile: default
+    Starting 1 test across 1 binary (1284 tests skipped)
+        FAIL [   0.038s] (1/1) dione codex::tests::dispatch_binding_concurrent_publication_matches_commit_order
+  stdout ───
+
+    running 1 test
+    test codex::tests::dispatch_binding_concurrent_publication_matches_commit_order ... FAILED
+
+    failures:
+
+    failures:
+        codex::tests::dispatch_binding_concurrent_publication_matches_commit_order
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1284 filtered out; finished in 0.01s
+
+  stderr ───
+
+    thread 'codex::tests::dispatch_binding_concurrent_publication_matches_commit_order' (378363) panicked at src/codex.rs:1198:13:
+    watch publication must still hold the inbox guard
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 
+────────────
+     Summary [   0.041s] 1 test run: 0 passed, 1 failed, 1284 skipped
+        FAIL [   0.038s] (1/1) dione codex::tests::dispatch_binding_concurrent_publication_matches_commit_order
+error: test run failed

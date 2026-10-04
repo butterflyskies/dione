@@ -1,0 +1,14 @@
+{
+  "mutant-renewal-source.rs": {
+    "expected_sha256": "6e5c4eb4e97c3c3a542cb41d0478ba5bbabaa951168e46957529b121614fd96b",
+    "actual_sha256": "6e5c4eb4e97c3c3a542cb41d0478ba5bbabaa951168e46957529b121614fd96b",
+    "match": true,
+    "bytes": 147558
+  },
+  "mutant-publication-source.rs": {
+    "expected_sha256": "aa77f790dcb3337f54ef6c7f88a95fca55a1322df979bcc329196da14b60c923",
+    "actual_sha256": "aa77f790dcb3337f54ef6c7f88a95fca55a1322df979bcc329196da14b60c923",
+    "match": true,
+    "bytes": 95184
+  }
+}

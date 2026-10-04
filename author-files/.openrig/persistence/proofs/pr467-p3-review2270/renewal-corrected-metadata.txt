@@ -1,0 +1,7 @@
+HEAD=9ea2204ca18e90d2cb46c385f13e83efac5506f6
+BASE=6339319299711c7b87826fb943fee0dd3b8b511d
+89dcc0161ea02b9676daf989605875545b3f925ba3dd01e401d043820f98c635  CHANGELOG.md
+ed2dbe6343a0de0a53f4470696ae31e395e6a0b45603550165dfa18cb8f59273  src/codex.rs
+116ba9bee8652ec22d6d9e51f155cc578e5142c804d6821e6ff3216f1360dbb0  src/codex/app_server.rs
+env -u DIONE_LIVE_PROBE -u DIONE_TEST_LIVE_PROBE CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/target-pr467-p3 cargo nextest run --lib -E "test(pending_sync_live_renewal_keeps_first_event_ahead_of_second)"
+EXIT=0

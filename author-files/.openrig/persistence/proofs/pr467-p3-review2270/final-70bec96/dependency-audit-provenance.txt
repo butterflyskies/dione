@@ -1,0 +1,7 @@
+Exact candidate: 70bec96f921266ab26da6fd163315b16c00243fb
+Command: <LOCAL_HOME>/code/dione-refactor-worker1/.openrig/audit-01-remaining/tools/bin/cargo-deny --locked --all-features check
+Tool: cargo-deny 0.20.2; SHA256 b329e25933d01c36dd7c47d84ea5716694f9b7caf53a5003d45674703a8ed54a
+Config deny.toml SHA256 22893ff5fbe8c4195f9fce117e49a75172164ee8151de6c12a659db9350a780e
+Cargo.lock SHA256 73afd61acb3bf7b1da28deafe1ef11fd829da72072e4d22d18e9550a7c551030
+Exit: 0. Raw output ends: advisories ok, bans ok, licenses ok, sources ok.
+Raw output also contains duplicate-dependency warnings and a yanked yoke-derive warning. The local advisory database freshness was not separately proven; this is a local audit result, not a guarantee about advisories published after the cached database state.

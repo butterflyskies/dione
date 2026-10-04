@@ -1,0 +1,42 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running tests/public_package.rs (<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/target-pr467-p3/debug/deps/public_package-8f5f25d4a63fb155)
+
+running 18 tests
+test forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main ... ok
+test every_ci_workflow_pins_rust_toolchains_exactly ... ok
+test public_package_graph_has_no_private_adapter_dependency ... ok
+test release_preserves_tokenless_dione_verification_and_reconciliation ... ok
+warning: manifest has no description, license, license-file, documentation, homepage or repository
+  |
+  = note: see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
+warning: manifest has no description, license, license-file, documentation, homepage or repository
+  |
+  = note: see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
+   Packaging newline-fixture v0.1.0 (<LOCAL_TMP>/.tmpIPNbny/package)
+   Packaging newline-fixture v0.1.0 (<LOCAL_TMP>/.tmphiF17R/package)
+    Blocking waiting for file lock on package cache
+test package_privacy_verifier_fails_closed_for_missing_or_empty_marker_source ... ok
+    Packaged 5 files, 987B (759B compressed)
+test release_version_helper_reads_dione_package ... ok
+    Blocking waiting for file lock on package cache
+test package_privacy_verifier_fails_closed_without_logging_on_grep_read_error ... ok
+    Packaged 5 files, 987B (770B compressed)
+test source_stable_crate_comparison_ignores_only_generated_vcs_info ... ok
+test package_privacy_verifier_allows_public_name_and_binary_payloads ... ok
+test package_privacy_verifier_uses_external_forbidden_markers_without_echoing_them ... ok
+warning: manifest has no description, license, license-file, documentation, homepage or repository
+  |
+  = note: see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata for more info
+   Packaging newline-fixture v0.1.0 (<LOCAL_TMP>/.tmpzTXXVA/package)
+test package_privacy_verifier_rejects_consented_name_canaries_case_insensitively ... ok
+    Packaged 5 files, 987B (758B compressed)
+test package_privacy_verifier_scans_cargo_newline_member_names_without_logging_them ... ok
+test release_hygiene_checks_the_event_change_set_in_real_git_dags ... ok
+test dione_no_longer_resolves_or_packages_the_extracted_crate ... ok
+test package_privacy_verifier_rejects_private_cargo_member_component_without_logging_it ... ok
+test package_privacy_verifier_rejects_each_private_material_class ... ok
+test public_rust_sources_have_no_private_adapter_or_wiring ... ok
+test public_package_graph_has_no_git_dependencies ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.99s
+

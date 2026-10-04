@@ -1,0 +1,26 @@
+{
+  "head": "70bec96f921266ab26da6fd163315b16c00243fb",
+  "parent": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "command": [
+    "sh",
+    "<LOCAL_HOME>/code/dione-review-verification/.openrig/pr467-70bec96/focused-command.sh"
+  ],
+  "cwd": "<LOCAL_HOME>/code/dione-review-verification/.openrig/pr467-70bec96/worktree",
+  "environment": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "unset",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset",
+    "DIONE_LIVE_PROBE": "unset",
+    "DIONE_TEST_LIVE_PROBE": "unset"
+  },
+  "source_sha256": {
+    "CHANGELOG.md": "89dcc0161ea02b9676daf989605875545b3f925ba3dd01e401d043820f98c635",
+    "src/codex.rs": "ed2dbe6343a0de0a53f4470696ae31e395e6a0b45603550165dfa18cb8f59273",
+    "src/codex/app_server.rs": "116ba9bee8652ec22d6d9e51f155cc578e5142c804d6821e6ff3216f1360dbb0"
+  },
+  "started_unix": 1791147479.2522438,
+  "finished_unix": 1791148015.8449552,
+  "exit_code": 0,
+  "log": "<LOCAL_HOME>/code/dione-review-verification/.openrig/pr467-70bec96/focused-raw.log",
+  "log_sha256": "a60b0f530a74ac5ec89e9afb4cc59bba0f453e8602a2b52ce303abaa1ba14af5"
+}

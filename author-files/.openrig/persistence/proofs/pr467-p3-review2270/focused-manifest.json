@@ -1,0 +1,110 @@
+{
+  "task": "dione-pr467-review2270-p3",
+  "candidate": "70bec96f921266ab26da6fd163315b16c00243fb",
+  "parent": "9ea2204ca18e90d2cb46c385f13e83efac5506f6",
+  "canonical_main": "6339319299711c7b87826fb943fee0dd3b8b511d",
+  "version": "0.50.0",
+  "scope": "focused red/green and two reviewer mutation discriminators only; final author and independent gates pending",
+  "artifacts": [
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/review2270-body.txt",
+      "sha256": "0a6f1ba2ea6714f1993058e16ccfa47d09b67bf42525160eb9662d079c273b87",
+      "bytes": 3145
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/source-provenance.json",
+      "sha256": "7a95cc0204efba54348390f19ef52b2ba99e1c46095a8114e0543426e5c354ea",
+      "bytes": 549
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/plan.md",
+      "sha256": "92e6827e4831651885ae92a6fc8246ee60aa711a39e2bb867518f462b340fd51",
+      "bytes": 2064
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/red-raw.log",
+      "sha256": "e1c6237af910955e2a836c2d232f2c0973211945a5430c51b012268afd93fae8",
+      "bytes": 17616
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/red-metadata.txt",
+      "sha256": "b568ca009fe25c9eec92ebc41478c85aa3497b1ce4858e967211fcd169e10286",
+      "bytes": 777
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/green-raw.log",
+      "sha256": "29df74afad96dac8aecb46ea6b9b22d0c31a16a07f6865cdd9860773a8c16d41",
+      "bytes": 822
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/green-metadata.txt",
+      "sha256": "3f059e54e5e04ff5750ca22a64cbeb91ef24d8698a9c62f8b9d6a34d0d1bc773",
+      "bytes": 862
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/renewal-corrected-raw.log",
+      "sha256": "10c61ba8e8dcd00b48dd1b7400f280e5d495aae5e9ca7a4680a5357d9457ca3d",
+      "bytes": 575
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/renewal-corrected-metadata.txt",
+      "sha256": "13d46c8ea5f20b1032b3023ef1dae1719fa813de983a7ba5f31d88fb4dfbb8bc",
+      "bytes": 603
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-renewal-raw.log",
+      "sha256": "4f10eb137a579fdd9b884b3c5f248b32dca20866e6eeeedc0a0b64be89068aa8",
+      "bytes": 1443
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-renewal-metadata.txt",
+      "sha256": "3bf99855b5b0253e209471d97538eedfb22e0db594ccb0867477780722f6e19d",
+      "bytes": 656
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-publication-raw.log",
+      "sha256": "ab97e93b549ab48a96b822bb812293618b8f48bf3a1f9e0f628ad12c23d9764b",
+      "bytes": 1386
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-publication-metadata.txt",
+      "sha256": "304c1059755a85e99243c9240b9a97a753e4f41d5c2851042f63b8977d8f8770",
+      "bytes": 652
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-deltas.md",
+      "sha256": "84883d0d66fa3a43dadadeb1182c93213eaa673913024c8df8c72a29286aac22",
+      "bytes": 1649
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/final-focused-raw.log",
+      "sha256": "0e5a919677688c07398420e4e200f3bb08f9fb9d5e2d149fd03f64a298cea0e0",
+      "bytes": 822
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/final-focused-metadata.txt",
+      "sha256": "919902c0e56c3f6354ade6efb21d1ee962be5a62bdf19873c8204546f28f8e9e",
+      "bytes": 750
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/candidate-70bec96.patch",
+      "sha256": "562ab29ed7a898c63e852f99a2d0dfe7b84cbd0ec7e8900b0d96fa624f8cfc94",
+      "bytes": 17370
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-renewal-source.rs",
+      "sha256": "6e5c4eb4e97c3c3a542cb41d0478ba5bbabaa951168e46957529b121614fd96b",
+      "bytes": 147558
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-publication-source.rs",
+      "sha256": "aa77f790dcb3337f54ef6c7f88a95fca55a1322df979bcc329196da14b60c923",
+      "bytes": 95184
+    },
+    {
+      "path": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/proofs/pr467-p3-review2270/mutant-reconstruction.json",
+      "sha256": "e5ad74617f0486349d4f1b5427f43869a821e7cc943f4ea3639572d1ac4240ea",
+      "bytes": 518
+    }
+  ]
+}

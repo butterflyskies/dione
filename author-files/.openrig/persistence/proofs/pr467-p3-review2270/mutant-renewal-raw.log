@@ -1,0 +1,29 @@
+   Compiling dione v0.50.0 (<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/pr467-worktree)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 56.31s
+────────────
+ Nextest run ID fcb9bf50-bae5-49b0-9204-14dd3d3269a2 with nextest profile: default
+    Starting 1 test across 1 binary (1284 tests skipped)
+        FAIL [   2.294s] (1/1) dione codex::app_server::tests::pending_sync_live_renewal_keeps_first_event_ahead_of_second
+  stdout ───
+
+    running 1 test
+    test codex::app_server::tests::pending_sync_live_renewal_keeps_first_event_ahead_of_second ... FAILED
+
+    failures:
+
+    failures:
+        codex::app_server::tests::pending_sync_live_renewal_keeps_first_event_ahead_of_second
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1284 filtered out; finished in 2.26s
+
+  stderr ───
+
+    thread 'codex::app_server::tests::pending_sync_live_renewal_keeps_first_event_ahead_of_second' (362863) panicked at src/codex/app_server.rs:1517:13:
+    pending sync must not stop live delivery
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 
+────────────
+     Summary [   2.299s] 1 test run: 0 passed, 1 failed, 1284 skipped
+        FAIL [   2.294s] (1/1) dione codex::app_server::tests::pending_sync_live_renewal_keeps_first_event_ahead_of_second
+error: test run failed

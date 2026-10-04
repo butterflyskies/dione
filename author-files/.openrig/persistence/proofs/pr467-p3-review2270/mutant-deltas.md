@@ -1,0 +1,8 @@
+# Exact mutant deltas tested against PR467 P3 candidate
+
+Both mutations were applied individually in the isolated worktree, with the other file at candidate source hash. Each `cargo nextest` command, full mutant source SHA-256, raw output and exit code is in its corresponding `mutant-*-metadata.txt` and `mutant-*-raw.log`. The files were restored byte-for-byte from the retained candidate copies before final focused green.
+
+- Fatal renewal (`src/codex/app_server.rs`): replace the renewal match arm `Err(CodexQueueError::InboxDurabilityUncertain { .. }) => break` with `Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => return Err(error.into())`. Mutant source SHA-256 `6e5c4eb4e97c3c3a542cb41d0478ba5bbabaa951168e46957529b121614fd96b`. The corrected prior-sync test fails with `pending sync must not stop live delivery`.
+- Publication after unlock (`src/codex.rs`): clone `inbox.state.live_thread_id` into `published_thread_id`, `drop(inbox)` before `binding.send_if_modified`, and use `published_thread_id` in its closure instead of `inbox.state.live_thread_id`. Mutant source SHA-256 `aa77f790dcb3337f54ef6c7f88a95fca55a1322df979bcc329196da14b60c923`. The concurrent publication test fails at the actual watch-publication assertion during its initial bind, before the second contender is spawned; this avoids a false result from another task holding the mutex.
+
+The backoff failure was observed on the unmodified published implementation with test-only source: second durable deferral had 0.991944793 s remaining and failed the >1.5 s assertion. The final candidate focused set passed 3/3 after both mutant files were restored.

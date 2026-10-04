@@ -1,0 +1,18 @@
+{
+  "head": "70bec96f921266ab26da6fd163315b16c00243fb",
+  "archive": "<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/target-pr467-p3/package/dione-0.50.0.crate",
+  "archive_sha256": "7a9f5c0945b176e2db023e2a9efee7a38f7444eab3832f30387abc1494031ce6",
+  "members": 227,
+  "git_byte_matches": 225,
+  "generated_members": [
+    ".cargo_vcs_info.json",
+    "Cargo.toml"
+  ],
+  "missing_git_paths": [],
+  "mismatched_git_paths": [],
+  "private_paths": [],
+  "vcs_sha1": "70bec96f921266ab26da6fd163315b16c00243fb",
+  "vcs_path_in_vcs": "",
+  "manifest_package_name": true,
+  "manifest_package_version": true
+}

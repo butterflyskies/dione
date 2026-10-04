@@ -1,0 +1,10 @@
+   Compiling dione v0.50.0 (<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/pr467-worktree)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 10s
+────────────
+ Nextest run ID 5b016f97-8ad8-424d-875d-5896808f29d4 with nextest profile: default
+    Starting 3 tests across 1 binary (1282 tests skipped)
+        PASS [   0.164s] (1/3) dione codex::tests::dispatch_binding_concurrent_publication_matches_commit_order
+        PASS [   1.094s] (2/3) dione codex::app_server::tests::uncertain_deferral_keeps_attention_backoff_after_token_reconciliation
+        PASS [   2.294s] (3/3) dione codex::app_server::tests::pending_sync_live_renewal_keeps_first_event_ahead_of_second
+────────────
+     Summary [   2.298s] 3 tests run: 3 passed, 1282 skipped

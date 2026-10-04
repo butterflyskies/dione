@@ -1,0 +1,8 @@
+   Compiling dione v0.50.0 (<LOCAL_HOME>/code/dione-audit-persistence/.openrig/persistence/pr467-worktree)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 55.76s
+────────────
+ Nextest run ID 8b2fe0e4-dc48-4b58-9883-1ebba3c34c08 with nextest profile: default
+    Starting 1 test across 1 binary (1284 tests skipped)
+        PASS [   3.300s] (1/1) dione codex::app_server::tests::pending_sync_live_renewal_keeps_first_event_ahead_of_second
+────────────
+     Summary [   3.303s] 1 test run: 1 passed, 1284 skipped

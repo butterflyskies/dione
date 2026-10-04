@@ -1,0 +1,11 @@
+# PR467 review2270 correction — sanitized public evidence packet v2
+
+Task `dione-pr467-review2270-p3`; existing PR https://forgejo.svc.echoes/lacuna/dione/pulls/467. Candidate `70bec96f921266ab26da6fd163315b16c00243fb`, parent `9ea2204ca18e90d2cb46c385f13e83efac5506f6`, canonical main at check `6339319299711c7b87826fb943fee0dd3b8b511d`, version `0.50.0`.
+
+Checker combined construct and independent verification give a **scoped technical PASS** for the five P3 corrections. The independent focused run passed 5/5. Exact-commit author gates, raw logs, commands and source guards are browsable under `author-files/`; the original package archive is deliberately excluded. The original author allowlist and reviewer run metadata describe the private original bytes; because local paths were normalized in this public export, their original log hashes do not equal the exported copies. `export-manifest.json` records both original and exported SHA-256 and byte counts for every exported evidence file. `<LOCAL_HOME>` and `<LOCAL_TMP>` replace local filesystem prefixes in the export only; private original raw evidence remains unchanged.
+
+The original author evidence tarball is intentionally **omitted**: 51 embedded members contained local home paths. Its private-original SHA-256 is recorded in the export manifest for custody. The original package crate is also omitted from this public export because its source examples contain Authorization-token syntax that triggered the conservative credential scan. Its original SHA-256 is recorded in the manifest and the independent reviewer report verifies its 227 members. No package bytes are modified or represented as public-export bytes. The earlier v1 packet is invalid for publication and must not be used.
+
+Limits: repository-wide configured rustfmt exits 1 solely on unchanged main-identical `src/coordination.rs`; plain CI fmt and configured touched-file fmt pass. Cargo-deny exits 0 with warnings, while advisory DB freshness is unproven. The pre-fix red source bytes were not retained. No live-service probe, authenticated exact-head CI or current-head house review is claimed. Only the owner may publish the existing PR; no merge authority is transferred.
+
+Workflow: pstack poteto Bug Fix + Investigation, Prove It Works, Show Me Your Work.
