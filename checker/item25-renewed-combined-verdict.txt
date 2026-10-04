@@ -1,0 +1,7 @@
+Item 25 renewed construct verdict: PASS, source/policy scope only.
+
+Candidate 5a4fa12dc67aa619c04527f114db15aee2c4d2dc, base 68e6da5efbbb59546abb5acd682ba6fa13a44350. Parent 5478260413d85a29f23d50ad55367a65863c8a76 was rejected; this is a fresh verdict for the corrected SHA. The full base diff changes only CODING_STANDARDS.md. The checked Git blob requires construct and human review for every PR, matching the authoritative audit intake, and says branch protection must be verified separately before claiming server enforcement. It scopes version/changelog checks to src/ changes, consistent with .forgejo/scripts/release-hygiene.sh. The code-change command checklist remains code-only. No new source finding.
+
+Independent assurance.runtime exact-SHA PASS and raw reads: /home/USER/code/dione-assurance-runtime/.openrig/item25-5a4fa12/verdict.txt, raw.log, read.py, manifest.json. Author exact-SHA report and hashes: /home/USER/code/dione-audit-tooling/.openrig/item25/report-final.txt and manifest-final.json. Checker inspected the exact base-to-candidate Git diff and candidate CODING_STANDARDS.md blob, plus audit-intake.json:284,307 and release-hygiene.sh:36-64. Author diff-check and docs-only release hygiene passed. No Rust build needed for this one-file prose change.
+
+Scope limits: no authenticated branch-protection read, live enforcement claim, human review, publication, or merge. Owner must publish an accessible immutable sanitized evidence bundle for any PR and obtain the required human review. A changed SHA requires renewed construct review.

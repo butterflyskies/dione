@@ -1,0 +1,367 @@
+COMMAND ['git', 'rev-parse', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc^']
+5478260413d85a29f23d50ad55367a65863c8a76
+EXIT 0
+COMMAND ['git', 'merge-base', '68e6da5efbbb59546abb5acd682ba6fa13a44350', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc']
+68e6da5efbbb59546abb5acd682ba6fa13a44350
+EXIT 0
+COMMAND ['git', 'diff', '--name-only', '68e6da5efbbb59546abb5acd682ba6fa13a44350', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc']
+CODING_STANDARDS.md
+EXIT 0
+COMMAND ['git', 'diff', '--check', '68e6da5efbbb59546abb5acd682ba6fa13a44350', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc']
+EXIT 0
+COMMAND ['git', 'diff', '68e6da5efbbb59546abb5acd682ba6fa13a44350', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc', '--', 'CODING_STANDARDS.md']
+diff --git a/CODING_STANDARDS.md b/CODING_STANDARDS.md
+index 14f9f64..bb410f9 100644
+--- a/CODING_STANDARDS.md
++++ b/CODING_STANDARDS.md
+@@ -103,7 +103,8 @@ pub enum ConfigErrorKind {
+   user with a friendly error. Never crash the bot.
+ - No `#[non_exhaustive]` — public error enums stay exhaustive (banned across all
+   projects, 2026-06-27). Adding a variant is an honest breaking change, caught by
+-  `cargo-semver-checks` in CI and exhaustiveness lints, and versioned deliberately.
++  downstream exhaustive matches. Check affected consumers and version the change
++  deliberately. See [Compatibility and review](#compatibility-and-review).
+ 
+ ---
+ 
+@@ -313,8 +314,8 @@ path handling.
+   serenity/poise.)
+ - **Builder patterns** for complex construction.
+ - **Exhaustive public enums** — `#[non_exhaustive]` is banned (all projects,
+-  2026-06-27). Breaking changes are managed via `cargo-semver-checks` in CI and
+-  exhaustiveness lints, not hedged with the attribute.
++  2026-06-27). Review downstream compatibility and version breaking changes
++  deliberately. Do not use the attribute to avoid that review.
+ - **Lifetimes** used to avoid cloning when data has natural tree structure.
+   But don't add lifetime annotations where they aren't needed.
+ 
+@@ -366,6 +367,22 @@ path handling.
+ 
+ ---
+ 
++## Compatibility and review
++
++The checked-in workflows do not run `cargo-semver-checks`. For `src/` changes,
++release hygiene checks version ordering and changelog entries; it does not prove
++Rust API compatibility. For changes outside `src/`, the script exits without
++those checks.
++For public API changes, identify affected consumers and verify their builds and
++behavior. Keep the compile-fail tests that protect verified-action boundaries.
++
++Every PR requires one construct review and one human review before
++merge. Review the final candidate and resolve findings before either approval.
++These are contribution requirements. Verify the repository's current branch
++protection settings separately before claiming that the server enforces them.
++
++---
++
+ ## Task completion checklist
+ 
+ After every code change, run these steps in order:
+@@ -376,4 +393,4 @@ After every code change, run these steps in order:
+ 4. `cargo build --release` — confirm release build succeeds.
+ 5. Commit and push.
+ 
+-Do **not** consider a change complete until all five steps pass.
++Do **not** consider a change complete until all steps pass.
+EXIT 0
+COMMAND ['git', 'diff', '5478260413d85a29f23d50ad55367a65863c8a76', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc', '--', 'CODING_STANDARDS.md']
+diff --git a/CODING_STANDARDS.md b/CODING_STANDARDS.md
+index ac5025e..bb410f9 100644
+--- a/CODING_STANDARDS.md
++++ b/CODING_STANDARDS.md
+@@ -369,12 +369,14 @@ path handling.
+ 
+ ## Compatibility and review
+ 
+-The checked-in workflows do not run `cargo-semver-checks`. Release hygiene checks
+-version ordering and changelog entries; it does not prove Rust API compatibility.
++The checked-in workflows do not run `cargo-semver-checks`. For `src/` changes,
++release hygiene checks version ordering and changelog entries; it does not prove
++Rust API compatibility. For changes outside `src/`, the script exits without
++those checks.
+ For public API changes, identify affected consumers and verify their builds and
+ behavior. Keep the compile-fail tests that protect verified-action boundaries.
+ 
+-Every implementation PR requires one construct review and one human review before
++Every PR requires one construct review and one human review before
+ merge. Review the final candidate and resolve findings before either approval.
+ These are contribution requirements. Verify the repository's current branch
+ protection settings separately before claiming that the server enforces them.
+@@ -390,6 +392,5 @@ After every code change, run these steps in order:
+ 3. `cargo nextest run` — all tests must pass.
+ 4. `cargo build --release` — confirm release build succeeds.
+ 5. Commit and push.
+-6. Obtain the construct and human reviews before merging.
+ 
+ Do **not** consider a change complete until all steps pass.
+EXIT 0
+COMMAND ['git', 'show', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc:.forgejo/workflows/release-hygiene.yml'] numbered excerpts [(1, 37)]
+.forgejo/workflows/release-hygiene.yml:1: name: Release Hygiene
+.forgejo/workflows/release-hygiene.yml:2: 
+.forgejo/workflows/release-hygiene.yml:3: # Pull requests compare their declared base and head commits. Main pushes keep
+.forgejo/workflows/release-hygiene.yml:4: # the post-merge tripwire as defense in depth. Neither path executes repository
+.forgejo/workflows/release-hygiene.yml:5: # code beyond this fixed metadata check.
+.forgejo/workflows/release-hygiene.yml:6: on:
+.forgejo/workflows/release-hygiene.yml:7:   push:
+.forgejo/workflows/release-hygiene.yml:8:     branches: [main]
+.forgejo/workflows/release-hygiene.yml:9:   pull_request:
+.forgejo/workflows/release-hygiene.yml:10:     branches: [main]
+.forgejo/workflows/release-hygiene.yml:11: 
+.forgejo/workflows/release-hygiene.yml:12: permissions: {}
+.forgejo/workflows/release-hygiene.yml:13: 
+.forgejo/workflows/release-hygiene.yml:14: concurrency:
+.forgejo/workflows/release-hygiene.yml:15:   group: release-hygiene-${{ forgejo.ref }}
+.forgejo/workflows/release-hygiene.yml:16:   cancel-in-progress: false
+.forgejo/workflows/release-hygiene.yml:17: 
+.forgejo/workflows/release-hygiene.yml:18: jobs:
+.forgejo/workflows/release-hygiene.yml:19:   hygiene:
+.forgejo/workflows/release-hygiene.yml:20:     name: Version + changelog accompany source changes
+.forgejo/workflows/release-hygiene.yml:21:     runs-on: docker
+.forgejo/workflows/release-hygiene.yml:22:     timeout-minutes: 10
+.forgejo/workflows/release-hygiene.yml:23:     steps:
+.forgejo/workflows/release-hygiene.yml:24:       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+.forgejo/workflows/release-hygiene.yml:25:         with:
+.forgejo/workflows/release-hygiene.yml:26:           persist-credentials: false
+.forgejo/workflows/release-hygiene.yml:27:           fetch-depth: 0
+.forgejo/workflows/release-hygiene.yml:28:       - name: Require version bump + changelog entry when src/ changes
+.forgejo/workflows/release-hygiene.yml:29:         env:
+.forgejo/workflows/release-hygiene.yml:30:           EVENT_NAME: ${{ forgejo.event_name }}
+.forgejo/workflows/release-hygiene.yml:31:           PR_BASE: ${{ forgejo.event.pull_request.base.sha }}
+.forgejo/workflows/release-hygiene.yml:32:           PR_HEAD: ${{ forgejo.event.pull_request.head.sha }}
+.forgejo/workflows/release-hygiene.yml:33:           PUSH_BEFORE: ${{ forgejo.event.before }}
+.forgejo/workflows/release-hygiene.yml:34:           PUSH_AFTER: ${{ forgejo.sha }}
+.forgejo/workflows/release-hygiene.yml:35:         run: sh .forgejo/scripts/release-hygiene.sh
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc:.forgejo/scripts/release-hygiene.sh'] numbered excerpts [(1, 91)]
+.forgejo/scripts/release-hygiene.sh:1: #!/bin/sh
+.forgejo/scripts/release-hygiene.sh:2: set -eu
+.forgejo/scripts/release-hygiene.sh:3: 
+.forgejo/scripts/release-hygiene.sh:4: case "$EVENT_NAME" in
+.forgejo/scripts/release-hygiene.sh:5:   pull_request)
+.forgejo/scripts/release-hygiene.sh:6:     # Compare the PR's own changes, not unrelated commits that reached main
+.forgejo/scripts/release-hygiene.sh:7:     # after the branch diverged.
+.forgejo/scripts/release-hygiene.sh:8:     CHANGE_BASE="$(git merge-base "$PR_BASE" "$PR_HEAD")"
+.forgejo/scripts/release-hygiene.sh:9:     VERSION_BASE="$PR_BASE"
+.forgejo/scripts/release-hygiene.sh:10:     AFTER="$PR_HEAD"
+.forgejo/scripts/release-hygiene.sh:11:     ;;
+.forgejo/scripts/release-hygiene.sh:12:   push)
+.forgejo/scripts/release-hygiene.sh:13:     CHANGE_BASE="$PUSH_BEFORE"
+.forgejo/scripts/release-hygiene.sh:14:     AFTER="$PUSH_AFTER"
+.forgejo/scripts/release-hygiene.sh:15:     # New-branch pushes and unreachable before-SHAs (force push, shallow
+.forgejo/scripts/release-hygiene.sh:16:     # history): inspect the landed commit's first parent.
+.forgejo/scripts/release-hygiene.sh:17:     case "$CHANGE_BASE" in
+.forgejo/scripts/release-hygiene.sh:18:       ''|0000000000000000000000000000000000000000)
+.forgejo/scripts/release-hygiene.sh:19:         CHANGE_BASE="$(git rev-parse "${AFTER}^" 2>/dev/null || echo "$AFTER")" ;;
+.forgejo/scripts/release-hygiene.sh:20:     esac
+.forgejo/scripts/release-hygiene.sh:21:     if ! git cat-file -e "${CHANGE_BASE}^{commit}" 2>/dev/null; then
+.forgejo/scripts/release-hygiene.sh:22:       CHANGE_BASE="$(git rev-parse "${AFTER}^" 2>/dev/null || echo "$AFTER")"
+.forgejo/scripts/release-hygiene.sh:23:     fi
+.forgejo/scripts/release-hygiene.sh:24:     VERSION_BASE="$CHANGE_BASE"
+.forgejo/scripts/release-hygiene.sh:25:     ;;
+.forgejo/scripts/release-hygiene.sh:26:   *)
+.forgejo/scripts/release-hygiene.sh:27:     echo "::error::Unsupported release-hygiene event: ${EVENT_NAME}"
+.forgejo/scripts/release-hygiene.sh:28:     exit 1
+.forgejo/scripts/release-hygiene.sh:29:     ;;
+.forgejo/scripts/release-hygiene.sh:30: esac
+.forgejo/scripts/release-hygiene.sh:31: 
+.forgejo/scripts/release-hygiene.sh:32: git cat-file -e "${CHANGE_BASE}^{commit}"
+.forgejo/scripts/release-hygiene.sh:33: git cat-file -e "${VERSION_BASE}^{commit}"
+.forgejo/scripts/release-hygiene.sh:34: git cat-file -e "${AFTER}^{commit}"
+.forgejo/scripts/release-hygiene.sh:35: changed="$(git diff --name-only "$CHANGE_BASE" "$AFTER")"
+.forgejo/scripts/release-hygiene.sh:36: if ! printf '%s\n' "$changed" | grep -q '^src/'; then
+.forgejo/scripts/release-hygiene.sh:37:   echo "No src/ changes in ${CHANGE_BASE}..${AFTER} — release hygiene not required."
+.forgejo/scripts/release-hygiene.sh:38:   exit 0
+.forgejo/scripts/release-hygiene.sh:39: fi
+.forgejo/scripts/release-hygiene.sh:40: 
+.forgejo/scripts/release-hygiene.sh:41: old_version="$(git show "${VERSION_BASE}:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
+.forgejo/scripts/release-hygiene.sh:42: new_version="$(git show "${AFTER}:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
+.forgejo/scripts/release-hygiene.sh:43: comparison_status=0
+.forgejo/scripts/release-hygiene.sh:44: sh scripts/semver-is-greater.sh "$new_version" "$old_version" || comparison_status="$?"
+.forgejo/scripts/release-hygiene.sh:45: if [ "$comparison_status" -ne 0 ]; then
+.forgejo/scripts/release-hygiene.sh:46:   if [ "$comparison_status" -eq 2 ]; then
+.forgejo/scripts/release-hygiene.sh:47:     echo "::error::Cargo.toml versions must be valid SemVer (candidate '${new_version}', baseline '${old_version}')."
+.forgejo/scripts/release-hygiene.sh:48:     exit 2
+.forgejo/scripts/release-hygiene.sh:49:   fi
+.forgejo/scripts/release-hygiene.sh:50:   echo "::error::src/ changed in ${CHANGE_BASE}..${AFTER} but Cargo.toml version ${new_version} is not greater than current base version ${old_version}."
+.forgejo/scripts/release-hygiene.sh:51:   exit 1
+.forgejo/scripts/release-hygiene.sh:52: fi
+.forgejo/scripts/release-hygiene.sh:53: if ! git show "${AFTER}:CHANGELOG.md" | awk -v heading="## [${new_version}]" '
+.forgejo/scripts/release-hygiene.sh:54:   $0 == heading { found = 1 }
+.forgejo/scripts/release-hygiene.sh:55:   index($0, heading " - ") == 1 {
+.forgejo/scripts/release-hygiene.sh:56:     date = substr($0, length(heading) + 4)
+.forgejo/scripts/release-hygiene.sh:57:     if (date ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) found = 1
+.forgejo/scripts/release-hygiene.sh:58:   }
+.forgejo/scripts/release-hygiene.sh:59:   END { exit found ? 0 : 1 }
+.forgejo/scripts/release-hygiene.sh:60: '; then
+.forgejo/scripts/release-hygiene.sh:61:   echo "::error::Version bumped to ${new_version} but CHANGELOG.md has no '## [${new_version}]' entry (bare or followed by ' - YYYY-MM-DD')."
+.forgejo/scripts/release-hygiene.sh:62:   exit 1
+.forgejo/scripts/release-hygiene.sh:63: fi
+.forgejo/scripts/release-hygiene.sh:64: echo "src/ changed; version ${old_version} -> ${new_version} with a matching changelog entry. ✅"
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc:.forgejo/workflows/linux.yml'] numbered excerpts [(1, 44)]
+.forgejo/workflows/linux.yml:1: name: Forgejo Linux CI
+.forgejo/workflows/linux.yml:2: 
+.forgejo/workflows/linux.yml:3: # Forgejo pull-request runs execute only the non-mutating checks below. The
+.forgejo/workflows/linux.yml:4: # release tag remains a trusted-main job and is guarded at the job boundary.
+.forgejo/workflows/linux.yml:5: # This mirrors the Linux build from GitHub CI, but deliberately omits GitHub's
+.forgejo/workflows/linux.yml:6: # macOS runner, release creation, and package publishing. After all six gates
+.forgejo/workflows/linux.yml:7: # pass, a version-and-changelog bump is bound to an annotated exact-head tag.
+.forgejo/workflows/linux.yml:8: on:
+.forgejo/workflows/linux.yml:9:   push:
+.forgejo/workflows/linux.yml:10:     branches: [main]
+.forgejo/workflows/linux.yml:11:   pull_request:
+.forgejo/workflows/linux.yml:12:     branches: [main]
+.forgejo/workflows/linux.yml:13: 
+.forgejo/workflows/linux.yml:14: # Checkout credentials are discarded before repository code runs. Every
+.forgejo/workflows/linux.yml:15: # repository-mutating step remains outside the pull-request path.
+.forgejo/workflows/linux.yml:16: permissions: {}
+.forgejo/workflows/linux.yml:17: 
+.forgejo/workflows/linux.yml:18: concurrency:
+.forgejo/workflows/linux.yml:19:   group: forgejo-linux-${{ forgejo.ref }}
+.forgejo/workflows/linux.yml:20:   cancel-in-progress: false
+.forgejo/workflows/linux.yml:21: 
+.forgejo/workflows/linux.yml:22: env:
+.forgejo/workflows/linux.yml:23:   CARGO_TERM_COLOR: always
+.forgejo/workflows/linux.yml:24: 
+.forgejo/workflows/linux.yml:25: jobs:
+.forgejo/workflows/linux.yml:26:   format:
+.forgejo/workflows/linux.yml:27:     name: Formatting
+.forgejo/workflows/linux.yml:28:     runs-on: docker
+.forgejo/workflows/linux.yml:29:     timeout-minutes: 30
+.forgejo/workflows/linux.yml:30:     steps:
+.forgejo/workflows/linux.yml:31:       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+.forgejo/workflows/linux.yml:32:         with:
+.forgejo/workflows/linux.yml:33:           persist-credentials: false
+.forgejo/workflows/linux.yml:34:       - uses: https://github.com/dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
+.forgejo/workflows/linux.yml:35:         with:
+.forgejo/workflows/linux.yml:36:           toolchain: "1.98.0"
+.forgejo/workflows/linux.yml:37:           components: rustfmt
+.forgejo/workflows/linux.yml:38:       - run: cargo fmt -- --check
+.forgejo/workflows/linux.yml:39: 
+.forgejo/workflows/linux.yml:40:   lint:
+.forgejo/workflows/linux.yml:41:     name: Clippy
+.forgejo/workflows/linux.yml:42:     runs-on: docker
+.forgejo/workflows/linux.yml:43:     timeout-minutes: 60
+.forgejo/workflows/linux.yml:44:     steps:
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc:.github/workflows/build.yml'] numbered excerpts [(1, 48)]
+.github/workflows/build.yml:1: name: CI
+.github/workflows/build.yml:2: 
+.github/workflows/build.yml:3: on:
+.github/workflows/build.yml:4:   workflow_dispatch:
+.github/workflows/build.yml:5:   push:
+.github/workflows/build.yml:6:     branches: [main]
+.github/workflows/build.yml:7:   pull_request:
+.github/workflows/build.yml:8:     branches: [main]
+.github/workflows/build.yml:9: 
+.github/workflows/build.yml:10: concurrency:
+.github/workflows/build.yml:11:   group: ci-${{ github.ref }}
+.github/workflows/build.yml:12:   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+.github/workflows/build.yml:13: 
+.github/workflows/build.yml:14: permissions: {}
+.github/workflows/build.yml:15: 
+.github/workflows/build.yml:16: jobs:
+.github/workflows/build.yml:17:   test:
+.github/workflows/build.yml:18:     runs-on: ubuntu-latest
+.github/workflows/build.yml:19:     permissions:
+.github/workflows/build.yml:20:       contents: read
+.github/workflows/build.yml:21:     steps:
+.github/workflows/build.yml:22:       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+.github/workflows/build.yml:23:       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
+.github/workflows/build.yml:24:         with:
+.github/workflows/build.yml:25:           toolchain: "1.98.0"
+.github/workflows/build.yml:26:       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+.github/workflows/build.yml:27:         with:
+.github/workflows/build.yml:28:           shared-key: build
+.github/workflows/build.yml:29:       - name: Install cargo-nextest
+.github/workflows/build.yml:30:         run: |
+.github/workflows/build.yml:31:           curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.131/cargo-nextest-0.9.131-x86_64-unknown-linux-gnu.tar.gz" \
+.github/workflows/build.yml:32:             -o /tmp/cargo-nextest.tar.gz
+.github/workflows/build.yml:33:           echo "8e38b16299864c9f597c9a1e2caf25b7e8b598ffc659ec014c2c735a9befd8fa  /tmp/cargo-nextest.tar.gz" | sha256sum -c -
+.github/workflows/build.yml:34:           tar xzf /tmp/cargo-nextest.tar.gz -C /usr/local/bin
+.github/workflows/build.yml:35:       - run: cargo fmt --check
+.github/workflows/build.yml:36:       - run: cargo clippy -- -D warnings
+.github/workflows/build.yml:37:       - run: cargo nextest run --workspace --no-fail-fast
+.github/workflows/build.yml:38: 
+.github/workflows/build.yml:39:   cross-compile:
+.github/workflows/build.yml:40:     strategy:
+.github/workflows/build.yml:41:       fail-fast: false
+.github/workflows/build.yml:42:       matrix:
+.github/workflows/build.yml:43:         include:
+.github/workflows/build.yml:44:           - target: x86_64-unknown-linux-gnu
+.github/workflows/build.yml:45:             os: ubuntu-latest
+.github/workflows/build.yml:46:           - target: universal-apple-darwin
+.github/workflows/build.yml:47:             os: macos-latest
+.github/workflows/build.yml:48:     runs-on: ${{ matrix.os }}
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc:tests/verified_action_compile_fail.rs'] numbered excerpts [(1, 9)]
+tests/verified_action_compile_fail.rs:1: #[test]
+tests/verified_action_compile_fail.rs:2: fn verified_action_misuse_is_rejected() {
+tests/verified_action_compile_fail.rs:3:     let tests = trybuild::TestCases::new();
+tests/verified_action_compile_fail.rs:4:     tests.compile_fail("tests/ui/verified_action/*.rs");
+tests/verified_action_compile_fail.rs:5: }
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '5a4fa12dc67aa619c04527f114db15aee2c4d2dc:CODING_STANDARDS.md'] numbered excerpts [(100, 110), (310, 323), (365, 398)]
+CODING_STANDARDS.md:100:   chaining: `"failed to parse config"`, not `"Failed to parse config"` or
+CODING_STANDARDS.md:101:   `"Config parsing error"`.
+CODING_STANDARDS.md:102: - Graceful degradation: a failed API call or DB query logs and responds to the
+CODING_STANDARDS.md:103:   user with a friendly error. Never crash the bot.
+CODING_STANDARDS.md:104: - No `#[non_exhaustive]` — public error enums stay exhaustive (banned across all
+CODING_STANDARDS.md:105:   projects, 2026-06-27). Adding a variant is an honest breaking change, caught by
+CODING_STANDARDS.md:106:   downstream exhaustive matches. Check affected consumers and version the change
+CODING_STANDARDS.md:107:   deliberately. See [Compatibility and review](#compatibility-and-review).
+CODING_STANDARDS.md:108: 
+CODING_STANDARDS.md:109: ---
+CODING_STANDARDS.md:110: 
+CODING_STANDARDS.md:310: ## Type system patterns
+CODING_STANDARDS.md:311: 
+CODING_STANDARDS.md:312: - **Newtypes** for domain types. Don't pass raw `String` or `u64` when a
+CODING_STANDARDS.md:313:   `UserId` or `GuildId` is meant. (Discord IDs are already typed via
+CODING_STANDARDS.md:314:   serenity/poise.)
+CODING_STANDARDS.md:315: - **Builder patterns** for complex construction.
+CODING_STANDARDS.md:316: - **Exhaustive public enums** — `#[non_exhaustive]` is banned (all projects,
+CODING_STANDARDS.md:317:   2026-06-27). Review downstream compatibility and version breaking changes
+CODING_STANDARDS.md:318:   deliberately. Do not use the attribute to avoid that review.
+CODING_STANDARDS.md:319: - **Lifetimes** used to avoid cloning when data has natural tree structure.
+CODING_STANDARDS.md:320:   But don't add lifetime annotations where they aren't needed.
+CODING_STANDARDS.md:321: 
+CODING_STANDARDS.md:322: ---
+CODING_STANDARDS.md:323: 
+CODING_STANDARDS.md:365: - Two-pass iteration over short collections preferred to collecting into `Vec`
+CODING_STANDARDS.md:366:   when both `.count()` and `.any()` are needed.
+CODING_STANDARDS.md:367: 
+CODING_STANDARDS.md:368: ---
+CODING_STANDARDS.md:369: 
+CODING_STANDARDS.md:370: ## Compatibility and review
+CODING_STANDARDS.md:371: 
+CODING_STANDARDS.md:372: The checked-in workflows do not run `cargo-semver-checks`. For `src/` changes,
+CODING_STANDARDS.md:373: release hygiene checks version ordering and changelog entries; it does not prove
+CODING_STANDARDS.md:374: Rust API compatibility. For changes outside `src/`, the script exits without
+CODING_STANDARDS.md:375: those checks.
+CODING_STANDARDS.md:376: For public API changes, identify affected consumers and verify their builds and
+CODING_STANDARDS.md:377: behavior. Keep the compile-fail tests that protect verified-action boundaries.
+CODING_STANDARDS.md:378: 
+CODING_STANDARDS.md:379: Every PR requires one construct review and one human review before
+CODING_STANDARDS.md:380: merge. Review the final candidate and resolve findings before either approval.
+CODING_STANDARDS.md:381: These are contribution requirements. Verify the repository's current branch
+CODING_STANDARDS.md:382: protection settings separately before claiming that the server enforces them.
+CODING_STANDARDS.md:383: 
+CODING_STANDARDS.md:384: ---
+CODING_STANDARDS.md:385: 
+CODING_STANDARDS.md:386: ## Task completion checklist
+CODING_STANDARDS.md:387: 
+CODING_STANDARDS.md:388: After every code change, run these steps in order:
+CODING_STANDARDS.md:389: 
+CODING_STANDARDS.md:390: 1. `cargo xfmt` — format all code.
+CODING_STANDARDS.md:391: 2. `cargo clippy -- -W clippy::all` — fix all warnings.
+CODING_STANDARDS.md:392: 3. `cargo nextest run` — all tests must pass.
+CODING_STANDARDS.md:393: 4. `cargo build --release` — confirm release build succeeds.
+CODING_STANDARDS.md:394: 5. Commit and push.
+CODING_STANDARDS.md:395: 
+CODING_STANDARDS.md:396: Do **not** consider a change complete until all steps pass.
+EXIT 0; candidate documentation read
+READ /home/USER/code/dione-refactor/.openrig/planning/audit-intake.json SHA256 f73fa5b19f980845704ff490b92c4d474bb3c15a04d58a9a09324ae314a25abd
+/home/USER/code/dione-refactor/.openrig/planning/audit-intake.json:284:     "DO NOT MERGE. At least one construct review and one human review are required before any future merge; reviews do not grant merge authorization.",
+/home/USER/code/dione-refactor/.openrig/planning/audit-intake.json:307:       "Each PR requires its own verification, applicable release hygiene, at least one construct review and at least one human review.",
+PASS object identity, source equality, changed-file scope and diff whitespace checks. Semantic verdict in verdict.txt. No builds or runtime tests.

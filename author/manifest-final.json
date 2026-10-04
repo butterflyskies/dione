@@ -1,0 +1,46 @@
+{
+  "candidate": "5a4fa12dc67aa619c04527f114db15aee2c4d2dc",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "previous": "5478260413d85a29f23d50ad55367a65863c8a76",
+  "checks": [
+    {
+      "command": [
+        "git",
+        "diff",
+        "--check",
+        "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+        "5a4fa12dc67aa619c04527f114db15aee2c4d2dc"
+      ],
+      "exit": 0,
+      "log": "diff-check-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "command": [
+        "rg",
+        "-n",
+        "cargo.semver.checks",
+        "--glob",
+        "*.yml",
+        ".github",
+        ".forgejo"
+      ],
+      "exit": 1,
+      "log": "workflow-semver-search-final.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "environment_whitelist": {
+    "EVENT_NAME": "pull_request",
+    "PR_BASE": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+    "PR_HEAD": "5a4fa12dc67aa619c04527f114db15aee2c4d2dc"
+  },
+  "source_sha256": "ffb9688b51a64957293f22c8533e79873ba44ad9806654d892a274d76f26b6ce",
+  "artifact_sha256": {
+    "candidate-final.patch": "62f89b131b1557e4eae6571f9248f778e7902b9fbecf75ee9b7193cac7e11052",
+    "report-final.txt": "1cf42f32ed1aa45f2e825706cf4b52b631fe2cc495c106aea9fc700cfae174b0",
+    "release-hygiene-final.log": "4aef0856705cdb954288be270a74a10e4dcd94c1c6d1e41f1858178f9e2df428",
+    "diff-check-final.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "workflow-semver-search-final.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

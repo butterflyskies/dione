@@ -1,0 +1,37 @@
+{
+  "candidate": "5a4fa12dc67aa619c04527f114db15aee2c4d2dc",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "previous": "5478260413d85a29f23d50ad55367a65863c8a76",
+  "command": "python3 .openrig/item25-5a4fa12/read.py > .openrig/item25-5a4fa12/raw.log",
+  "exit_code": 0,
+  "environment_overrides": {},
+  "tests_run": false,
+  "sanitization": "Explicit source/prose artifact allowlist; no credentials or environment dump.",
+  "files": [
+    {
+      "path": "verdict.txt",
+      "sha256": "cd9bd0d9861b0849741f8a97f4893b65320fdcc122fe42b962e40b2720a4cfda",
+      "bytes": 2154
+    },
+    {
+      "path": "raw.log",
+      "sha256": "0d17d5214e5adb93a20929b3542f6b634f264231689404fe074ff9c8c95ea44b",
+      "bytes": 24191
+    },
+    {
+      "path": "read.py",
+      "sha256": "1c136c35e405d9d48666ccd0737b84411b88a09ed3fd1dccf6fc77e6b59204a9",
+      "bytes": 2446
+    },
+    {
+      "path": "handoff.txt",
+      "sha256": "78573b9afc7e1ad11e2466435bbc0aff595c09167381ce3c93854c7a1349b25b",
+      "bytes": 685
+    },
+    {
+      "path": "decision-excerpt.tsv",
+      "sha256": "fa893c98403e49b3de6793b9bbe09f911f85f51cba2c79ab2b1448c1e9d0c676",
+      "bytes": 294
+    }
+  ]
+}

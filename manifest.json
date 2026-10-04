@@ -1,0 +1,72 @@
+{
+  "candidate": "5a4fa12dc67aa619c04527f114db15aee2c4d2dc",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "artifacts": [
+    {
+      "path": "author/report-final.txt",
+      "original_sha256": "1cf42f32ed1aa45f2e825706cf4b52b631fe2cc495c106aea9fc700cfae174b0",
+      "published_sha256": "1cf42f32ed1aa45f2e825706cf4b52b631fe2cc495c106aea9fc700cfae174b0",
+      "kind": "source/review/metadata"
+    },
+    {
+      "path": "author/manifest-final.json",
+      "original_sha256": "47e9452bdea63afe23922342d91b4b3697452c28a7bae4c50b94c488a4e08eb5",
+      "published_sha256": "47e9452bdea63afe23922342d91b4b3697452c28a7bae4c50b94c488a4e08eb5",
+      "kind": "source/review/metadata"
+    },
+    {
+      "path": "author/candidate-final.patch",
+      "original_sha256": "62f89b131b1557e4eae6571f9248f778e7902b9fbecf75ee9b7193cac7e11052",
+      "published_sha256": "62f89b131b1557e4eae6571f9248f778e7902b9fbecf75ee9b7193cac7e11052",
+      "kind": "source/review/metadata"
+    },
+    {
+      "path": "author/release-hygiene-final.log",
+      "original_sha256": "4aef0856705cdb954288be270a74a10e4dcd94c1c6d1e41f1858178f9e2df428",
+      "published_sha256": "4aef0856705cdb954288be270a74a10e4dcd94c1c6d1e41f1858178f9e2df428",
+      "kind": "raw output"
+    },
+    {
+      "path": "author/diff-check-final.log",
+      "original_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "published_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "raw output"
+    },
+    {
+      "path": "author/workflow-semver-search-final.log",
+      "original_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "published_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "kind": "raw output"
+    },
+    {
+      "path": "reviewer/verdict.txt",
+      "original_sha256": "cd9bd0d9861b0849741f8a97f4893b65320fdcc122fe42b962e40b2720a4cfda",
+      "published_sha256": "cd9bd0d9861b0849741f8a97f4893b65320fdcc122fe42b962e40b2720a4cfda",
+      "kind": "source/review/metadata"
+    },
+    {
+      "path": "reviewer/raw.log",
+      "original_sha256": "0d17d5214e5adb93a20929b3542f6b634f264231689404fe074ff9c8c95ea44b",
+      "published_sha256": "355dd8e83282c036d5b0391d396fd3d31dc27bb111eb2903a0b2675001348191",
+      "kind": "raw output"
+    },
+    {
+      "path": "reviewer/read.py",
+      "original_sha256": "1c136c35e405d9d48666ccd0737b84411b88a09ed3fd1dccf6fc77e6b59204a9",
+      "published_sha256": "b766e380e04073eac26a66b642173816388e9cab34ec88cea949febaeb1b1516",
+      "kind": "source/review/metadata"
+    },
+    {
+      "path": "reviewer/manifest.json",
+      "original_sha256": "4e0b16af36fa64be2e6f0499d5e9288d963608fc72a1c46233a17603773c4896",
+      "published_sha256": "4e0b16af36fa64be2e6f0499d5e9288d963608fc72a1c46233a17603773c4896",
+      "kind": "source/review/metadata"
+    },
+    {
+      "path": "checker/item25-renewed-combined-verdict.txt",
+      "original_sha256": "a7e59654b806bed1d82585f9088c7c438b42a50ee21fdb1ba7f1414441cb7029",
+      "published_sha256": "0a2601eccd9f22b5b8547f325287acd72f0294d3eff6465c9084ca7194db394d",
+      "kind": "source/review/metadata"
+    }
+  ]
+}
