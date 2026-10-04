@@ -1,0 +1,126 @@
+{
+  "before": {
+    "head": "ec139f2ac449340af63919764d18d2ccd64235a3",
+    "core_autocrlf": "true",
+    "protected_count": 39,
+    "protected_differ_count": 34,
+    "protected_differ_paths": [
+      "tests/snapshots/mcp_protocol__notification_message_delete_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_message_edit_reply_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_message_edit_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_message_in_thread_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_message_reply_in_thread_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_message_reply_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_message_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_permission_response_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_reaction_snapshot.snap",
+      "tests/snapshots/mcp_protocol__notification_self_react_snapshot.snap",
+      "tests/snapshots/mcp_protocol__reply_suppress_ping_defaults_to_false_gate_rejection.snap",
+      "tests/snapshots/mcp_protocol__reply_suppress_ping_false_explicit_gate_rejection.snap",
+      "tests/snapshots/mcp_protocol__reply_suppress_ping_false_passes_gate_with_configured_channel.snap",
+      "tests/snapshots/mcp_protocol__reply_suppress_ping_true_gate_rejection.snap",
+      "tests/snapshots/mcp_protocol__reply_suppress_ping_true_passes_gate_with_configured_channel.snap",
+      "tests/snapshots/mcp_protocol__reply_tool_schema_includes_suppress_ping.snap",
+      "tests/snapshots/mcp_protocol__trace_notification_snapshot.snap",
+      "tests/ui/verified_action/clone_action.stderr",
+      "tests/ui/verified_action/clone_transport.stderr",
+      "tests/ui/verified_action/construct_actions.stderr",
+      "tests/ui/verified_action/construct_admission.stderr",
+      "tests/ui/verified_action/construct_binding_from_raw.stderr",
+      "tests/ui/verified_action/construct_binding_typed.stderr",
+      "tests/ui/verified_action/construct_principal.stderr",
+      "tests/ui/verified_action/construct_principal_state.stderr",
+      "tests/ui/verified_action/construct_state_markers.stderr",
+      "tests/ui/verified_action/construct_transport.stderr",
+      "tests/ui/verified_action/copy_transport.stderr",
+      "tests/ui/verified_action/gate_misuse.stderr",
+      "tests/ui/verified_action/mutate_binding.stderr",
+      "tests/ui/verified_action/resolve_with_coordinates.stderr",
+      "tests/ui/verified_action/reuse_action.stderr",
+      "tests/ui/verified_action/reuse_admission_as_transport.stderr",
+      "tests/ui/verified_action/swap_provider.stderr"
+    ],
+    "samples": {
+      ".githooks/pre-commit": {
+        "git_sha256": "3b5a07e77db74ef26d525b30558ab0bfe1868800ff79dbe29eafdec09ccbd730",
+        "disk_sha256": "3f346c16989929f4fe447461597f61e3d714dbb1b47e82d3116bf0461d8bd7dc",
+        "git_crlf": 0,
+        "disk_crlf": 2,
+        "bytes_equal": false
+      },
+      "tests/ui/verified_action/clone_action.stderr": {
+        "git_sha256": "a62db64cff89abe28a4dccad6ddfcaec12e3f800f006af9cca294832b7fa56a3",
+        "disk_sha256": "c075f94bbd1010d708f99a4d73926c6816edca07e52491b1bc3162a23df0c06e",
+        "git_crlf": 0,
+        "disk_crlf": 14,
+        "bytes_equal": false
+      },
+      "tests/snapshots/mcp_protocol__trace_notification_snapshot.snap": {
+        "git_sha256": "cf3d53cdfc45b3b3c0deef9a29b038c2a910edace07572ed72bdce4cadba8b01",
+        "disk_sha256": "5060f5c67d4586738d66335c694b9243329ea032f11f1cff0721c0779d652381",
+        "git_crlf": 0,
+        "disk_crlf": 16,
+        "bytes_equal": false
+      },
+      "tests/fixtures/gaie-v11/golden-latest-state.json": {
+        "git_sha256": "0a4d7246528c6a00fcd6460ef524c779d291b1ca7beefa05d5790c8c05fc2010",
+        "disk_sha256": "0a4d7246528c6a00fcd6460ef524c779d291b1ca7beefa05d5790c8c05fc2010",
+        "git_crlf": 0,
+        "disk_crlf": 0,
+        "bytes_equal": true
+      }
+    },
+    "hook_empty_path": {
+      "exception": "FileNotFoundError",
+      "errno": 2,
+      "message": "No such file or directory"
+    }
+  },
+  "after": {
+    "head": "731f2a484539349cd2970b116a4484e8703ed98a",
+    "core_autocrlf": "true",
+    "protected_count": 39,
+    "protected_differ_count": 0,
+    "protected_differ_paths": [],
+    "samples": {
+      ".githooks/pre-commit": {
+        "git_sha256": "3b5a07e77db74ef26d525b30558ab0bfe1868800ff79dbe29eafdec09ccbd730",
+        "disk_sha256": "3b5a07e77db74ef26d525b30558ab0bfe1868800ff79dbe29eafdec09ccbd730",
+        "git_crlf": 0,
+        "disk_crlf": 0,
+        "bytes_equal": true
+      },
+      "tests/ui/verified_action/clone_action.stderr": {
+        "git_sha256": "a62db64cff89abe28a4dccad6ddfcaec12e3f800f006af9cca294832b7fa56a3",
+        "disk_sha256": "a62db64cff89abe28a4dccad6ddfcaec12e3f800f006af9cca294832b7fa56a3",
+        "git_crlf": 0,
+        "disk_crlf": 0,
+        "bytes_equal": true
+      },
+      "tests/snapshots/mcp_protocol__trace_notification_snapshot.snap": {
+        "git_sha256": "cf3d53cdfc45b3b3c0deef9a29b038c2a910edace07572ed72bdce4cadba8b01",
+        "disk_sha256": "cf3d53cdfc45b3b3c0deef9a29b038c2a910edace07572ed72bdce4cadba8b01",
+        "git_crlf": 0,
+        "disk_crlf": 0,
+        "bytes_equal": true
+      },
+      "tests/fixtures/gaie-v11/golden-latest-state.json": {
+        "git_sha256": "0a4d7246528c6a00fcd6460ef524c779d291b1ca7beefa05d5790c8c05fc2010",
+        "disk_sha256": "0a4d7246528c6a00fcd6460ef524c779d291b1ca7beefa05d5790c8c05fc2010",
+        "git_crlf": 0,
+        "disk_crlf": 0,
+        "bytes_equal": true
+      }
+    },
+    "hook_empty_path": {
+      "exit_code": 127,
+      "stdout": "",
+      "stderr": "/home/USER/code/dione-review-verification/.openrig/pr466-731f2a4/after/.githooks/pre-commit: 2: exec: cargo: not found\n"
+    },
+    "hook_normal_path": {
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": ""
+    }
+  }
+}

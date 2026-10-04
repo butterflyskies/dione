@@ -1,0 +1,11 @@
+{
+  "pr": 466,
+  "old_published_head": "ec139f2ac449340af63919764d18d2ccd64235a3",
+  "candidate": "731f2a484539349cd2970b116a4484e8703ed98a",
+  "base": "0699e4c6cf73d925e8ab7d618f420377da54b086",
+  "source_fix_commit": "9d678ec681b04c5287930ad7d4e961db9c9464a7",
+  "author_reported_exits": 0,
+  "review": "pending",
+  "publication": "pending",
+  "merge_authorized": false
+}

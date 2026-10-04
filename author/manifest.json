@@ -1,0 +1,59 @@
+{
+  "pr": 466,
+  "old_pr_head": "ec139f2ac449340af63919764d18d2ccd64235a3",
+  "source_fix_commit": "9d678ec681b04c5287930ad7d4e961db9c9464a7",
+  "integrated_main": "0699e4c6cf73d925e8ab7d618f420377da54b086",
+  "final_candidate": "731f2a484539349cd2970b116a4484e8703ed98a",
+  "checkout_setting": "core.autocrlf=true in disposable before and after-final clones",
+  "raw_commands": [
+    "python3 .openrig/item21a-correction/repro.py .openrig/item21a-correction/before > .openrig/item21a-correction/before.log 2>&1",
+    "python3 .openrig/item21a-correction/repro.py .openrig/item21a-correction/after-final > .openrig/item21a-correction/after-final.log 2>&1",
+    "./.githooks/pre-commit > .openrig/item21a-correction/hook-direct-green.log 2>&1 [cwd after-final]",
+    "sh -n .githooks/pre-commit > .openrig/item21a-correction/hook-syntax.log 2>&1 [cwd after-final]",
+    "git diff --check 0699e4c6cf73d925e8ab7d618f420377da54b086 731f2a484539349cd2970b116a4484e8703ed98a > .openrig/item21a-correction/diff-check.log 2>&1",
+    "EVENT_NAME=pull_request PR_BASE=0699e4c6cf73d925e8ab7d618f420377da54b086 PR_HEAD=731f2a484539349cd2970b116a4484e8703ed98a sh .forgejo/scripts/release-hygiene.sh > .openrig/item21a-correction/release-hygiene.log 2>&1"
+  ],
+  "all_command_exits": 0,
+  "hashed_allowlist": [
+    {
+      "path": ".openrig/item21a-correction/before.log",
+      "sha256": "5b07d505d42ace7e80f3bd405d85308030ebfa7590ad0bdd79fce84a938f48d4"
+    },
+    {
+      "path": ".openrig/item21a-correction/after-source.log",
+      "sha256": "76cde9ee83bf503fd7a65ecdb4e946a1d860e27c3fc68f0ee84f6aca71015a08"
+    },
+    {
+      "path": ".openrig/item21a-correction/after-final.log",
+      "sha256": "04eb360050bec0dbfe676eef4c5cb116b411f3b82cf0454b1e84c499679ba8b8"
+    },
+    {
+      "path": ".openrig/item21a-correction/hook-direct-green.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": ".openrig/item21a-correction/hook-syntax.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": ".openrig/item21a-correction/diff-check.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": ".openrig/item21a-correction/release-hygiene.log",
+      "sha256": "eea8408f119cc597035e914dabef8230719a45c6d89c4212a985b8922ddb1d4a"
+    },
+    {
+      "path": ".openrig/item21a-ready/candidate/.gitattributes",
+      "sha256": "303a2fd4390f6ad842c1642bb1b8cab14c31a1ae8c9776acaac969d494c5bab3"
+    },
+    {
+      "path": ".openrig/item21a-ready/candidate/README.md",
+      "sha256": "011408eb35a464e6bd32a76a0a0aebb0e3c8bd0bd4d350d8da7a9746fc8e8a94"
+    },
+    {
+      "path": ".openrig/item21a-ready/candidate/CODING_STANDARDS.md",
+      "sha256": "ffb9688b51a64957293f22c8533e79873ba44ad9806654d892a274d76f26b6ce"
+    }
+  ]
+}

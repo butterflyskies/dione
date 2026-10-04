@@ -1,0 +1,9 @@
+checkout: /home/USER/code/dione-audit-tooling/.openrig/item21a-correction/after-final
+HEAD: 731f2a484539349cd2970b116a4484e8703ed98a
+core.autocrlf: true
+.githooks/pre-commit: blob_crlf=0 disk_crlf=0 byte_equal=True; .githooks/pre-commit: text: set; .githooks/pre-commit: eol: lf
+tests/ui/verified_action/clone_action.stderr: blob_crlf=0 disk_crlf=0 byte_equal=True; tests/ui/verified_action/clone_action.stderr: text: unset; tests/ui/verified_action/clone_action.stderr: eol: unspecified
+tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: blob_crlf=0 disk_crlf=0 byte_equal=True; tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: text: unset; tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: eol: unspecified
+tests/fixtures/gaie-v11/golden-latest-state.json: blob_crlf=0 disk_crlf=0 byte_equal=True; tests/fixtures/gaie-v11/golden-latest-state.json: text: unset; tests/fixtures/gaie-v11/golden-latest-state.json: eol: unspecified
+protected_fixture_bytes: 39 tracked, 0 differ from committed blobs
+hook_direct_exec: exit=127 stdout='' stderr='/home/USER/code/dione-audit-tooling/.openrig/item21a-correction/after-final/.githooks/pre-commit: 2: exec: cargo: not found\n'

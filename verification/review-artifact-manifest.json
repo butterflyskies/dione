@@ -1,0 +1,49 @@
+{
+  "candidate": "731f2a484539349cd2970b116a4484e8703ed98a",
+  "base": "0699e4c6cf73d925e8ab7d618f420377da54b086",
+  "verdict": "PASS local fresh checkout and source diff",
+  "own_artifacts": [
+    {
+      "path": ".openrig/pr466-731f2a4/review.md",
+      "bytes": 2852,
+      "sha256": "e9f1a961640ff617bc8d44d2c3c421c8edb2c10962dd65a742589237dee83ec1"
+    },
+    {
+      "path": ".openrig/pr466-731f2a4/probe.py",
+      "bytes": 3337,
+      "sha256": "7d4a0cb808cab52f6b311185ce30cc60be06afcda8acd7760d997281c8e12515"
+    },
+    {
+      "path": ".openrig/pr466-731f2a4/probe-results.json",
+      "bytes": 5941,
+      "sha256": "3e65351b2fe4563870055bb4d79676fca247dd3b6c5ace6925c54cb1a22394ba"
+    },
+    {
+      "path": ".openrig/pr466-731f2a4/probe-raw.log",
+      "bytes": 387,
+      "sha256": "5d9b0c8c6847cbdb31bc1c7e81eea7d64c3fc10d98a0d3bb4a1fc46c7cd6a884"
+    },
+    {
+      "path": ".openrig/pr466-731f2a4/attributes-raw.log",
+      "bytes": 469,
+      "sha256": "be168d02b2c5c4bd07332289520e9cc2a3c00e6ff7787f4cbaba0d530562ac1c"
+    },
+    {
+      "path": ".openrig/pr466-731f2a4/release-hygiene-raw.log",
+      "bytes": 136,
+      "sha256": "eea8408f119cc597035e914dabef8230719a45c6d89c4212a985b8922ddb1d4a"
+    },
+    {
+      "path": ".openrig/pr466-731f2a4/diff-check-raw.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": ".openrig/pr466-731f2a4/readme-claims-raw.log",
+      "bytes": 148,
+      "sha256": "79c108c16454ea2421a8dd1e6236d6096addfeb9b30ac80938028ca96165250d"
+    }
+  ],
+  "author_manifest": "/home/USER/code/dione-audit-tooling/.openrig/item21a-correction/manifest.json",
+  "publication_note": "Local evidence only; owner must publish sanitized immutable copies."
+}

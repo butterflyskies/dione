@@ -1,0 +1,43 @@
+checkout: /home/USER/code/dione-audit-tooling/.openrig/item21a-correction/before
+HEAD: ec139f2ac449340af63919764d18d2ccd64235a3
+core.autocrlf: true
+.githooks/pre-commit: blob_crlf=0 disk_crlf=2 byte_equal=False; .githooks/pre-commit: text: unspecified; .githooks/pre-commit: eol: unspecified
+tests/ui/verified_action/clone_action.stderr: blob_crlf=0 disk_crlf=14 byte_equal=False; tests/ui/verified_action/clone_action.stderr: text: unspecified; tests/ui/verified_action/clone_action.stderr: eol: unspecified
+tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: blob_crlf=0 disk_crlf=16 byte_equal=False; tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: text: unspecified; tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: eol: unspecified
+tests/fixtures/gaie-v11/golden-latest-state.json: blob_crlf=0 disk_crlf=0 byte_equal=True; tests/fixtures/gaie-v11/golden-latest-state.json: text: unset; tests/fixtures/gaie-v11/golden-latest-state.json: eol: unspecified
+protected_fixture_bytes: 39 tracked, 34 differ from committed blobs
+changed_fixture: tests/snapshots/mcp_protocol__notification_message_delete_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_message_edit_reply_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_message_edit_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_message_in_thread_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_message_reply_in_thread_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_message_reply_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_message_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_permission_response_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_reaction_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__notification_self_react_snapshot.snap
+changed_fixture: tests/snapshots/mcp_protocol__reply_suppress_ping_defaults_to_false_gate_rejection.snap
+changed_fixture: tests/snapshots/mcp_protocol__reply_suppress_ping_false_explicit_gate_rejection.snap
+changed_fixture: tests/snapshots/mcp_protocol__reply_suppress_ping_false_passes_gate_with_configured_channel.snap
+changed_fixture: tests/snapshots/mcp_protocol__reply_suppress_ping_true_gate_rejection.snap
+changed_fixture: tests/snapshots/mcp_protocol__reply_suppress_ping_true_passes_gate_with_configured_channel.snap
+changed_fixture: tests/snapshots/mcp_protocol__reply_tool_schema_includes_suppress_ping.snap
+changed_fixture: tests/snapshots/mcp_protocol__trace_notification_snapshot.snap
+changed_fixture: tests/ui/verified_action/clone_action.stderr
+changed_fixture: tests/ui/verified_action/clone_transport.stderr
+changed_fixture: tests/ui/verified_action/construct_actions.stderr
+changed_fixture: tests/ui/verified_action/construct_admission.stderr
+changed_fixture: tests/ui/verified_action/construct_binding_from_raw.stderr
+changed_fixture: tests/ui/verified_action/construct_binding_typed.stderr
+changed_fixture: tests/ui/verified_action/construct_principal.stderr
+changed_fixture: tests/ui/verified_action/construct_principal_state.stderr
+changed_fixture: tests/ui/verified_action/construct_state_markers.stderr
+changed_fixture: tests/ui/verified_action/construct_transport.stderr
+changed_fixture: tests/ui/verified_action/copy_transport.stderr
+changed_fixture: tests/ui/verified_action/gate_misuse.stderr
+changed_fixture: tests/ui/verified_action/mutate_binding.stderr
+changed_fixture: tests/ui/verified_action/resolve_with_coordinates.stderr
+changed_fixture: tests/ui/verified_action/reuse_action.stderr
+changed_fixture: tests/ui/verified_action/reuse_admission_as_transport.stderr
+changed_fixture: tests/ui/verified_action/swap_provider.stderr
+hook_direct_exec: FileNotFoundError: errno=2 No such file or directory

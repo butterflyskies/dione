@@ -1,0 +1,5 @@
+before protected differing 34 of 39
+after protected differing 0 of 39
+before hook {'exception': 'FileNotFoundError', 'errno': 2, 'message': 'No such file or directory'}
+after empty-PATH hook {'exit_code': 127, 'stdout': '', 'stderr': '/home/USER/code/dione-review-verification/.openrig/pr466-731f2a4/after/.githooks/pre-commit: 2: exec: cargo: not found\n'}
+after normal-PATH hook exit 0

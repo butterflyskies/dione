@@ -1,0 +1,8 @@
+checkout: /home/USER/code/dione-audit-tooling/.openrig/item21a-correction/after-source
+HEAD: 9d678ec681b04c5287930ad7d4e961db9c9464a7
+core.autocrlf: true
+.githooks/pre-commit: blob_crlf=0 disk_crlf=0 byte_equal=True; .githooks/pre-commit: text: set; .githooks/pre-commit: eol: lf
+tests/ui/verified_action/clone_action.stderr: blob_crlf=0 disk_crlf=0 byte_equal=True; tests/ui/verified_action/clone_action.stderr: text: unset; tests/ui/verified_action/clone_action.stderr: eol: unspecified
+tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: blob_crlf=0 disk_crlf=0 byte_equal=True; tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: text: unset; tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: eol: unspecified
+tests/fixtures/gaie-v11/golden-latest-state.json: blob_crlf=0 disk_crlf=0 byte_equal=True; tests/fixtures/gaie-v11/golden-latest-state.json: text: unset; tests/fixtures/gaie-v11/golden-latest-state.json: eol: unspecified
+hook_direct_exec: exit=127 stdout='' stderr='/home/USER/code/dione-audit-tooling/.openrig/item21a-correction/after-source/.githooks/pre-commit: 2: exec: cargo: not found\n'

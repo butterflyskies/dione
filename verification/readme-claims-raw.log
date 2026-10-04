@@ -1,0 +1,3 @@
+227:On Windows, develop inside WSL with Linux Git and Rust. Clone into the WSL
+239:`cargo-nextest` to run `just check`.
+247:Requires Rust 1.98+.

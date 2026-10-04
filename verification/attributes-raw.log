@@ -1,0 +1,8 @@
+.githooks/pre-commit: text: set
+.githooks/pre-commit: eol: lf
+tests/ui/verified_action/clone_action.stderr: text: unset
+tests/ui/verified_action/clone_action.stderr: eol: unspecified
+tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: text: unset
+tests/snapshots/mcp_protocol__trace_notification_snapshot.snap: eol: unspecified
+tests/fixtures/gaie-v11/golden-latest-state.json: text: unset
+tests/fixtures/gaie-v11/golden-latest-state.json: eol: unspecified
