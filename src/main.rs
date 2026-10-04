@@ -252,6 +252,7 @@ async fn run() -> Result<()> {
             .wrap_err("TEAMS_LISTEN_ADDR is invalid")?;
         let client = reqwest::Client::builder()
             .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .wrap_err("failed to build Teams HTTP client")?;
@@ -276,7 +277,11 @@ async fn run() -> Result<()> {
                 )]),
             },
         )?;
-        let bridge = Arc::new(TeamsResidentBridge::new(edge, codex_queue));
+        let bridge = Arc::new(
+            TeamsResidentBridge::new_durable(edge, codex_queue, &state_dir)
+                .await
+                .wrap_err("failed to restore Teams reply authority")?,
+        );
         let authority: Arc<dyn TeamsReplyAuthority> = bridge.clone();
         let teams_cancel = cancel.clone();
         let handle = tokio::spawn(async move {

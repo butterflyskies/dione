@@ -1,8 +1,8 @@
 //! Minimal live Microsoft Bot Connector edge used by the Teams canary.
 
 use crate::teams::{
-    AdmissionPolicy, AuthenticatedTeamsEnvelope, ProbeError, authenticate_activity,
-    correlated_reply, parse_connector_metadata,
+    AdmissionPolicy, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest, ProbeError,
+    authenticate_activity, correlated_reply, parse_connector_metadata,
 };
 use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
@@ -12,6 +12,8 @@ use thiserror::Error;
 
 const OPENID_URL: &str = "https://login.botframework.com/v1/.well-known/openidconfiguration";
 const SCOPE: &str = "https://api.botframework.com/.default";
+const MAX_METADATA_BYTES: usize = 64 * 1024;
+const MAX_JWKS_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct BotAccessToken {
@@ -106,19 +108,30 @@ impl BotTokenProvider for ClientSecretTokenProvider {
 #[derive(Clone)]
 pub struct TeamsEdge<P> {
     client: Client,
+    metadata_client: Client,
     token_provider: P,
     policy: AdmissionPolicy,
     openid_url: Url,
 }
 
 impl<P: BotTokenProvider> TeamsEdge<P> {
+    pub(crate) fn admission_policy(&self) -> &AdmissionPolicy {
+        &self.policy
+    }
+
     pub fn new(
         client: Client,
         token_provider: P,
         policy: AdmissionPolicy,
     ) -> Result<Self, TeamsEdgeError> {
+        let metadata_client = Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?;
         Ok(Self {
             client,
+            metadata_client,
             token_provider,
             policy,
             openid_url: Url::parse(OPENID_URL)?,
@@ -133,7 +146,8 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         openid_url: Url,
     ) -> Self {
         Self {
-            client,
+            client: client.clone(),
+            metadata_client: client,
             token_provider,
             policy,
             openid_url,
@@ -159,12 +173,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         now: u64,
     ) -> Result<AuthenticatedTeamsEnvelope, TeamsEdgeError> {
         let openid = self
-            .client
-            .get(self.openid_url.clone())
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
+            .read_metadata(self.openid_url.clone(), MAX_METADATA_BYTES)
             .await?;
         let value: serde_json::Value = serde_json::from_slice(&openid)?;
         let jwks_uri = value
@@ -175,14 +184,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         if jwks_url.scheme() != "https" || jwks_url.host_str() != Some("login.botframework.com") {
             return Err(TeamsEdgeError::InvalidJwksUri);
         }
-        let jwks = self
-            .client
-            .get(jwks_url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let jwks = self.read_metadata(jwks_url, MAX_JWKS_BYTES).await?;
         let metadata = parse_connector_metadata(&openid, &jwks)?;
         Ok(authenticate_activity(
             authorization,
@@ -193,30 +195,91 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         )?)
     }
 
+    async fn read_metadata(&self, url: Url, limit: usize) -> Result<Vec<u8>, TeamsEdgeError> {
+        let response = self.metadata_client.get(url.clone()).send().await?;
+        if response.status().is_redirection() {
+            return Err(TeamsEdgeError::MetadataRedirect);
+        }
+        let mut response = response.error_for_status()?;
+        if response.url().scheme() != url.scheme()
+            || response.url().host_str() != url.host_str()
+            || response.url().port_or_known_default() != url.port_or_known_default()
+        {
+            return Err(TeamsEdgeError::MetadataRedirect);
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > limit as u64)
+        {
+            return Err(TeamsEdgeError::MetadataTooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > limit.saturating_sub(body.len()) {
+                return Err(TeamsEdgeError::MetadataTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
     /// Send one reply using only a previously authenticated, sealed envelope.
     pub(crate) async fn reply(
         &self,
         envelope: &AuthenticatedTeamsEnvelope,
         reply_text: &str,
     ) -> Result<LiveReplyReceipt, TeamsEdgeError> {
+        let prepared = self.prepare_reply(envelope, reply_text).await?;
+        self.send_prepared_reply(prepared).await
+    }
+
+    /// Complete all fallible work that is known to happen before a Connector
+    /// request can be sent. A caller holding a one-use authority can leave it
+    /// available if this phase fails or is cancelled.
+    pub(crate) async fn prepare_reply(
+        &self,
+        envelope: &AuthenticatedTeamsEnvelope,
+        reply_text: &str,
+    ) -> Result<PreparedReply, TeamsEdgeError> {
         let request = correlated_reply(envelope, reply_text)?;
         let token = self.token_provider.access_token().await?;
+        Ok(PreparedReply {
+            request,
+            token,
+            incoming_activity_id: envelope.reference.incoming_activity_id.clone(),
+            conversation_id: envelope.reference.conversation_id.clone(),
+        })
+    }
+
+    /// Once this phase begins, a failed or cancelled request may already have
+    /// reached Connector. The caller must consume its one-use authority first.
+    pub(crate) async fn send_prepared_reply(
+        &self,
+        prepared: PreparedReply,
+    ) -> Result<LiveReplyReceipt, TeamsEdgeError> {
         let response = self
             .client
-            .request(request.method, request.url)
-            .bearer_auth(token.value.expose_secret())
-            .json(&request.body)
+            .request(prepared.request.method, prepared.request.url)
+            .bearer_auth(prepared.token.value.expose_secret())
+            .json(&prepared.request.body)
             .send()
             .await?
             .error_for_status()?
             .json::<ConnectorReceipt>()
             .await?;
         Ok(LiveReplyReceipt {
-            incoming_activity_id: envelope.reference.incoming_activity_id.clone(),
+            incoming_activity_id: prepared.incoming_activity_id,
             outgoing_activity_id: response.id,
-            conversation_id: envelope.reference.conversation_id.clone(),
+            conversation_id: prepared.conversation_id,
         })
     }
+}
+
+pub(crate) struct PreparedReply {
+    request: CorrelatedReplyRequest,
+    token: BotAccessToken,
+    incoming_activity_id: String,
+    conversation_id: String,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +310,10 @@ pub enum TeamsEdgeError {
     InvalidJwksUri,
     #[error("OpenID metadata JSON is invalid")]
     MetadataJson(#[from] serde_json::Error),
+    #[error("Teams metadata response exceeds its size limit")]
+    MetadataTooLarge,
+    #[error("Teams metadata response redirected to an untrusted origin")]
+    MetadataRedirect,
 }
 
 #[cfg(test)]
@@ -256,7 +323,8 @@ mod tests {
         Form, Json, Router,
         body::Bytes,
         extract::{OriginalUri, State},
-        http::HeaderMap,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
         routing::{get, post},
     };
     use axum_server::tls_rustls::RustlsConfig;
@@ -341,6 +409,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_openid_document_is_rejected_before_activity_admission() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(vec!["login.botframework.com".to_owned()])
+                .expect("generate fixture certificate");
+        let tls = RustlsConfig::from_pem(
+            cert.pem().into_bytes(),
+            key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .expect("load fixture TLS certificate");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture server");
+        let address = listener.local_addr().expect("fixture address");
+        let app = Router::new()
+            .route(
+                "/openid",
+                get(|| async {
+                    Json(json!({
+                        "issuer": "https://api.botframework.com",
+                        "jwks_uri": "https://login.botframework.com/v1/keys",
+                        "id_token_signing_alg_values_supported": ["RS256"],
+                        "padding": "x".repeat(128 * 1024)
+                    }))
+                }),
+            )
+            .route("/v1/keys", get(jwks));
+        let server = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .serve(app.into_make_service())
+                .await
+        });
+        let client = Client::builder()
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(cert.pem().as_bytes())
+                    .expect("parse fixture certificate"),
+            )
+            .resolve("login.botframework.com", address)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build fixture client");
+        let edge = TeamsEdge::with_openid_url(
+            client.clone(),
+            ClientSecretTokenProvider::with_endpoint(
+                client,
+                Url::parse("https://login.botframework.com/unused-token")
+                    .expect("fixture token URL"),
+                APP_ID.to_owned(),
+                SecretString::from("unused-fixture-secret".to_owned()),
+            ),
+            fixture_policy(),
+            Url::parse("https://login.botframework.com/openid").expect("fixture OpenID URL"),
+        );
+        let result = edge
+            .authenticate(
+                &signed_authorization("https://connector.test/"),
+                &activity(TENANT_ID),
+                NOW,
+            )
+            .await;
+        assert!(matches!(result, Err(TeamsEdgeError::MetadataTooLarge)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn jwks_redirect_to_a_different_host_is_rejected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec![
+            "connector.test".to_owned(),
+            "login.botframework.com".to_owned(),
+        ])
+        .expect("generate fixture certificate");
+        let tls = RustlsConfig::from_pem(
+            cert.pem().into_bytes(),
+            key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .expect("load fixture TLS certificate");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture server");
+        let address = listener.local_addr().expect("fixture address");
+        let app = Router::new()
+            .route("/openid", get(openid))
+            .route(
+                "/v1/keys",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [("location", "https://connector.test/redirected-keys")],
+                    )
+                }),
+            )
+            .route("/redirected-keys", get(jwks));
+        let server = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .serve(app.into_make_service())
+                .await
+        });
+        let client = Client::builder()
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(cert.pem().as_bytes())
+                    .expect("parse fixture certificate"),
+            )
+            .resolve("connector.test", address)
+            .resolve("login.botframework.com", address)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("build fixture client");
+        let edge = TeamsEdge::with_openid_url(
+            client.clone(),
+            ClientSecretTokenProvider::with_endpoint(
+                client,
+                Url::parse("https://login.botframework.com/unused-token")
+                    .expect("fixture token URL"),
+                APP_ID.to_owned(),
+                SecretString::from("unused-fixture-secret".to_owned()),
+            ),
+            fixture_policy(),
+            Url::parse("https://login.botframework.com/openid").expect("fixture OpenID URL"),
+        );
+        let result = edge
+            .authenticate(
+                &signed_authorization("https://connector.test/"),
+                &activity(TENANT_ID),
+                NOW,
+            )
+            .await;
+        assert!(matches!(result, Err(TeamsEdgeError::MetadataRedirect)));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn composed_edge_confines_reply_and_stops_before_token_on_failed_admission() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let fixture = FixtureState::default();
@@ -390,6 +588,7 @@ mod tests {
             fixture_policy(),
             Url::parse("https://connector.test/openid").expect("OpenID URL"),
         );
+        let edge_for_legacy = edge.clone();
         let authorization = signed_authorization("https://connector.test/");
 
         let queue_dir = TempDir::new().expect("create queue directory");
@@ -398,7 +597,13 @@ mod tests {
         let queue = crate::codex::CodexEventQueue::load(&queue_path).expect("load resident queue");
         let resident_thread =
             crate::codex::CodexThreadId::parse("thread-janus").expect("parse resident thread");
-        let bridge = crate::teams_runtime::TeamsResidentBridge::new(edge, queue.clone());
+        let bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+            edge.clone(),
+            queue.clone(),
+            &queue_path,
+        )
+        .await
+        .expect("restore production reply authority");
 
         let unavailable = bridge
             .admit(&authorization, &activity(TENANT_ID), NOW)
@@ -461,11 +666,40 @@ mod tests {
         assert_eq!(delivered.event["params"]["content"], "hello");
         assert_eq!(delivered.event["params"]["meta"]["provider"], "teams");
         assert_eq!(delivered.event["params"]["meta"]["tenant_id"], TENANT_ID);
+        bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect("replayed valid Activity is recognized");
+        assert!(
+            queue
+                .next_live_event(
+                    &consumer,
+                    &resident_thread,
+                    Duration::ZERO,
+                    Duration::from_secs(30),
+                )
+                .await
+                .expect("inspect duplicate admission")
+                .is_none(),
+            "replayed signed Activity must not create a second deliverable event"
+        );
         let reply_handle = delivered.event["params"]["meta"]["reply_handle"]
             .as_str()
             .expect("opaque reply handle");
         assert!(reply_handle.starts_with("teams-"));
         assert!(!reply_handle.contains("conversation/id"));
+
+        // A durable queue lease can outlive its original process. Reopening
+        // authority under the same current admission policy must preserve the
+        // exact handle carried by that event.
+        drop(bridge);
+        let bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+            edge,
+            queue.clone(),
+            &queue_path,
+        )
+        .await
+        .expect("restore leased Activity reply authority");
 
         let receipt = bridge
             .reply(reply_handle, "resident reply")
@@ -520,6 +754,52 @@ mod tests {
             crate::teams_runtime::TeamsRuntimeError::UnknownReplyHandle
         ));
 
+        queue
+            .acknowledge(&consumer, &delivered.delivery_token)
+            .await
+            .expect("acknowledge accepted resident event");
+        bridge
+            .admit(&authorization, &activity(TENANT_ID), NOW)
+            .await
+            .expect("acknowledged Activity remains a duplicate");
+        assert_eq!(queue.status().await.queued, 0);
+        assert_eq!(fixture.replies.lock().expect("replies lock").len(), 1);
+
+        bridge
+            .admit(
+                &authorization,
+                &activity_with_id(TENANT_ID, "other/activity"),
+                NOW,
+            )
+            .await
+            .expect("admit a distinct Activity");
+        let second = queue
+            .next_live_event(
+                &consumer,
+                &resident_thread,
+                Duration::ZERO,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("lease second event")
+            .expect("distinct Activity is delivered");
+        let second_handle = second.event["params"]["meta"]["reply_handle"]
+            .as_str()
+            .expect("second opaque reply handle");
+        let uncertain = bridge
+            .reply(second_handle, "simulate uncertain outcome")
+            .await
+            .expect_err("fixture Connector returns an error after recording POST");
+        assert!(matches!(
+            uncertain,
+            crate::teams_runtime::TeamsRuntimeError::ReplyOutcomeUncertain(TeamsEdgeError::Http(_))
+        ));
+        assert!(matches!(
+            bridge.reply(second_handle, "must not resend").await,
+            Err(crate::teams_runtime::TeamsRuntimeError::UnknownReplyHandle)
+        ));
+        assert_eq!(fixture.replies.lock().expect("replies lock").len(), 2);
+
         let error = bridge
             .admit(&authorization, &activity("wrong-tenant"), NOW)
             .await
@@ -532,9 +812,144 @@ mod tests {
         ));
         assert_eq!(
             fixture.token_forms.lock().expect("token forms lock").len(),
-            1
+            2
         );
-        assert_eq!(fixture.replies.lock().expect("replies lock").len(), 1);
+        assert_eq!(fixture.replies.lock().expect("replies lock").len(), 2);
+
+        // Local snapshot of a pre-kind inbox whose public pull consumer had
+        // claimed the old resident label. It must not authenticate a Teams
+        // route or expose a reply handle until a genuine live registration.
+        let legacy_dir = TempDir::new().expect("create legacy state directory");
+        let legacy_path = camino::Utf8PathBuf::from_path_buf(legacy_dir.path().to_owned())
+            .expect("UTF-8 legacy state path");
+        let legacy_queue =
+            crate::codex::CodexEventQueue::load(&legacy_path).expect("create legacy fixture inbox");
+        let legacy_thread = crate::codex::CodexThreadId::parse("legacy-thread").unwrap();
+        legacy_queue
+            .bind_live_thread(Some(legacy_thread.clone()))
+            .await
+            .expect("persist fixture thread binding");
+        drop(legacy_queue);
+        let inbox_path = legacy_path.join("codex-inbox.json");
+        let mut disk: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&inbox_path)
+                .await
+                .expect("read local fixture inbox"),
+        )
+        .expect("parse fixture inbox");
+        disk["next_consumer_generation"] = json!(1);
+        disk["primary_consumer"] = json!("codex-consumer-0");
+        disk["consumers"] = json!([{
+            "id": "codex-consumer-0",
+            "label": "dione-live-app-server",
+            "expires_at": chrono::Utc::now() + chrono::TimeDelta::hours(1),
+            "ttl_seconds": 3600
+        }]);
+        tokio::fs::write(&inbox_path, serde_json::to_vec_pretty(&disk).unwrap())
+            .await
+            .expect("write local pre-kind fixture");
+        let legacy_queue =
+            crate::codex::CodexEventQueue::load(&legacy_path).expect("reload pre-kind fixture");
+        let legacy_bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+            edge_for_legacy.clone(),
+            legacy_queue.clone(),
+            &legacy_path,
+        )
+        .await
+        .expect("load bridge with pre-kind fixture");
+        let denied = legacy_bridge
+            .admit(
+                &authorization,
+                &activity_with_id(TENANT_ID, "legacy/activity"),
+                NOW,
+            )
+            .await
+            .expect_err("ambiguous legacy label cannot be a resident route");
+        assert!(matches!(
+            denied,
+            crate::teams_runtime::TeamsRuntimeError::Resident(_)
+        ));
+        assert_eq!(legacy_queue.status().await.queued, 0);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            authorization.parse().expect("signed Authorization header"),
+        );
+        let response = crate::teams_runtime::messages(
+            State(Arc::new(legacy_bridge.clone())),
+            headers,
+            Bytes::from(activity_with_id(TENANT_ID, "legacy/activity")),
+        )
+        .await
+        .into_response();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "blocked legacy registration must tell Teams to retry"
+        );
+        assert_eq!(legacy_queue.status().await.queued, 0);
+        let authority_state: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(legacy_path.join("teams-reply-authorities.json"))
+                .await
+                .expect("read local authority fixture"),
+        )
+        .expect("parse local authority fixture");
+        assert_eq!(
+            authority_state["pending"]
+                .as_object()
+                .map(|pending| pending.len()),
+            Some(0),
+            "rejected Activity must not leave an exposed reply authority"
+        );
+        assert!(matches!(
+            legacy_queue.register_live_consumer().await,
+            Err(crate::codex::CodexQueueError::PrimaryConsumerExists)
+        ));
+        drop(legacy_bridge);
+        drop(legacy_queue);
+
+        // The fixture has no old-ID pending work. Expiring its ambiguous
+        // record permits a new Live-kind registration without promoting it.
+        disk["consumers"][0]["expires_at"] =
+            json!(chrono::Utc::now() - chrono::TimeDelta::seconds(1));
+        tokio::fs::write(&inbox_path, serde_json::to_vec_pretty(&disk).unwrap())
+            .await
+            .expect("expire local fixture registration");
+        let recovered_queue = crate::codex::CodexEventQueue::load(&legacy_path)
+            .expect("reload expired legacy fixture");
+        let resident = recovered_queue
+            .register_live_consumer()
+            .await
+            .expect("register genuine live resident");
+        let recovered_bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+            edge_for_legacy,
+            recovered_queue.clone(),
+            &legacy_path,
+        )
+        .await
+        .expect("restore recovered bridge");
+        recovered_bridge
+            .admit(
+                &authorization,
+                &activity_with_id(TENANT_ID, "legacy/activity"),
+                NOW,
+            )
+            .await
+            .expect("fresh signed Activity reaches real resident");
+        let recovered_event = recovered_queue
+            .next_live_event(
+                &resident,
+                &legacy_thread,
+                Duration::ZERO,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("lease recovered resident event")
+            .expect("real resident receives Teams notification");
+        assert_eq!(
+            recovered_event.event["params"]["meta"]["message_id"],
+            "legacy/activity"
+        );
         server.abort();
     }
 
@@ -570,9 +985,13 @@ mod tests {
     }
 
     fn activity(tenant_id: &str) -> Vec<u8> {
+        activity_with_id(tenant_id, "activity/id")
+    }
+
+    fn activity_with_id(tenant_id: &str, activity_id: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({
             "type": "message",
-            "id": "activity/id",
+            "id": activity_id,
             "serviceUrl": "https://connector.test/",
             "channelId": "msteams",
             "from": {"id": "sender-id"},
@@ -616,7 +1035,9 @@ mod tests {
         OriginalUri(uri): OriginalUri,
         headers: HeaderMap,
         body: Bytes,
-    ) -> Json<serde_json::Value> {
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("reply body JSON");
+        let uncertain = body["text"] == "simulate uncertain outcome";
         state
             .replies
             .lock()
@@ -628,8 +1049,15 @@ mod tests {
                     .unwrap_or_default()
                     .to_owned(),
                 path: uri.path().to_owned(),
-                body: serde_json::from_slice(&body).expect("reply body JSON"),
+                body,
             });
-        Json(json!({"id": "outgoing-activity-id"}))
+        if uncertain {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "fixture accepted request"})),
+            )
+        } else {
+            (StatusCode::OK, Json(json!({"id": "outgoing-activity-id"})))
+        }
     }
 }

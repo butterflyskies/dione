@@ -112,7 +112,7 @@ struct Tenant {
     id: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AuthenticatedConversationReference {
     pub(crate) service_url: Url,
     pub(crate) channel_id: String,
@@ -123,7 +123,7 @@ pub(crate) struct AuthenticatedConversationReference {
     pub(crate) dione_authorized_tenant_id: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AuthenticatedTeamsEnvelope {
     pub(crate) reference: AuthenticatedConversationReference,
     pub(crate) text: String,

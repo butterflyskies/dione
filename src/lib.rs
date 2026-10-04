@@ -33,6 +33,7 @@ pub(crate) mod receipt_gate;
 pub mod state;
 pub mod teams;
 pub mod teams_edge;
+pub(crate) mod teams_reply_store;
 pub mod teams_runtime;
 pub mod timestamp;
 pub mod tracing_channel;
