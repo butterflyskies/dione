@@ -1,0 +1,34 @@
+{
+  "attributes_blob": "691b488f57e38323a5158a5ef05cc5b791ce82ca",
+  "checkout": "<RED_CHECKOUT>",
+  "command": [
+    "cargo",
+    "test",
+    "--locked",
+    "--offline",
+    "--test",
+    "gaie_oracle_parity",
+    "autocrlf_staging_preserves_newline_bearing_cas_bytes",
+    "--",
+    "--exact",
+    "--nocapture"
+  ],
+  "env_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "<local path>",
+    "HOME": "<local path>",
+    "PATH": "<local path>"
+  },
+  "exit_code": 101,
+  "finished_utc": "2026-10-04T20:19:17.947978+00:00",
+  "gate": "red",
+  "head": "9f535646b83b5131d03adc705bc67ffbbf0e64ef",
+  "parent": "0f0163dc0ca718630ce8cf830374f18e118834c0",
+  "raw_bytes": 17131,
+  "raw_sha256": "98c0895fb346752a80b8c642de39325a12005ed583e019f6b8c837da0fd6e069",
+  "started_utc": "2026-10-04T20:12:20.467061+00:00",
+  "status": " M .gitattributes\n",
+  "target": "<DEDICATED_TARGET>/red",
+  "test_blob": "0b98b791e16935e3c3234430a98f6a4bcdc354ef",
+  "working_attributes_sha256": "4a1a995ef9ab02ffd5e39a5e48da0c334d291ba03c9de0854744e5404ba7fb1d"
+}

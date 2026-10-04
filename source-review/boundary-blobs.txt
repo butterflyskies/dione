@@ -1,0 +1,6 @@
+.gitattributes	691b488f57e38323a5158a5ef05cc5b791ce82ca
+README.md	e538ef00e2b1a61a5b05df953c2002ad6cc260c7
+Cargo.toml	d667480bab71865016989e66b6b0eea75e343d1c
+.forgejo/workflows/linux.yml	e3be623f3c850d436535da2437f483e67a8ee9dc
+.github/workflows/release.yml	8ddda41772abd8b45d96e9ca0ae928b00e595047
+CHANGELOG.md	0327f108d543e20395abee991cc9c844bfd8e039

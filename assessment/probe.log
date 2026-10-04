@@ -1,0 +1,4 @@
+main633: cas_index_exact=False cas_checkout_exact=True cas_digest_matches_name=True script_lf_exact=False
+pr414_5523: cas_index_exact=True cas_checkout_exact=True cas_digest_matches_name=True script_lf_exact=True
+pr466_0f0163: cas_index_exact=True cas_checkout_exact=True cas_digest_matches_name=True script_lf_exact=True
+pr466_without_fixture_rule: cas_index_exact=False cas_checkout_exact=True cas_digest_matches_name=True script_lf_exact=True

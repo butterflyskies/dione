@@ -1,0 +1,66 @@
+diff --git a/tests/gaie_oracle_parity.rs b/tests/gaie_oracle_parity.rs
+index 56c466d..0b98b79 100644
+--- a/tests/gaie_oracle_parity.rs
++++ b/tests/gaie_oracle_parity.rs
+@@ -3,6 +3,7 @@ use dione::gaie::{
+     Archive, ArchivePaths, CorpusId, MessageContext, build_latest_state, message_batch,
+ };
+ use sha2::{Digest as _, Sha256};
++use std::{fs, process::Command};
+ 
+ const ORACLE_COMMIT: &str = "4a6f8e4";
+ 
+@@ -38,6 +39,53 @@ fn gaie_archive_corrected_python_v11_cas_blob_matches_its_filename() {
+     assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+ }
+ 
++#[test]
++fn autocrlf_staging_preserves_newline_bearing_cas_bytes() {
++    let temporary = tempfile::tempdir().unwrap();
++    let root = temporary.path();
++    let empty_config = root.join("empty-config");
++    fs::write(&empty_config, "").unwrap();
++    let template = root.join("empty-template");
++    fs::create_dir(&template).unwrap();
++    let git = |arguments: &[&str]| {
++        let mut command = Command::new("git");
++        for (name, _) in std::env::vars_os() {
++            if name.to_string_lossy().starts_with("GIT_") {
++                command.env_remove(name);
++            }
++        }
++        let output = command
++            .current_dir(root)
++            .env("GIT_CONFIG_NOSYSTEM", "1")
++            .env("GIT_CONFIG_GLOBAL", &empty_config)
++            .env("GIT_ATTR_NOSYSTEM", "1")
++            .args(["-c", "core.autocrlf=true", "-c", "core.safecrlf=false"])
++            .args(arguments)
++            .output()
++            .unwrap();
++        assert!(
++            output.status.success(),
++            "git {arguments:?}: {}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        output.stdout
++    };
++    git(&["init", "--template", template.to_str().unwrap(), "."]);
++    fs::copy(
++        concat!(env!("CARGO_MANIFEST_DIR"), "/.gitattributes"),
++        root.join(".gitattributes"),
++    )
++    .unwrap();
++    let bytes = b"newline-bearing payload\r\nsecond line\r\n";
++    let digest = format!("{:x}", Sha256::digest(bytes));
++    let cas_path = format!("tests/fixtures/gaie-v11/cas-blobs/{digest}");
++    fs::create_dir_all(root.join("tests/fixtures/gaie-v11/cas-blobs")).unwrap();
++    fs::write(root.join(&cas_path), bytes).unwrap();
++    git(&["add", "--", ".gitattributes", &cas_path]);
++    let stored = git(&["show", &format!(":{cas_path}")]);
++    assert_eq!(stored, bytes, "Git changed CAS bytes while staging");
++}
++
+ #[test]
+ fn gaie_archive_rust_producer_and_writer_match_normalized_oracle_events() {
+     let raw = serde_json::json!({

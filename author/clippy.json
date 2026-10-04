@@ -1,0 +1,33 @@
+{
+  "attributes_blob": "691b488f57e38323a5158a5ef05cc5b791ce82ca",
+  "checkout": "<GREEN_CHECKOUT>",
+  "command": [
+    "cargo",
+    "clippy",
+    "--locked",
+    "--offline",
+    "--workspace",
+    "--all-targets",
+    "--",
+    "-D",
+    "warnings"
+  ],
+  "env_whitelist": {
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "<local path>",
+    "HOME": "<local path>",
+    "PATH": "<local path>"
+  },
+  "exit_code": 0,
+  "finished_utc": "2026-10-04T20:32:14.524509+00:00",
+  "gate": "clippy",
+  "head": "9f535646b83b5131d03adc705bc67ffbbf0e64ef",
+  "parent": "0f0163dc0ca718630ce8cf830374f18e118834c0",
+  "raw_bytes": 15397,
+  "raw_sha256": "f54b656e09787ea83c16a0d14e28425801354415ba279efe551c8a08c80193cd",
+  "started_utc": "2026-10-04T20:27:45.440785+00:00",
+  "status": "",
+  "target": "<DEDICATED_TARGET>/green",
+  "test_blob": "0b98b791e16935e3c3234430a98f6a4bcdc354ef",
+  "working_attributes_sha256": "dbe5f18a36ad3e05792810d8b8121da9efbbcda45ea05b618bbc746955cb35ce"
+}

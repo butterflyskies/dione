@@ -1,0 +1,3 @@
+exact parent, one-test correction, main scope, and diff check passed
+isolated Git index probe passed with and without fixture rule
+exact-main release hygiene passed
