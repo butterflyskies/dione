@@ -1,0 +1,108 @@
+diff --git a/src/mcp/tools/messaging.rs b/src/mcp/tools/messaging.rs
+index f3e313f..aa976d8 100644
+--- a/src/mcp/tools/messaging.rs
++++ b/src/mcp/tools/messaging.rs
+@@ -2249,12 +2249,17 @@ mod tests {
+         },
+         state::new_state,
+     };
+-    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::{
++        collections::BTreeMap,
++        fmt,
++        sync::atomic::{AtomicUsize, Ordering},
++    };
+     use tokio::{
+         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+         net::TcpListener,
+     };
+     use tracing::instrument::WithSubscriber;
++    use tracing_subscriber::layer::SubscriberExt;
+ 
+     #[test]
+     fn outbound_surface_strings_are_canonical() {
+@@ -3364,6 +3369,35 @@ mod tests {
+         server.abort();
+     }
+ 
++    #[derive(Default)]
++    struct AttachmentWarningFields(BTreeMap<String, String>);
++
++    impl tracing::field::Visit for AttachmentWarningFields {
++        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
++            self.0.insert(field.name().to_owned(), format!("{value:?}"));
++        }
++
++        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
++            self.0.insert(field.name().to_owned(), value.to_owned());
++        }
++    }
++
++    struct AttachmentWarningCapture(tokio::sync::mpsc::UnboundedSender<BTreeMap<String, String>>);
++
++    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AttachmentWarningCapture {
++        fn on_event(
++            &self,
++            event: &tracing::Event<'_>,
++            _ctx: tracing_subscriber::layer::Context<'_, S>,
++        ) {
++            if *event.metadata().level() == tracing::Level::WARN {
++                let mut fields = AttachmentWarningFields::default();
++                event.record(&mut fields);
++                let _ = self.0.send(fields.0);
++            }
++        }
++    }
++
+     #[tokio::test]
+     async fn attachment_download_sanitizes_names_and_keeps_partial_success() {
+         let (ctx, _directory, server) = attachment_download_fixture(
+@@ -3376,34 +3410,26 @@ mod tests {
+             false,
+         )
+         .await;
+-        let log_path = ctx.state_dir.join("failures.log");
+-        let subscriber = tracing_subscriber::fmt()
+-            .without_time()
+-            .with_ansi(false)
+-            .with_max_level(tracing::Level::WARN)
+-            .with_writer(std::sync::Mutex::new(
+-                std::fs::File::create(&log_path).unwrap(),
+-            ))
+-            .finish();
++        let (warnings_tx, mut warnings_rx) = tokio::sync::mpsc::unbounded_channel();
++        let subscriber = tracing_subscriber::registry().with(AttachmentWarningCapture(warnings_tx));
+         let result = download_attachment(&ctx, ChannelId::new(42), MessageId::new(1))
+             .with_subscriber(subscriber)
+             .await;
+-        let warnings = tokio::fs::read_to_string(log_path).await.unwrap();
+-        assert!(
+-            warnings.contains("failed to download attachment"),
+-            "{warnings}"
+-        );
+-        assert!(
+-            warnings.contains("/bytes/1/1"),
+-            "download warning identifies its attachment: {warnings}"
+-        );
++        let warnings: Vec<_> = std::iter::from_fn(|| warnings_rx.try_recv().ok()).collect();
++        assert_eq!(warnings.len(), 2, "one warning per failed attachment");
+         assert!(
+-            warnings.contains("failed to write attachment to inbox"),
+-            "{warnings}"
++            warnings.iter().any(|fields| fields
++                .get("url")
++                .is_some_and(|url| url.contains("/bytes/1/1"))
++                && fields.contains_key("error")),
++            "download warning identifies the failed URL: {warnings:?}"
+         );
+         assert!(
+-            warnings.contains(&"x".repeat(300)),
+-            "write warning identifies its attachment: {warnings}"
++            warnings.iter().any(|fields| fields
++                .get("name")
++                .is_some_and(|name| name.contains(&"x".repeat(300)))
++                && fields.contains_key("error")),
++            "write warning identifies the failed filename: {warnings:?}"
+         );
+         assert_eq!(
+             result.as_object().unwrap().len(),

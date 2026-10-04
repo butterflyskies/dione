@@ -1,0 +1,54 @@
+[
+  {
+    "name": "package",
+    "argv": [
+      "cargo",
+      "package",
+      "-p",
+      "dione",
+      "--locked"
+    ],
+    "cwd": "/home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source",
+    "candidate_sha": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "unset",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset",
+    "started_at": "2026-10-04T04:39:46.609092+00:00",
+    "exit_code": 0,
+    "finished_at": "2026-10-04T04:40:11.602923+00:00"
+  },
+  {
+    "name": "package-privacy",
+    "argv": [
+      "sh",
+      "scripts/verify-public-package-privacy.sh",
+      "target/package/dione-0.48.1.crate"
+    ],
+    "cwd": "/home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source",
+    "candidate_sha": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "unset",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset",
+    "started_at": "2026-10-04T04:40:11.603480+00:00",
+    "exit_code": 0,
+    "finished_at": "2026-10-04T04:40:25.394320+00:00"
+  },
+  {
+    "name": "deny",
+    "argv": [
+      "cargo",
+      "deny",
+      "--locked",
+      "--all-features",
+      "check"
+    ],
+    "cwd": "/home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source",
+    "candidate_sha": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+    "CARGO_BUILD_JOBS": "2",
+    "CARGO_TARGET_DIR": "unset",
+    "DIONE_LIVE_TEST_THREAD_ID": "unset",
+    "started_at": "2026-10-04T04:40:25.395389+00:00",
+    "exit_code": 0,
+    "finished_at": "2026-10-04T04:40:27.527696+00:00"
+  }
+]

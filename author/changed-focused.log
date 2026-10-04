@@ -1,0 +1,14 @@
+   Compiling dione v0.48.1 (/home/USER/code/dione-refactor-worker1)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 41s
+────────────
+ Nextest run ID 9e21f57f-423b-4c19-8a3d-e7856a64f948 with nextest profile: default
+    Starting 7 tests across 1 binary (1238 tests skipped)
+        PASS [   0.066s] (1/7) dione mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes
+        PASS [   0.067s] (2/7) dione mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks
+        PASS [   0.067s] (3/7) dione mcp::tools::messaging::tests::attachment_download_skips_existing_directories
+        PASS [   0.075s] (4/7) dione mcp::tools::messaging::tests::attachment_download_long_names_preserve_concurrent_and_existing_bytes
+        PASS [   0.080s] (5/7) dione mcp::tools::messaging::tests::attachment_download_sanitizes_names_and_keeps_partial_success
+        PASS [   0.090s] (6/7) dione mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes
+        PASS [   0.727s] (7/7) dione mcp::tools::messaging::tests::attachment_download_long_names_preserve_returned_bytes
+────────────
+     Summary [   0.731s] 7 tests run: 7 passed, 1238 skipped

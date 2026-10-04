@@ -1,0 +1,10 @@
+{
+  "candidate": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+  "archive_sha256": "b114322b61fcf9b738ea11be880cc3e275eba331da82084816d8e93aa029f94c",
+  "members": 226,
+  "messaging_git_bytes_equal": true,
+  "agents_git_bytes_equal": true,
+  "managed_agents_block": false,
+  "private_coordination_members": 0,
+  "vcs_dirty": false
+}

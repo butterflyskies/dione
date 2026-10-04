@@ -1,0 +1,7 @@
+From /home/USER/code/dione-refactor-worker1
+ * branch            badbcc1979948bf293cfa01b3dc09fc02f0f9137 -> FETCH_HEAD
+Previous HEAD position was 64e3618 Fix attachment collision names at the filename byte limit
+HEAD is now at badbcc1 test: capture attachment failures without blocking Tokio
+package exited 0
+package-privacy exited 0
+deny exited 0

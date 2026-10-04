@@ -1,0 +1,15 @@
+phase=changed
+cwd=/home/USER/code/dione-refactor-worker1
+head=64e3618913099745d4dcddb94988ff4dbac9b6f7
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=unset; own checkout target default
+DIONE_LIVE_TEST_THREAD_ID=unset
+2dc8d188ca39d26bf0e031377b4fbcfd25b4dd495fc736fedf715b7147dbb441  src/mcp/tools/messaging.rs
+f65022b896f600fdfb9b249b29ea34cbb5937cd44b69176b1b4a3ffe9c4fd0db  Cargo.toml
+0ddef49ddc7f8821741289d1e857ab34add6e2ef5344f5bd33d6c2dac4cf32fe  Cargo.lock
+rustc 1.98.0 (88d9e12ae 2026-08-18)
+cargo-nextest 0.9.144 (9718c77af 2026-09-10)
+release: 0.9.144
+commit-hash: 9718c77afbc4b18f6e96b89acd7ce3e86c00b7e5
+commit-date: 2026-09-10
+host: x86_64-unknown-linux-gnu

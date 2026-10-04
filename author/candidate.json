@@ -1,0 +1,38 @@
+{
+  "candidate_sha": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+  "parent_sha": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "original_pr_base_sha": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "branch": "fix/audit-01-attachment-collisions",
+  "commit_subject": "test: capture attachment failures without blocking Tokio",
+  "source_path": "src/mcp/tools/messaging.rs",
+  "source_sha256": "2dc8d188ca39d26bf0e031377b4fbcfd25b4dd495fc736fedf715b7147dbb441",
+  "production_prefix_equal_to_parent": true,
+  "file_changes": [
+    "src/mcp/tools/messaging.rs"
+  ],
+  "gates": {
+    "baseline-focused": 0,
+    "changed-focused": 0,
+    "xfmt": 0,
+    "fmt-check": 0,
+    "xfmt-check": 1,
+    "clippy": 0,
+    "nextest": 0,
+    "release": 0,
+    "clippy-ci": 0,
+    "clippy-feature": 0,
+    "nextest-feature": 0,
+    "oneshot-production": 0,
+    "msrv": 0,
+    "public-package-test": 0,
+    "package": 0,
+    "package-privacy": 0,
+    "deny": 0,
+    "release-hygiene": 0
+  },
+  "xfmt_baseline_log_equal": true,
+  "archive_sha256": "b114322b61fcf9b738ea11be880cc3e275eba331da82084816d8e93aa029f94c",
+  "no_push_or_merge": true,
+  "current_main_at_2026_10_04_04_41z": "97cb9ef1c3647d497808f394c87fbe5355b8247e",
+  "current_main_note": "Docs-only PR464 merge after original audit/PR base; source gates not rerun for docs-only change."
+}

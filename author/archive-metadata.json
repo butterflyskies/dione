@@ -1,0 +1,16 @@
+{
+  "candidate_sha": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+  "archive": "/home/USER/code/dione-refactor-worker1/.openrig/audit-01-remaining/source/target/package/dione-0.48.1.crate",
+  "archive_sha256": "b114322b61fcf9b738ea11be880cc3e275eba331da82084816d8e93aa029f94c",
+  "vcs_info": {
+    "git": {
+      "sha1": "badbcc1979948bf293cfa01b3dc09fc02f0f9137"
+    },
+    "path_in_vcs": ""
+  },
+  "messaging_sha256": "2dc8d188ca39d26bf0e031377b4fbcfd25b4dd495fc736fedf715b7147dbb441",
+  "messaging_equals_committed": true,
+  "packaged_agents_equals_committed": true,
+  "file_count": 226,
+  "private_coordination_paths": []
+}

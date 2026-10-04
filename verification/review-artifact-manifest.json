@@ -1,0 +1,145 @@
+{
+  "candidate": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+  "parent": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "verdict": "PASS scoped exact SHA",
+  "reviewer_artifacts": [
+    {
+      "path": ".openrig/pr463-janus-badbcc1/review.md",
+      "bytes": 4011,
+      "sha256": "077bb24a11c21be2b1783a34b18d1d459278736396181813106f75fdfc524a9b"
+    },
+    {
+      "path": ".openrig/pr463-janus-badbcc1/focused-command.sh",
+      "bytes": 563,
+      "sha256": "bc1db5ce4ab14c7d47e975ce7ae15a90d6b1e75b24f1dbd63d34972a00b29356"
+    },
+    {
+      "path": ".openrig/pr463-janus-badbcc1/run-focused.py",
+      "bytes": 1627,
+      "sha256": "f4fc25ba4d5d250673ae62fc502bcaeb7d00af2144d76d034387e3a0c00d2cd3"
+    },
+    {
+      "path": ".openrig/pr463-janus-badbcc1/focused-raw.log",
+      "bytes": 17173,
+      "sha256": "584d23232ae2fd1b0a994e0d5473f961a6a5e03c1f7ccfdc589a00bed04b71e5"
+    },
+    {
+      "path": ".openrig/pr463-janus-badbcc1/focused-run.json",
+      "bytes": 621,
+      "sha256": "3d0087bc00b1dac44a17d132fae08bfeb1e6f80ee8476045732f63eaf490e8fa"
+    },
+    {
+      "path": ".openrig/pr463-janus-badbcc1/archive-inspection.json",
+      "bytes": 331,
+      "sha256": "cca7cd65bb0b3843c5cf0456cfe7319bdfbd88c4f807d69e519495ded89eb14a"
+    },
+    {
+      "path": ".openrig/pr463-janus-badbcc1/package-privacy-raw.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "author_artifact_refs": [
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/changed-command.txt",
+      "bytes": 659,
+      "sha256": "63b4a1778be97518c614a5d2ee3644c39b19b3f88a8654d064b6cab23e6aee6f"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/changed-focused.log",
+      "bytes": 1294,
+      "sha256": "dc5b51f1a28243c7060b6f59c973e0016d048d9e69e8b3186e90d27c115cf2fd"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/nextest.log",
+      "bytes": 163610,
+      "sha256": "4c85f05cec3970e924cdf493953c5ec35db907ce1a473f40df8893b8e4671b52"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/nextest-feature.log",
+      "bytes": 164817,
+      "sha256": "50277a69d709a81a37e53325b3808bef56df86394b9eba988d5c96d1520cf704"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/oneshot-production.log",
+      "bytes": 725,
+      "sha256": "6f22318da888f0e2c6d868ffcd852d16d1faa7e0d7c491402f27358cbf13c337"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/clippy.log",
+      "bytes": 140,
+      "sha256": "a3fb690caa669dae00f9e700c2d439cf377e8beabc5ee585582ffa35d6e0473d"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/clippy-ci.log",
+      "bytes": 140,
+      "sha256": "4cca1a8b12ecd9bf7051bc90ba50e3f3b1f1f24fc415a8b551f13d1f0db47ecf"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/clippy-feature.log",
+      "bytes": 140,
+      "sha256": "df2bb26537bbbbaf1507d63551eff204c4b5ee7ae2ed826a30a4483e59719f41"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/fmt-check.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/xfmt-check.log",
+      "bytes": 1402,
+      "sha256": "d0f41cacb0e4de76bedc0be483d83818b8479412e62c983cf1cd94f322c630de"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/msrv.log",
+      "bytes": 140,
+      "sha256": "4cf4ae2fe0332a9529acfdfe75cc44e32db3f34a7fbfc801b00295dd4f308cd2"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/release.log",
+      "bytes": 131,
+      "sha256": "92ad67158b353f7f1d3453b482395b9d7e29f2837a5ecfb66d29e82068b2a79a"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/release-hygiene-command.json",
+      "bytes": 525,
+      "sha256": "d447d2e9d667d24f58448078ab7e6306a6d619314a0c84910d67c0fd60130c9d"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/release-hygiene.log",
+      "bytes": 76,
+      "sha256": "a19cf11d7616dc2c0e1afd983ddc5cd72a01597cdab6465e8a1c0a4a701ff994"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/package-commands.json",
+      "bytes": 1584,
+      "sha256": "296b2f598ea7478b691e284e8c5b5b311e1d9439cb1eaaba8681f61cc752f9ff"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/package.log",
+      "bytes": 639,
+      "sha256": "602c5d5982a9bcf29ef416e7e1bf9df29b38e2ccf9634f7ab65db136d01633ec"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/package-privacy.log",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/deny.log",
+      "bytes": 244693,
+      "sha256": "6cee6b77b623df5bc08b6049fd4dea44e929e5620fdf685a80ee7c296cfac960"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/archive-metadata.json",
+      "bytes": 626,
+      "sha256": "a586e9becae841fa15bbb7f667b638c15a0a5490f4c8f1d51fac618459857cd8"
+    },
+    {
+      "path": "/home/USER/code/dione-refactor-worker1/.openrig/janus-standards/lane-release.json",
+      "bytes": 133,
+      "sha256": "804fc76a6f83acaf038e2731d8452d97f21a9c66ac176b75128f62e44383ee32"
+    }
+  ],
+  "publication_note": "Local allowlist only; owner must sanitize and publish immutable accessible copies."
+}

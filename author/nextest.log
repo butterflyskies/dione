@@ -1,0 +1,1476 @@
+   Compiling dione v0.48.1 (/home/USER/code/dione-refactor-worker1)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 01s
+────────────
+ Nextest run ID 32bf8272-cf27-4216-8205-e272e2f9cf37 with nextest profile: default
+    Starting 1469 tests across 16 binaries (1 test skipped)
+        PASS [   0.071s] (   1/1469) dione attention::learning::tests::weighted_estimates_match_hand_calculation_and_report_missing_labels
+        PASS [   0.077s] (   2/1469) dione attention::learning::tests::absent_propensity_is_not_treated_as_certainty
+        PASS [   0.129s] (   3/1469) dione attention::provider::tests::bounds_chunked_success_responses_without_content_length
+        PASS [   0.131s] (   4/1469) dione attention::provider::tests::cancellation_aborts_an_in_flight_request
+        PASS [   0.029s] (   5/1469) dione attention::provider::tests::constructor_requires_a_bounded_secret_and_finite_timeout
+        PASS [   0.164s] (   6/1469) dione attention::learning::tests::temporal_partition_keeps_a_conversation_whole
+        PASS [   0.095s] (   7/1469) dione attention::provider::tests::classifies_documented_and_unknown_non_success_statuses
+        PASS [   0.107s] (   8/1469) dione attention::provider::tests::cancellation_after_first_response_prevents_retry_send
+        PASS [   0.039s] (   9/1469) dione attention::provider::tests::failures_and_provider_debug_are_sanitized
+        PASS [   0.044s] (  10/1469) dione attention::provider::tests::preserves_missing_usage_counts_as_unknown
+        PASS [   0.036s] (  11/1469) dione attention::provider::tests::rechecks_export_authority_before_an_internal_retry
+        PASS [   0.046s] (  12/1469) dione attention::provider::tests::rejects_identity_mismatch_and_out_of_range_probability
+        PASS [   0.043s] (  13/1469) dione attention::provider::tests::rejects_malformed_missing_and_unknown_answer_dimensions
+        PASS [   0.038s] (  14/1469) dione attention::provider::tests::retries_documented_transient_statuses_then_succeeds
+        PASS [   0.036s] (  15/1469) dione attention::provider::tests::retry_after_cannot_extend_the_total_deadline
+        PASS [   0.150s] (  16/1469) dione attention::provider::tests::does_not_follow_redirects_or_forward_authorization
+        PASS [   0.030s] (  17/1469) dione attention::provider::tests::test_endpoint_seam_is_loopback_only
+        PASS [   0.047s] (  18/1469) dione attention::provider::tests::returns_typed_dimensions_and_sends_named_state_with_explicit_rubrics
+        PASS [   0.313s] (  19/1469) dione attention::learning::tests::failed_candidate_persistence_does_not_publish_artifact
+        PASS [   0.357s] (  20/1469) dione attention::learning::tests::fitting_rejects_cross_recipient_records_without_committing_candidate
+        PASS [   0.378s] (  21/1469) dione attention::learning::tests::evaluation_reports_weighted_coverage_and_both_baselines
+        PASS [   0.379s] (  22/1469) dione attention::learning::tests::failed_predeclared_promotion_requirements_remain_unpromoted
+        PASS [   0.101s] (  23/1469) dione attention::provider::tests::validates_pinned_model_source_binding_and_input_bounds_before_network
+        PASS [   0.385s] (  24/1469) dione attention::learning::tests::expiration_invalidates_opened_holdout_and_rejects_pending_promotion
+        PASS [   0.103s] (  25/1469) dione attention::runtime::tests::delivery_guard_defers_while_a_durable_store_transaction_owns_the_mutex
+        PASS [   0.400s] (  26/1469) dione attention::learning::tests::opened_holdout_reuse_invalidates_persisted_evaluation
+        PASS [   0.408s] (  27/1469) dione attention::learning::tests::incomplete_review_frame_and_record_propensity_cannot_authorize_promotion
+        PASS [   0.241s] (  28/1469) dione attention::provider::tests::finite_total_timeout_aborts_a_slow_response
+        PASS [   0.039s] (  29/1469) dione attention::store::tests::corrupt_store_is_an_explicit_error
+        PASS [   0.045s] (  30/1469) dione attention::store::tests::failed_persistence_does_not_publish_mutation
+        PASS [   0.431s] (  31/1469) dione attention::learning::tests::promotion_requires_recipient_passing_evidence_and_valid_members
+        PASS [   0.082s] (  32/1469) dione attention::store::tests::concurrent_owner_is_rejected_without_touching_state
+        PASS [   0.154s] (  33/1469) dione attention::runtime::tests::failed_notice_sink_stays_local_and_never_recurses_or_calls_the_provider
+        PASS [   0.062s] (  34/1469) dione attention::store::tests::learned_finalization_without_policy_digest_is_rejected_atomically
+        PASS [   0.050s] (  35/1469) dione attention::store::tests::persisted_store_artifacts_are_owner_private
+        PASS [   0.157s] (  36/1469) dione attention::runtime::tests::notice_destination_requires_independent_recipient_authority
+        PASS [   0.474s] (  37/1469) dione attention::learning::tests::restart_withdraws_active_policy_until_every_member_is_revalidated
+        PASS [   0.085s] (  38/1469) dione attention::store::tests::logically_inconsistent_feedback_is_an_explicit_error
+        PASS [   0.101s] (  39/1469) dione attention::store::tests::invalidation_removes_scores_and_attributed_labels
+        PASS [   0.064s] (  40/1469) dione attention::store::tests::record_finalization_is_one_time_and_preserves_trigger_identity
+        PASS [   0.033s] (  41/1469) dione batch::tests::batch_header_has_no_application_transport_suffix
+        PASS [   0.042s] (  42/1469) dione attention::store::tests::store_refuses_directory_metadata_lock_and_temporary_symlinks
+        PASS [   0.029s] (  43/1469) dione batch::tests::channel_mismatch_returns_error
+        PASS [   0.076s] (  44/1469) dione attention::store::tests::post_rename_sync_failure_keeps_memory_at_committed_state
+        PASS [   0.042s] (  45/1469) dione batch::tests::attachment_count_suffix
+        PASS [   0.112s] (  46/1469) dione attention::store::tests::ordinary_finalization_without_policy_digest_survives_restart
+        PASS [   0.041s] (  47/1469) dione batch::tests::empty_content_in_batch
+        PASS [   0.045s] (  48/1469) dione batch::tests::content_with_trailing_newline
+        PASS [   0.037s] (  49/1469) dione batch::tests::multiline_message_content
+        PASS [   0.089s] (  50/1469) dione attention::store::tests::revalidation_batch_is_atomic_when_any_fact_is_invalid
+        PASS [   0.052s] (  51/1469) dione batch::tests::empty_events_returns_error
+        PASS [   0.045s] (  52/1469) dione batch::tests::full_conversation_batch
+        PASS [   0.044s] (  53/1469) dione batch::tests::multiline_then_next_message
+        PASS [   0.044s] (  54/1469) dione batch::tests::multiple_messages_multiple_users
+        PASS [   0.033s] (  55/1469) dione batch::tests::reply_and_attachments_both_present
+        PASS [   0.044s] (  56/1469) dione batch::tests::non_message_event_returns_error
+        PASS [   0.178s] (  57/1469) dione attention::store::tests::feedback_keeps_attribution_while_unsure_and_silence_stay_unlabeled
+        PASS [   0.035s] (  58/1469) dione batch::tests::same_effective_user_preserves_each_visible_message_name
+        PASS [   0.034s] (  59/1469) dione batch::tests::single_message
+        PASS [   0.032s] (  60/1469) dione batch::tests::thread_id_in_header
+        PASS [   0.056s] (  61/1469) dione batch::tests::reply_to_suffix
+        PASS [   0.042s] (  62/1469) dione batch::tests::user_deduplication
+        PASS [   0.051s] (  63/1469) dione batch::tests::timestamp_with_nonzero_seconds
+        PASS [   0.049s] (  64/1469) dione batch::tests::wire_format_snapshot
+        PASS [   0.051s] (  65/1469) dione batch::tests::timezone_in_header_and_timestamps
+        PASS [   0.057s] (  66/1469) dione bell_rings::tests::alias_whitespace_is_trimmed_at_parse_time
+        PASS [   0.164s] (  67/1469) dione attention::store::tests::review_sampling_spans_score_strata_and_records_actual_propensity
+        PASS [   0.069s] (  68/1469) dione batch::tests::utc_fallback_when_no_tz
+        PASS [   0.053s] (  69/1469) dione bell_rings::tests::all_trigger_rings_on_ambient_messages
+        PASS [   0.068s] (  70/1469) dione bell_rings::tests::all_scope_is_rejected_at_config_boundary
+        PASS [   0.633s] (  71/1469) dione attention::learning::tests::fitting_is_deterministic_and_uses_recipient_labels
+        PASS [   0.053s] (  72/1469) dione bell_rings::tests::case_insensitive_alias_collision_is_rejected
+        PASS [   0.050s] (  73/1469) dione bell_rings::tests::directed_enabled_calls_one_provider_with_exact_scope
+        PASS [   0.075s] (  74/1469) dione bell_rings::tests::bell_config_defaults_and_invalid_boundaries_are_non_vacuous
+        PASS [   0.056s] (  75/1469) dione bell_rings::tests::disabled_undirected_and_missing_provider_make_zero_calls
+        PASS [   0.050s] (  76/1469) dione bell_rings::tests::duplicate_provider_aliases_are_rejected
+        PASS [   0.052s] (  77/1469) dione bell_rings::tests::global_all_with_directed_channel_override_skips_ambient
+        PASS [   0.043s] (  78/1469) dione bell_rings::tests::loudness_tiers_and_timbre_mapping
+        PASS [   0.082s] (  79/1469) dione bell_rings::tests::channel_override_trigger_takes_precedence
+        PASS [   0.049s] (  80/1469) dione bell_rings::tests::lexical_bell_does_not_displace_louder_semantic_on_truncation
+        PASS [   0.043s] (  81/1469) dione bell_rings::tests::max_bells_truncation_is_deterministic
+        PASS [   0.064s] (  82/1469) dione bell_rings::tests::legacy_singular_provider_config_still_works
+        PASS [   0.093s] (  83/1469) dione bell_rings::tests::evaluate_returns_bells_without_injecting_metadata
+        PASS [   0.046s] (  84/1469) dione bell_rings::tests::render_bells_produces_compact_format_with_provenance
+        PASS [   0.077s] (  85/1469) dione bell_rings::tests::multi_provider_config_works
+        PASS [   0.057s] (  86/1469) dione bell_rings::tests::timeout_error_and_malformed_fail_open
+        PASS [   0.055s] (  87/1469) dione coalesce::tests::coalesced_coordination_events_keep_their_ids
+        PASS [   0.053s] (  88/1469) dione bell_rings::tests::whitespace_only_alias_is_rejected
+        PASS [   0.054s] (  89/1469) dione bell_rings::tests::zero_channel_id_is_rejected
+        PASS [   0.077s] (  90/1469) dione bell_rings::tests::trigger_all_config_parses
+        PASS [   0.090s] (  91/1469) dione bell_rings::tests::render_bells_preserves_distance_precision
+        PASS [   0.047s] (  92/1469) dione coalesce::tests::empty_returns_none
+        PASS [   0.078s] (  93/1469) dione coalesce::tests::create_edit_and_delete_have_transport_neutral_headers
+        PASS [   0.057s] (  94/1469) dione coalesce::tests::heterogeneous_events_preserve_each_visible_name_for_one_effective_user
+        PASS [   0.036s] (  95/1469) dione coalesce::tests::mixed_events_use_heterogeneous_format
+        PASS [   0.072s] (  96/1469) dione coalesce::tests::different_channels_produce_multi_channel_batch
+        PASS [   0.070s] (  97/1469) dione coalesce::tests::non_channel_events_coalesced_individually
+        PASS [   0.049s] (  98/1469) dione coalesce::tests::timestamp_formatting
+        PASS [   0.047s] (  99/1469) dione coalesce::tests::wire_format_snapshot_multi
+        PASS [   0.069s] ( 100/1469) dione coalesce::tests::roster_includes_all_participants
+        PASS [   0.093s] ( 101/1469) dione coalesce::tests::heterogeneous_with_edit_and_delete
+        PASS [   0.093s] ( 102/1469) dione coalesce::tests::two_messages_same_channel_coalesced
+        PASS [   0.094s] ( 103/1469) dione coalesce::tests::single_event_returns_single
+        PASS [   0.050s] ( 104/1469) dione codex::app_server::tests::event_input_without_preamble_equals_raw_event
+        PASS [   0.110s] ( 105/1469) dione coalesce::tests::wire_format_snapshot_events_v1
+        PASS [   0.106s] ( 106/1469) dione codex::app_server::tests::active_attention_delivery_defers_without_turn_mutation
+        PASS [   0.068s] ( 107/1469) dione codex::app_server::tests::delivers_over_unix_websocket_and_starts_idle_turn
+        PASS [   0.085s] ( 108/1469) dione codex::app_server::tests::active_delivery_lists_only_newest_turn_without_items_and_steers_it
+        PASS [   0.258s] ( 109/1469) dione bell_rings::tests::multi_provider_connect_error_reports_error_not_timeout
+        PASS [   0.249s] ( 110/1469) dione bell_rings::tests::multi_provider_mixed_ready_and_error_reports_partial_error
+        PASS [   0.059s] ( 111/1469) dione codex::app_server::tests::finds_in_progress_turn
+        PASS [   0.070s] ( 112/1469) dione codex::app_server::tests::explicit_turn_start_rejection_is_not_an_uncertain_receipt
+        PASS [   0.050s] ( 113/1469) dione codex::app_server::tests::live_app_server_probe_when_thread_is_configured
+        PASS [   0.951s] ( 114/1469) dione attention::learning::tests::invalidated_active_artifact_can_only_roll_back_to_compatible_unaffected_policy
+        PASS [   0.051s] ( 115/1469) dione codex::app_server::tests::managed_turn_identity_survives_reconstructed_queue_event_ids
+        PASS [   0.052s] ( 116/1469) dione codex::app_server::tests::oversized_1mb_preamble_template_is_clamped
+        PASS [   0.043s] ( 117/1469) dione codex::app_server::tests::preamble_1025_bytes_clamped_to_exactly_1024
+        PASS [   0.088s] ( 118/1469) dione codex::app_server::tests::idle_attention_delivery_checks_guard_then_starts_turn
+        PASS [   0.089s] ( 119/1469) dione codex::app_server::tests::incoherent_bounded_state_fails_closed_before_turn_mutation
+        PASS [   0.085s] ( 120/1469) dione codex::app_server::tests::lost_turn_start_response_reports_uncertain_receipt
+        PASS [   0.056s] ( 121/1469) dione codex::app_server::tests::preamble_template_toml_deserialize_clamps
+        PASS [   0.051s] ( 122/1469) dione codex::app_server::tests::preamble_truncation_respects_multibyte_char_boundary
+        PASS [   0.040s] ( 123/1469) dione codex::app_server::tests::refuses_active_thread_without_turn_id
+        PASS [   0.041s] ( 124/1469) dione codex::app_server::tests::refuses_incoherent_multi_turn_bounded_response
+        PASS [   0.212s] ( 125/1469) dione codex::app_server::tests::delivery_does_not_reach_available_history_larger_than_64_mib
+        PASS [   0.678s] ( 126/1469) dione attention::runtime::tests::notice_modes_coalesce_flapping_and_expose_recovery_with_fake_time
+        PASS [   0.267s] ( 127/1469) dione codex::app_server::tests::deferred_attention_allows_direct_event_to_bypass_active_turn
+        PASS [   0.810s] ( 128/1469) dione attention::runtime::tests::compatible_recovery_preserves_modes_while_explicit_off_and_muting_win
+        PASS [   1.224s] ( 129/1469) dione codex::app_server::tests::accepts_single_frame_larger_than_tungstenite_default
+        PASS [   1.208s] ( 130/1469) dione codex::app_server::tests::first_mode_preamble_survives_reconnect
+        PASS [   5.079s] ( 131/1469) dione bell_rings::tests::multi_provider_hanging_connect_is_bounded
+        PASS [   1.114s] ( 132/1469) dione codex::app_server::tests::reset_peer_reacquires_expired_lease_and_retries_before_later_events
+        PASS [   0.069s] ( 133/1469) dione codex::app_server::tests::resolve_preamble_never_mode_returns_none
+        PASS [   0.069s] ( 134/1469) dione codex::app_server::tests::resolve_preamble_first_mode_emits_once
+        PASS [   0.069s] ( 135/1469) dione codex::app_server::tests::thread_rebind_interrupts_retry_backoff
+        PASS [   0.084s] ( 136/1469) dione codex::app_server::tests::second_stale_turn_mismatch_fails_closed_after_one_retry
+        PASS [   0.092s] ( 137/1469) dione codex::app_server::tests::stale_turn_mismatch_discriminator_fails_closed
+        PASS [   0.097s] ( 138/1469) dione codex::app_server::tests::stale_attention_guard_rejects_before_idle_dispatch
+        PASS [   0.111s] ( 139/1469) dione codex::app_server::tests::stale_active_turn_retries_once_with_server_reported_turn
+        PASS [   0.159s] ( 140/1469) dione codex::app_server::tests::stale_acknowledgement_token_does_not_retry_forever
+        PASS [   0.196s] ( 141/1469) dione codex::app_server::tests::times_out_stalled_websocket_handshake
+        PASS [   0.675s] ( 142/1469) dione codex::app_server::tests::times_out_when_upgraded_peer_stops_reading
+        PASS [   1.207s] ( 143/1469) dione codex::app_server::tests::transient_rejection_retries_same_event_before_later_events
+        PASS [   0.047s] ( 144/1469) dione codex::tests::legacy_consumer_without_stored_ttl_uses_the_default
+        PASS [   0.048s] ( 145/1469) dione codex::app_server::tests::websocket_limits_are_bounded_above_tungstenite_frame_default
+        PASS [   0.067s] ( 146/1469) dione codex::tests::legacy_evidence_projection_merges_without_overwriting_v2_citations
+        PASS [   0.088s] ( 147/1469) dione codex::tests::existing_v1_inbox_is_backward_compatible
+        PASS [   0.096s] ( 148/1469) dione codex::tests::live_consumer_is_reused_after_process_restart
+        PASS [   0.101s] ( 149/1469) dione codex::tests::duplicate_discord_message_is_not_enqueued_twice
+        PASS [   0.118s] ( 150/1469) dione codex::tests::acknowledged_discord_message_remains_deduplicated
+        PASS [   0.054s] ( 151/1469) dione codex::tests::malformed_attention_markers_are_rejected_at_enqueue
+        PASS [   0.123s] ( 152/1469) dione codex::tests::durable_payload_migrates_legacy_evidence_projection_to_citations
+        PASS [   0.031s] ( 153/1469) dione codex::tests::second_process_owner_is_rejected
+        PASS [   0.030s] ( 154/1469) dione config::tests::bell_channel_override_rejects_empty_id
+        PASS [   0.029s] ( 155/1469) dione config::tests::bell_provider_alias_defaults_to_scope
+        PASS [   0.031s] ( 156/1469) dione config::tests::bell_provider_alias_overrides_scope
+        PASS [   0.104s] ( 157/1469) dione config::tests::bell_channel_override_rejects_non_numeric_id
+        PASS [   0.115s] ( 158/1469) dione config::tests::bell_channel_override_rejects_duplicates
+        PASS [   0.119s] ( 159/1469) dione config::tests::bell_channel_override_accepts_valid_snowflake
+        PASS [   0.283s] ( 160/1469) dione codex::tests::expired_live_consumer_keeps_routed_events_after_long_outage
+        PASS [   0.284s] ( 161/1469) dione codex::tests::lease_ack_removes_event_durably
+        PASS [   0.285s] ( 162/1469) dione codex::tests::expired_lease_is_redelivered_with_new_token
+        PASS [   0.054s] ( 163/1469) dione config::tests::default_write_failure_is_surfaced_by_startup_and_reload
+        PASS [   0.295s] ( 164/1469) dione codex::tests::lease_and_ack_refresh_the_registered_consumer_ttl
+        PASS [   0.308s] ( 165/1469) dione codex::tests::failed_ack_persistence_rolls_back_in_memory_state
+        PASS [   0.038s] ( 166/1469) dione config::tests::generation_exhaustion_preserves_the_exact_published_snapshot
+        PASS [   0.041s] ( 167/1469) dione config::tests::evidence_markers_default_off_and_parse_explicit_opt_in
+        PASS [   0.040s] ( 168/1469) dione config::tests::generation_exhaustion_is_typed_and_never_reuses_max
+        PASS [   0.040s] ( 169/1469) dione config::tests::invalid_pre_send_construct_id_disables_pipeline
+        PASS [   0.243s] ( 170/1469) dione codex::tests::registered_consumer_ttl_survives_restart
+        PASS [   0.136s] ( 171/1469) dione config::tests::config_runtime_reload_reads_from_the_constructed_state_dir
+        PASS [   0.154s] ( 172/1469) dione config::tests::config_runtime_reload_publishes_the_composed_snapshot
+        PASS [   0.041s] ( 173/1469) dione config::tests::mutation_with_corrupt_sidecar_fails_without_touching_disk_or_publication
+        PASS [   0.031s] ( 174/1469) dione config::tests::pre_send_author_id_deserializes_string_and_integer_snowflakes
+        PASS [   0.137s] ( 175/1469) dione config::tests::lkg_promotion_writes_the_validated_bytes_not_the_current_disk_contents
+        PASS [   0.026s] ( 176/1469) dione config::tests::pre_send_construct_id_is_validated_once_when_config_is_loaded
+        PASS [   0.038s] ( 177/1469) dione config::tests::pre_send_author_id_rejects_zero_and_nonnumeric_at_serde_boundary
+        PASS [   0.367s] ( 178/1469) dione config::tests::mutation_dir_fsync_failure_reconciles_disk_and_live_snapshot
+        PASS [   0.432s] ( 179/1469) dione config::tests::mutation_preserves_the_canonical_permission_mode
+        PASS [   0.747s] ( 180/1469) dione codex::tests::live_rebind_does_not_replay_leased_event_into_new_thread
+        PASS [   0.465s] ( 181/1469) dione config::tests::mutation_publishes_sidecar_entries_immediately_without_watcher
+        PASS [   0.490s] ( 182/1469) dione config::tests::mutation_success_means_disk_and_publication_share_one_generation
+        PASS [   0.775s] ( 183/1469) dione codex::tests::registered_consumer_can_claim_after_primary_expires
+        PASS [   0.192s] ( 184/1469) dione config::tests::regenerate_defaults_warning_omits_source_snippets
+        PASS [   0.625s] ( 185/1469) dione config::tests::lkg_survives_in_place_canonical_rewrite
+        PASS [   0.027s] ( 186/1469) dione config::tests::secret_temp_creation_is_exclusive_no_follow_and_prepermissioned
+        PASS [   0.973s] ( 187/1469) dione codex::tests::live_rebind_does_not_replay_unleased_event_into_new_thread
+        PASS [   0.875s] ( 188/1469) dione config::tests::cancelled_mutation_keeps_writer_until_the_effect_finishes
+        PASS [   0.297s] ( 189/1469) dione config::tests::restore_with_missing_canonical_skips_quarantine_and_succeeds
+        PASS [   0.735s] ( 190/1469) dione config::tests::quarantine_shares_inode_and_permissions_with_former_canonical
+        PASS [   0.605s] ( 191/1469) dione config::tests::recovery_dir_fsync_failure_reconciles_disk_and_live_snapshot
+        PASS [   0.328s] ( 192/1469) dione config::tests::startup_sweeps_crashed_mutation_temp_residue
+        PASS [   0.287s] ( 193/1469) dione config::tests::startup_sweeps_leftover_temp_siblings_but_keeps_real_artifacts
+        PASS [   0.166s] ( 194/1469) dione config::tests::startup_with_bad_main_and_no_lkg_follows_the_policy_enum
+        PASS [   0.059s] ( 195/1469) dione config::tests::test_all_invalid_pk_members_fail_closed
+        PASS [   0.051s] ( 196/1469) dione config::tests::test_archive_attachment_limits_have_safe_defaults
+        PASS [   0.056s] ( 197/1469) dione config::tests::test_all_invalid_pk_systems_fail_closed
+        PASS [   0.051s] ( 198/1469) dione config::tests::test_archive_attachment_limits_must_be_nonzero_and_ordered
+        PASS [   0.304s] ( 199/1469) dione config::tests::startup_with_bad_main_and_lkg_boots_on_restored_config
+        PASS [   0.603s] ( 200/1469) dione config::tests::restore_from_lkg_preserves_the_protected_permission_mode
+        PASS [   0.576s] ( 201/1469) dione config::tests::restore_preserves_the_lkg
+        PASS [   0.062s] ( 202/1469) dione config::tests::test_archive_config_is_disabled_by_default
+        PASS [   0.064s] ( 203/1469) dione config::tests::test_archive_config_requires_exactly_one_allowlisted_channel
+        PASS [   0.081s] ( 204/1469) dione config::tests::test_archive_config_rejects_path_like_corpus_and_relative_data_dir
+        PASS [   0.527s] ( 205/1469) dione config::tests::startup_error_and_recovery_note_omit_source_snippets
+        PASS [   1.478s] ( 206/1469) dione codex::tests::durable_lifecycle_events_are_not_deduplicated_as_duplicate_creates
+        PASS [   0.300s] ( 207/1469) dione config::tests::success_paths_maintain_exactly_one_lkg
+        PASS [   0.091s] ( 208/1469) dione config::tests::test_contradictionary_retired_warn_action_keeps_whole_sidecar
+        PASS [   1.499s] ( 209/1469) dione codex::tests::attention_invalidation_revokes_leases_and_preserves_unrelated_queue
+        PASS [   1.503s] ( 210/1469) dione codex::tests::handoff_moves_future_and_pending_events_to_new_consumer
+        PASS [   0.085s] ( 211/1469) dione config::tests::test_contradictionary_sidecar_loads_toml
+        PASS [   0.080s] ( 212/1469) dione config::tests::test_contradictionary_sidecar_missing_is_ok
+        PASS [   0.083s] ( 213/1469) dione config::tests::test_corrupt_config_without_lkg_keeps_file_and_falls_back
+        PASS [   0.048s] ( 214/1469) dione config::tests::test_delivery_delay_ms_from_channel_config
+        PASS [   0.121s] ( 215/1469) dione config::tests::test_contradictionary_inline_and_sidecar_merged
+        PASS [   0.136s] ( 216/1469) dione config::tests::test_contradictionary_custom_sidecar_path
+        PASS [   0.138s] ( 217/1469) dione config::tests::test_contradictionary_empty_sidecar_is_ok
+        PASS [   0.058s] ( 218/1469) dione config::tests::test_delivery_delay_ms_defaults_to_zero
+        PASS [   0.051s] ( 219/1469) dione config::tests::test_empty_allow_from_and_admins_functional
+        PASS [   0.046s] ( 220/1469) dione config::tests::test_global_delivery_delay_applies_when_channel_has_no_override
+        PASS [   0.755s] ( 221/1469) dione config::tests::repeated_bad_edits_stay_bounded_and_canonical_stays_valid
+        PASS [   0.065s] ( 222/1469) dione config::tests::test_env_var_overrides_token
+        PASS [   0.052s] ( 223/1469) dione config::tests::test_ignore_from_reload_is_stateless
+        PASS [   0.042s] ( 224/1469) dione config::tests::test_loaded_config_channel_policy_unknown_channel
+        PASS [   0.096s] ( 225/1469) dione config::tests::test_empty_allow_from_is_valid
+        PASS [   0.046s] ( 226/1469) dione config::tests::test_loaded_config_is_admin_false_for_non_admin
+        PASS [   0.083s] ( 227/1469) dione config::tests::test_is_ignored_false_for_unlisted_user
+        PASS [   0.138s] ( 228/1469) dione config::tests::test_corrupt_sidecar_preserves_previously_loaded_entries
+        PASS [   0.088s] ( 229/1469) dione config::tests::test_is_ignored_true_for_ignore_listed_user
+        PASS [   0.128s] ( 230/1469) dione config::tests::test_delivery_delay_ms_toml_parses
+        PASS [   0.077s] ( 231/1469) dione config::tests::test_loaded_config_invalid_ids_skipped
+        PASS [   0.101s] ( 232/1469) dione config::tests::test_ignore_from_skips_malformed_entries_but_keeps_valid
+        PASS [   0.050s] ( 233/1469) dione config::tests::test_loaded_config_is_admin_true
+        PASS [   0.097s] ( 234/1469) dione config::tests::test_loaded_config_channel_policy_known_channel
+        PASS [   0.125s] ( 235/1469) dione config::tests::test_global_delivery_delay_ms_toml_parses
+        PASS [   0.120s] ( 236/1469) dione config::tests::test_ignore_from_parses_from_toml
+        PASS [   0.061s] ( 237/1469) dione config::tests::test_loaded_config_is_allowed_true_for_allowlisted_user
+        PASS [   0.072s] ( 238/1469) dione config::tests::test_loaded_config_is_allowed_false_for_unknown_user
+        PASS [   0.061s] ( 239/1469) dione config::tests::test_mixed_valid_invalid_pk_entries
+        PASS [   0.068s] ( 240/1469) dione config::tests::test_no_pk_entries_unrestricted
+        PASS [   0.063s] ( 241/1469) dione config::tests::test_per_channel_explicit_zero_overrides_nonzero_global
+        PASS [   0.065s] ( 242/1469) dione config::tests::test_rate_limit_toml_defaults
+        PASS [   0.075s] ( 243/1469) dione config::tests::test_rate_limit_toml_into_runtime_defaults
+        PASS [   0.076s] ( 244/1469) dione config::tests::test_rate_limit_toml_into_runtime
+        PASS [   0.087s] ( 245/1469) dione config::tests::test_per_channel_override_takes_precedence_over_global
+        PASS [   0.099s] ( 246/1469) dione config::tests::test_missing_config_generates_and_returns_defaults
+        PASS [   0.042s] ( 247/1469) dione config::tests::test_trusted_webhook_creators_skips_malformed_entries
+        PASS [   0.070s] ( 248/1469) dione config::tests::test_trusted_webhook_creators_default_is_pluralkit
+        PASS [   0.070s] ( 249/1469) dione config::tests::test_trusted_webhook_creators_configured_extra_is_recognized
+        PASS [   0.060s] ( 250/1469) dione config::tests::test_trusted_webhook_creators_explicit_list_replaces_default
+        PASS [   0.030s] ( 251/1469) dione config_candidate::tests::exhausted_generation_counter_is_a_typed_error
+        PASS [   0.044s] ( 252/1469) dione config_candidate::tests::empty_sidecar_entries_leave_inline_entries_untouched
+        PASS [   0.103s] ( 253/1469) dione config::tests::test_rate_limit_toml_parses
+        PASS [   0.038s] ( 254/1469) dione config_candidate::tests::identical_identity_collision_resolves_to_the_sidecar_entry
+        PASS [   0.081s] ( 255/1469) dione config::tests::test_unconfigured_channel_inherits_global_default
+        PASS [   0.047s] ( 256/1469) dione config_candidate::tests::sidecar_entries_append_after_inline_entries
+        PASS [   0.028s] ( 257/1469) dione config_candidate::tests::sidecar_path_resolution_for_parentless_config::test_case_1_empty_means_bare_default_sibling
+        PASS [   0.053s] ( 258/1469) dione config_candidate::tests::same_pattern_under_different_match_modes_survives_as_two_rules
+        PASS [   0.082s] ( 259/1469) dione config::tests::test_valid_config_parses
+        PASS [   0.043s] ( 260/1469) dione config_candidate::tests::sidecar_path_resolution::test_case_2_relative_resolves_against_config_dir
+        PASS [   0.072s] ( 261/1469) dione config_candidate::tests::sidecar_path_resolution::test_case_3_absolute_is_used_as_is
+        PASS [   0.105s] ( 262/1469) dione config::tests::write_default_config_distinguishes_pre_rename_failure_from_unknown_durability
+        PASS [   0.049s] ( 263/1469) dione config_candidate::tests::sidecar_path_resolution_for_parentless_config::test_case_2_relative_stays_bare
+        PASS [   0.073s] ( 264/1469) dione config_candidate::tests::sidecar_path_resolution::test_case_1_empty_means_default_sibling
+        PASS [   0.032s] ( 265/1469) dione config_store::tests::discord_id_rejects_non_numeric
+        PASS [   0.040s] ( 266/1469) dione config_candidate::tests::zero_length_pattern_sidecar_entry_composes_and_is_carried_through
+        PASS [   0.056s] ( 267/1469) dione config_candidate::tests::valid_config_composes_and_allocates_a_generation
+        PASS [   0.041s] ( 268/1469) dione config_store::tests::discord_id_accepts_valid_snowflake
+        PASS [   0.148s] ( 269/1469) dione config::tests::test_trusted_webhook_creators_parses_from_toml
+        PASS [   0.071s] ( 270/1469) dione config_candidate::tests::sidecar_path_resolution_for_parentless_config::test_case_3_absolute_is_used_as_is
+        PASS [   0.067s] ( 271/1469) dione contradictionary::tests::append_diary_record_is_append_only
+        PASS [   0.042s] ( 272/1469) dione contradictionary::tests::block_without_no_rly_rejects_and_names_pattern
+        PASS [   0.072s] ( 273/1469) dione contradictionary::tests::an_overridden_block_does_not_swallow_the_other_tiers
+        PASS [   0.081s] ( 274/1469) dione config_store::tests::discord_id_rejects_zero
+        PASS [   0.049s] ( 275/1469) dione contradictionary::tests::celebrate_appends_to_the_same_jsonl_sink
+        PASS [   0.061s] ( 276/1469) dione contradictionary::tests::catches_substrate_tell
+        PASS [   0.077s] ( 277/1469) dione contradictionary::tests::block_with_no_rly_overrides_and_appends_jsonl
+        PASS [   0.047s] ( 278/1469) dione contradictionary::tests::config_max_pending_defaults_and_parses
+        PASS [   0.105s] ( 279/1469) dione contradictionary::tests::block_detected
+        PASS [   0.104s] ( 280/1469) dione contradictionary::tests::case_insensitive
+        PASS [   0.103s] ( 281/1469) dione contradictionary::tests::celebrate_action_detected
+        PASS [   0.051s] ( 282/1469) dione contradictionary::tests::empty_pattern_substring_mode_matches_all_text
+        PASS [   0.113s] ( 283/1469) dione contradictionary::tests::clean_message
+        PASS [   0.102s] ( 284/1469) dione contradictionary::tests::curly_apostrophe_is_joiner
+        PASS [   0.103s] ( 285/1469) dione contradictionary::tests::em_dash_is_boundary_but_hyphen_is_joiner
+        PASS [   0.147s] ( 286/1469) dione contradictionary::tests::celebrate_only_message_still_reaches_the_diary
+        PASS [   0.151s] ( 287/1469) dione contradictionary::tests::celebrate_does_not_block
+        PASS [   0.110s] ( 288/1469) dione contradictionary::tests::default_match_mode_is_word
+        PASS [   0.115s] ( 289/1469) dione contradictionary::tests::empty_contradictionary
+        PASS [   0.101s] ( 290/1469) dione contradictionary::tests::empty_pattern_matches_all_text
+        PASS [   0.165s] ( 291/1469) dione contradictionary::tests::corpus_holds_every_tier_and_stays_partitionable
+        PASS [   0.044s] ( 292/1469) dione contradictionary::tests::log_appends_to_the_same_jsonl_sink
+        PASS [   0.107s] ( 293/1469) dione contradictionary::tests::empty_pattern_word_mode_matches_all_text
+        PASS [   0.072s] ( 294/1469) dione contradictionary::tests::hits_carry_the_entry_reason
+        PASS [   0.114s] ( 295/1469) dione contradictionary::tests::held_and_crossed_blocks_are_one_filter_apart
+        PASS [   0.077s] ( 296/1469) dione contradictionary::tests::joiners_keep_apostrophes_intact
+        PASS [   0.112s] ( 297/1469) dione contradictionary::tests::held_block_does_not_record_the_unsent_quiet_tiers
+        PASS [   0.093s] ( 298/1469) dione contradictionary::tests::held_block_records_the_evaluation
+        PASS [   0.052s] ( 299/1469) dione contradictionary::tests::mixed_modes
+        PASS [   0.072s] ( 300/1469) dione contradictionary::tests::multiple_hits
+        PASS [   0.103s] ( 301/1469) dione contradictionary::tests::joiners_keep_underscores_intact
+        PASS [   0.107s] ( 302/1469) dione contradictionary::tests::log_only_message_still_reaches_the_diary
+        PASS [   0.088s] ( 303/1469) dione contradictionary::tests::retired_actions_are_found_and_named
+        PASS [   0.150s] ( 304/1469) dione contradictionary::tests::joiners_keep_hyphenated_words_intact
+        PASS [   0.118s] ( 305/1469) dione contradictionary::tests::no_rly_does_not_affect_log_celebrate
+        PASS [   0.110s] ( 306/1469) dione contradictionary::tests::sidecar_invalid_toml_returns_error
+        PASS [   0.120s] ( 307/1469) dione contradictionary::tests::sidecar_explicit_substring_mode
+        PASS [   0.126s] ( 308/1469) dione contradictionary::tests::sidecar_action_defaults_to_block
+        PASS [   0.121s] ( 309/1469) dione contradictionary::tests::sidecar_missing_file_returns_empty
+        PASS [   0.109s] ( 310/1469) dione contradictionary::tests::sidecar_unknown_action_fails_whole_file
+        PASS [   0.100s] ( 311/1469) dione contradictionary::tests::substring_hit_byte_offsets_with_unicode
+        PASS [   0.196s] ( 312/1469) dione contradictionary::tests::no_rly_on_clean_message_is_clear_no_diary
+        PASS [   0.176s] ( 313/1469) dione contradictionary::tests::sidecar_loads_toml_entries
+        PASS [   0.201s] ( 314/1469) dione contradictionary::tests::no_retired_actions_reports_nothing
+        PASS [   0.096s] ( 315/1469) dione contradictionary::tests::substring_hit_has_correct_byte_offsets
+        PASS [   0.207s] ( 316/1469) dione contradictionary::tests::override_records_carry_the_block_action
+        PASS [   0.072s] ( 317/1469) dione contradictionary::tests::unicode_substring_match
+        PASS [   0.159s] ( 318/1469) dione contradictionary::tests::sidecar_retired_warn_action_deserializes_to_block
+        PASS [   0.094s] ( 319/1469) dione contradictionary::tests::substring_mode_still_works
+        PASS [   0.058s] ( 320/1469) dione contradictionary::tests::unicode_word_match
+        PASS [   0.099s] ( 321/1469) dione contradictionary::tests::unicode_compound_with_joiner
+        PASS [   0.065s] ( 322/1469) dione contradictionary::tests::word_mode_does_not_match_partial_token
+        PASS [   0.116s] ( 323/1469) dione contradictionary::tests::unicode_immediately_flanking_joiner
+        PASS [   0.064s] ( 324/1469) dione contradictionary::tests::word_mode_multi_token_phrase
+        PASS [   0.065s] ( 325/1469) dione contradictionary::tests::word_mode_multi_token
+        PASS [   0.077s] ( 326/1469) dione contradictionary::tests::word_mode_no_substring_match
+        PASS [   0.056s] ( 327/1469) dione coordination::tests::config_rejects_unknown_keys
+        PASS [   0.079s] ( 328/1469) dione contradictionary::tests::word_mode_whole_word_match
+        PASS [   0.098s] ( 329/1469) dione contradictionary::tests::word_mode_fizz_matches_fizz_not_fizzy
+        PASS [   0.099s] ( 330/1469) dione contradictionary::tests::word_mode_hit_positions_are_zero
+        PASS [   0.094s] ( 331/1469) dione coordination::tests::closed_port_is_unavailable_and_quick
+        PASS [   0.102s] ( 332/1469) dione coordination::tests::claim_after_done_waits_and_hears_done_at_once
+        PASS [   0.101s] ( 333/1469) dione coordination::tests::config_defaults_apply_when_absent
+        PASS [   0.043s] ( 334/1469) dione coordination::tests::parse_event_accepts_only_snowflake_ids
+        PASS [   0.101s] ( 335/1469) dione coordination::tests::events_reach_startup_subscriber_after_config_reload
+        PASS [   0.060s] ( 336/1469) dione coordination::tests::second_claim_waits_behind_first
+        PASS [   0.093s] ( 337/1469) dione coordination::tests::oversize_server_line_is_refused
+        PASS [   0.110s] ( 338/1469) dione coordination::tests::first_claim_proceeds_with_server_lease
+        PASS [   0.097s] ( 339/1469) dione coordination::tests::garbage_claim_reply_is_unavailable
+        PASS [   0.134s] ( 340/1469) dione coordination::tests::config_rejects_zero_connect_timeout
+        PASS [   0.091s] ( 341/1469) dione coordination::tests::protocol_errors_never_quote_the_server
+        PASS [   0.053s] ( 342/1469) dione coordination::tests::wait_reply_keeps_only_snowflake_ids_ahead
+        PASS [   0.074s] ( 343/1469) dione coordination::tests::sixteen_concurrent_claims_yield_one_proceed
+        PASS [   0.053s] ( 344/1469) dione delivery_buffer::tests::disabled_evidence_marker_uses_ordinary_buffering
+        PASS [   0.050s] ( 345/1469) dione delivery_buffer::tests::evidence_bearing_message_bypasses_delayed_coalescing
+        PASS [   0.105s] ( 346/1469) dione coordination::tests::waiter_forwards_only_its_own_message_id
+        PASS [   0.059s] ( 347/1469) dione delivery_buffer::tests::empty_buffer_has_no_deadline
+        PASS [   0.081s] ( 348/1469) dione delivery_buffer::tests::edit_coalescing_tracks_only_the_marker_in_current_content
+        PASS [   0.112s] ( 349/1469) dione coordination::tests::waiter_is_promoted_after_owner_releases
+        PASS [   0.040s] ( 350/1469) dione delivery_buffer::tests::evidence_edit_flushes_older_same_channel_events_first
+        PASS [   0.111s] ( 351/1469) dione coordination::tests::waiter_receives_done_after_owner_reports
+        PASS [   0.046s] ( 352/1469) dione delivery_buffer::tests::evidence_immediate_budget_recovers_and_flushes_buffered_predecessor
+        PASS [   0.045s] ( 353/1469) dione delivery_buffer::tests::evidence_message_flushes_older_same_channel_events_first
+        PASS [   0.064s] ( 354/1469) dione delivery_buffer::tests::evidence_immediate_budget_buffers_overflow_in_fifo_order
+        PASS [   0.046s] ( 355/1469) dione delivery_buffer::tests::flush_ready_drains_expired_channels
+        PASS [   0.144s] ( 356/1469) dione delivery_buffer::proptests::intra_channel_fifo
+        PASS [   0.044s] ( 357/1469) dione delivery_buffer::tests::malformed_marker_remains_eligible_for_coalescing
+        PASS [   0.058s] ( 358/1469) dione delivery_buffer::tests::flush_resets_for_new_events
+        PASS [   0.045s] ( 359/1469) dione delivery_buffer::tests::message_events_buffered_when_delay_positive
+        PASS [   0.068s] ( 360/1469) dione delivery_buffer::tests::immediate_passthrough_when_delay_zero
+        PASS [   0.252s] ( 361/1469) dione coordination::tests::silent_owner_lease_expiry_promotes_waiter
+        PASS [   0.065s] ( 362/1469) dione delivery_buffer::tests::multiple_channels_flush_independently
+        PASS [   0.103s] ( 363/1469) dione delivery_buffer::tests::evidence_message_flushes_predecessors_after_delay_changes_to_zero
+        PASS [   0.048s] ( 364/1469) dione delivery_buffer::tests::ordinary_edit_flushes_predecessors_after_delay_changes_to_zero
+        PASS [   0.038s] ( 365/1469) dione delivery_buffer::tests::reaction_immediate_when_no_delay
+        PASS [   0.043s] ( 366/1469) dione discord::chunker::tests::fenced_chunks_are_bounded_and_preserve_source
+        PASS [   0.080s] ( 367/1469) dione delivery_buffer::tests::non_channel_events_always_immediate
+        PASS [   0.048s] ( 368/1469) dione discord::chunker::tests::four_space_backticks_are_not_structural
+        PASS [   0.044s] ( 369/1469) dione discord::chunker::tests::impossible_fence_returns_fallback_signal_without_panicking
+        PASS [   0.081s] ( 370/1469) dione delivery_buffer::tests::reaction_buffered_when_delay_positive
+        PASS [   0.085s] ( 371/1469) dione delivery_buffer::tests::ordinary_message_flushes_predecessors_after_delay_changes_to_zero
+        PASS [   0.052s] ( 372/1469) dione discord::chunker::tests::mixed_fence_widths_never_exceed_limit
+        PASS [   0.055s] ( 373/1469) dione discord::chunker::tests::length_mode_keeps_delimiter_atomic
+        PASS [   0.047s] ( 374/1469) dione discord::chunker::tests::multibyte_content_always_splits_on_scalar_boundaries
+        PASS [   0.072s] ( 375/1469) dione discord::chunker::tests::inline_backticks_still_use_plain_chunking
+        PASS [   0.058s] ( 376/1469) dione discord::chunker::tests::paragraph_mode_prefers_paragraph_boundary
+        PASS [   0.046s] ( 377/1469) dione discord::chunker::tests::plain_chunk_boundaries_and_utf8_are_preserved
+        PASS [   0.045s] ( 378/1469) dione discord::chunker::tests::splits_before_inside_and_after_fence_near_discord_limit
+        PASS [   0.053s] ( 379/1469) dione discord::chunker::tests::partial_retry_preserves_original_source_and_incoming_fence
+        PASS [   0.052s] ( 380/1469) dione discord::chunker::tests::plain_chunking_stays_unchanged
+        PASS [   0.047s] ( 381/1469) dione discord::chunker::tests::zero_limit_has_no_inline_chunks
+        PASS [   0.060s] ( 382/1469) dione discord::events::tests::admission_authority_controls_delivery_and_inheritance
+        PASS [   0.316s] ( 383/1469) dione delivery_buffer::proptests::flush_all_drains_everything
+        PASS [   0.055s] ( 384/1469) dione discord::events::tests::build_message_event_populates_reply_context_for_reply
+        PASS [   0.044s] ( 385/1469) dione discord::events::tests::display_name_from_user_falls_back_to_username
+        PASS [   0.052s] ( 386/1469) dione discord::events::tests::display_name_from_user_prefers_global_name
+        PASS [   0.081s] ( 387/1469) dione discord::events::tests::admitted_message_is_recorded_before_notification_delivery
+        PASS [   0.050s] ( 388/1469) dione discord::events::tests::display_name_prefers_server_nick
+        PASS [   0.052s] ( 389/1469) dione discord::events::tests::display_name_prefers_global_name
+        PASS [   0.065s] ( 390/1469) dione discord::events::tests::display_name_falls_back_to_username
+        PASS [   0.054s] ( 391/1469) dione discord::events::tests::display_name_strips_pk_padding
+        PASS [   0.047s] ( 392/1469) dione discord::events::tests::empty_ignore_list_admits_without_redaction
+        PASS [   0.062s] ( 393/1469) dione discord::events::tests::dm_lineage_and_delete_bulk_emit_only_admitted_direct_messages
+        PASS [   0.063s] ( 394/1469) dione discord::events::tests::forward_reference_is_unresolvable
+        PASS [   0.044s] ( 395/1469) dione discord::events::tests::preflight_negatives_proceed_and_record_nothing
+        PASS [   0.048s] ( 396/1469) dione discord::events::tests::passive_verified_edit_reapplies_identity_and_mention_policy
+        PASS [   0.055s] ( 397/1469) dione discord::events::tests::generic_webhook_edit_stays_app_only_under_fresh_policy
+        PASS [   0.051s] ( 398/1469) dione discord::events::tests::passive_verified_edit_drops_ignored_represented_principal
+        PASS [   0.399s] ( 399/1469) dione delivery_buffer::proptests::no_silent_drops
+        PASS [   0.060s] ( 400/1469) dione discord::events::tests::preflight_records_configured_drop_roots_and_replies_inherit
+        PASS [   0.068s] ( 401/1469) dione discord::events::tests::identity_ignore_drops_without_polluting_the_ledger
+        PASS [   0.083s] ( 402/1469) dione discord::events::tests::fresh_snapshot_controls_thread_mapping_and_mention_classification
+        PASS [   0.042s] ( 403/1469) dione discord::events::tests::presence_reconnect_replays_to_new_sink_not_old
+        PASS [   0.053s] ( 404/1469) dione discord::events::tests::presence_queue_drain_last_write_wins
+        PASS [   0.055s] ( 405/1469) dione discord::events::tests::reply_context_extracts_author_and_preview_for_reply
+        PASS [   0.049s] ( 406/1469) dione discord::events::tests::reply_context_returns_none_for_forward
+        PASS [   0.029s] ( 407/1469) dione discord::events::tests::reply_preview_truncates_and_appends_ellipsis
+        PASS [   0.053s] ( 408/1469) dione discord::events::tests::reply_context_omits_preview_for_empty_parent_content
+        PASS [   0.034s] ( 409/1469) dione discord::events::tests::reply_preview_passes_through_short_content
+        PASS [   0.053s] ( 410/1469) dione discord::events::tests::reply_context_returns_none_for_non_reply
+        PASS [   0.039s] ( 411/1469) dione discord::events::tests::reply_to_id_returns_message_id_when_present
+        PASS [   0.056s] ( 412/1469) dione discord::events::tests::reply_context_returns_none_when_referenced_message_absent
+        PASS [   0.046s] ( 413/1469) dione discord::events::tests::reply_preview_returns_none_for_empty
+        PASS [   0.071s] ( 414/1469) dione discord::events::tests::reply_context_never_exposes_unverified_webhook_author
+        PASS [   0.052s] ( 415/1469) dione discord::events::tests::reply_context_uses_admitted_represented_participant
+        PASS [   0.033s] ( 416/1469) dione discord::events::tests::reply_to_id_returns_none_when_message_id_absent
+        PASS [   0.037s] ( 417/1469) dione discord::events::tests::reply_to_id_returns_none_for_forward_reference
+        PASS [   0.047s] ( 418/1469) dione discord::events::tests::represented_and_direct_messages_share_the_same_construct_envelope_shape
+        PASS [   0.036s] ( 419/1469) dione discord::events::tests::strip_invisible_preserves_normal_text
+        PASS [   0.058s] ( 420/1469) dione discord::events::tests::reply_to_ignored_parent_via_ledger_resolves_ignored
+        PASS [   0.043s] ( 421/1469) dione discord::events::tests::resolve_user_identity_prefers_display_name
+        PASS [   0.059s] ( 422/1469) dione discord::events::tests::reply_to_ignored_webhook_parent_resolves_principal_not_transport
+        PASS [   0.053s] ( 423/1469) dione discord::events::tests::resolve_user_identity_falls_back_to_username_when_display_name_unset
+        PASS [   0.056s] ( 424/1469) dione discord::events::tests::resolve_user_identity_falls_back_to_username_when_display_name_blank
+        PASS [   0.070s] ( 425/1469) dione discord::events::tests::reply_to_ignored_parent_inline_admits_and_redacts_preview
+        PASS [   0.042s] ( 426/1469) dione discord::events::tests::strip_invisible_removes_pk_padding
+        PASS [   0.039s] ( 427/1469) dione discord::events::tests::strip_invisible_removes_zero_width_space
+        PASS [   0.069s] ( 428/1469) dione discord::events::tests::resolve_user_identity_defaults_to_dione_when_neither_present
+        PASS [   0.047s] ( 429/1469) dione discord::events::tests::test_bot_in_allow_from_passes_through
+        PASS [   0.045s] ( 430/1469) dione discord::events::tests::test_bot_with_empty_allow_from_is_dropped
+        PASS [   0.055s] ( 431/1469) dione discord::events::tests::test_gateway_drops_bot_self_reactions
+        PASS [   0.059s] ( 432/1469) dione discord::events::tests::test_bot_not_in_allow_from_is_dropped
+        PASS [   0.073s] ( 433/1469) dione discord::events::tests::sufficient_partial_update_uses_verified_path_and_conflicts_fail_closed
+        PASS [   0.057s] ( 434/1469) dione discord::events::tests::test_gateway_drops_unattributed_reactions
+        PASS [   0.051s] ( 435/1469) dione discord::events::tests::unconfigured_channels_suppress_without_minting_scopes
+        PASS [   0.047s] ( 436/1469) dione discord::events::tests::unresolvable_parent_drop_is_reachable_at_the_handler
+        PASS [   0.057s] ( 437/1469) dione discord::events::tests::test_human_message_not_dropped
+        PASS [   0.070s] ( 438/1469) dione discord::events::tests::test_gateway_keeps_other_users_reactions
+        PASS [   0.056s] ( 439/1469) dione discord::events::tests::verified_create_real_gate_covers_supported_and_unavailable_outcomes
+        PASS [   0.035s] ( 440/1469) dione discord::events::tests::webhook_dm_create_and_update_fail_closed_before_direct_gate
+        PASS [   0.060s] ( 441/1469) dione discord::events::tests::verified_create_drops_ignored_principal
+        PASS [   0.043s] ( 442/1469) dione discord::events::tests::verified_edit_drops_newly_ignored_principal
+        PASS [   0.093s] ( 443/1469) dione discord::events::tests::un_ignore_restores_preview_on_next_reply
+        PASS [   0.039s] ( 444/1469) dione discord::verified_action::tests::app_only_and_unavailable_allow_only_without_identity_restriction
+        PASS [   0.054s] ( 445/1469) dione discord::events::tests::wired_presence_handles_share_one_authority
+        PASS [   0.078s] ( 446/1469) dione discord::events::tests::verified_create_uses_only_post_wait_config_then_current_mute
+        PASS [   0.035s] ( 447/1469) dione discord::verified_action::tests::gate_is_deterministic_for_identical_linear_inputs
+        PASS [   0.035s] ( 448/1469) dione discord::verified_action::tests::represented_system_and_member_each_match_and_nonmatch
+        PASS [   0.072s] ( 449/1469) dione discord::events::tests::webhook_dm_create_and_update_stop_before_injected_sources
+        PASS [   0.081s] ( 450/1469) dione discord::events::tests::verified_delivery_rejects_raw_coordinate_mismatch
+        PASS [   0.047s] ( 451/1469) dione discord::verified_action::tests::provider_selection_reinterprets_creator_facts
+        PASS [   0.086s] ( 452/1469) dione discord::events::tests::webhook_creator_and_fresh_envelope_admission_boundaries
+        PASS [   0.047s] ( 453/1469) dione discord::verified_action::tests::represented_transition_preserves_binding_provider_and_admission_metadata
+        PASS [   0.053s] ( 454/1469) dione discord::verified_action_runtime::tests::fingerprint_is_stable_across_selector_order_but_generation_advances
+        PASS [   0.059s] ( 455/1469) dione discord::verified_action_runtime::tests::full_old_new_webhook_presence_disagreement_fails_closed
+        PASS [   0.052s] ( 456/1469) dione discord::verified_action_runtime::tests::malformed_and_zero_user_selectors_preserve_fail_closed_intent
+        PASS [   0.066s] ( 457/1469) dione discord::verified_action_runtime::tests::pluralkit_without_resolver_stays_dropped
+        PASS [   0.079s] ( 458/1469) dione discord::verified_action_runtime::tests::generic_webhook_resolves_app_only_without_consulting_pk
+        PASS [   0.086s] ( 459/1469) dione discord::verified_action_runtime::tests::omitted_event_author_does_not_hide_old_new_author_conflict
+        PASS [   0.090s] ( 460/1469) dione discord::verified_action_runtime::tests::missing_webhook_stays_passive_and_context_conflicts_fail_closed
+        PASS [   0.085s] ( 461/1469) dione discord::verified_action_runtime::tests::raw_update_can_form_complete_candidate_without_new_message
+        PASS [   0.092s] ( 462/1469) dione discord::verified_action_runtime::tests::provider_failures_never_become_app_only
+        PASS [   0.039s] ( 463/1469) dione drop_ledger::tests::a_non_reply_never_inherits
+        PASS [   0.074s] ( 464/1469) dione discord::verified_action_runtime::tests::trusted_creator_gate_consults_config_list
+        PASS [   0.100s] ( 465/1469) dione discord::verified_action_runtime::tests::trusted_creator_does_not_bypass_represented_principal_gate
+        PASS [   0.083s] ( 466/1469) dione discord::verified_action_runtime::tests::webhook_transport_candidate_does_not_trust_author_bot_flag
+        PASS [   0.040s] ( 467/1469) dione drop_ledger::tests::record_is_idempotent_and_capacity_evicts_oldest_first_within_scope
+        PASS [   0.084s] ( 468/1469) dione drop_ledger::tests::a_direct_reply_to_a_dropped_message_inherits
+        PASS [   0.047s] ( 469/1469) dione drop_ledger::tests::scopes_are_isolated_for_lookup
+        PASS [   0.065s] ( 470/1469) dione drop_ledger::tests::a_reply_to_an_undropped_message_does_not_inherit
+        PASS [   0.075s] ( 471/1469) dione drop_ledger::tests::a_reply_chain_inherits_transitively_once_each_hop_is_recorded
+        PASS [   0.059s] ( 472/1469) dione drop_ledger::tests::records_and_answers_membership
+        PASS [   0.039s] ( 473/1469) dione evidence::tests::four_space_indented_backticks_do_not_close_an_open_fence
+        PASS [   0.066s] ( 474/1469) dione evidence::tests::appending_markers_uses_role_preserving_v2_big_endian_base64url
+        PASS [   0.063s] ( 475/1469) dione evidence::tests::blank_line_inside_indented_block_exits_code
+        PASS [   0.060s] ( 476/1469) dione evidence::tests::consecutive_indented_lines_remain_in_code_block
+        PASS [   0.037s] ( 477/1469) dione evidence::tests::genuine_indented_code_backtick_does_not_poison_claim
+        PASS [   0.087s] ( 478/1469) dione drop_ledger::tests::sixty_five_plus_scopes_cannot_evict_an_untouched_scope
+        PASS [   0.038s] ( 479/1469) dione evidence::tests::indented_code_after_heading_is_rejected
+        PASS [   0.042s] ( 480/1469) dione evidence::tests::indented_code_after_fence_close_is_rejected
+        PASS [   0.047s] ( 481/1469) dione evidence::tests::four_space_indented_backticks_do_not_poison_a_later_claim
+        PASS [   0.088s] ( 482/1469) dione evidence::tests::closed_quote_and_inline_code_do_not_poison_later_claims
+        PASS [   0.050s] ( 483/1469) dione evidence::tests::legacy_terminal_markers_parse_as_citations_with_discord_author
+        PASS [   0.047s] ( 484/1469) dione evidence::tests::locator_metadata_is_role_preserving_canonical_and_ordered
+        PASS [   0.046s] ( 485/1469) dione evidence::tests::paragraph_continuation_indented_backtick_poisons_later_claim
+        PASS [   0.060s] ( 486/1469) dione evidence::tests::locator_requires_exact_nonzero_eight_byte_canonical_payload
+        PASS [   0.053s] ( 487/1469) dione evidence::tests::marker_byte_bound_covers_the_largest_allowed_suffix
+        PASS [   0.050s] ( 488/1469) dione evidence::tests::marker_on_indented_code_line_is_rejected
+        PASS [   0.070s] ( 489/1469) dione evidence::tests::quote_syntax_inside_a_closed_fence_does_not_poison_later_claims
+        PASS [   0.077s] ( 490/1469) dione evidence::tests::malformed_quoted_and_mid_message_markers_are_prose
+        PASS [   0.050s] ( 491/1469) dione evidence::tests::tool_input_is_role_separated_canonical_and_combined_bounded
+        PASS [   0.042s] ( 492/1469) dione evidence::tests::unindented_line_exits_code_block
+        PASS [   0.050s] ( 493/1469) dione evidence::tests::u64_max_string_round_trips_through_the_canonical_locator
+        PASS [   0.034s] ( 494/1469) dione evidence::tests::unmatched_inline_code_marker_is_prose
+        PASS [   0.329s] ( 495/1469) dione discord::verified_action_runtime::tests::arbitrary_malformed_identity_selectors_deny_unresolved_classes
+        PASS [   0.109s] ( 496/1469) dione evidence::tests::terminal_sentex_syntax_distinguishes_absent_from_invalid
+        PASS [   0.081s] ( 497/1469) dione evidence::tests::v2_terminal_markers_preserve_roles_and_original_order
+        PASS [   3.054s] ( 498/1469) dione config::tests::interleaved_publish_generations_never_go_backward
+        PASS [   2.900s] ( 499/1469) dione config::tests::racing_mutations_serialize_and_both_land
+        PASS [   0.088s] ( 500/1469) dione gaie::archive::tests::test_append_authenticates_response_supplied_channel_and_guild_context
+        PASS [   0.099s] ( 501/1469) dione gaie::archive::tests::prop_gaie_archive_valid_corpus_paths_stay_under_root
+        PASS [   0.033s] ( 502/1469) dione gaie::archive::tests::test_archive_rejects_symlink_ancestor
+        PASS [   0.092s] ( 503/1469) dione gaie::archive::tests::test_append_rejects_fabricated_origin_reference
+        PASS [   0.067s] ( 504/1469) dione gaie::archive::tests::test_archive_artifacts_use_private_modes
+        PASS [   0.041s] ( 505/1469) dione gaie::archive::tests::test_archive_rejects_symlink_data_directory
+        PASS [   0.082s] ( 506/1469) dione gaie::archive::tests::test_append_rejects_mutated_reaction_key_and_count
+        PASS [   0.101s] ( 507/1469) dione gaie::archive::tests::test_append_rejects_mutated_message_projection_fields
+        PASS [   0.027s] ( 508/1469) dione gaie::archive::tests::test_compact_batch_hash_includes_exact_newline
+        PASS [   0.081s] ( 509/1469) dione gaie::archive::tests::test_checkpoint_save_rejects_invalid_stream_snowflakes
+        PASS [   0.118s] ( 510/1469) dione gaie::archive::tests::test_checkpoint_exact_v1_fixture_migrates_and_saves_exact_v2_shape
+        PASS [   0.087s] ( 511/1469) dione gaie::archive::tests::test_gaie_archive_interior_corruption_fails_closed
+        PASS [   0.104s] ( 512/1469) dione gaie::archive::tests::test_gaie_archive_commit_survives_checkpoint_failure
+        PASS [   3.067s] ( 513/1469) dione config::tests::racing_reload_over_corruption_cannot_lose_an_acked_mutation
+        PASS [   0.148s] ( 514/1469) dione gaie::archive::tests::test_checkpoint_round_trip_is_idempotent
+        PASS [   0.043s] ( 515/1469) dione gaie::archive::tests::test_origin_evidence_corruption_fails_before_event_append
+        PASS [   0.104s] ( 516/1469) dione gaie::archive::tests::test_gaie_archive_recovers_committed_final_json_missing_terminal_newline
+        PASS [   0.067s] ( 517/1469) dione gaie::archive::tests::test_gaie_archive_recovers_header_only_missing_terminal_newline
+        PASS [   0.065s] ( 518/1469) dione gaie::archive::tests::test_origin_evidence_rejects_symlinked_directory_and_destination
+        PASS [   0.161s] ( 519/1469) dione gaie::archive::tests::test_corrupt_origin_quarantines_only_the_affected_event
+        PASS [   0.304s] ( 520/1469) dione gaie::archive::tests::test_append_rejects_and_read_quarantines_evidence_path_substitution
+        PASS [   0.077s] ( 521/1469) dione gaie::archive::tests::test_origin_evidence_store_preserves_exact_bytes_and_reuses_verified_object
+        PASS [   0.062s] ( 522/1469) dione gaie::archive::tests::test_origin_validation_dispatches_by_recorded_adapter_version
+        PASS [   0.091s] ( 523/1469) dione gaie::archive::tests::test_origin_evidence_sync_failure_blocks_fast_path_and_append_until_retry
+        PASS [   0.066s] ( 524/1469) dione gaie::archive::tests::test_read_quarantines_forged_response_supplied_channel_projection
+        PASS [   0.027s] ( 525/1469) dione gaie::backfill::tests::attachment_download_budget_accepts_exact_per_file_and_run_boundaries
+        PASS [   0.112s] ( 526/1469) dione gaie::archive::tests::test_origin_validation_accepts_embedded_thread_on_thread_target
+        PASS [   0.101s] ( 527/1469) dione gaie::archive::tests::test_origin_validation_does_not_pin_collector_version
+        PASS [   0.067s] ( 528/1469) dione gaie::archive::tests::test_read_quarantines_origin_selector_not_matching_event_source
+        PASS [   0.030s] ( 529/1469) dione gaie::backfill::tests::attachment_download_budget_caps_dishonest_actual_size_at_remaining_run_budget
+        PASS [   0.076s] ( 530/1469) dione gaie::archive::tests::test_read_quarantines_unsupported_adapter_version
+        PASS [   0.063s] ( 531/1469) dione gaie::archive::tests::test_writer_rejects_duplicate_event_ids_within_and_across_batches
+        PASS [   0.033s] ( 532/1469) dione gaie::backfill::tests::attachment_download_budget_rejects_invalid_limits
+        PASS [   0.040s] ( 533/1469) dione gaie::backfill::tests::attachment_download_budget_rejects_declared_file_over_boundary
+        PASS [   0.028s] ( 534/1469) dione gaie::backfill::tests::exact_root_thread_route_matrix_is_enforced
+        PASS [   0.035s] ( 535/1469) dione gaie::backfill::tests::attachment_download_budget_rejects_overflow_across_distinct_and_reused_blobs
+        PASS [   0.030s] ( 536/1469) dione gaie::backfill::tests::discovery_permutations_produce_the_same_numeric_target_plan
+        PASS [   0.046s] ( 537/1469) dione gaie::backfill::tests::default_backfill_captures_parent_and_principal_visible_threads
+        PASS [   0.114s] ( 538/1469) dione gaie::archive::tests::test_reader_ignores_uncommitted_and_torn_tail
+        PASS [   0.039s] ( 539/1469) dione gaie::backfill::tests::exact_v1_checkpoint_fixture_migrates_to_parent_only_v2_shape
+        PASS [   0.033s] ( 540/1469) dione gaie::backfill::tests::unknown_mixed_foreign_and_corrupt_checkpoints_fail_closed
+        PASS [   0.042s] ( 541/1469) dione gaie::backfill::tests::page_bounds_rejects_malformed_ids_and_orders_snowflakes
+        PASS [   0.128s] ( 542/1469) dione gaie::archive::tests::test_structural_tail_recovers_before_committed_origin_validation
+        PASS [   0.034s] ( 543/1469) dione gaie::backfill::tests::wrong_parent_candidate_is_rejected_before_child_message_fetch
+        PASS [   0.052s] ( 544/1469) dione gaie::backfill::tests::prop_gaie_archive_cursor_acceptance_matches_dedup_model
+        PASS [   0.059s] ( 545/1469) dione gaie::backfill::tests::prop_gaie_archive_page_bounds_match_numeric_min_max
+        PASS [   0.060s] ( 546/1469) dione gaie::backfill::tests::pagination_cursor_requires_strict_backward_progress_from_fresh_state
+        PASS [   0.026s] ( 547/1469) dione gaie::model::tests::test_gaie_archive_corpus_examples::test_case_4_traversal_punctuation
+        PASS [   0.031s] ( 548/1469) dione gaie::model::tests::test_gaie_archive_corpus_examples::test_case_2_all_admitted_classes
+        PASS [   0.055s] ( 549/1469) dione gaie::model::event_tests::historical_event_without_origin_evidence_deserializes_and_serializes_unchanged
+        PASS [   0.055s] ( 550/1469) dione gaie::model::tests::prop_gaie_archive_corpus_matches_ascii_grammar
+        PASS [   0.049s] ( 551/1469) dione gaie::model::tests::test_gaie_archive_corpus_examples::test_case_1_letter
+        PASS [   0.042s] ( 552/1469) dione gaie::model::tests::test_gaie_archive_corpus_examples::test_case_3_empty
+        PASS [   0.031s] ( 553/1469) dione gaie::model::tests::test_gaie_archive_corpus_examples::test_case_5_space
+        PASS [   0.040s] ( 554/1469) dione gaie::replay::tests::test_gaie_archive_reaction_overflow_fails_closed
+        PASS [   0.040s] ( 555/1469) dione gaie::service::tests::test_archive_cursors_require_typed_strict_backward_progress_from_fresh_state
+        PASS [   0.044s] ( 556/1469) dione gaie::service::tests::test_attachment_download_rejects_dishonest_body_over_limit_before_publication
+        PASS [   0.071s] ( 557/1469) dione gaie::service::tests::test_atom_1b_http_transcript_routes_cursors_and_verified_message_fetches
+        PASS [   0.081s] ( 558/1469) dione gaie::replay::tests::prop_gaie_archive_reaction_replay_matches_nonnegative_model
+        PASS [   0.036s] ( 559/1469) dione gaie::service::tests::test_capture_root_accepts_optional_category_parent::test_case_1_uncategorized_root
+        PASS [   0.068s] ( 560/1469) dione gaie::service::tests::test_attachment_download_is_content_addressed_and_verified
+        PASS [   0.055s] ( 561/1469) dione gaie::service::tests::test_attachment_request_error_redacts_signed_url_and_source
+        PASS [   0.038s] ( 562/1469) dione gaie::service::tests::test_capture_root_accepts_optional_category_parent::test_case_2_category_owned_root
+        PASS [   0.033s] ( 563/1469) dione gaie::service::tests::test_embedded_thread_id_overrides_context
+        PASS [   0.031s] ( 564/1469) dione gaie::service::tests::test_http_trace_endpoint_strips_credentials_query_and_fragment
+        PASS [   0.062s] ( 565/1469) dione gaie::service::tests::test_gaie_archive_page_retries_429_with_retry_after
+        PASS [   0.136s] ( 566/1469) dione gaie::service::tests::test_atom_1b_library_backfill_transcript_reaches_durable_archive
+        PASS [   0.032s] ( 567/1469) dione gaie::service::tests::test_message_and_reaction_origin_selectors_resolve_without_harness_identity
+        PASS [   0.063s] ( 568/1469) dione gaie::service::tests::test_incompatible_thread_type_fails_before_any_child_message_fetch
+        PASS [   0.092s] ( 569/1469) dione gaie::service::tests::test_fresh_backfill_short_before_page_wrong_direction_fails_closed
+        PASS [   0.037s] ( 570/1469) dione gaie::service::tests::test_message_batch_matches_oracle_attachment_and_reaction_shape
+        PASS [   0.031s] ( 571/1469) dione gaie::service::tests::test_origin_selector_mismatch_fails_closed
+        PASS [   0.040s] ( 572/1469) dione gaie::service::tests::test_message_page_requires_verified_target_shape
+        PASS [   0.045s] ( 573/1469) dione gaie::service::tests::test_message_page_retains_exact_successful_response_bytes
+        PASS [   0.030s] ( 574/1469) dione gate::tests::classify_clear_parent_admits_with_preview
+        PASS [   0.031s] ( 575/1469) dione gate::tests::classify_ignored_parent_redacts_in_both_fail_directions
+        PASS [   0.126s] ( 576/1469) dione gaie::service::tests::test_incremental_short_after_page_wrong_direction_fails_closed
+        PASS [   0.039s] ( 577/1469) dione gate::tests::classify_unresolvable_parent_obeys_the_fail_parameter
+        PASS [   0.034s] ( 578/1469) dione gate::tests::flagged_default_is_fail_open
+        PASS [   0.236s] ( 579/1469) dione gaie::service::tests::test_attachment_budget_retry_skips_committed_prefix_before_recharging
+        PASS [   0.034s] ( 580/1469) dione gate::tests::ignore_check_is_stateless_across_reload
+        PASS [   0.030s] ( 581/1469) dione gate::tests::ignore_overrides_allow_from
+        PASS [   0.032s] ( 582/1469) dione gate::tests::ignored_reactor_reaction_dropped
+        PASS [   0.035s] ( 583/1469) dione gate::tests::ignored_author_dropped_in_guild
+        PASS [   0.036s] ( 584/1469) dione gate::tests::legacy_dm_translation_matches_the_runtime_gate
+        PASS [   0.053s] ( 585/1469) dione gate::tests::ignored_author_dropped_in_dm
+        PASS [   0.037s] ( 586/1469) dione gate::tests::legacy_guild_translation_matches_the_runtime_gate
+        PASS [   0.033s] ( 587/1469) dione gate::tests::non_ignored_author_admitted
+        PASS [   0.141s] ( 588/1469) dione gaie::service::tests::test_v1_checkpoint_is_persisted_as_v2_once_on_remote_noop
+        PASS [   0.046s] ( 589/1469) dione gate::tests::non_ignored_reactor_reaction_delivered
+        PASS [   0.052s] ( 590/1469) dione gate::tests::reply_to_ignored_parent_is_not_dropped_by_the_gate
+        PASS [   0.051s] ( 591/1469) dione gate::tests::test_dm_allowed_user_delivers
+        PASS [   0.042s] ( 592/1469) dione gate::tests::test_dm_unknown_user_queues
+        PASS [   0.061s] ( 593/1469) dione gate::tests::test_dm_policy_disabled_drops
+        PASS [   0.038s] ( 594/1469) dione gate::tests::test_file_send_inbox_allowed
+        PASS [   0.212s] ( 595/1469) dione gaie::service::tests::test_run_backfill_repairs_stale_stream_cursor_from_durable_commit_when_remote_empty
+        PASS [   0.063s] ( 596/1469) dione gate::tests::test_dm_policy_drop_drops_unknown
+        PASS [   0.044s] ( 597/1469) dione gate::tests::test_file_send_outside_allowed
+        PASS [   0.049s] ( 598/1469) dione gate::tests::test_file_send_state_dir_rejected
+        PASS [   0.038s] ( 599/1469) dione gate::tests::test_guild_no_mention_in_require_mention_drops
+        PASS [   0.044s] ( 600/1469) dione gate::tests::test_guild_not_opted_drops
+        PASS [   0.052s] ( 601/1469) dione gate::tests::test_file_send_symlink_into_state_dir_rejected
+        PASS [   0.040s] ( 602/1469) dione gate::tests::test_guild_opted_in_with_mention_delivers
+        PASS [   0.030s] ( 603/1469) dione gate::tests::test_mention_at_mention
+        PASS [   0.038s] ( 604/1469) dione gate::tests::test_invalid_pk_only_filter_still_rejects_direct_user
+        PASS [   0.046s] ( 605/1469) dione gate::tests::test_guild_per_channel_allow_from
+        PASS [   0.038s] ( 606/1469) dione gate::tests::test_mention_invalid_regex_no_crash
+        PASS [   0.031s] ( 607/1469) dione gate::tests::test_outbound_check_channel_does_not_use_thread_map
+        PASS [   0.041s] ( 608/1469) dione gate::tests::test_mention_reply_to_bot
+        PASS [   0.044s] ( 609/1469) dione gate::tests::test_outbound_allowed_dm
+        PASS [   0.054s] ( 610/1469) dione gate::tests::test_mention_regex_pattern
+        PASS [   0.046s] ( 611/1469) dione gate::tests::test_outbound_allows_opted_in_guild_channel
+        PASS [   0.052s] ( 612/1469) dione gate::tests::test_outbound_allows_dm_channel_in_map
+        PASS [   0.034s] ( 613/1469) dione gate::tests::test_outbound_direct_channel_policy_takes_precedence_over_thread_map
+        PASS [   0.032s] ( 614/1469) dione gate::tests::test_outbound_rejects_channel_not_in_map_nor_config
+        PASS [   0.483s] ( 615/1469) dione gaie::service::tests::test_atom_1b_multirun_backfill_preserves_alias_relations_and_noop_bytes
+        PASS [   0.041s] ( 616/1469) dione gate::tests::test_outbound_rejected_channel
+        PASS [   0.031s] ( 617/1469) dione gate::tests::test_outbound_thread_not_in_map
+        PASS [   0.031s] ( 618/1469) dione gate::tests::test_outbound_thread_parent_not_allowed
+        PASS [   0.041s] ( 619/1469) dione gate::tests::test_outbound_thread_negatively_cached
+        PASS [   0.042s] ( 620/1469) dione gate::tests::test_outbound_thread_parent_allowed
+        PASS [   0.044s] ( 621/1469) dione gate::tests::test_pk_filter_and_explicit_direct_user_admit
+        PASS [   0.036s] ( 622/1469) dione gate::tests::test_sanitize_filename
+        PASS [   0.038s] ( 623/1469) dione gate::tests::test_pk_only_filter_rejects_direct_user
+        PASS [   0.030s] ( 624/1469) dione ingress_ledger::tests::active_retention_is_seven_days_and_capacity_evicts_oldest
+        PASS [   0.033s] ( 625/1469) dione ingress_ledger::tests::active_admission_survives_five_minutes_without_refresh
+        PASS [   0.038s] ( 626/1469) dione ingress_ledger::tests::admission_order_exhaustion_fails_without_evicting_existing_lineage
+        PASS [   0.031s] ( 627/1469) dione ingress_ledger::tests::channel_ref_preserves_and_displays_the_channel_id
+        PASS [   0.043s] ( 628/1469) dione ingress_ledger::tests::delete_batch_is_per_id_atomic_and_idempotent
+        PASS [   0.036s] ( 629/1469) dione ingress_ledger::tests::duplicate_conflict_and_out_of_order_transitions_fail_closed
+        PASS [   0.043s] ( 630/1469) dione ingress_ledger::tests::effective_participant_collapses_represented_transport_identity
+        PASS [   0.033s] ( 631/1469) dione ingress_ledger::tests::tombstone_binding_mismatch_is_rejected_without_suppressing_later_create
+        PASS [   0.038s] ( 632/1469) dione ingress_ledger::tests::passive_edit_rechecks_policy_and_exact_binding
+        PASS [   0.051s] ( 633/1469) dione ingress_ledger::tests::distinct_original_and_repost_ids_never_correlate
+        PASS [   0.048s] ( 634/1469) dione ingress_ledger::tests::lazy_cleanup_does_not_refresh_expiry_tombstone_retention
+        PASS [   0.036s] ( 635/1469) dione ingress_ledger::tests::tombstone_retention_is_bounded_to_one_day
+        PASS [   0.036s] ( 636/1469) dione ingress_ledger::tests::verified_actor_drift_and_transient_unavailable_cannot_rewrite_lineage
+        PASS [   0.032s] ( 637/1469) dione markdown::tests::a_four_space_indented_fence_is_content_not_a_delimiter
+        PASS [   0.036s] ( 638/1469) dione markdown::tests::a_fence_delimiter_does_not_open_an_inline_span
+        PASS [   0.053s] ( 639/1469) dione ingress_ledger::tests::verified_create_rejects_every_single_coordinate_mutation
+        PASS [   0.048s] ( 640/1469) dione markdown::tests::a_heading_ends_the_paragraph_so_the_next_indent_is_code
+        PASS [   0.052s] ( 641/1469) dione markdown::tests::a_quote_inside_a_fence_does_not_silence_the_rest
+        PASS [   0.032s] ( 642/1469) dione markdown::tests::a_quote_is_not_content_and_a_triple_quote_carries_forward
+        PASS [   0.035s] ( 643/1469) dione markdown::tests::an_escaped_backtick_does_not_open_a_span
+        PASS [   0.032s] ( 644/1469) dione markdown::tests::block_scoping_leaves_paragraph_spans_alone
+        PASS [   2.091s] ( 645/1469) dione coordination::tests::stalled_claim_reply_is_unavailable_within_ack_timeout
+        PASS [   0.033s] ( 646/1469) dione markdown::tests::indented_code_cannot_interrupt_a_paragraph
+        PASS [   0.046s] ( 647/1469) dione markdown::tests::fence_transition_is_the_only_fence_grammar
+        PASS [   0.027s] ( 648/1469) dione mcp::dispatch::tests::hook_override_boundary_parses_canonical_names
+        PASS [   0.029s] ( 649/1469) dione mcp::dispatch::tests::hook_override_boundary_rejects_invalid_names_and_shapes
+        PASS [   0.033s] ( 650/1469) dione markdown::tests::indented_code_is_not_content_and_its_backticks_are_literal
+        PASS [   0.162s] ( 651/1469) dione ingress_ledger::tests::arbitrary_lifecycle_sequences_never_admit_passive_without_matching_active
+        PASS [   0.034s] ( 652/1469) dione markdown::tests::quote_scoping_is_the_consumer_s_choice
+        PASS [   0.055s] ( 653/1469) dione mcp::dispatch::tests::parse_id_rejects_zero_accepts_nonzero
+        PASS [   0.032s] ( 654/1469) dione mcp::dispatch::tests::strict_optional_id_rejects_bool
+        PASS [   0.036s] ( 655/1469) dione mcp::dispatch::tests::strict_optional_id_rejects_empty_string
+        PASS [   0.049s] ( 656/1469) dione mcp::dispatch::tests::presence_round_trip_crosses_dispatch_and_composition
+        PASS [   0.039s] ( 657/1469) dione mcp::dispatch::tests::strict_optional_id_absent_yields_none
+        PASS [   0.049s] ( 658/1469) dione mcp::dispatch::tests::parse_limit_always_in_range
+        PASS [   0.042s] ( 659/1469) dione mcp::dispatch::tests::strict_optional_id_rejects_array
+        PASS [   0.069s] ( 660/1469) dione mcp::dispatch::tests::parse_optional_id_rejects_zero_accepts_nonzero
+        PASS [   1.204s] ( 661/1469) dione gaie::archive::tests::prop_gaie_archive_rejects_archive_duplicate_id
+        PASS [   0.068s] ( 662/1469) dione mcp::dispatch::tests::parse_optional_id_absent_yields_none
+        PASS [   0.040s] ( 663/1469) dione mcp::dispatch::tests::strict_optional_id_valid_snowflake
+        PASS [   0.044s] ( 664/1469) dione mcp::dispatch::tests::strict_optional_id_rejects_object
+        PASS [   1.226s] ( 665/1469) dione gaie::archive::tests::prop_gaie_archive_rejects_nonmonotonic_sequence
+        PASS [   0.049s] ( 666/1469) dione mcp::dispatch::tests::strict_optional_id_rejects_zero
+        PASS [   0.062s] ( 667/1469) dione mcp::dispatch::tests::strict_optional_id_rejects_non_numeric_string
+        PASS [   0.063s] ( 668/1469) dione mcp::dispatch::tests::strict_optional_id_rejects_null
+        PASS [   0.046s] ( 669/1469) dione mcp::ids::tests::round_trips_to_serenity_ids
+        PASS [   0.066s] ( 670/1469) dione mcp::ids::tests::accepts_nonzero
+        PASS [   0.066s] ( 671/1469) dione mcp::ids::tests::rejects_zero
+        PASS [   0.051s] ( 672/1469) dione mcp::notifications::tests::coordination_promoted_event_serializes_without_reply_fields
+        PASS [   1.261s] ( 673/1469) dione gaie::archive::tests::prop_gaie_archive_valid_batch_round_trips
+        PASS [   0.050s] ( 674/1469) dione mcp::notifications::tests::message_envelope_has_no_application_transport_tells
+        PASS [   0.072s] ( 675/1469) dione mcp::notifications::tests::coordination_done_event_serializes_with_metadata
+        PASS [   0.049s] ( 676/1469) dione mcp::notifications::tests::test_message_delete_omits_thread_parent_id_when_none
+        PASS [   0.069s] ( 677/1469) dione mcp::notifications::tests::disabled_evidence_projection_preserves_visible_content_only
+        PASS [   0.068s] ( 678/1469) dione mcp::notifications::tests::message_edit_projects_legacy_evidence_as_citations_and_removal_clears_it
+        PASS [   0.062s] ( 679/1469) dione mcp::notifications::tests::test_message_delete_includes_thread_parent_id
+        PASS [   0.044s] ( 680/1469) dione mcp::notifications::tests::test_message_edit_omits_thread_parent_id_when_none
+        PASS [   0.042s] ( 681/1469) dione mcp::notifications::tests::test_message_includes_bells_when_present
+        PASS [   0.050s] ( 682/1469) dione mcp::notifications::tests::test_message_edit_omits_reply_to_message_id_when_none
+        PASS [   0.055s] ( 683/1469) dione mcp::notifications::tests::test_message_edit_includes_thread_parent_id
+        PASS [   0.067s] ( 684/1469) dione mcp::notifications::tests::test_message_edit_includes_reply_to_message_id
+        PASS [   0.056s] ( 685/1469) dione mcp::notifications::tests::test_message_includes_reply_context
+        PASS [   0.050s] ( 686/1469) dione mcp::notifications::tests::test_message_includes_reply_to_message_id
+        PASS [   0.051s] ( 687/1469) dione mcp::notifications::tests::test_message_omits_bells_when_none
+        PASS [   0.058s] ( 688/1469) dione mcp::notifications::tests::test_message_includes_thread_parent_id
+        PASS [   0.042s] ( 689/1469) dione mcp::notifications::tests::test_message_omits_reply_context_when_none
+        PASS [   0.043s] ( 690/1469) dione mcp::notifications::tests::test_message_omits_reply_to_message_id_when_none
+        PASS [   0.047s] ( 691/1469) dione mcp::notifications::tests::test_message_omits_reply_context_but_keeps_reply_to_message_id
+        PASS [   0.046s] ( 692/1469) dione mcp::protocol::tests::claim_and_citation_handle_schemas_are_exposed_only_when_enabled
+        PASS [   0.055s] ( 693/1469) dione mcp::notifications::tests::test_message_omits_preview_but_keeps_author
+        PASS [   0.061s] ( 694/1469) dione mcp::notifications::tests::test_message_omits_thread_parent_id_when_none
+        PASS [   0.049s] ( 695/1469) dione mcp::protocol::tests::fetch_messages_schema_documents_mutual_exclusion
+        PASS [   0.041s] ( 696/1469) dione mcp::protocol::tests::fetch_messages_schema_has_cursor_fields
+        PASS [   0.050s] ( 697/1469) dione mcp::protocol::tests::fetch_messages_schema_documents_ordering
+        PASS [   0.062s] ( 698/1469) dione mcp::protocol::tests::fetch_messages_schema_cursor_descriptions_mention_exclusivity
+        PASS [   0.080s] ( 699/1469) dione mcp::protocol::tests::presence_tools_are_listed_with_their_schemas
+        PASS [   0.222s] ( 700/1469) dione mcp::server::attention_tests::boundary_acceptance::a04_production_ingress_gate_receipts_cover_denied_and_muted_direct_variants
+        PASS [   1.598s] ( 701/1469) dione gaie::archive::tests::prop_gaie_archive_arbitrary_interior_line_prefix_mutation_fails_closed
+        PASS [   0.272s] ( 702/1469) dione mcp::server::attention_tests::context_cycles_are_unknown_without_duplicating_the_trigger
+        PASS [   0.315s] ( 703/1469) dione mcp::server::attention_tests::fresh_ledger_disallowed_bot_ancestor_is_not_exported_or_derived
+        PASS [   0.332s] ( 704/1469) dione mcp::server::attention_tests::feedback_authority_is_rechecked_after_live_validation_and_silence_is_unlabeled
+        PASS [   0.227s] ( 705/1469) dione mcp::server::attention_tests::lifecycle_acceptance::denied_antecedent_stays_absent_in_the_same_provider_fault_fallback_trace
+        PASS [   0.480s] ( 706/1469) dione mcp::server::attention_tests::boundary_acceptance::a02_provider_ineligible_ancestor_is_excluded_and_forces_ordinary_delivery
+        PASS [   0.526s] ( 707/1469) dione mcp::server::attention_tests::boundary_acceptance::a01_absent_explicit_off_and_emergency_off_have_the_exact_same_sink_and_no_provider
+        PASS [   0.547s] ( 708/1469) dione mcp::server::attention_tests::boundary_acceptance::a02_log_and_on_ineligible_rooms_are_exact_off_delivery_without_provider_requests
+        PASS [   0.533s] ( 709/1469) dione mcp::server::attention_tests::boundary_acceptance::a07_missing_and_stale_briefs_are_unknown_with_exact_off_delivery
+        PASS [   0.203s] ( 710/1469) dione mcp::server::attention_tests::lifecycle_acceptance::known_deleted_parent_is_withheld_at_provider_capture_even_if_source_http_is_stale
+        PASS [   0.374s] ( 711/1469) dione mcp::server::attention_tests::lifecycle_acceptance::duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt
+        PASS [   0.605s] ( 712/1469) dione mcp::server::attention_tests::boundary_acceptance::a05_log_provider_failure_keeps_the_exact_off_order_and_sink_envelopes
+        PASS [   0.694s] ( 713/1469) dione mcp::server::attention_tests::boundary_acceptance::a05_log_sink_matches_off_while_y_finishes_before_x_and_direct_does_not_wait
+        PASS [   3.053s] ( 714/1469) dione coordination::tests::third_seat_outlasts_two_silent_leases
+        PASS [   0.322s] ( 715/1469) dione mcp::server::attention_tests::native_context_is_exact_and_cross_room_or_unresolved_context_remains_unknown
+        PASS [   2.481s] ( 716/1469) dione gaie::archive::tests::prop_gaie_archive_arbitrary_torn_tail_preserves_committed_prefix
+        PASS [   0.572s] ( 717/1469) dione mcp::server::attention_tests::missing_evidence_media_and_untrusted_controls_never_become_enforcement
+        PASS [   0.247s] ( 718/1469) dione mcp::server::attention_tests::retrieval_and_feedback_are_withdrawn_when_current_sender_access_is_revoked
+        PASS [   0.098s] ( 719/1469) dione mcp::server::tests::claude_code_mode_always_selects_mcp_stdout
+        PASS [   0.159s] ( 720/1469) dione mcp::server::attention_tests::source_version_changed_before_evaluation_cannot_emit_the_old_excerpt
+        PASS [   0.046s] ( 721/1469) dione mcp::server::tests::codex_mode_selects_durable_event_queue
+        PASS [   0.053s] ( 722/1469) dione mcp::server::tests::codex_mode_requires_durable_event_queue
+        PASS [   0.031s] ( 723/1469) dione mcp::server::tests::direct_and_represented_same_human_share_the_actual_rate_limit_bucket
+        PASS [   0.761s] ( 724/1469) dione mcp::server::attention_tests::off_and_log_share_actual_forwarding_while_direct_work_bypasses_a_held_judgment
+        PASS [   0.044s] ( 725/1469) dione mcp::server::tests::extract_delay_message_delete_uses_channel_config
+        PASS [   0.093s] ( 726/1469) dione mcp::server::tests::disabled_evidence_delivery_preserves_text_without_projection
+        PASS [   0.030s] ( 727/1469) dione mcp::server::tests::extract_delay_message_uses_channel_config
+        PASS [   0.043s] ( 728/1469) dione mcp::server::tests::extract_delay_message_edit_uses_channel_config
+        PASS [   0.044s] ( 729/1469) dione mcp::server::tests::extract_delay_non_channel_event_is_zero
+        PASS [   0.038s] ( 730/1469) dione mcp::server::tests::extract_delay_reaction_uses_channel_config
+        PASS [   0.031s] ( 731/1469) dione mcp::server::tests::immediate_buffer_result_dereferences_to_notification
+        PASS [   0.032s] ( 732/1469) dione mcp::server::tests::extract_delay_unconfigured_channel_falls_back_to_global
+        PASS [   0.038s] ( 733/1469) dione mcp::server::tests::messaging_context_uses_process_installed_pipeline
+        PASS [   0.030s] ( 734/1469) dione mcp::tools::bot_state::tests::get_presence_before_any_request_reports_unset
+        PASS [   0.073s] ( 735/1469) dione mcp::tools::access::tests::unknown_config_durability_retains_the_access_request_for_retry
+        PASS [   0.035s] ( 736/1469) dione mcp::tools::bot_state::tests::set_presence_applies_synchronously_even_with_a_blocked_consumer
+        PASS [   0.039s] ( 737/1469) dione mcp::tools::bot_state::tests::get_presence_reads_back_the_last_request
+        PASS [   0.035s] ( 738/1469) dione mcp::tools::bot_state::tests::set_presence_without_a_presence_store_falls_back_to_the_queue
+        PASS [   1.338s] ( 739/1469) dione mcp::server::attention_tests::lifecycle_acceptance::invalid_candidate_membership_is_rejected_before_promotion
+        PASS [   0.040s] ( 740/1469) dione mcp::tools::bot_state::tests::set_presence_rejects_invalid_input_before_touching_state
+        PASS [   0.035s] ( 741/1469) dione mcp::tools::management::tests::thread_allowed_via_record_thread_parent
+        PASS [   0.041s] ( 742/1469) dione mcp::tools::management::tests::configured_channel_is_allowed
+        PASS [   0.377s] ( 743/1469) dione mcp::server::tests::evidence_burst_overflow_reaches_real_sink_losslessly_in_fifo_order
+        PASS [   0.036s] ( 744/1469) dione mcp::tools::management::tests::unknown_channel_is_denied
+        PASS [   0.046s] ( 745/1469) dione mcp::tools::management::tests::thread_denied_when_parent_not_in_config
+        PASS [   0.094s] ( 746/1469) dione mcp::tools::management::tests::management_ops_require_ingress_for_old_non_own_targets
+        PASS [   1.228s] ( 747/1469) dione mcp::server::attention_tests::mode_transitions_cancel_unfinished_judgments_and_preserve_new_work
+        PASS [   0.673s] ( 748/1469) dione mcp::server::attention_tests::timeout_and_metadata_failure_leave_direct_and_ambient_baseline_delivery_live
+        PASS [   0.066s] ( 749/1469) dione mcp::tools::messaging::tests::attachment_download_concurrent_names_preserve_returned_bytes
+        PASS [   0.056s] ( 750/1469) dione mcp::tools::messaging::tests::attachment_download_long_names_preserve_concurrent_and_existing_bytes
+        PASS [   0.079s] ( 751/1469) dione mcp::tools::messaging::tests::attachment_download_does_not_follow_existing_symlinks
+        PASS [   1.761s] ( 752/1469) dione mcp::server::attention_tests::lifecycle_acceptance::deleted_deferred_source_is_absent_from_serialized_denial_and_sink_transcript
+        PASS [   0.064s] ( 753/1469) dione mcp::tools::messaging::tests::attachment_download_skips_existing_directories
+        PASS [   0.072s] ( 754/1469) dione mcp::tools::messaging::tests::attachment_download_sanitizes_names_and_keeps_partial_success
+        PASS [   0.077s] ( 755/1469) dione mcp::tools::messaging::tests::attachment_download_repeated_names_preserve_returned_bytes
+        PASS [   0.038s] ( 756/1469) dione mcp::tools::messaging::tests::bounce_reason_matches_journal_reason_shape
+        PASS [   0.087s] ( 757/1469) dione mcp::tools::messaging::tests::bounce_json_wire_shape_chained
+        PASS [   0.036s] ( 758/1469) dione mcp::tools::messaging::tests::build_fetch_response_has_more_when_full_page
+        PASS [   0.052s] ( 759/1469) dione mcp::tools::messaging::tests::build_fetch_response_empty_page
+        PASS [   0.049s] ( 760/1469) dione mcp::tools::messaging::tests::build_fetch_response_no_has_more_on_short_page
+        PASS [   0.072s] ( 761/1469) dione mcp::tools::messaging::tests::build_fetch_response_includes_metadata_with_pagination
+        PASS [   0.046s] ( 762/1469) dione mcp::tools::messaging::tests::build_fetch_response_sorts_oldest_first
+        PASS [   0.034s] ( 763/1469) dione mcp::tools::messaging::tests::build_pins_response_handles_empty_channels
+        PASS [   0.062s] ( 764/1469) dione mcp::tools::messaging::tests::build_fetch_response_no_metadata_without_pagination
+        PASS [   0.051s] ( 765/1469) dione mcp::tools::messaging::tests::build_pins_response_sorts_oldest_first_and_counts_messages
+        PASS [   0.148s] ( 766/1469) dione mcp::tools::messaging::tests::bounce_json_wire_shape_plain
+        PASS [   0.047s] ( 767/1469) dione mcp::tools::messaging::tests::captionless_send_file_rejects_hook_overrides_before_file_access
+        PASS [   0.059s] ( 768/1469) dione mcp::tools::messaging::tests::canonical_fallback_checks_active_mute_and_resolves_missing_rest_guild
+        PASS [   0.061s] ( 769/1469) dione mcp::tools::messaging::tests::canonical_fallback_rejects_filtered_bot_and_dropped_reply_chain
+        PASS [   0.038s] ( 770/1469) dione mcp::tools::messaging::tests::channel_not_in_config_or_state_is_denied
+        PASS [   0.043s] ( 771/1469) dione mcp::tools::messaging::tests::channel_without_coordinate_makes_no_claim
+        PASS [   0.036s] ( 772/1469) dione mcp::tools::messaging::tests::configured_channel_is_allowed
+        PASS [   0.049s] ( 773/1469) dione mcp::tools::messaging::tests::configured_receipt_failure_preserves_the_retrieved_message
+        PASS [   0.037s] ( 774/1469) dione mcp::tools::messaging::tests::coordination_without_author_id_uses_gateway_bot_id
+        PASS [   0.047s] ( 775/1469) dione mcp::tools::messaging::tests::disabled_outbound_sentexes_are_a_text_no_op
+        PASS [   0.043s] ( 776/1469) dione mcp::tools::messaging::tests::dm_channel_allowed_via_record_dm_channel
+        PASS [   0.041s] ( 777/1469) dione mcp::tools::messaging::tests::dm_preflight_uses_typed_recipient_destination
+        PASS [   0.100s] ( 778/1469) dione mcp::tools::messaging::tests::coordination_orders_two_constructs_one_proceed_one_wait
+        PASS [   0.105s] ( 779/1469) dione mcp::tools::messaging::tests::coordinated_reply_reports_done_after_send
+        PASS [   0.047s] ( 780/1469) dione mcp::tools::messaging::tests::done_report_does_not_block_on_a_stalled_server
+        PASS [   0.063s] ( 781/1469) dione mcp::tools::messaging::tests::explicit_get_message_writes_receipt_only_when_vaelii_url_is_configured
+        PASS [   0.040s] ( 782/1469) dione mcp::tools::messaging::tests::first_contact_dm_branch_preserves_role_separated_sentex_receipt
+        PASS [   0.224s] ( 783/1469) dione mcp::tools::messaging::tests::celebrate_self_react_notification_reaches_event_stream
+        PASS [   0.035s] ( 784/1469) dione mcp::tools::messaging::tests::get_message_and_fetch_share_role_separated_sentex_projection
+        PASS [   0.107s] ( 785/1469) dione mcp::tools::messaging::tests::failed_delivery_releases_the_claim
+        PASS [   0.052s] ( 786/1469) dione mcp::tools::messaging::tests::ignored_author_is_not_admitted_by_canonical_lookup
+        PASS [   0.062s] ( 787/1469) dione mcp::tools::messaging::tests::hook_refused_reply_does_not_hold_the_claim
+        PASS [   0.054s] ( 788/1469) dione mcp::tools::messaging::tests::inaccessible_old_target_does_not_raise_phantom_canary
+        PASS [   0.049s] ( 789/1469) dione mcp::tools::messaging::tests::ingress_rejections_route_alerts_by_verdict
+        PASS [   0.056s] ( 790/1469) dione mcp::tools::messaging::tests::ingress_rejections_do_not_reach_discord_mutation
+        PASS [   3.071s] ( 791/1469) dione gaie::service::tests::test_incremental_backfill_paginates_backward_over_150_new_messages_exactly_once
+        PASS [   0.061s] ( 792/1469) dione mcp::tools::messaging::tests::live_attachment_caption_path_runs_pre_send_pipeline
+        PASS [   0.036s] ( 793/1469) dione mcp::tools::messaging::tests::live_context_carries_construct_author_and_explicit_unknown_guild
+        PASS [   0.109s] ( 794/1469) dione mcp::tools::messaging::tests::incidental_fetch_does_not_write_a_vaelii_receipt
+        PASS [   0.053s] ( 795/1469) dione mcp::tools::messaging::tests::live_dm_path_runs_pre_send_pipeline_before_channel_creation
+        PASS [   0.055s] ( 796/1469) dione mcp::tools::messaging::tests::live_edit_path_runs_pre_send_pipeline
+        PASS [   0.046s] ( 797/1469) dione mcp::tools::messaging::tests::live_reply_path_runs_pre_send_pipeline
+        PASS [   1.853s] ( 798/1469) dione mcp::server::attention_tests::lifecycle_acceptance::revoked_bot_is_fenced_before_final_delivery_and_offline_pending_recovery
+        PASS [   0.053s] ( 799/1469) dione mcp::tools::messaging::tests::mention_gated_channel_rejects_unmentioned_canonical_target
+        PASS [   0.059s] ( 800/1469) dione mcp::tools::messaging::tests::live_reply_path_verifies_ingress_classifications
+        PASS [   0.046s] ( 801/1469) dione mcp::tools::messaging::tests::mid_message_sentex_prose_before_an_unrelated_bracket_is_allowed
+        PASS [   0.047s] ( 802/1469) dione mcp::tools::messaging::tests::new_since_count_matches_returned_messages
+        PASS [   0.054s] ( 803/1469) dione mcp::tools::messaging::tests::message_json_carries_reply_linkage_only_for_replies
+        PASS [   0.333s] ( 804/1469) dione mcp::tools::messaging::tests::dm_redirect_is_prepared_once_and_resolved_without_rerunning_hooks
+        PASS [   0.051s] ( 805/1469) dione mcp::tools::messaging::tests::new_since_empty_when_caught_up
+        PASS [   0.054s] ( 806/1469) dione mcp::tools::messaging::tests::new_since_has_more_set_at_exactly_limit
+        PASS [   0.046s] ( 807/1469) dione mcp::tools::messaging::tests::new_since_has_more_unset_below_limit
+        PASS [   0.040s] ( 808/1469) dione mcp::tools::messaging::tests::new_since_message_shape_matches_fetch_messages
+        PASS [   0.672s] ( 809/1469) dione mcp::tools::messaging::tests::attachment_download_long_names_preserve_returned_bytes
+        PASS [   0.037s] ( 810/1469) dione mcp::tools::messaging::tests::new_since_zero_limit_never_signals_more
+        PASS [   0.041s] ( 811/1469) dione mcp::tools::messaging::tests::new_since_sorts_oldest_first
+        PASS [   0.061s] ( 812/1469) dione mcp::tools::messaging::tests::ordered_sentex_metadata_and_transport_reach_hooks_and_final_audit_context
+        PASS [   0.042s] ( 813/1469) dione mcp::tools::messaging::tests::own_send_exemption_covers_unknown_and_never_a_spoof
+        PASS [   0.062s] ( 814/1469) dione mcp::tools::messaging::tests::ordinary_react_does_not_emit_synthetic_notifications
+        PASS [   0.042s] ( 815/1469) dione mcp::tools::messaging::tests::parse_reaction_type_passes_unicode_through
+        PASS [   0.063s] ( 816/1469) dione mcp::tools::messaging::tests::outbound_surface_strings_are_canonical
+        PASS [   0.059s] ( 817/1469) dione mcp::tools::messaging::tests::parse_reaction_type_rejects_zero_animated_emoji_id
+        PASS [   0.069s] ( 818/1469) dione mcp::tools::messaging::tests::parse_reaction_type_accepts_valid_custom_emoji
+        PASS [   0.077s] ( 819/1469) dione mcp::tools::messaging::tests::parse_reaction_type_rejects_zero_custom_emoji_id
+        PASS [   0.046s] ( 820/1469) dione mcp::tools::messaging::tests::pre_send_hot_reload_disabled_to_enabled_applies_to_next_context
+        PASS [   0.056s] ( 821/1469) dione mcp::tools::messaging::tests::pre_send_hot_reload_enabled_to_disabled_applies_to_next_context
+        PASS [   0.063s] ( 822/1469) dione mcp::tools::messaging::tests::pre_send_rewrite_cannot_inject_an_unaudited_sentex_locator
+        PASS [   0.049s] ( 823/1469) dione mcp::tools::messaging::tests::raw_terminal_sentex_locators_are_rejected_before_hooks_run
+        PASS [   0.042s] ( 824/1469) dione mcp::tools::messaging::tests::react_exempts_recorded_own_send_and_blocks_non_own
+        PASS [   0.042s] ( 825/1469) dione mcp::tools::messaging::tests::react_to_canonical_message_outside_ingress_window
+        PASS [   0.075s] ( 826/1469) dione mcp::tools::messaging::tests::raw_terminal_sentex_locators_cannot_bypass_structured_handle_input
+        PASS [   0.121s] ( 827/1469) dione mcp::tools::messaging::tests::partly_delivered_reply_reports_done_not_release
+        PASS [   0.046s] ( 828/1469) dione mcp::tools::messaging::tests::resolve_pagination_after_yields_after
+        PASS [   0.054s] ( 829/1469) dione mcp::tools::messaging::tests::resolve_pagination_both_is_error
+        PASS [   0.043s] ( 830/1469) dione mcp::tools::messaging::tests::resolve_pagination_neither_yields_none
+        PASS [   0.092s] ( 831/1469) dione mcp::tools::messaging::tests::reply_to_canonical_message_outside_ingress_window
+        PASS [   0.052s] ( 832/1469) dione mcp::tools::messaging::tests::sentex_bearing_multi_chunk_reply_fails_before_discord_delivery
+        PASS [   0.086s] ( 833/1469) dione mcp::tools::messaging::tests::resolve_pagination_before_yields_before
+        PASS [   0.135s] ( 834/1469) dione mcp::tools::messaging::tests::reply_and_react_respect_global_mute_on_old_canonical_targets
+        PASS [   0.092s] ( 835/1469) dione mcp::tools::messaging::tests::restricted_channel_does_not_admit_old_message_by_existence_alone
+        PASS [   0.058s] ( 836/1469) dione mcp::tools::messaging::tests::sentex_bearing_reply_cannot_enter_held_lifecycle
+        PASS [   0.067s] ( 837/1469) dione mcp::tools::messaging::tests::sentex_projection_is_absent_when_evidence_markers_are_disabled
+        PASS [   0.037s] ( 838/1469) dione mcp::tools::messaging::tests::unknown_mcp_hook_override_is_rejected_explicitly
+        PASS [   0.089s] ( 839/1469) dione mcp::tools::messaging::tests::sentex_bearing_rephrase_is_refused_without_consuming_handle
+        PASS [   0.080s] ( 840/1469) dione mcp::tools::messaging::tests::thread_under_coordinated_channel_is_coordinated
+        PASS [   0.048s] ( 841/1469) dione mcp::tools::messaging::tests::unreachable_coordinator_fails_open_or_closed_as_configured
+        PASS [   0.055s] ( 842/1469) dione mcp::tools::messaging::tests::unledgered_management_attempt_alerts_without_claiming_discord_404
+        PASS [   0.046s] ( 843/1469) dione mcp::tools::messaging::tests::voice_before_tts_seam_runs_pre_send_pipeline
+        PASS [   0.047s] ( 844/1469) dione mcp::tools::messaging::tests::voice_redirect_is_rejected_instead_of_silently_discarded
+        PASS [   0.054s] ( 845/1469) dione mcp::tools::render::tests::captionless_render_to_channel_rejects_hook_overrides_before_rendering
+        PASS [   0.042s] ( 846/1469) dione mcp::tools::search::tests::filter_results_has_more_reflects_raw_count_not_filtered
+        PASS [   0.041s] ( 847/1469) dione mcp::tools::search::tests::filter_results_passes_dm_channel
+        PASS [   0.059s] ( 848/1469) dione mcp::tools::search::tests::filter_results_omits_unconfigured_channels
+        PASS [   2.323s] ( 849/1469) dione mcp::server::attention_tests::lifecycle_acceptance::restart_recovers_held_work_and_distinguishes_confirmed_from_uncertain_receipts
+        PASS [   0.050s] ( 850/1469) dione mcp::tools::search::tests::filter_results_passes_thread_of_configured_channel
+        PASS [   0.045s] ( 851/1469) dione mcp::tools::search::tests::filter_results_produces_distinct_messages
+        PASS [   0.319s] ( 852/1469) dione mcp::tools::messaging::tests::proptests::new_since_response_invariants
+        PASS [   0.045s] ( 853/1469) dione mcp::tools::search::tests::proptests::search_offset_invalid_rejects
+        PASS [   0.029s] ( 854/1469) dione mcp::tools::search::tests::search_has_display
+        PASS [   0.069s] ( 855/1469) dione mcp::tools::search::tests::proptests::search_limit_invalid_rejects
+        PASS [   0.043s] ( 856/1469) dione mcp::tools::search::tests::search_limit_accepts_valid_range
+        PASS [   0.049s] ( 857/1469) dione mcp::tools::search::tests::search_has_deserializes_all_variants
+        PASS [   0.077s] ( 858/1469) dione mcp::tools::search::tests::proptests::search_limit_valid_range
+        PASS [   0.059s] ( 859/1469) dione mcp::tools::search::tests::proptests::search_offset_valid_range
+        PASS [   0.040s] ( 860/1469) dione mcp::tools::search::tests::search_limit_default_is_25
+        PASS [   2.321s] ( 861/1469) dione mcp::server::attention_tests::lifecycle_acceptance::unavailable_final_guard_retries_committed_fifo_without_replay_or_source_leakage
+        PASS [   0.038s] ( 862/1469) dione mcp::tools::search::tests::search_limit_deserializes_from_json
+        PASS [   0.043s] ( 863/1469) dione mcp::tools::search::tests::search_limit_rejects_over_25
+        PASS [   0.048s] ( 864/1469) dione mcp::tools::search::tests::search_limit_rejects_invalid_json
+        PASS [   0.047s] ( 865/1469) dione mcp::tools::search::tests::search_limit_rejects_zero
+        PASS [   0.048s] ( 866/1469) dione mcp::tools::search::tests::search_offset_default_is_0
+        PASS [   0.055s] ( 867/1469) dione mcp::tools::search::tests::search_offset_accepts_valid_range
+        PASS [   0.049s] ( 868/1469) dione mcp::tools::search::tests::search_offset_rejects_over_9975
+        PASS [   0.049s] ( 869/1469) dione mcp::tools::search::tests::search_offset_deserializes_from_json
+        PASS [   0.053s] ( 870/1469) dione mcp::tools::search::tests::search_params_deserializes_full
+        PASS [   0.055s] ( 871/1469) dione mcp::tools::search::tests::search_params_deserializes_id_arrays
+        PASS [   0.046s] ( 872/1469) dione mcp::tools::search::tests::search_params_deserializes_numeric_ids
+        PASS [   0.051s] ( 873/1469) dione mcp::tools::search::tests::search_params_deserializes_minimal
+        PASS [   0.043s] ( 874/1469) dione mcp::tools::search::tests::search_params_has_any_filter_after
+        PASS [   0.036s] ( 875/1469) dione mcp::tools::search::tests::search_params_has_any_filter_before
+        PASS [   0.046s] ( 876/1469) dione mcp::tools::search::tests::search_params_has_any_filter_author_id
+        PASS [   0.040s] ( 877/1469) dione mcp::tools::search::tests::search_params_has_any_filter_content
+        PASS [   0.047s] ( 878/1469) dione mcp::tools::search::tests::search_params_has_any_filter_channel
+        PASS [   0.047s] ( 879/1469) dione mcp::tools::search::tests::search_params_has_any_filter_empty
+        PASS [   0.031s] ( 880/1469) dione mcp::tools::search::tests::search_params_has_any_filter_pinned
+        PASS [   0.044s] ( 881/1469) dione mcp::tools::search::tests::search_params_has_any_filter_has
+        PASS [   0.033s] ( 882/1469) dione mcp::tools::search::tests::search_params_has_any_filter_sort_by_alone_is_not_filter
+        PASS [   0.034s] ( 883/1469) dione mcp::tools::search::tests::search_params_has_any_filter_sort_order_alone_is_not_filter
+        PASS [   0.054s] ( 884/1469) dione mcp::tools::search::tests::search_params_has_any_filter_mentions
+        PASS [   0.043s] ( 885/1469) dione mcp::tools::search::tests::search_params_ignores_unknown_fields
+        PASS [   0.031s] ( 886/1469) dione mcp::tools::search::tests::search_params_rejects_zero_id
+        PASS [   0.045s] ( 887/1469) dione mcp::tools::search::tests::search_params_rejects_non_numeric_id
+        PASS [   0.034s] ( 888/1469) dione mcp::tools::search::tests::search_timestamp_before_epoch_is_error
+        PASS [   0.032s] ( 889/1469) dione mcp::tools::search::tests::search_timestamp_deserializes_date_string
+        PASS [   0.042s] ( 890/1469) dione mcp::tools::search::tests::search_timestamp_date_to_snowflake
+        PASS [   0.032s] ( 891/1469) dione mcp::tools::search::tests::search_timestamp_deserializes_snowflake_number
+        PASS [   0.040s] ( 892/1469) dione mcp::tools::search::tests::search_timestamp_deserializes_snowflake_string
+        PASS [   0.033s] ( 893/1469) dione mcp::tools::search::tests::search_timestamp_message_id_passthrough
+        PASS [   0.042s] ( 894/1469) dione mcp::tools::search::tests::search_timestamp_discord_epoch
+        PASS [   0.029s] ( 895/1469) dione mcp::tools::search::tests::sort_by_deserializes
+        PASS [   0.042s] ( 896/1469) dione mcp::tools::search::tests::search_timestamp_rejects_invalid
+        PASS [   0.036s] ( 897/1469) dione mcp::tools::search::tests::sort_by_display
+        PASS [   0.035s] ( 898/1469) dione mcp::tools::search::tests::sort_order_deserializes
+        PASS [   0.041s] ( 899/1469) dione mcp::tools::search::tests::sort_order_display
+        PASS [   0.029s] ( 900/1469) dione mute_store::tests::apply_receipt_mute_inserts_entry
+        PASS [   0.034s] ( 901/1469) dione mute_store::tests::apply_receipt_expire_removes_entry
+        PASS [   0.039s] ( 902/1469) dione mute_store::tests::apply_receipt_unmute_removes_entry
+        PASS [   0.035s] ( 903/1469) dione mute_store::tests::expired_mute_is_not_active
+        PASS [   0.060s] ( 904/1469) dione mute_store::tests::active_mute_is_active
+        PASS [   0.048s] ( 905/1469) dione mute_store::tests::cutoff_event_id_is_deterministic
+        PASS [   0.038s] ( 906/1469) dione mute_store::tests::is_guild_muted_returns_false_for_unknown_guild
+        PASS [   0.045s] ( 907/1469) dione mute_store::tests::load_always_replays_receipt_log
+        PASS [   0.061s] ( 908/1469) dione mute_store::tests::failed_reconciliation_leaves_entry_for_retry
+        PASS [   0.066s] ( 909/1469) dione mute_store::tests::earlier_deadline_mute_wakes_scheduler
+        PASS [   0.049s] ( 910/1469) dione mute_store::tests::list_muted_returns_only_active
+        PASS [   0.043s] ( 911/1469) dione mute_store::tests::load_starts_empty_when_no_receipt_log
+        PASS [   0.032s] ( 912/1469) dione mute_store::tests::mute_rejects_ttl_over_max
+        PASS [   0.059s] ( 913/1469) dione mute_store::tests::mute_rejects_shorter_ttl
+        PASS [   0.069s] ( 914/1469) dione mute_store::tests::mute_and_unmute_roundtrip
+        PASS [   0.042s] ( 915/1469) dione mute_store::tests::receipt_append_failure_prevents_state_change
+        PASS [   0.073s] ( 916/1469) dione mute_store::tests::mute_allows_extension
+        PASS [   0.054s] ( 917/1469) dione mute_store::tests::persistence_roundtrip_via_receipt_log
+        PASS [   0.056s] ( 918/1469) dione mute_store::tests::overdue_entries_trigger_immediate_reconciliation
+        PASS [   0.050s] ( 919/1469) dione mute_store::tests::receipt_log_records_mute_and_unmute
+        PASS [   0.062s] ( 920/1469) dione mute_store::tests::receipt_log_records_extend
+        PASS [   0.045s] ( 921/1469) dione mute_store::tests::reconcile_expiries_emits_expire_receipts
+        PASS [   0.032s] ( 922/1469) dione mute_store::tests::reconcile_expiries_noop_when_all_active
+        PASS [   0.032s] ( 923/1469) dione nameplates::tests::test_is_excluded
+        PASS [   0.048s] ( 924/1469) dione mute_store::tests::replay_receipt_log_rebuilds_state
+        PASS [   0.054s] ( 925/1469) dione mute_store::tests::scheduler_retries_after_failure_and_commits_on_recovery
+        PASS [   0.037s] ( 926/1469) dione nameplates::tests::test_parse_no_pronouns
+        PASS [   0.039s] ( 927/1469) dione nameplates::tests::test_parse_multiple_pronouns
+        PASS [   0.046s] ( 928/1469) dione nameplates::tests::test_parse_empty_nameplates
+        PASS [   0.056s] ( 929/1469) dione mute_store::tests::unmute_nonexistent_guild_errors
+        PASS [   0.045s] ( 930/1469) dione nameplates::tests::test_parse_nameplates_yaml
+        PASS [   0.033s] ( 931/1469) dione nameplates::tests::test_sanitize_strips_bidi
+        PASS [   0.078s] ( 932/1469) dione mute_store::tests::startup_reconciles_expired_entries
+        PASS [   0.041s] ( 933/1469) dione nameplates::tests::test_sanitize_strips_dangerous_chars
+        PASS [   0.036s] ( 934/1469) dione nameplates::tests::test_service_enriches_with_single_pronoun
+        PASS [   0.035s] ( 935/1469) dione nameplates::tests::test_service_no_pronouns_returns_original
+        PASS [   0.049s] ( 936/1469) dione nameplates::tests::test_service_enriches_with_multiple_pronouns
+        PASS [   0.037s] ( 937/1469) dione no_rly::consent::tests::bounce_at_capacity_evicts_entry_closest_to_expiry
+        PASS [   0.049s] ( 938/1469) dione nameplates::tests::test_service_no_nameplate_returns_original
+        PASS [   0.047s] ( 939/1469) dione no_rly::consent::tests::bounce_treats_zero_max_pending_as_one
+        PASS [   0.036s] ( 940/1469) dione no_rly::consent::tests::drain_shutdown_skips_an_in_flight_send_and_never_double_journals
+        PASS [   0.051s] ( 941/1469) dione no_rly::consent::tests::concurrent_releases_on_one_handle_yield_exactly_one_send
+        PASS [   0.062s] ( 942/1469) dione no_rly::consent::tests::drain_shutdown_journals_pending_as_expired
+        PASS [   0.047s] ( 943/1469) dione no_rly::consent::tests::expire_due_journals_and_empties
+        PASS [   0.049s] ( 944/1469) dione no_rly::consent::tests::failed_rephrase_delivery_second_rephrase_operates_on_replacement
+        PASS [   0.032s] ( 945/1469) dione no_rly::consent::tests::partial_delivery_retry_resumes_from_the_remainder
+        PASS [   0.039s] ( 946/1469) dione no_rly::consent::tests::failed_send_leaves_handle_live_for_retry
+        PASS [   0.058s] ( 947/1469) dione no_rly::consent::tests::failed_rephrase_delivery_retry_sends_replacement_not_original
+        PASS [   0.050s] ( 948/1469) dione no_rly::consent::tests::failed_rephrase_earns_a_fresh_decision_window
+        PASS [   0.071s] ( 949/1469) dione no_rly::consent::tests::expired_handle_cannot_release_and_is_journaled
+        PASS [   0.036s] ( 950/1469) dione no_rly::consent::tests::partial_fenced_retry_carries_rendering_context_through_gate
+        PASS [   0.063s] ( 951/1469) dione no_rly::consent::tests::failed_rephrase_then_expire_journals_the_replacement_as_expired
+        PASS [   0.039s] ( 952/1469) dione no_rly::consent::tests::partial_rephrase_retry_preserves_send_diary_context
+        PASS [   0.033s] ( 953/1469) dione no_rly::journal::tests::bounce_record_truncates_long_messages
+        PASS [   0.056s] ( 954/1469) dione no_rly::consent::tests::released_handle_is_dead
+        PASS [   0.057s] ( 955/1469) dione no_rly::consent::tests::release_sends_byte_identical_and_journals
+        PASS [   0.040s] ( 956/1469) dione no_rly::journal::tests::append_then_load_round_trips
+        PASS [   0.058s] ( 957/1469) dione no_rly::consent::tests::rephrase_clean_sends_replacement_and_journals_triple
+        PASS [   0.054s] ( 958/1469) dione no_rly::consent::tests::rephrase_with_always_clear_judge_sends
+        PASS [   0.063s] ( 959/1469) dione no_rly::consent::tests::rephrase_rebounce_chains_new_handle_and_kills_old
+        PASS [   0.049s] ( 960/1469) dione no_rly::consent::tests::unknown_handle_is_rejected_without_journaling
+        PASS [   0.106s] ( 961/1469) dione no_rly::consent::tests::racing_releases_never_deliver_a_handle_twice_over_many_rounds
+        PASS [   0.044s] ( 962/1469) dione no_rly::journal::tests::condense_folds_old_bounces_and_keeps_new
+        PASS [   0.053s] ( 963/1469) dione no_rly::journal::tests::condense_merges_into_existing_summaries
+        PASS [   0.048s] ( 964/1469) dione no_rly::journal::tests::condense_recovers_from_stale_tmp_of_a_crashed_rewrite
+        PASS [   0.049s] ( 965/1469) dione no_rly::journal::tests::condense_preserves_malformed_lines
+        PASS [   0.054s] ( 966/1469) dione no_rly::journal::tests::condense_keeps_a_parent_straddling_the_cutoff_so_no_false_dangling
+        PASS [   0.064s] ( 967/1469) dione no_rly::journal::tests::bounce_record_wire_shape
+        PASS [   0.055s] ( 968/1469) dione no_rly::journal::tests::condense_transitively_keeps_a_whole_straddling_chain
+        PASS [   0.040s] ( 969/1469) dione no_rly::journal::tests::journal_record_round_trips_through_serde
+        PASS [   0.029s] ( 970/1469) dione no_rly::journal::tests::outcome_wire_forms_agree_with_serde
+        PASS [   0.032s] ( 971/1469) dione no_rly::journal::tests::optional_fields_absent_when_none
+        PASS [   0.037s] ( 972/1469) dione no_rly::journal::tests::missing_file_is_empty_journal
+        PASS [   0.038s] ( 973/1469) dione no_rly::journal::tests::p50_is_the_true_median_on_even_counts
+        PASS [   0.046s] ( 974/1469) dione no_rly::journal::tests::malformed_lines_are_kept_and_counted
+        PASS [   0.060s] ( 975/1469) dione no_rly::journal::tests::stats_aggregates_counts_and_latency
+        PASS [   0.087s] ( 976/1469) dione no_rly::journal::tests::maintenance_on_missing_file_reports_zeros
+        PASS [   0.050s] ( 977/1469) dione no_rly::journal::tests::stats_filters_by_outcome_and_since
+        PASS [   0.051s] ( 978/1469) dione no_rly::journal::tests::stats_reports_chains_and_dangling_parents
+        PASS [   0.045s] ( 979/1469) dione no_rly::journal::tests::vacuum_never_drops_raw_bounces
+        PASS [   0.056s] ( 980/1469) dione no_rly::journal::tests::vacuum_drops_old_summaries_and_malformed
+        PASS [   0.054s] ( 981/1469) dione no_rly::judge::tests::always_clear_never_bounces
+        PASS [   0.089s] ( 982/1469) dione no_rly::journal::tests::unknown_kind_is_preserved_by_condense_and_vacuum
+        PASS [   0.049s] ( 983/1469) dione no_rly::judge::tests::block_hit_bounces_with_pattern_and_reason
+        PASS [   0.096s] ( 984/1469) dione no_rly::journal::tests::summary_record_wire_shape
+        PASS [   0.054s] ( 985/1469) dione no_rly::judge::tests::clean_text_is_clear
+        PASS [   0.042s] ( 986/1469) dione no_rly::judge::tests::log_and_celebrate_do_not_bounce
+        PASS [   0.074s] ( 987/1469) dione no_rly::judge::tests::display_includes_reasons
+        PASS [   0.053s] ( 988/1469) dione no_rly::judge::tests::multiple_block_hits_all_named
+        PASS [   0.038s] ( 989/1469) dione no_rly::queue::tests::claim_at_exact_deadline_is_expired
+        PASS [   0.044s] ( 990/1469) dione no_rly::queue::tests::claim_past_deadline_expires_even_without_sweep
+        PASS [   0.049s] ( 991/1469) dione no_rly::queue::tests::claim_does_not_consume_settle_does
+        PASS [   0.052s] ( 992/1469) dione no_rly::queue::tests::chained_hold_records_parent
+        PASS [   0.057s] ( 993/1469) dione no_rly::judge::tests::repeated_pattern_reported_once
+        PASS [   0.055s] ( 994/1469) dione no_rly::queue::tests::drain_empties_everything
+        PASS [   0.032s] ( 995/1469) dione no_rly::queue::tests::handle_serializes_as_plain_string
+        PASS [   0.041s] ( 996/1469) dione no_rly::queue::tests::expires_in_counts_down_and_saturates
+        PASS [   0.044s] ( 997/1469) dione no_rly::queue::tests::evict_next_expiring_takes_earliest_deadline
+        PASS [   0.033s] ( 998/1469) dione no_rly::queue::tests::sweep_removes_only_expired
+        PASS [   0.035s] ( 999/1469) dione no_rly::queue::tests::hold_then_claim_returns_payload
+        PASS [   0.033s] (1000/1469) dione no_rly::queue::tests::update_payload_replaces_in_place_and_keeps_the_handle_live
+        PASS [   0.042s] (1001/1469) dione no_rly::queue::tests::unknown_handle_is_unknown
+        PASS [   0.033s] (1002/1469) dione oneshot::tests::chunk_limit_above_discord_max_is_config_invalid
+        PASS [   0.043s] (1003/1469) dione oneshot::tests::chunk_nonces_derive_per_chunk_and_bound_length
+        PASS [   0.050s] (1004/1469) dione oneshot::tests::blank_token_is_no_token
+        PASS [   0.038s] (1005/1469) dione oneshot::tests::config_source_ignores_ambient_env
+        PASS [   0.041s] (1006/1469) dione oneshot::tests::contradictionary_bounce_refuses
+        PASS [   0.041s] (1007/1469) dione oneshot::tests::empty_message_refuses_would_chunk
+        PASS [   0.054s] (1008/1469) dione oneshot::tests::config_source_without_token_refuses_no_token_even_if_env_set
+        PASS [   0.040s] (1009/1469) dione oneshot::tests::env_source_reads_only_the_named_variable
+        PASS [   0.035s] (1010/1469) dione oneshot::tests::identity_binds_to_numeric_id_not_username
+        PASS [   0.032s] (1011/1469) dione oneshot::tests::json_shapes_use_string_snowflakes
+        PASS [   0.037s] (1012/1469) dione oneshot::tests::malformed_config_detail_never_echoes_token_bytes
+        PASS [   0.030s] (1013/1469) dione oneshot::tests::retryable_table_covers_every_reason_and_status
+        PASS [   0.030s] (1014/1469) dione oneshot::tests::rest_error_detail_never_carries_the_token
+        PASS [   0.042s] (1015/1469) dione oneshot::tests::pre_send_observe_pipeline_passes_text_through
+        PASS [   0.031s] (1016/1469) dione oneshot::tests::target_gate_accepts_configured_channel_only
+        PASS [   0.041s] (1017/1469) dione oneshot::tests::single_chunk_passes_multi_chunk_refuses_unless_allowed
+        PASS [   0.036s] (1018/1469) dione oneshot::tests::token_source_parses_config_and_env_only
+        PASS [   0.027s] (1019/1469) dione pluralkit::tests::test_config_zero_concurrent_rejected
+        PASS [   0.048s] (1020/1469) dione pluralkit::tests::test_config_excessive_retries_rejected
+        PASS [   0.037s] (1021/1469) dione pluralkit::tests::test_pk_uuid_empty_rejected
+        PASS [   0.037s] (1022/1469) dione pluralkit::tests::test_default_config
+        PASS [   0.048s] (1023/1469) dione pluralkit::tests::test_pk_uuid_invalid_format_rejected
+        PASS [   0.038s] (1024/1469) dione pluralkit::tests::test_pk_uuid_uppercase_canonicalized
+        PASS [   0.045s] (1025/1469) dione pluralkit::tests::test_pk_uuid_short_id_rejected
+        PASS [   0.033s] (1026/1469) dione pluralkit::tests::verified_cache_expiry_is_physical_and_does_not_erase_lifecycle_admission
+        PASS [   0.041s] (1027/1469) dione pluralkit::tests::test_pk_uuid_valid_uuid_accepted
+        PASS [   0.033s] (1028/1469) dione pluralkit::tests::verified_origin_is_fixed_to_official_https_endpoint
+        PASS [   0.045s] (1029/1469) dione pluralkit::tests::verified_invalid_body_is_unavailable_not_app_only
+        PASS [   0.049s] (1030/1469) dione pluralkit::tests::verified_resolution_does_not_treat_404_as_app_only
+        PASS [   0.057s] (1031/1469) dione pluralkit::tests::verified_resolution_exhausts_429_retries_as_rate_limited
+        PASS [   0.048s] (1032/1469) dione pluralkit::tests::verified_resolution_returns_typed_facts_and_rejects_cached_binding_mismatch
+        PASS [   0.111s] (1033/1469) dione pluralkit::tests::verified_concurrent_identical_misses_issue_bounded_duplicate_calls
+        PASS [   0.038s] (1034/1469) dione pluralkit::tests::verified_response_enforces_nonzero_sender_and_dm_context
+        PASS [   0.042s] (1035/1469) dione pluralkit::tests::verified_response_rejects_each_mismatched_binding_coordinate
+        PASS [   0.123s] (1036/1469) dione pluralkit::tests::verified_queued_identical_misses_recheck_cache_after_one_request
+        PASS [   0.045s] (1037/1469) dione pre_send::tests::assessments_are_attributed_once_and_not_duplicated_into_decision
+        PASS [   0.078s] (1038/1469) dione pre_send::audit_sink_tests::the_audit_sink_emits_the_exact_structured_event_set
+        PASS [   0.078s] (1039/1469) dione pre_send::audit_sink_tests::a_clean_packet_emits_no_audit_event_at_all
+        PASS [   0.214s] (1040/1469) dione pluralkit::tests::verified_cache_fifo_and_map_remain_bijective_under_refreshes
+        PASS [   0.081s] (1041/1469) dione pre_send::audit_sink_tests::the_emitted_detail_carries_no_matched_content
+        PASS [   0.029s] (1042/1469) dione pre_send::tests::confidence_normalizes_non_finite_values
+        PASS [   0.028s] (1043/1469) dione pre_send::tests::duplicate_and_invalid_hook_names_are_rejected
+        PASS [   0.030s] (1044/1469) dione pre_send::tests::empty_pipeline_sends_original_text
+        PASS [   0.040s] (1045/1469) dione pre_send::tests::construct_id_rejects_empty_and_noncanonical_values
+        PASS [   3.311s] (1046/1469) dione mcp::server::attention_tests::provider_faults_use_ordinary_delivery_and_recovery_does_not_override_controls
+        PASS [   0.151s] (1047/1469) dione pluralkit::tests::verified_total_deadline_covers_semaphore_body_and_retry_waits
+        PASS [   0.032s] (1048/1469) dione pre_send::tests::fail_closed_sink_policy_returns_error
+        PASS [   0.035s] (1049/1469) dione pre_send::tests::hook_attribution_is_stamped_by_pipeline
+        PASS [   0.040s] (1050/1469) dione pre_send::tests::enforce_applies_rewrite_and_exposes_it_to_next_hook
+        PASS [   0.032s] (1051/1469) dione pre_send::tests::hook_name_boundary_accepts_only_canonical_names
+        PASS [   0.037s] (1052/1469) dione pre_send::tests::immutable_context_prevents_untyped_side_mutation
+        PASS [   0.050s] (1053/1469) dione pre_send::tests::hook_panic_observes_with_audit_but_enforcement_fails_closed
+        PASS [   0.038s] (1054/1469) dione pre_send::tests::outcome_accessors_preserve_consistent_observe_invariants
+        PASS [   0.040s] (1055/1469) dione pre_send::tests::production_lifecycle_defaults_to_observe_and_none_means_disabled
+        PASS [   0.047s] (1056/1469) dione pre_send::tests::observe_is_default_and_preserves_original_text
+        PASS [   0.037s] (1057/1469) dione pre_send::tests::production_roster_contains_the_status_lint
+        PASS [   0.055s] (1058/1469) dione pre_send::tests::multiple_equal_rewrites_keep_latest_verdict_and_text
+        PASS [   0.041s] (1059/1469) dione pre_send::tests::production_roster_is_not_empty
+        PASS [   0.039s] (1060/1469) dione pre_send::tests::run_revalidates_bypass_set_against_registry
+        PASS [   0.506s] (1061/1469) dione no_rly::queue::tests::queue_invariants_hold
+        PASS [   0.043s] (1062/1469) dione pre_send::tests::sink_errors_and_panics_degrade_explicitly
+        PASS [   0.041s] (1063/1469) dione pre_send::tests::sink_kind_strings_are_canonical
+        PASS [   0.040s] (1064/1469) dione pre_send::tests::unknown_hook_override_is_rejected_before_audit
+        PASS [   0.037s] (1065/1469) dione principal_policy::tests::guild_legacy_controls_translate_independently_and_combine
+        PASS [   0.755s] (1066/1469) dione no_rly::journal::tests::concurrent_appends_and_condense_lose_no_records
+        PASS [   0.045s] (1067/1469) dione pre_send::tests::targeted_no_rly_bypass_is_audited_and_other_hook_runs
+        PASS [   0.430s] (1068/1469) dione pluralkit::tests::concurrent_mixed_bindings_never_publish_cross_bound_principals
+        PASS [   0.036s] (1069/1469) dione pronouns::tests::test_cache_miss_returns_none
+        PASS [   0.035s] (1070/1469) dione pronouns::tests::test_cache_stores_none_for_missing_pronouns
+        PASS [   0.053s] (1071/1469) dione pronouns::tests::test_cache_hit_returns_stored_value
+        PASS [   0.036s] (1072/1469) dione pronouns::tests::test_pronoundb_set_mapping
+        PASS [   0.030s] (1073/1469) dione pronouns::tests::test_sets_to_display_multiple
+        PASS [   0.042s] (1074/1469) dione pronouns::tests::test_sets_to_display_mixed_known_unknown
+        PASS [   0.045s] (1075/1469) dione pronouns::tests::test_sets_to_display_empty
+        PASS [   0.059s] (1076/1469) dione pronouns::tests::test_service_skips_excluded_users
+        PASS [   0.043s] (1077/1469) dione pronouns::tests::test_sets_to_display_single
+        PASS [   0.041s] (1078/1469) dione queue::tests::test_approve_removes_from_queue
+        PASS [   0.049s] (1079/1469) dione pronouns::tests::test_sets_to_display_unknown_only
+        PASS [   0.034s] (1080/1469) dione queue::tests::test_enqueue_cap_enforced
+        PASS [   0.036s] (1081/1469) dione queue::tests::test_enqueue_dedup_by_user_id
+        PASS [   0.061s] (1082/1469) dione queue::tests::test_deny_removes_from_queue
+        PASS [   0.047s] (1083/1469) dione queue::tests::test_persist_atomic_write
+        PASS [   0.044s] (1084/1469) dione queue::tests::test_preview_truncated_to_100
+        PASS [   0.042s] (1085/1469) dione queue::tests::test_prune_expired
+        PASS [   0.051s] (1086/1469) dione queue::tests::test_should_notify_admin_cooldown
+        PASS [   2.114s] (1087/1469) dione mcp::tools::messaging::tests::fail_open_after_unanswered_claim_still_reports_done
+        PASS [   0.029s] (1088/1469) dione rate_limiter::tests::channel_override_replaces_sender_config
+        PASS [   0.039s] (1089/1469) dione rate_limiter::tests::buffer_overflow_policy_returned_on_denial
+        PASS [   0.035s] (1090/1469) dione rate_limiter::tests::class_override_takes_precedence_over_default
+        PASS [   0.031s] (1091/1469) dione rate_limiter::tests::consume_n_plus_1_messages
+        PASS [   0.057s] (1092/1469) dione rate_limiter::tests::class_change_triggers_bucket_replacement
+        PASS [   0.170s] (1093/1469) dione pronouns::tests::test_service_non_excluded_but_provider_fails
+        PASS [   0.054s] (1094/1469) dione rate_limiter::tests::disabled_rate_limiter_always_allows
+        PASS [   0.031s] (1095/1469) dione rate_limiter::tests::individual_override_added_replaces_bucket
+        PASS [   0.045s] (1096/1469) dione rate_limiter::tests::first_matching_class_wins
+        PASS [   0.054s] (1097/1469) dione rate_limiter::tests::exhausted_transitions_through_cooldown
+        PASS [   0.039s] (1098/1469) dione rate_limiter::tests::individual_override_takes_precedence
+        PASS [   0.043s] (1099/1469) dione rate_limiter::tests::partial_consumption_window_expiry_resets_to_idle
+        PASS [   0.040s] (1100/1469) dione rate_limiter::tests::prune_idle_keeps_active_and_cooldown_buckets
+        PASS [   0.038s] (1101/1469) dione rate_limiter::tests::two_senders_same_channel_independent_buckets
+        PASS [   0.054s] (1102/1469) dione rate_limiter::tests::prune_idle_removes_idle_buckets
+        PASS [   0.059s] (1103/1469) dione rate_limiter::tests::same_class_does_not_replace_bucket
+        PASS [   0.059s] (1104/1469) dione rate_limiter::tests::sender_without_matching_config_uses_default
+        PASS [   0.073s] (1105/1469) dione rate_limiter::tests::prune_after_cooldown_expiry_removes_bucket
+        PASS [   0.050s] (1106/1469) dione rate_limiter::tests::wait_past_window_and_cooldown_refills
+        PASS [   0.046s] (1107/1469) dione rate_limiter::tests::zero_max_tokens_panics
+        PASS [   0.044s] (1108/1469) dione receipt_gate::store::tests::authority_collision_retries_without_overwriting_existing_receipt
+        PASS [   0.046s] (1109/1469) dione receipt_gate::store::tests::baseline_authenticated_command_allows_exact_reaction
+        PASS [   0.052s] (1110/1469) dione receipt_gate::store::tests::concurrent_duplicate_invocation_allows_exactly_once
+        PASS [   0.068s] (1111/1469) dione receipt_gate::store::tests::authority_ids_are_unique_uuid_v4_values
+        PASS [   0.053s] (1112/1469) dione receipt_gate::store::tests::fabricated_authority_denies
+        PASS [   0.068s] (1113/1469) dione receipt_gate::store::tests::expired_receipt_denies
+        PASS [   0.052s] (1114/1469) dione receipt_gate::store::tests::gc_removes_expired_receipts
+        PASS [   0.045s] (1115/1469) dione receipt_gate::store::tests::invalid_authenticated_command_cannot_mint
+        PASS [   0.045s] (1116/1469) dione receipt_gate::store::tests::invocation_claim_rechecks_expiry_at_commit_time
+        PASS [   0.034s] (1117/1469) dione receipt_gate::store::tests::mint_derives_scope_from_authenticated_content
+        PASS [   0.061s] (1118/1469) dione receipt_gate::store::tests::invocation_capacity_reclaims_expired_entries
+        PASS [   0.053s] (1119/1469) dione receipt_gate::store::tests::invocation_claims_expire_with_their_authority
+        PASS [   0.070s] (1120/1469) dione receipt_gate::store::tests::invocation_capacity_fails_closed
+        PASS [   0.049s] (1121/1469) dione receipt_gate::store::tests::parser_accepts_exact_react_grammar
+        PASS [   0.055s] (1122/1469) dione receipt_gate::store::tests::invocation_deduplication_is_global_across_authorities
+        PASS [   0.046s] (1123/1469) dione receipt_gate::store::tests::parser_rejects_noncanonical_or_ambiguous_input
+        PASS [   0.051s] (1124/1469) dione receipt_gate::store::tests::policy_for_different_channel_cannot_mint
+        PASS [   0.040s] (1125/1469) dione receipt_gate::store::tests::receipt_capacity_fails_closed
+        PASS [   0.051s] (1126/1469) dione receipt_gate::store::tests::policy_for_different_principal_cannot_mint
+        PASS [   0.053s] (1127/1469) dione receipt_gate::store::tests::poisoned_invocation_state_fails_closed_without_panicking
+        PASS [   0.067s] (1128/1469) dione receipt_gate::store::tests::poisoned_receipt_state_fails_closed_without_panicking
+        PASS [   0.055s] (1129/1469) dione receipt_gate::store::tests::receipt_capacity_reclaims_expired_entries
+        PASS [   0.030s] (1130/1469) dione receipt_gate::store::tests::receipt_retains_mint_time_policy_snapshot
+        PASS [   0.035s] (1131/1469) dione receipt_gate::store::tests::repeated_authority_collisions_fail_without_overwriting
+        PASS [   0.042s] (1132/1469) dione receipt_gate::store::tests::scope_substitution_denies_each_mismatch
+        PASS [   0.048s] (1133/1469) dione receipt_gate::store::tests::untrusted_authority_text_parses_only_as_uuid
+        PASS [   0.036s] (1134/1469) dione state::tests::is_own_send_reads_only_recorded_ids
+        PASS [   0.076s] (1135/1469) dione receipt_gate::store::tests::receipt_is_reusable_with_distinct_harness_invocations
+        PASS [   0.035s] (1136/1469) dione state::tests::test_prune_sent_ids
+        PASS [   0.055s] (1137/1469) dione receipt_gate::store::tests::verification_leaves_expired_claim_cleanup_to_gc
+        PASS [   0.048s] (1138/1469) dione state::tests::test_note_sent_auto_prunes
+        PASS [   0.034s] (1139/1469) dione state::tests::test_record_thread_parent_prunes_negative_cache_entries
+        PASS [   0.049s] (1140/1469) dione state::tests::test_record_thread_parent_prunes_at_cap
+        PASS [   0.038s] (1141/1469) dione state::tests::test_record_webhook_creator
+        PASS [   0.041s] (1142/1469) dione state::tests::test_remove_permissions_by_request_id
+        PASS [   0.035s] (1143/1469) dione state::tests::test_remove_permissions_marks_removed_ids_as_sent
+        PASS [   0.028s] (1144/1469) dione state::tests::webhook_creator_cache_physically_removes_expired_facts
+        PASS [   0.079s] (1145/1469) dione state::tests::test_webhook_creator_cache_prunes
+        PASS [   0.077s] (1146/1469) dione status_lint::tests::a_bare_short_sha_is_flagged_but_a_plain_number_is_not
+        PASS [   0.067s] (1147/1469) dione status_lint::tests::a_byte_heavy_single_line_also_trips_the_ceiling
+        PASS [   0.074s] (1148/1469) dione status_lint::tests::a_clean_single_item_packet_is_silent
+        PASS [   0.085s] (1149/1469) dione status_lint::tests::a_clean_message_produces_no_assessments_at_all
+        PASS [   0.096s] (1150/1469) dione status_lint::tests::a_bare_trailing_marker_after_a_multi_item_packet_is_flagged
+        PASS [   0.099s] (1151/1469) dione status_lint::tests::a_clean_multi_item_packet_is_silent
+        PASS [   0.042s] (1152/1469) dione status_lint::tests::a_marker_mid_sentence_is_a_mention_not_an_item
+        PASS [   0.038s] (1153/1469) dione status_lint::tests::a_scheme_at_offset_zero_has_no_preceding_byte_to_reject_it
+        PASS [   0.096s] (1154/1469) dione status_lint::tests::a_final_item_with_its_own_subject_is_not_a_trailing_marker
+        PASS [   0.055s] (1155/1469) dione status_lint::tests::a_quoted_example_is_still_exempt_from_the_lint
+        PASS [   0.100s] (1156/1469) dione status_lint::tests::a_missing_bold_subject_is_flagged
+        PASS [   0.098s] (1157/1469) dione status_lint::tests::a_qualified_reference_is_not_opaque
+        PASS [   0.056s] (1158/1469) dione status_lint::tests::a_second_scheme_inside_one_token_is_banked_not_recovered
+        PASS [   0.113s] (1159/1469) dione status_lint::tests::a_quote_line_span_does_not_mask_the_next_real_item
+        PASS [   0.154s] (1160/1469) dione status_lint::tests::a_dirty_message_reports_rather_than_staying_silent
+        PASS [   0.049s] (1161/1469) dione status_lint::tests::a_whitespace_free_run_of_rejected_candidates_costs_one_parse
+        PASS [   0.073s] (1162/1469) dione status_lint::tests::a_thousand_lines_scan_clean_and_a_thousand_and_one_truncate
+        PASS [   0.101s] (1163/1469) dione status_lint::tests::a_snowflake_in_code_or_a_url_is_exempt
+        PASS [   0.078s] (1164/1469) dione status_lint::tests::a_wider_closing_fence_does_not_swallow_the_next_real_item
+        PASS [   0.112s] (1165/1469) dione status_lint::tests::a_timezone_suffix_is_flagged
+        PASS [   0.038s] (1166/1469) dione status_lint::tests::an_indented_example_is_not_a_status_packet
+        PASS [   0.141s] (1167/1469) dione status_lint::tests::a_single_item_packet_never_trips_the_trailing_rule
+        PASS [   0.126s] (1168/1469) dione status_lint::tests::a_truncated_packet_is_still_scanned_past_its_first_line
+        PASS [   0.097s] (1169/1469) dione status_lint::tests::an_indented_example_does_not_mask_a_later_real_item
+        PASS [   0.086s] (1170/1469) dione status_lint::tests::an_indented_line_continuing_a_paragraph_is_still_prose
+        PASS [   0.122s] (1171/1469) dione status_lint::tests::an_artifact_without_a_link_is_flagged_and_with_one_is_not
+        PASS [   0.090s] (1172/1469) dione status_lint::tests::an_ordinary_packet_is_never_reported_as_truncated
+        PASS [   0.107s] (1173/1469) dione status_lint::tests::an_unmatched_backtick_on_a_fence_line_does_not_leak
+        PASS [   0.033s] (1174/1469) dione status_lint::tests::every_scheme_bearing_token_is_still_examined
+        PASS [   0.105s] (1175/1469) dione status_lint::tests::artifact_reference_digits_are_unbounded_not_merely_six
+        PASS [   0.099s] (1176/1469) dione status_lint::tests::bare_snowflake_in_a_packet_is_flagged
+        PASS [   0.111s] (1177/1469) dione status_lint::tests::details_never_carry_the_matched_identifier
+        PASS [   0.122s] (1178/1469) dione status_lint::tests::every_rule_pins_a_literal_category_and_confidence
+        PASS [   0.106s] (1179/1469) dione status_lint::tests::findings_are_capped_and_the_omission_is_reported
+        PASS [   0.034s] (1180/1469) dione status_lint::tests::non_status_prose_produces_no_assessments_at_all
+        PASS [   0.134s] (1181/1469) dione status_lint::tests::every_supported_markdown_prefix_activates_the_lint
+        PASS [   0.113s] (1182/1469) dione status_lint::tests::known_gap_a_snowflake_length_qualified_reference_reads_as_a_snowflake
+        PASS [   0.089s] (1183/1469) dione status_lint::tests::markers_inside_a_fence_do_not_activate_the_lint
+        PASS [   0.116s] (1184/1469) dione status_lint::tests::markers_inside_a_blockquote_do_not_activate_the_lint
+        PASS [   0.052s] (1185/1469) dione status_lint::tests::nothing_downstream_ever_sees_more_than_the_byte_ceiling
+        PASS [   0.040s] (1186/1469) dione status_lint::tests::probe_a_closing_fence_with_a_tag_does_not_close
+        PASS [   0.072s] (1187/1469) dione status_lint::tests::ordinary_prose_is_not_a_status_packet
+        PASS [   0.046s] (1188/1469) dione status_lint::tests::probe_discord_triple_quote_block_is_exempt
+        PASS [   0.075s] (1189/1469) dione status_lint::tests::probe_a_multiline_code_span_stays_code_on_its_continuation
+        PASS [   0.086s] (1190/1469) dione status_lint::tests::probe_a_url_in_inline_code_is_not_a_link
+        PASS [   0.081s] (1191/1469) dione status_lint::tests::probe_an_escaped_backtick_does_not_open_a_span
+        PASS [   0.376s] (1192/1469) dione status_lint::tests::an_oversized_first_line_still_reports_its_own_truncation
+        PASS [   0.076s] (1193/1469) dione status_lint::tests::probe_four_space_indented_backticks_are_content_not_a_fence
+        PASS [   0.050s] (1194/1469) dione status_lint::tests::probe_nested_fence_does_not_close_the_outer_one
+        PASS [   0.179s] (1195/1469) dione status_lint::tests::only_a_real_url_satisfies_the_missing_link_rule
+        PASS [   0.117s] (1196/1469) dione status_lint::tests::probe_double_backtick_code_is_exempt
+        PASS [   1.171s] (1197/1469) dione rate_limiter::proptests::budget_non_negative
+        PASS [   0.120s] (1198/1469) dione status_lint::tests::probe_marker_inside_inline_code_is_not_a_second_marker
+        PASS [   0.111s] (1199/1469) dione status_lint::tests::probe_stewardship_is_not_the_steward_convention
+        PASS [   0.103s] (1200/1469) dione status_lint::tests::probe_triple_quote_inside_a_fence_does_not_silence_the_rest
+        PASS [   0.095s] (1201/1469) dione status_lint::tests::six_digit_artifact_references_are_not_exempt
+        PASS [   0.104s] (1202/1469) dione status_lint::tests::the_byte_ceiling_is_exact_at_the_boundary
+        PASS [   0.050s] (1203/1469) dione status_lint::tests::the_cap_stops_invoking_the_builder_at_the_limit
+        PASS [   0.118s] (1204/1469) dione status_lint::tests::steward_is_flagged
+        PASS [   0.049s] (1205/1469) dione status_lint::tests::the_hook_name_is_a_valid_identifier
+        PASS [   0.098s] (1206/1469) dione status_lint::tests::the_cap_does_not_build_the_findings_it_discards
+        PASS [   1.278s] (1207/1469) dione rate_limiter::proptests::delivered_bound
+        PASS [   0.048s] (1208/1469) dione status_lint::tests::the_scan_ceilings_are_the_documented_numbers
+        PASS [   0.095s] (1209/1469) dione status_lint::tests::the_cross_marker_activates_the_lint
+        PASS [   0.053s] (1210/1469) dione status_lint::tests::the_prefix_cut_lands_on_a_character_boundary
+        PASS [   0.034s] (1211/1469) dione timestamp::tests::test_format_compact_utc
+        PASS [   0.033s] (1212/1469) dione timestamp::tests::test_format_compact_with_tz
+        PASS [   0.036s] (1213/1469) dione timestamp::tests::test_format_compact_with_seconds
+        PASS [   0.059s] (1214/1469) dione timestamp::tests::test_dst_transition_localize_utc
+        PASS [   0.087s] (1215/1469) dione status_lint::tests::truncating_a_line_never_splits_a_character
+        PASS [   0.113s] (1216/1469) dione status_lint::tests::the_output_pins_both_streams_with_literal_values
+        PASS [   0.096s] (1217/1469) dione status_lint::tests::two_markers_on_one_item_are_flagged
+        PASS [   0.205s] (1218/1469) dione status_lint::tests::the_byte_ceiling_is_reported_through_the_public_assessment
+        PASS [   0.042s] (1219/1469) dione timestamp::tests::test_localize_rfc3339_passthrough_without_timezone
+        PASS [   0.120s] (1220/1469) dione status_lint::tests::the_scan_is_bounded_and_says_so
+        PASS [   0.045s] (1221/1469) dione timestamp::tests::test_localize_rfc3339_converts_to_local
+        PASS [   0.039s] (1222/1469) dione timestamp::tests::test_localize_utc_without_timezone_is_utc
+        PASS [   0.039s] (1223/1469) dione timestamp::tests::test_localize_utc_with_timezone
+        PASS [   0.059s] (1224/1469) dione timestamp::tests::test_invalid_timezone_falls_back_to_none
+        PASS [   0.053s] (1225/1469) dione timestamp::tests::test_localize_rfc3339_invalid_input_falls_back_to_utc_now
+        PASS [   0.056s] (1226/1469) dione timestamp::tests::test_timestamp_display
+        PASS [   0.057s] (1227/1469) dione timestamp::tests::test_timestamp_parse_invalid
+        PASS [   0.047s] (1228/1469) dione timestamp::tests::test_timestamp_serializes_as_string
+        PASS [   0.051s] (1229/1469) dione util::tests::truncate_respects_char_boundaries
+        PASS [   0.047s] (1230/1469) dione vaelii::tests::exact_get_message_batch_has_six_provenance_sentexes_and_no_content
+        PASS [   0.051s] (1231/1469) dione vaelii::tests::configured_writer_posts_exact_atomic_batch_to_operation_endpoint
+        PASS [   0.058s] (1232/1469) dione vaelii::tests::actor_term_must_serialize_as_an_unambiguous_symbol
+        PASS [   0.073s] (1233/1469) dione timestamp::tests::test_timestamp_parse_valid
+        PASS [   0.072s] (1234/1469) dione vaelii::tests::configured_write_refusal_is_reported_without_response_body_leakage
+        PASS [   1.470s] (1235/1469) dione rate_limiter::proptests::no_delivery_after_exhaustion
+        PASS [   0.046s] (1236/1469) dione vaelii::tests::operation_url_is_scoped_and_rejects_credential_bearing_urls
+        PASS [   0.066s] (1237/1469) dione vaelii::tests::naked_term_must_be_the_only_sentex_mentioning_its_term
+        PASS [   0.059s] (1238/1469) dione vaelii::tests::no_configured_url_means_no_receipt_write
+        PASS [   0.052s] (1239/1469) dione::config_store invalid_sidecar_semantic_value_from_production_dispatch_is_value_free
+        PASS [   0.055s] (1240/1469) dione::config_store malformed_sidecar_error_from_production_dispatch_is_snippet_free
+        PASS [   0.071s] (1241/1469) dione::config_store test_add_allow_from_rejects_non_numeric
+        PASS [   0.057s] (1242/1469) dione::config_store test_add_channel_rejects_invalid_allow_from
+        PASS [   0.089s] (1243/1469) dione::config_store test_add_allow_from_roundtrip
+        PASS [   0.058s] (1244/1469) dione::config_store test_add_channel_rejects_non_numeric_id
+        PASS [   0.101s] (1245/1469) dione::config_store test_add_channel_defaults
+        PASS [   0.077s] (1246/1469) dione::config_store test_add_channel_roundtrips_through_load_config
+        PASS [   0.133s] (1247/1469) dione::config_store test_add_allow_from_rejects_duplicate
+        PASS [   0.060s] (1248/1469) dione::config_store test_remove_allow_from_rejects_non_numeric
+        PASS [   0.085s] (1249/1469) dione::config_store test_remove_allow_from_not_found
+        PASS [   0.103s] (1250/1469) dione::config_store test_operations_on_empty_state_dir
+        PASS [   0.059s] (1251/1469) dione::config_store test_remove_channel_not_found
+        PASS [   0.147s] (1252/1469) dione::config_store test_add_channel_rejects_duplicate
+        PASS [   0.063s] (1253/1469) dione::config_store test_update_channel_not_found
+        PASS [   0.185s] (1254/1469) dione::config_store test_get_access_config_reflects_mutations
+        PASS [   0.054s] (1255/1469) dione::config_store test_update_dm_policy_invalid
+        PASS [   0.019s] (1256/1469) dione::contradictionary_flow block_trumps_celebrate
+        PASS [   0.234s] (1257/1469) dione::config_store test_add_remove_add_sequence
+        PASS [   0.179s] (1258/1469) dione::config_store test_remove_allow_from_roundtrip
+        PASS [   0.104s] (1259/1469) dione::config_store test_update_dm_policy_drop
+        PASS [   0.113s] (1260/1469) dione::config_store test_update_dm_policy_disabled
+        PASS [   0.174s] (1261/1469) dione::config_store test_remove_channel_roundtrip
+        PASS [   0.020s] (1262/1469) dione::contradictionary_flow empty_contradictionary_is_invisible
+        PASS [   0.146s] (1263/1469) dione::config_store test_update_channel_rejects_invalid_allow_from
+        PASS [   0.022s] (1264/1469) dione::contradictionary_flow mixed_log_and_celebrate_coexist
+        PASS [   0.046s] (1265/1469) dione::contradictionary_flow case_insensitive_through_config
+        PASS [   0.039s] (1266/1469) dione::contradictionary_flow hold_ttl_and_retention_load_from_config
+        PASS [   0.044s] (1267/1469) dione::contradictionary_flow full_message_flow_through_config_load
+        PASS [   0.156s] (1268/1469) dione::config_store test_update_channel_requires_at_least_one_field
+        PASS [   0.045s] (1269/1469) dione::contradictionary_flow release_into_a_revoked_channel_is_refused_and_keeps_the_handle
+        PASS [   0.036s] (1270/1469) dione::contradictionary_flow release_unknown_handle_errors
+        PASS [   0.043s] (1271/1469) dione::contradictionary_flow rephrase_empty_content_is_rejected_early
+        PASS [   0.037s] (1272/1469) dione::contradictionary_flow reply_block_holds_message_with_handle
+        PASS [   0.045s] (1273/1469) dione::contradictionary_flow rephrase_rebounce_chains_and_journals
+        PASS [   0.192s] (1274/1469) dione::config_store test_update_channel_roundtrip
+        PASS [   0.039s] (1275/1469) dione::contradictionary_flow reply_gate_rejects_unknown_channel_without_holding
+        PASS [   0.054s] (1276/1469) dione::contradictionary_flow reply_block_reports_all_blocked_patterns
+        PASS [   0.038s] (1277/1469) dione::contradictionary_flow reply_held_block_appends_diary
+        PASS [   0.046s] (1278/1469) dione::contradictionary_flow retired_warn_action_survives_full_config_path
+        PASS [   0.171s] (1279/1469) dione::config_store test_update_dm_policy_queue
+        PASS [   0.038s] (1280/1469) dione::delivery_pipeline async_delayed_message_appears_after_delay
+        PASS [   0.027s] (1281/1469) dione::delivery_pipeline async_shutdown_empty_buffer
+        PASS [   0.028s] (1282/1469) dione::delivery_pipeline async_shutdown_drains_buffered_events
+        PASS [   0.034s] (1283/1469) dione::delivery_pipeline async_reaction_buffered_with_delay
+        PASS [   0.021s] (1284/1469) dione::delivery_pipeline buffer_preserves_message_order
+        PASS [   0.016s] (1285/1469) dione::delivery_pipeline config_default_rate_limiter_is_disabled
+        PASS [   0.027s] (1286/1469) dione::delivery_pipeline config_buffer_overflow_policy
+        PASS [   0.032s] (1287/1469) dione::delivery_pipeline coalesced_batch_uses_standard_method_and_contains_all_messages
+        PASS [   0.037s] (1288/1469) dione::delivery_pipeline buffer_rearms_after_flush
+        PASS [   0.019s] (1289/1469) dione::delivery_pipeline config_delivery_delay_per_channel
+        PASS [   0.044s] (1290/1469) dione::delivery_pipeline async_trace_bypasses_buffer
+        PASS [   0.023s] (1291/1469) dione::delivery_pipeline config_rate_limit_round_trip
+        PASS [   0.028s] (1292/1469) dione::delivery_pipeline config_reload_updates_rate_limiter
+        PASS [   0.022s] (1293/1469) dione::delivery_pipeline edit_and_delete_bypass_rate_limiter_but_buffer
+        PASS [   0.026s] (1294/1469) dione::delivery_pipeline disabled_rate_limiter_passthrough
+        PASS [   0.036s] (1295/1469) dione::delivery_pipeline delivery_buffer_coalesces_messages
+        PASS [   0.021s] (1296/1469) dione::delivery_pipeline edit_and_delete_immediate_when_no_delay
+        PASS [   0.023s] (1297/1469) dione::delivery_pipeline empty_buffer_flush_produces_nothing
+        PASS [   0.048s] (1298/1469) dione::delivery_pipeline config_toml_file_round_trip
+        PASS [   0.018s] (1299/1469) dione::delivery_pipeline individual_notification_jsonrpc_structure
+        PASS [   0.018s] (1300/1469) dione::delivery_pipeline mixed_event_stream
+        PASS [   0.032s] (1301/1469) dione::delivery_pipeline full_pipeline_message_allowed_no_delay
+        PASS [   0.015s] (1302/1469) dione::delivery_pipeline multiple_channels_buffer_independently
+        PASS [   0.017s] (1303/1469) dione::delivery_pipeline multi_channel_flush_preserves_chat_ids
+        PASS [   0.014s] (1304/1469) dione::delivery_pipeline non_channel_events_bypass_pipeline
+        PASS [   0.042s] (1305/1469) dione::delivery_pipeline global_default_flows_through_pipeline
+        PASS [   0.014s] (1306/1469) dione::delivery_pipeline per_channel_override_with_global_default
+        PASS [   0.020s] (1307/1469) dione::delivery_pipeline no_delay_means_immediate
+        PASS [   0.018s] (1308/1469) dione::delivery_pipeline notification_format_preserved_through_pipeline
+        PASS [   0.022s] (1309/1469) dione::delivery_pipeline rate_limited_messages_dont_reach_buffer
+        PASS [   0.015s] (1310/1469) dione::gaie_oracle_parity gaie_archive_corrected_python_v11_cas_blob_matches_its_filename
+        PASS [   0.016s] (1311/1469) dione::delivery_pipeline reactions_buffered_with_delay
+        PASS [   0.026s] (1312/1469) dione::delivery_pipeline rate_limiter_drops_messages_after_exhaustion
+        PASS [   0.027s] (1313/1469) dione::delivery_pipeline rate_limiter_per_sender_per_channel_isolation
+        PASS [   0.028s] (1314/1469) dione::gaie_oracle_parity gaie_archive_corrected_python_v11_fixture_has_semantic_replay_parity
+        PASS [   0.035s] (1315/1469) dione::gaie_oracle_parity gaie_archive_rust_producer_and_writer_match_normalized_oracle_events
+        PASS [   0.042s] (1316/1469) dione::mcp_protocol evidence_handle_schema_is_role_separated_and_bounded_on_send_surfaces_only
+        PASS [   0.049s] (1317/1469) dione::mcp_protocol disabled_evidence_markers_reject_present_handle_fields_even_when_empty
+        PASS [   0.032s] (1318/1469) dione::mcp_protocol test_codex_initialize_omits_claude_experimental_capabilities
+        PASS [   0.297s] (1319/1469) dione::contradictionary_flow release_send_failure_keeps_handle_alive
+        PASS [   0.054s] (1320/1469) dione::mcp_protocol test_client_notification_no_response
+        PASS [   0.082s] (1321/1469) dione::mcp_protocol evidence_handle_dispatch_rejects_legacy_noncanonical_and_over_limit_inputs
+        PASS [   0.037s] (1322/1469) dione::mcp_protocol test_every_tool_schema_is_object_typed
+        PASS [   0.040s] (1323/1469) dione::mcp_protocol test_get_version_returns_current_version
+        PASS [   0.041s] (1324/1469) dione::mcp_protocol test_initialize_negotiates_supported_protocol
+        PASS [   0.027s] (1325/1469) dione::mcp_protocol test_initialize_returns_capabilities
+        PASS [   0.299s] (1326/1469) dione::contradictionary_flow reply_log_hit_appends_diary_without_blocking
+        PASS [   0.059s] (1327/1469) dione::mcp_protocol test_initialize_negotiates_current_codex_protocol
+        PASS [   0.042s] (1328/1469) dione::mcp_protocol test_initialize_request_dispatch
+        PASS [   0.334s] (1329/1469) dione::contradictionary_flow reply_celebrate_hit_appends_diary
+        PASS [   0.124s] (1330/1469) dione::mcp_protocol test_bind_codex_thread_updates_live_binding
+        PASS [   0.312s] (1331/1469) dione::contradictionary_flow reply_log_and_celebrate_do_not_block
+        PASS [   0.085s] (1332/1469) dione::mcp_protocol test_fetch_messages_preserves_discord_missing_access_after_gate
+        PASS [   0.060s] (1333/1469) dione::mcp_protocol test_initialize_unknown_protocol_falls_back_to_latest_supported
+        PASS [   0.035s] (1334/1469) dione::mcp_protocol test_notification_attachment_metadata_present
+        PASS [   0.036s] (1335/1469) dione::mcp_protocol test_notification_has_no_id_field
+        PASS [   2.152s] (1336/1469) dione rate_limiter::proptests::isolation
+        PASS [   0.064s] (1337/1469) dione::mcp_protocol test_no_rly_stats_empty_journal_reports_zeros
+        PASS [   0.059s] (1338/1469) dione::mcp_protocol test_no_rly_stats_rejects_invalid_outcome
+        PASS [   0.059s] (1339/1469) dione::mcp_protocol test_no_rly_unknown_handle_errors
+        PASS [   0.072s] (1340/1469) dione::mcp_protocol test_no_rly_condense_and_vacuum_empty_journal
+        PASS [   0.071s] (1341/1469) dione::mcp_protocol test_no_rly_stats_rejects_wrong_type_filter
+        PASS [   0.084s] (1342/1469) dione::mcp_protocol test_notification_message_delete_snapshot
+        PASS [   0.096s] (1343/1469) dione::mcp_protocol test_notification_message_edit_reply_snapshot
+        PASS [   0.035s] (1344/1469) dione::mcp_protocol test_notification_voice_flag_in_meta
+        PASS [   0.080s] (1345/1469) dione::mcp_protocol test_notification_message_edit_snapshot
+        PASS [   0.088s] (1346/1469) dione::mcp_protocol test_notification_message_in_thread_snapshot
+        PASS [   0.084s] (1347/1469) dione::mcp_protocol test_notification_message_reply_in_thread_snapshot
+        PASS [   0.074s] (1348/1469) dione::mcp_protocol test_notification_message_snapshot
+        PASS [   0.080s] (1349/1469) dione::mcp_protocol test_notification_message_reply_snapshot
+        PASS [   0.071s] (1350/1469) dione::mcp_protocol test_notification_reaction_snapshot
+        PASS [   0.044s] (1351/1469) dione::mcp_protocol test_permission_deny_uses_deny_behavior
+        PASS [   0.049s] (1352/1469) dione::mcp_protocol test_rephrase_missing_content_is_protocol_error
+        PASS [   0.039s] (1353/1469) dione::mcp_protocol test_rephrase_unknown_handle_errors
+        PASS [   0.063s] (1354/1469) dione::mcp_protocol test_permission_request_missing_id_is_ignored
+        PASS [   0.115s] (1355/1469) dione::mcp_protocol test_notification_self_react_snapshot
+        PASS [   0.080s] (1356/1469) dione::mcp_protocol test_permission_request_empty_id_is_ignored
+        PASS [   0.132s] (1357/1469) dione::mcp_protocol test_notification_permission_response_snapshot
+        PASS [   0.094s] (1358/1469) dione::mcp_protocol test_reply_schema_has_no_no_rly_arg
+        PASS [   0.048s] (1359/1469) dione::mcp_protocol test_set_stderr_level_accepts_valid_filter
+        PASS [   0.108s] (1360/1469) dione::mcp_protocol test_reply_suppress_ping_defaults_to_false_gate_rejection
+        PASS [   0.090s] (1361/1469) dione::mcp_protocol test_reply_suppress_ping_false_explicit_gate_rejection
+        PASS [   0.086s] (1362/1469) dione::mcp_protocol test_reply_suppress_ping_true_gate_rejection
+        PASS [   0.138s] (1363/1469) dione::mcp_protocol test_reply_blocked_returns_parseable_held_handle
+        PASS [   0.135s] (1364/1469) dione::mcp_protocol test_reply_preserves_discord_missing_access_after_gate
+        PASS [   0.053s] (1365/1469) dione::mcp_protocol test_set_trace_level_accepts_valid_filter
+        PASS [   0.156s] (1366/1469) dione::mcp_protocol test_reply_no_rly_flag_is_ignored_and_still_bounces
+        PASS [   0.047s] (1367/1469) dione::mcp_protocol test_set_trace_level_missing_filter_param
+        PASS [   0.045s] (1368/1469) dione::mcp_protocol test_set_trace_level_rejects_invalid_filter
+        PASS [   0.105s] (1369/1469) dione::mcp_protocol test_reply_tool_schema_includes_suppress_ping
+        PASS [   0.052s] (1370/1469) dione::mcp_protocol test_tools_call_list_access_requests_empty
+        PASS [   0.052s] (1371/1469) dione::mcp_protocol test_tools_call_missing_tool_name_returns_error
+        PASS [   0.071s] (1372/1469) dione::mcp_protocol test_tools_call_fetch_new_since_rejected_unknown_channel
+        PASS [   0.071s] (1373/1469) dione::mcp_protocol test_tools_call_fetch_new_since_zero_cursor_returns_error
+        PASS [   0.048s] (1374/1469) dione::mcp_protocol test_tools_call_render_latex_to_channel_rejected_unknown_channel
+        PASS [   0.050s] (1375/1469) dione::mcp_protocol test_tools_call_render_rejects_captionless_hook_override
+        PASS [   0.052s] (1376/1469) dione::mcp_protocol test_tools_call_send_file_rejected_unknown_channel
+        PASS [   0.065s] (1377/1469) dione::mcp_protocol test_tools_call_send_dm_missing_user_id_returns_error
+        PASS [   0.042s] (1378/1469) dione::mcp_protocol test_tools_call_zero_snowflake_returns_error_across_tools
+        PASS [   0.035s] (1379/1469) dione::mcp_protocol test_tools_list_contains_expected_tools
+        PASS [   0.053s] (1380/1469) dione::mcp_protocol test_tools_call_send_file_rejects_captionless_hook_override
+        PASS [   0.045s] (1381/1469) dione::mcp_protocol test_tools_call_send_typing_rejected_unknown_channel
+        PASS [   0.055s] (1382/1469) dione::mcp_protocol test_tools_call_send_file_rejects_relative_path
+        PASS [   0.062s] (1383/1469) dione::mcp_protocol test_tools_call_unknown_tool_returns_error
+        PASS [   0.104s] (1384/1469) dione::mcp_protocol test_tools_call_send_dm_disabled_returns_error
+        PASS [   0.039s] (1385/1469) dione::mcp_protocol test_trace_notification_format
+        PASS [   0.039s] (1386/1469) dione::oneshot_send binary_never_leaks_token_bytes_on_either_stream
+        PASS [   0.064s] (1387/1469) dione::mcp_protocol test_tools_list_dispatch
+        PASS [   0.041s] (1388/1469) dione::mcp_protocol test_trace_notification_no_fields
+        PASS [   0.027s] (1389/1469) dione::oneshot_send malformed_config_refuses_without_echoing_token_bytes
+        PASS [   0.016s] (1390/1469) dione::pre_send_production_hooks the_hook_can_be_bypassed_by_name
+        PASS [   0.054s] (1391/1469) dione::oneshot_send binary_never_logs_config_values_from_a_valid_config
+        PASS [   0.052s] (1392/1469) dione::oneshot_send production_binary_has_no_endpoint_override
+        PASS [   0.078s] (1393/1469) dione::mcp_protocol test_unknown_method_returns_error
+        PASS [   0.085s] (1394/1469) dione::mcp_protocol test_trace_notification_snapshot
+        PASS [   0.027s] (1395/1469) dione::pre_send_production_hooks the_shipped_pipeline_ignores_an_indented_example_packet
+        PASS [   0.029s] (1396/1469) dione::pre_send_production_hooks the_shipped_pipeline_ignores_a_quoted_example
+        PASS [   0.060s] (1397/1469) dione::pre_send_production_hooks observe_mode_carries_findings_on_the_audit_trail_only
+        PASS [   0.077s] (1398/1469) dione::pre_send_production_hooks a_clean_packet_produces_no_attributed_assessments
+        PASS [   0.061s] (1399/1469) dione::pre_send_production_hooks the_configured_pipeline_executes_the_status_lint
+        PASS [   0.021s] (1400/1469) dione::public_package forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main
+        PASS [   0.051s] (1401/1469) dione::public_package every_ci_workflow_pins_rust_toolchains_exactly
+        PASS [   0.061s] (1402/1469) dione::pre_send_production_hooks the_shipped_pipeline_reads_the_item_after_a_quoted_backtick
+        PASS [   0.113s] (1403/1469) dione::pre_send_production_hooks the_pipeline_never_halts_or_rewrites_on_a_status_finding
+        PASS [   0.086s] (1404/1469) dione::public_package package_privacy_verifier_fails_closed_for_missing_or_empty_marker_source
+        PASS [   0.409s] (1405/1469) dione::mcp_protocol test_reply_suppress_ping_true_passes_gate_with_configured_channel
+        PASS [   4.218s] (1406/1469) dione mcp::tools::messaging::tests::unanswered_claim_is_released_when_no_reply_goes_out
+        PASS [   0.016s] (1407/1469) dione::public_package public_package_graph_has_no_private_adapter_dependency
+        PASS [   0.451s] (1408/1469) dione::mcp_protocol test_reply_suppress_ping_false_passes_gate_with_configured_channel
+        PASS [   0.351s] (1409/1469) dione::public_package package_privacy_verifier_fails_closed_without_logging_on_grep_read_error
+        PASS [   0.028s] (1410/1469) dione::public_package release_preserves_tokenless_dione_verification_and_reconciliation
+        PASS [   0.404s] (1411/1469) dione::pre_send_production_hooks the_shipped_pipeline_reports_an_oversized_status_packet_as_truncated
+        PASS [   0.119s] (1412/1469) dione::public_package release_version_helper_reads_dione_package
+        PASS [   0.037s] (1413/1469) dione::queue_persistence test_approve_removes_entry_from_disk
+        PASS [   0.058s] (1414/1469) dione::queue_persistence test_atomic_write_no_tmp_file_after_persist
+        PASS [   0.047s] (1415/1469) dione::queue_persistence test_dedup_is_persistent
+        PASS [   0.037s] (1416/1469) dione::queue_persistence test_deny_removes_entry_from_disk
+        PASS [   0.741s] (1417/1469) dione::public_package package_privacy_verifier_allows_public_name_and_binary_payloads
+        PASS [   0.084s] (1418/1469) dione::queue_persistence test_persisted_json_is_valid
+        PASS [   0.038s] (1419/1469) dione::queue_persistence test_queue_persists_and_reloads
+        PASS [   0.973s] (1420/1469) dione::public_package package_privacy_verifier_uses_external_forbidden_markers_without_echoing_them
+        PASS [   0.751s] (1421/1469) dione::public_package source_stable_crate_comparison_ignores_only_generated_vcs_info
+        PASS [   1.563s] (1422/1469) dione::public_package package_privacy_verifier_rejects_consented_name_canaries_case_insensitively
+        PASS [   8.061s] (1423/1469) dione mcp::server::attention_tests::lifecycle_acceptance::membership_revalidation_is_finite_and_distinguishes_outage_from_known_loss
+        PASS [   1.755s] (1424/1469) dione::public_package package_privacy_verifier_scans_cargo_newline_member_names_without_logging_them
+        PASS [   1.449s] (1425/1469) dione::release_tag unix::bootstrap_version_is_never_backfilled_on_landing_or_later_pushes
+        PASS [   2.700s] (1426/1469) dione::public_package dione_no_longer_resolves_or_packages_the_extracted_crate
+        PASS [   2.543s] (1427/1469) dione::public_package release_hygiene_checks_the_event_change_set_in_real_git_dags
+        PASS [   9.688s] (1428/1469) dione mcp::server::attention_tests::lifecycle_acceptance::combined_lifecycle_items_obey_each_of_the_four_mode_transitions
+        PASS [   2.186s] (1429/1469) dione::release_tag unix::later_same_version_push_recovers_a_missing_release_tag
+        PASS [   1.222s] (1430/1469) dione::release_tag unix::non_ancestor_push_boundary_and_wrong_checkout_fail_closed
+        PASS [   1.942s] (1431/1469) dione::release_tag unix::malformed_high_release_tags_are_ignored
+        PASS [   0.828s] (1432/1469) dione::release_tag unix::oidc_mode_fails_closed_without_an_audience_before_tagging
+        PASS [   2.826s] (1433/1469) dione::release_tag unix::existing_tag_is_never_created_moved_or_replaced
+        PASS [   1.815s] (1434/1469) dione::release_tag unix::multi_commit_push_qualifies_the_range_and_tags_its_exact_tip
+        PASS [   3.622s] (1435/1469) dione::public_package package_privacy_verifier_rejects_private_cargo_member_component_without_logging_it
+        PASS [   1.904s] (1436/1469) dione::release_tag unix::merge_push_qualifies_first_parent_range_and_tags_merge_tip
+        PASS [   9.818s] (1437/1469) dione mcp::server::attention_tests::recipient_workflow_promotes_only_evaluated_policy_and_recovers_only_unconfirmed_work
+        PASS [   0.015s] (1438/1469) dione::release_tag unix::workflow_exposes_tag_writes_only_after_six_trusted_main_gates
+        PASS [   0.454s] (1439/1469) dione::render test_render_deterministic
+        PASS [   0.168s] (1440/1469) dione::render test_render_empty_expression
+        PASS [   1.948s] (1441/1469) dione::release_tag unix::oidc_http_and_transport_failures_report_safely_before_remote_access
+        PASS [   0.225s] (1442/1469) dione::render test_render_fraction
+        PASS [   1.391s] (1443/1469) dione::release_tag unix::oidc_request_uses_internal_forgejo_service_for_public_host
+        PASS [   0.307s] (1444/1469) dione::render test_render_integral
+        PASS [   0.045s] (1445/1469) dione::render test_render_rejects_iftypst
+        PASS [   0.304s] (1446/1469) dione::render test_render_pmatrix
+        PASS [   1.687s] (1447/1469) dione::release_tag unix::oidc_mode_uses_url_scoped_bearer_for_tag_transport
+        PASS [   0.223s] (1448/1469) dione::render test_render_rejects_dollar_in_output
+        PASS [   1.455s] (1449/1469) dione::release_tag unix::remote_tag_race_fails_without_moving_the_winning_tag
+        PASS [   0.188s] (1450/1469) dione::render test_render_simple_expression
+        PASS [   0.180s] (1451/1469) dione::render test_render_sqrt_with_fraction
+        PASS [   0.246s] (1452/1469) dione::render test_render_sqrt
+        PASS [   5.230s] (1453/1469) dione::public_package package_privacy_verifier_rejects_each_private_material_class
+        PASS [   0.232s] (1454/1469) dione::render test_render_subscript_superscript
+        PASS [   0.018s] (1455/1469) dione::bin/dione-send tests::third_party_targets_stay_clamped_at_trace
+        PASS [   0.051s] (1456/1469) dione::bin/dione-send tests::target_directives_in_rust_log_are_ignored
+        PASS [   0.236s] (1457/1469) dione::render test_render_sum
+        PASS [   1.658s] (1458/1469) dione::release_tag unix::valid_dated_changelog_heading_is_accepted
+        PASS [   1.903s] (1459/1469) dione::release_tag unix::released_unchanged_version_keeps_its_annotated_ancestor_tag
+        PASS [   2.583s] (1460/1469) dione::release_tag unix::oidc_mode_rejects_invalid_jwt_responses_before_remote_access
+        PASS [   1.919s] (1461/1469) dione::release_tag unix::version_bump_pushes_one_idempotent_annotated_exact_head_tag
+        PASS [   0.485s] (1462/1469) dione::render test_render_visual_samples
+        PASS [   4.893s] (1463/1469) dione::release_tag unix::hostile_changelog_heading_near_matches_are_rejected
+        PASS [   2.464s] (1464/1469) dione::release_tag unix::rejected_downgrade_stays_rejected_during_partial_recovery
+        PASS [  12.934s] (1465/1469) dione mcp::server::attention_tests::lifecycle_acceptance::each_identity_change_fences_its_held_result_and_requires_explicit_compatible_rollback
+        PASS [   3.018s] (1466/1469) dione::release_tag unix::unchanged_version_rejects_lightweight_nonancestor_and_wrong_version_tags
+        PASS [   9.030s] (1467/1469) dione::public_package public_rust_sources_have_no_private_adapter_or_wiring
+        PASS [   9.052s] (1468/1469) dione::public_package public_package_graph_has_no_git_dependencies
+        PASS [  42.292s] (1469/1469) dione::verified_action_compile_fail verified_action_misuse_is_rejected
+────────────
+     Summary [  67.601s] 1469 tests run: 1469 passed, 1 skipped

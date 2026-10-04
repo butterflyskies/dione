@@ -1,0 +1,309 @@
+{
+  "candidate": "badbcc1979948bf293cfa01b3dc09fc02f0f9137",
+  "parent": "64e3618913099745d4dcddb94988ff4dbac9b6f7",
+  "original_audit_baseline": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "current_main_when_finalized": "0699e4c6cf73d925e8ab7d618f420377da54b086",
+  "transformations": [
+    "Only host-account path prefixes normalized in text artifacts."
+  ],
+  "files": [
+    {
+      "path": "author/README.md",
+      "sha256": "965a68f922c9382e1444eb3e5834b4bfea48170d580b9e338c681c1227db1348",
+      "bytes": 3667,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/archive-metadata.json",
+      "sha256": "1c57daa63f792aa4f3f8e7b42889dd81a192134a596dd7be45d635a5d9829bb2",
+      "bytes": 627,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/baseline-command.txt",
+      "sha256": "1f8dcbf12ce19fe6399fb21a0a59e4edd5119257b17e626955abb02f73e97cfe",
+      "bytes": 661,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/baseline-focused.log",
+      "sha256": "6171040c50d74082d0915f8a92b273cb925871d14611bc3398c21c86c98af35d",
+      "bytes": 1295,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/candidate.json",
+      "sha256": "21fe4df50c1ba474a6387dd94f07f2919c3b720192c007d537b41cb8f1b8b94d",
+      "bytes": 1329,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/changed-command.txt",
+      "sha256": "9f3851ed28a33e460f505090f73732ff2ecef98fe16fd38dbd2579ffa07768f1",
+      "bytes": 660,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/changed-focused.log",
+      "sha256": "7908bf667aaa008765baa739047860d3361c4b86aed6d7c3ac80009273b9167c",
+      "bytes": 1295,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/clippy-ci.log",
+      "sha256": "6c084503771bf7f5031ee6f404588c2467c6b6dcfe080d385dfa2423d424005d",
+      "bytes": 141,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/clippy-feature.log",
+      "sha256": "fc0ef2a14e90ababd41bb9dcceff8e032b532bd0791b7871b20a83eff010a6a7",
+      "bytes": 141,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/clippy.log",
+      "sha256": "bf1c4f6b38c2924d7fc8eae63e38bbb0bf011fef30f0ceb421f0eb6a96bd8585",
+      "bytes": 141,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/deny.log",
+      "sha256": "b88c2fa1a1b05a888322f447cde9a1f9b4dd3df50c1c4ab11942a960d636f1d2",
+      "bytes": 244750,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/dione-0.48.1-badbcc1.crate",
+      "sha256": "b114322b61fcf9b738ea11be880cc3e275eba331da82084816d8e93aa029f94c",
+      "bytes": 862370,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/final.patch",
+      "sha256": "7f6da22237a8b1e871fcdc3920648c44221b67777961d7f9b1165c9b26ad2d65",
+      "bytes": 4247,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/fmt-check.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/lane-release.json",
+      "sha256": "5f4bad4504dd3727837a56570e408ee0c4d781282fcdc7f561a9240888f6cb15",
+      "bytes": 134,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/manifest.json",
+      "sha256": "08b860819c6e077b7a67b43a97ba6035d031f243b4271a5ad80a40faadfb23e2",
+      "bytes": 9486,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/msrv.log",
+      "sha256": "b3dfdb29875fb9a99410fbc53ba91b929d135135fde8244244f97566a84933d5",
+      "bytes": 141,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/nextest-feature.log",
+      "sha256": "c8318346713ce23791fdcbbbb196ce391afdf968459e0c63c34bae18ac366f6c",
+      "bytes": 164818,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/nextest.log",
+      "sha256": "baf871fa62937fb32369d6a91834cb2f11942d2ade76c9d27ebf1ebd2a400476",
+      "bytes": 163611,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/oneshot-production.log",
+      "sha256": "6f22318da888f0e2c6d868ffcd852d16d1faa7e0d7c491402f27358cbf13c337",
+      "bytes": 725,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/package-commands.json",
+      "sha256": "3f43b86c31f1bfcf7f034349be892518e219608b3d98d8f14d1389a569a91d41",
+      "bytes": 1587,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/package-privacy.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/package-runner.log",
+      "sha256": "813e7de083898273861fdb8b7bfdc783255a511550bd7f021b4b5b6368a8b19e",
+      "bytes": 349,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/package.log",
+      "sha256": "53c71930f81da7f47d8529c7df3889e15a30a021f1d3c87ddaa25d3c26289bde",
+      "bytes": 642,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/prepare-publication.py",
+      "sha256": "8435983e8ede68193f18737d0007c63fda967b614383921530886579517733b4",
+      "bytes": 3000,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/public-package-test.log",
+      "sha256": "df0b626c8456c80565603012eb19db297cb03e40d023f86a01836e5cefeff533",
+      "bytes": 2780,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/release-hygiene-command.json",
+      "sha256": "40c6f8a7b7c89f5e20531e457acb54d6730aca95a1a54a6afd65e6f89708328f",
+      "bytes": 526,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/release-hygiene.log",
+      "sha256": "a19cf11d7616dc2c0e1afd983ddc5cd72a01597cdab6465e8a1c0a4a701ff994",
+      "bytes": 76,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/release.log",
+      "sha256": "a6f894d1a7c6da4fbc932cc0ec239781e65649c11c721ad54033f02ea52723f5",
+      "bytes": 132,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/run-baseline.sh",
+      "sha256": "75eb5bf58df3814f2a4f9a6a438d6f076de4d255af49b84f6a4b29f28e5afe0d",
+      "bytes": 976,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/run-changed.sh",
+      "sha256": "bc1547d216d40a8d026a3394ccee908e6f076a5aad47aaaa4ee038ea87704613",
+      "bytes": 785,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/run-checks.sh",
+      "sha256": "cfcb841027329f17c9e365bc8c82f79bee10b25ce6616ccc5c91b7143f4d507a",
+      "bytes": 1042,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/run-package.py",
+      "sha256": "f1346263087166639944cf02bc71c6858b92c38025dd2b7ce6522f2d24fbbfe1",
+      "bytes": 2698,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/status.tsv",
+      "sha256": "cd6dd49f69152c0695ea2aaaa0555cccc35512191a3c6acea8405e90594c5cd0",
+      "bytes": 248,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/xfmt-check.log",
+      "sha256": "dd647cbc07857e71b2c4448e80c7a760a62adf3840f2b519fe84db2c7ac4b235",
+      "bytes": 1404,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/xfmt-unrelated.patch",
+      "sha256": "a79f4c1c1c34e0684359458cbcc447d882aa321b19f4992ee3542794a94ce136",
+      "bytes": 1455,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "author/xfmt.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "kind": "author allowlisted artifact"
+    },
+    {
+      "path": "correctness/review.md",
+      "original_sha256": "b5c86cd47e95781400874a37aae814204a76b2b0b0bb23f4e62cb79b7f3de146",
+      "published_sha256": "b5c86cd47e95781400874a37aae814204a76b2b0b0bb23f4e62cb79b7f3de146",
+      "bytes": 2531,
+      "kind": "independent source correctness verdict"
+    },
+    {
+      "path": "verification/review.md",
+      "original_sha256": "077bb24a11c21be2b1783a34b18d1d459278736396181813106f75fdfc524a9b",
+      "published_sha256": "077bb24a11c21be2b1783a34b18d1d459278736396181813106f75fdfc524a9b",
+      "bytes": 4011,
+      "kind": "independent exact-SHA execution/review"
+    },
+    {
+      "path": "verification/focused-command.sh",
+      "original_sha256": "bc1db5ce4ab14c7d47e975ce7ae15a90d6b1e75b24f1dbd63d34972a00b29356",
+      "published_sha256": "bc1db5ce4ab14c7d47e975ce7ae15a90d6b1e75b24f1dbd63d34972a00b29356",
+      "bytes": 563,
+      "kind": "independent exact-SHA execution/review"
+    },
+    {
+      "path": "verification/run-focused.py",
+      "original_sha256": "f4fc25ba4d5d250673ae62fc502bcaeb7d00af2144d76d034387e3a0c00d2cd3",
+      "published_sha256": "f4fc25ba4d5d250673ae62fc502bcaeb7d00af2144d76d034387e3a0c00d2cd3",
+      "bytes": 1627,
+      "kind": "independent exact-SHA execution/review"
+    },
+    {
+      "path": "verification/focused-raw.log",
+      "original_sha256": "584d23232ae2fd1b0a994e0d5473f961a6a5e03c1f7ccfdc589a00bed04b71e5",
+      "published_sha256": "47d57cc9dee9f9e10b502b2f0fe001ff507f06c3e38e348f819ad74653355165",
+      "bytes": 17174,
+      "kind": "independent exact-SHA execution/review"
+    },
+    {
+      "path": "verification/focused-run.json",
+      "original_sha256": "3d0087bc00b1dac44a17d132fae08bfeb1e6f80ee8476045732f63eaf490e8fa",
+      "published_sha256": "2c3ea2a6dfa826a8fddf53918663ad24a0a9eed9abdbf0d9d9f32742a201bee2",
+      "bytes": 622,
+      "kind": "independent exact-SHA execution/review"
+    },
+    {
+      "path": "verification/archive-inspection.json",
+      "original_sha256": "cca7cd65bb0b3843c5cf0456cfe7319bdfbd88c4f807d69e519495ded89eb14a",
+      "published_sha256": "cca7cd65bb0b3843c5cf0456cfe7319bdfbd88c4f807d69e519495ded89eb14a",
+      "bytes": 331,
+      "kind": "independent exact-SHA execution/review"
+    },
+    {
+      "path": "verification/package-privacy-raw.log",
+      "original_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "published_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "kind": "independent exact-SHA execution/review"
+    },
+    {
+      "path": "verification/review-artifact-manifest.json",
+      "original_sha256": "69e2334b3fdbf076e9732edfabecb71eb9c4829275ad68446622756c63840766",
+      "published_sha256": "2cc62fdce3d5460ad2ca35d2abeee6a9e5d4f36e18b7a9b431fb3afc6aaafbf8",
+      "bytes": 5875,
+      "kind": "reviewer allowlist"
+    },
+    {
+      "path": "checker/combined-verdict.txt",
+      "original_sha256": "e9f8f4b113a368efdc00a83758627acb51d14d00050d82ccfddc06dc1070661e",
+      "published_sha256": "478d0513bc26e35161aab388b811685cdb2c571a79ee3285d6f50f397217cae2",
+      "bytes": 2403,
+      "kind": "combined exact-SHA construct verdict"
+    },
+    {
+      "path": "README.md",
+      "sha256": "15eebae1743a5cf15510dad914d6da051c6976a0847c356dbc18bae42ffd99f3",
+      "bytes": 3487,
+      "kind": "human evidence index"
+    }
+  ]
+}
