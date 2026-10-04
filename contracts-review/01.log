@@ -1,0 +1,15 @@
+diff --git a/README.md b/README.md
+index cb2ba56..38951a8 100644
+--- a/README.md
++++ b/README.md
+@@ -231,7 +231,7 @@ just check   # fmt, clippy, test
+ just install # cargo install --path .
+ ```
+ 
+-Requires Rust 1.93+.
++Requires Rust 1.98+.
+ 
+ ## License
+ 
+
+[stderr]

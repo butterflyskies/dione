@@ -1,0 +1,31 @@
+            guild_id,
+            operation: operation.clone(),
+            actor: muted_by.clone(),
+            reason: reason.clone(),
+            muted_until: Some(muted_until),
+            cutoff_event_id: Some(cutoff_event_id.clone()),
+        };
+
+        // Append receipt FIRST — this is the commit point.
+        self.append_receipt(&receipt)
+            .await
+            .map_err(|e| format!("failed to append mute receipt: {e}"))?;
+
+        // Derive projection from the receipt.
+        let mute = GuildMute {
+            guild_id,
+            muted_until,
+            muted_by: muted_by.clone(),
+            reason: reason.clone(),
+            muted_at: now,
+            cutoff_event_id,
+        };
+
+        let mut new_state = MuteState::clone(&current);
+        new_state.mutes.insert(guild_id, mute.clone());
+
+        // Update in-memory projection.
+        self.state.store(Arc::new(new_state));
+
+
+[stderr]

@@ -1,0 +1,40 @@
+
+        resolve_from_facts(&self.transition, session, facts)
+    }
+}
+
+fn resolve_generic_action(
+    action: VerifiedAppAction<Unresolved>,
+) -> super::verified_action::VerifiedAppAction<super::verified_action::Resolved> {
+    let transition = PrincipalResolver::new();
+    let session = transition.begin(action);
+    transition.finish_app_only(session)
+}
+
+/// Resolves one verified webhook action against an optionally configured
+/// PluralKit fact source.
+///
+/// Generic webhooks resolve app-only without a resolver; PluralKit messages
+/// still require one and stay dropped (`None`) when it is absent, so a
+/// missing resolver can never widen what a proxy message is allowed to do.
+pub(crate) async fn resolve_webhook_action(
+    pluralkit: Option<&PkResolver>,
+    action: VerifiedAppAction<Unresolved>,
+) -> Option<super::verified_action::VerifiedAppAction<super::verified_action::Resolved>> {
+    match (action.provider(), pluralkit) {
+        (TransportProvider::GenericWebhook, _) => Some(resolve_generic_action(action)),
+        (TransportProvider::PluralKit, Some(pluralkit)) => {
+            Some(BoundPrincipalResolver::new(pluralkit).resolve(action).await)
+        }
+        (TransportProvider::PluralKit, None) => None,
+    }
+}
+
+fn resolve_from_facts(
+    transition: &PrincipalResolver,
+    session: super::verified_action::ResolutionSession,
+    facts: Result<VerifiedPkFacts, PkResolveError>,
+) -> super::verified_action::VerifiedAppAction<super::verified_action::Resolved> {
+    match facts {
+
+[stderr]

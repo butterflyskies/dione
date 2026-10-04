@@ -1,0 +1,73 @@
+/// `main` calls exactly this and passes no arguments of its own, so the
+/// integration tests exercise the shipped expression rather than a
+/// reconstruction of it. The residual is one line: nothing observes whether
+/// `main` calls this at all.
+pub fn production_pipeline() -> Result<Arc<PreSendPipeline>, PipelineError> {
+    observe_pipeline(production_hooks())
+}
+
+/// Builds the production Observe pipeline and supplies the hook registration seam.
+pub fn observe_pipeline(
+    hooks: Vec<Box<dyn PreSendHook>>,
+) -> Result<Arc<PreSendPipeline>, PipelineError> {
+    PreSendPipeline::new(hooks).map(|pipeline| {
+        Arc::new(pipeline.with_sinks(
+            Box::new(TracingFeedbackSink),
+            Box::new(TracingAuditSink),
+            SinkFailurePolicy::Degrade,
+        ))
+    })
+}
+
+/// Applies lifecycle configuration while preserving Observe as the only
+/// production mode. `None` is returned only for explicit disablement.
+pub fn configured_pipeline(
+    enabled: bool,
+    hooks: Vec<Box<dyn PreSendHook>>,
+) -> Result<Option<Arc<PreSendPipeline>>, PipelineError> {
+    if enabled {
+        observe_pipeline(hooks).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Installs or explicitly disables the process-wide outbound pipeline.
+pub fn install_pipeline(pipeline: Option<Arc<PreSendPipeline>>) {
+    *INSTALLED_PIPELINE
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = pipeline;
+}
+
+pub(crate) fn installed_pipeline() -> Option<Arc<PreSendPipeline>> {
+    INSTALLED_PIPELINE
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Sequential pre-send hook runner with separate feedback and audit sinks.
+pub struct PreSendPipeline {
+    mode: PipelineMode,
+    hooks: Vec<Box<dyn PreSendHook>>,
+    feedback_sink: Box<dyn FeedbackSink>,
+    audit_sink: Box<dyn AuditSink>,
+    sink_failure_policy: SinkFailurePolicy,
+}
+
+impl PreSendPipeline {
+    /// Creates a log-only pipeline. Enforcement must be enabled explicitly.
+    pub fn new(hooks: Vec<Box<dyn PreSendHook>>) -> Result<Self, PipelineError> {
+        Self::validate_hooks(&hooks)?;
+        Ok(Self {
+            mode: PipelineMode::Observe,
+            hooks,
+            feedback_sink: Box::new(NullFeedbackSink),
+            audit_sink: Box::new(NullAuditSink),
+            sink_failure_policy: SinkFailurePolicy::Degrade,
+        })
+    }
+
+[stderr]

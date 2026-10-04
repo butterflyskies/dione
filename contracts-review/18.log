@@ -1,0 +1,24 @@
+/// Returns the state directory path.
+///
+/// Uses `DIONE_STATE_DIR` env var if set; otherwise defaults to
+/// `~/.claude/channels/dione/`.
+pub fn state_dir() -> Utf8PathBuf {
+    if let Ok(dir) = std::env::var("DIONE_STATE_DIR") {
+        return Utf8PathBuf::from(dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    Utf8PathBuf::from(home).join(".claude/channels/dione")
+}
+
+static CONFIG_PATH_OVERRIDE: std::sync::OnceLock<Utf8PathBuf> = std::sync::OnceLock::new();
+
+/// Set a custom config file path, overriding the default `state_dir/config.toml`.
+///
+/// Must be called before [`reload_config`]. Can only be set once; subsequent
+/// calls are no-ops.
+pub fn set_config_path(path: Utf8PathBuf) {
+    CONFIG_PATH_OVERRIDE.set(path).ok();
+}
+
+
+[stderr]

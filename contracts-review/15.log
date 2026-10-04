@@ -1,0 +1,77 @@
+[workspace]
+members = ["."]
+
+[package]
+name = "dione"
+version = "0.48.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+description = "Discord MCP channel server for Claude Code and Codex"
+repository = "https://github.com/butterflyskies/dione"
+readme = "README.md"
+keywords = ["discord", "mcp", "claude-code", "codex", "bot"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+arc-swap = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "http", "rustls_backend", "cache"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "fs", "io-util", "io-std", "net", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+toml = "1"
+toml_edit = "0.25"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+thiserror = "2"
+color-eyre = "0.6"
+fs2 = "0.4"
+libc = "0.2"
+regex = "1"
+aho-corasick = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+chrono-tz = "0.10"
+camino = { version = "1", features = ["serde1"] }
+futures-util = "0.3"
+notify = "8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+rmcp = { version = "1.1", features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
+tokio-tungstenite = { version = "0.21", default-features = false, features = ["handshake"] }
+typst = "0.14.2"
+typst-render = "0.14.2"
+typst-assets = { version = "0.14.2", features = ["fonts"] }
+typst-as-lib = "0.15.4"
+mitex = "0.2.4"
+tempfile = "3"
+
+[features]
+# Compile-time test seam: lets the one-shot binary and `oneshot::run` be
+# pointed at a mock Discord. NOT in default; production bytes have no
+# endpoint override at all.
+oneshot-test-seam = []
+
+[dev-dependencies]
+insta = { version = "1", features = ["json", "redactions"] }
+proptest = "1"
+test-case = "3"
+pretty_assertions = "1"
+parking_lot = "0.12"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+trybuild = "1"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[stderr]

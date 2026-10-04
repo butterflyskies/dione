@@ -1,0 +1,149 @@
+BASE 68e6da5efbbb59546abb5acd682ba6fa13a44350
+HEAD 171732dad2810b391437903c3f59ef914671e7a5
+COMMAND python3 .openrig/validate-docs.py
+ENV no task-specific environment variables
+LINK PASS src/main.rs
+LINK PASS Cargo.toml
+LINK PASS src/mcp/server.rs
+LINK PASS src/codex/app_server.rs
+LINK PASS src/codex.rs
+LINK PASS README.md#codex-mode
+LINK PASS src/bin/dione-send.rs
+LINK PASS src/bin/gaie_archive.rs
+LINK PASS src/discord/client.rs
+LINK PASS src/discord/events.rs
+LINK PASS src/gate.rs
+LINK PASS src/queue.rs
+LINK PASS src/mute_store.rs
+LINK PASS src/discord/verified_action_runtime.rs
+LINK PASS src/discord/verified_action.rs
+LINK PASS src/principal_policy.rs
+LINK PASS src/ingress_ledger.rs
+LINK PASS src/mcp/server.rs
+LINK PASS src/delivery_buffer.rs
+LINK PASS src/coalesce.rs
+LINK PASS src/batch.rs
+LINK PASS src/attention/mod.rs
+LINK PASS docs/attention.md
+LINK PASS src/bell_rings.rs
+LINK PASS src/mcp/protocol.rs
+LINK PASS src/mcp/dispatch.rs
+LINK PASS src/mcp/tools
+LINK PASS src/mcp/tools/messaging.rs
+LINK PASS src/gate.rs
+LINK PASS src/pre_send.rs
+LINK PASS src/no_rly/consent.rs
+LINK PASS src/permissions.rs
+LINK PASS src/oneshot.rs
+LINK PASS docs/oneshot-send.md
+LINK PASS src/config.rs
+LINK PASS src/config.rs
+LINK PASS src/config_store.rs
+LINK PASS src/queue.rs
+LINK PASS src/codex.rs
+LINK PASS src/mute_store.rs
+LINK PASS src/attention/runtime.rs
+LINK PASS src/attention/store.rs
+LINK PASS src/no_rly/journal.rs
+LINK PASS src/no_rly/queue.rs
+LINK PASS src/mcp/tools/messaging.rs
+LINK PASS src/state.rs
+LINK PASS src/ingress_ledger.rs
+LINK PASS src/gaie/archive.rs
+LINK PASS docs/gaie-archive.md
+LINK PASS src/config_watcher.rs
+LINK PASS src/main.rs
+LINK PASS src/discord/client.rs
+LINK PASS src/discord/events.rs
+LINK PASS src/mcp/tools
+LINK PASS src/codex/app_server.rs
+LINK PASS src/pluralkit.rs
+LINK PASS src/pronouns.rs
+LINK PASS src/nameplates.rs
+LINK PASS src/bell_rings.rs
+LINK PASS src/attention/provider.rs
+LINK PASS src/vaelii.rs
+LINK PASS src/evidence.rs
+LINK PASS Cargo.toml
+LINK PASS src/mcp/tools/render.rs
+LINK PASS justfile
+LINK PASS CODING_STANDARDS.md#task-completion-checklist
+LINK PASS src/main.rs
+LINK PASS src/tracing_channel.rs
+SOURCE PASS Cargo.toml 8 rust-version = "1.98"
+SOURCE PASS Cargo.toml 7 edition = "2024"
+SOURCE PASS Cargo.toml 19 serenity =
+SOURCE PASS Cargo.toml 46 typst =
+SOURCE PASS Cargo.toml 44 rmcp =
+SOURCE PASS src/main.rs 165 mpsc::channel::<NotificationEvent>(256)
+SOURCE PASS src/main.rs 391 Duration::from_secs(2)
+SOURCE PASS src/main.rs 392 expiry_handle.abort()
+SOURCE PASS src/main.rs 393 discord_handle.abort()
+SOURCE PASS src/main.rs 339 config.access_requests.expiry_seconds
+SOURCE PASS src/mcp/server.rs 632 Duration::from_millis(500)
+SOURCE PASS src/mcp/server.rs 588 handle_request(&server, req).await
+SOURCE PASS src/mcp/server.rs 745 enum NotificationSink
+SOURCE PASS src/no_rly/queue.rs 146 pub struct HoldQueue
+SOURCE PASS src/no_rly/journal.rs 594 pub struct JournalHandle
+SOURCE PASS src/no_rly/journal.rs 5 no_rly_journal.jsonl
+SOURCE PASS src/codex.rs 33 codex-inbox.json
+SOURCE PASS src/codex.rs 34 codex-inbox.lock
+SOURCE PASS src/attention/runtime.rs 110 join("attention").join("records.json")
+SOURCE PASS src/attention/runtime.rs 111 attention-status.json
+SOURCE PASS src/pre_send.rs 560 observe_pipeline(production_hooks())
+SOURCE PASS src/pre_send.rs 619 mode: PipelineMode::Observe
+BASELINE obsolete architecture dependency claims absent from Cargo.toml
+SHA256 efe930d2aba29c73ca827d674c476acaca33c6f9832fe0d4d7d7c15d80303c5a ARCHITECTURE.md
+SHA256 86b50c52c6e9e346382a1d0e75e96410c4fff8b210b43e70922e1b7172ddd99d CODING_STANDARDS.md
+SHA256 f7c4b7932535d1027d3375040507e1965882b8c2596ec394835224e92555bbfe Cargo.toml
+SHA256 1c2fb7cd572cd9eb625bbc010d02bf65e21672ec86b6638e81ac66f938d3615d README.md
+SHA256 fe626397b5bc745fe3ab49aeec490fc435c88742c8d53b924b68e01649a32ec0 docs/attention.md
+SHA256 ce326bd5a798f67b6feb3e3781b36470ed7265216c758617c20403e8f1cbb484 docs/gaie-archive.md
+SHA256 70b61f61c3d93cf4a371a90654e9cb69fd4dc50c948116d87c2f6099d2cf367a docs/oneshot-send.md
+SHA256 7ad57e5c16c8c24cbdab4191b183eaa9fe0e4a846a2d32096d00cb171a025b8f justfile
+SHA256 c5ceb1d3a944a9f78eb0f911a6c4123cb0e06e3613afb995b8b8d115e534c6c8 src/attention/mod.rs
+SHA256 bbad51376ca1145698f708392e843bb08abb6df0dc7e9787377c244cca15187d src/attention/provider.rs
+SHA256 aa90a2c4f816926485bb9f3c8020524c9fa34ba973f20628517317809fa24071 src/attention/runtime.rs
+SHA256 346f076c5425aeeb9b1700b1bc45446229a8faa61c7666064d8b33ea718f98ea src/attention/store.rs
+SHA256 6c8331349189a1f7b5ca6aa6498d30547306d3d6aac1335ba12178618e7bbaf5 src/batch.rs
+SHA256 d2264044180945963b5bef39b9af8960827e44f6410eb113c7ce43e036f2d841 src/bell_rings.rs
+SHA256 194dfc9f556d87fc099418079b0321b2867d1d1682247b186e025b59b170b458 src/bin/dione-send.rs
+SHA256 e2460e3f87452356ffa7f80727385d81cb0bc8e532de4faa4ff206ad0a4e1bf6 src/bin/gaie_archive.rs
+SHA256 2b98eadb1adcb765038d4909b56ecbb6591a4181709ae8d130c72a2956c7338d src/coalesce.rs
+SHA256 1c843971232374c361bf3e8655d4f3efb41f5a6b79f5dde6ed39a282ec973319 src/codex.rs
+SHA256 82331d4849056419beae48e0511e5ccda1e14c8657acd60911f162ad0a48bbbe src/codex/app_server.rs
+SHA256 fff4640de0632fef740415226c41480000e7125ebfea1c0dcd4809962c9bfea8 src/config.rs
+SHA256 dce54dd89e040a74649185ff0dfc173757606898e3ca328f819ccd8112b005c6 src/config_store.rs
+SHA256 8a9ade405bdbd1a61c2a373641385cfedb0be40651a56e819fbb7950fb6b6345 src/config_watcher.rs
+SHA256 a759ec7bd2c536bef2e46b36b0f941fd5799002822e041bf83b52a319c6963fa src/delivery_buffer.rs
+SHA256 05464ce66dcb2a0e16476f68e08e85b95fe6f7efea18617e840ccdb31274bb9c src/discord/client.rs
+SHA256 61f5df1f2e63d4b0f9c78a779259d312912284c318845e85244f47cb19087a6d src/discord/events.rs
+SHA256 731a344906ea837022d883c6bd9bf99430c078d79ad416f6a6460f8707b9ffd2 src/discord/verified_action.rs
+SHA256 64c6dd6e16146b37c41e6adc5dc7f795e7d5ecfb3f39095baf139f543b308082 src/discord/verified_action_runtime.rs
+SHA256 1981a9ac00ed0a59119f303b489a62ab59351d7ed86ccc319b7b342855512b9b src/evidence.rs
+SHA256 1472a40f1a90369090cbbe5dd126546a95cdd8ea4d531ce5456e5e42aec61035 src/gaie/archive.rs
+SHA256 f47a559879a99bb354d94a9baec8a1ac73628ead7587868e31a0b6fd93b638d9 src/gate.rs
+SHA256 4f48db4fd66c41883bab94c12be61995de8570c0aa1cb57debac1235c20116a0 src/ingress_ledger.rs
+SHA256 11c774bda833fd249823800e14ae1ad020c7a7594a2ce44bfd780f8ba132b078 src/main.rs
+SHA256 b048f522521c8852867dc125333dca05ea5fb957bb5760cd60ea31a1d0a57025 src/mcp/dispatch.rs
+SHA256 c280bbd2541f1065fced85ce0e4b22a1db15a37cab5db8d8ac53ad2e8c02e3ba src/mcp/protocol.rs
+SHA256 f94cc05299972d9c248235ccca8491c80622332433ef8a68985c1b9d10e26712 src/mcp/server.rs
+SHA256 ff24fcebe4a7156d899a3c892b30099bc7027115f78cdbd3e441370e150a653e src/mcp/tools/messaging.rs
+SHA256 ca1cd276ce9fd4c8707910c7b412fc10b026c9439bc5adde76d4b4ddf949f712 src/mcp/tools/render.rs
+SHA256 62f746371b5eac2294548312cc93848aff2bbb62f72dffd815ddb337d3671493 src/mute_store.rs
+SHA256 2913c541793d9e1baf7e573212d3cd302e2534997d0c6700f7f9aeae1bfbc3d7 src/nameplates.rs
+SHA256 8cc20a6dcb07fe894515963ec2bc200a5c9204a1b2020e8f92682848c8837139 src/no_rly/consent.rs
+SHA256 fe9bbcf2a19a84cc4d9682e9ef963b5432302ed7ed56954d53a4e275df9a3044 src/no_rly/journal.rs
+SHA256 ac651c00009c32933621954cfbbacd6dc64b93025ff25c44f255e1b11d771cdb src/no_rly/queue.rs
+SHA256 00d1c9b092e8e0799b41c6260fce283c93dc1bbabe8a86a440f83b715a07e4f9 src/oneshot.rs
+SHA256 3bf553f2dfe5cbb2377cdbbd9e355a2c29226d948ea99739dd83a12a2ad4756c src/permissions.rs
+SHA256 564908c0336e25012955f41c6466916cdfbcec2224cff50ff5003d4d2547487a src/pluralkit.rs
+SHA256 6a928e5898cee114d9d37858c8576d559aed02452502653786892e0747a78a60 src/pre_send.rs
+SHA256 5efefff7deb0da819177ffab6be1d19960187b11be01f113a2f3fc4cd83a9643 src/principal_policy.rs
+SHA256 b9bfb29c76372b29ff45ba4787c5e6bbada3676baab11dac9f18bee354f2c802 src/pronouns.rs
+SHA256 7d174e51ace691bd64b1abc78fa8f01f2d827b271d68d509daa0d62c4c084693 src/queue.rs
+SHA256 9d8527494e1cd076e5e3fe77020f92b58045aed036318eb5e37b8b2f33fd53b4 src/state.rs
+SHA256 59ebd98a7e9d957d82d659d827666a93541f72f05a161fcec6c45cba4adeb3b4 src/tracing_channel.rs
+SHA256 00c223a704dbc9b02f6e5f604458dd17bd561c9f00691a8e64eb1b998e2cd9a8 src/vaelii.rs
+PASS local links, anchors, selected source facts, and source inventory
+LIMIT manual source review required for semantics; no runtime tests or external links exercised

@@ -1,0 +1,36 @@
+    /// Files inside `state_dir` are rejected except those under `state_dir/inbox/`.
+    /// Uses `fs::canonicalize` to resolve symlinks.
+    pub fn check_file_send(path: &Utf8Path, state_dir: &Utf8Path) -> bool {
+        // Canonicalize both paths to resolve symlinks.
+        let canon_path = match fs::canonicalize(path.as_std_path()) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(path = %path, error = %e, "file send rejected: cannot canonicalize");
+                return false;
+            }
+        };
+
+        let canon_state_dir = match fs::canonicalize(state_dir.as_std_path()) {
+            Ok(p) => p,
+            Err(_) => {
+                // State dir may not exist yet — if it can't be canonicalized,
+                // treat its prefix check as non-applicable and allow.
+                return true;
+            }
+        };
+
+        // Allow inbox/ subdirectory.
+        let inbox = canon_state_dir.join("inbox");
+        if canon_path.starts_with(&inbox) {
+            return true;
+        }
+
+        // Reject anything else inside the state directory.
+        if canon_path.starts_with(&canon_state_dir) {
+            tracing::warn!(
+                path = %path,
+                state_dir = %state_dir,
+                "file send rejected: path is inside state dir"
+            );
+
+[stderr]

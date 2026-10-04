@@ -1,0 +1,53 @@
+    /// Loads the queue from `{state_dir}/queue.json`, or starts empty.
+    pub fn load(state_dir: &Utf8Path) -> Self {
+        let queue_path = state_dir.join("queue.json");
+        let entries = try_load_queue(&queue_path).unwrap_or_else(|e| {
+            tracing::warn!(path = %queue_path, error = %e, "failed to load queue, starting empty");
+            BTreeMap::new()
+        });
+
+        Self {
+            entries,
+            state_dir: state_dir.to_owned(),
+            last_admin_notify: None,
+        }
+    }
+
+    /// Enqueues an access request.
+    ///
+    /// - Deduplicates by `user_id`.
+    /// - Enforces `max_pending` cap (silently drops excess).
+    /// - Truncates `message_preview` to 100 chars.
+    /// - Persists on change.
+    ///
+    /// Returns `true` if the request was actually added (new entry).
+    pub fn enqueue(&mut self, mut request: AccessRequest, max_pending: usize) -> bool {
+        // Dedup: if the user already has a pending request, skip.
+        if self.entries.contains_key(&request.user_id) {
+            return false;
+        }
+
+        // Cap: if we're at the limit, silently drop.
+        if self.entries.len() >= max_pending {
+            tracing::debug!(
+                user_id = request.user_id,
+                "access queue full, dropping request"
+            );
+            return false;
+        }
+
+        // Truncate preview.
+        if request.message_preview.len() > PREVIEW_MAX {
+            let boundary = request.message_preview.floor_char_boundary(PREVIEW_MAX);
+            request.message_preview.truncate(boundary);
+        }
+
+        self.entries.insert(request.user_id, request);
+
+        if let Err(e) = self.persist() {
+            tracing::warn!(error = %e, "failed to persist access queue after enqueue");
+        }
+
+        true
+
+[stderr]

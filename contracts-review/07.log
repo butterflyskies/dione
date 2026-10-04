@@ -1,0 +1,58 @@
+        Some(TransportProvider::GenericWebhook)
+    }
+}
+
+impl DiscordTransportVerifier {
+    fn verify_observed_create(
+        &self,
+        trusted: &TrustedWebhookCreators,
+        event: Message,
+        creator_user_id: Option<u64>,
+    ) -> Option<VerifiedAppAction<Unresolved>> {
+        let provider = trusted_provider(trusted, creator_user_id)?;
+        self.mint_verified(event, provider)
+    }
+
+    fn verify_observed_update(
+        &self,
+        trusted: &TrustedWebhookCreators,
+        candidate: VerifiedUpdateCandidate,
+        creator_user_id: Option<u64>,
+    ) -> Option<VerifiedAppAction<Unresolved>> {
+        let provider = trusted_provider(trusted, creator_user_id)?;
+        Some(self.mint_verified_update(candidate.binding, provider))
+    }
+
+    /// Verifies one Discord webhook event and binds proof to its exact coordinates.
+    ///
+    /// The creator cache stores only positive Discord facts. Trust and provider
+    /// classification are repeated for each event under the supplied config
+    /// snapshot so cached observations cannot become durable authorization
+    /// verdicts and a reload of `trusted_webhook_creators` applies at once.
+    pub(crate) async fn verify(
+        &self,
+        http: &Http,
+        state: &State,
+        trusted: &TrustedWebhookCreators,
+        event: Message,
+    ) -> Option<VerifiedAppAction<Unresolved>> {
+        tokio::time::timeout(
+            DISCORD_VERIFICATION_DEADLINE,
+            self.verify_within_deadline(http, state, trusted, event),
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn verify_within_deadline(
+        &self,
+        http: &Http,
+        state: &State,
+        trusted: &TrustedWebhookCreators,
+        event: Message,
+    ) -> Option<VerifiedAppAction<Unresolved>> {
+        let webhook_id = event.webhook_id?;
+        if event.id.get() == 0
+
+[stderr]

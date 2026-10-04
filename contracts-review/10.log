@@ -1,0 +1,19 @@
+    /// Atomically writes the queue to `{state_dir}/queue.json`.
+    ///
+    /// Uses write-to-tmp then rename for atomicity.
+    pub fn persist(&self) -> io::Result<()> {
+        let queue_path = self.state_dir.join("queue.json");
+        let tmp_path = self.state_dir.join("queue.json.tmp");
+
+        // Ensure state dir exists.
+        std::fs::create_dir_all(self.state_dir.as_std_path())?;
+
+        let json = serde_json::to_vec_pretty(&self.entries)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        std::fs::write(tmp_path.as_std_path(), &json)?;
+        std::fs::rename(tmp_path.as_std_path(), queue_path.as_std_path())?;
+
+        Ok(())
+
+[stderr]

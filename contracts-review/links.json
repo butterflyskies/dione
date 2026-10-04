@@ -1,0 +1,342 @@
+[
+  {
+    "target": "src/main.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "Cargo.toml",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/server.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/codex/app_server.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/codex.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "README.md#codex-mode",
+    "exists": true,
+    "anchor": "codex-mode"
+  },
+  {
+    "target": "src/bin/dione-send.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/bin/gaie_archive.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/discord/client.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/discord/events.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/gate.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/queue.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mute_store.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/discord/verified_action_runtime.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/discord/verified_action.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/principal_policy.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/ingress_ledger.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/server.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/delivery_buffer.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/coalesce.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/batch.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/attention/mod.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "docs/attention.md",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/bell_rings.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/protocol.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/dispatch.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/tools",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/tools/messaging.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/gate.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/pre_send.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/no_rly/consent.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/permissions.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/oneshot.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "docs/oneshot-send.md",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/config.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/config.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/config_store.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/queue.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/codex.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mute_store.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/attention/runtime.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/attention/store.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/no_rly/journal.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/no_rly/queue.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/tools/messaging.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/state.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/ingress_ledger.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/gaie/archive.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "docs/gaie-archive.md",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/config_watcher.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/main.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/discord/client.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/discord/events.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/tools",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/codex/app_server.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/pluralkit.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/pronouns.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/nameplates.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/bell_rings.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/attention/provider.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/vaelii.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/evidence.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "Cargo.toml",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/mcp/tools/render.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "justfile",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "CODING_STANDARDS.md#task-completion-checklist",
+    "exists": true,
+    "anchor": "task-completion-checklist"
+  },
+  {
+    "target": "src/main.rs",
+    "exists": true,
+    "anchor": ""
+  },
+  {
+    "target": "src/tracing_channel.rs",
+    "exists": true,
+    "anchor": ""
+  }
+]

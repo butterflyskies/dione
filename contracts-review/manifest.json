@@ -1,0 +1,303 @@
+{
+  "candidate": "171732dad2810b391437903c3f59ef914671e7a5",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "cwd": "/home/USER/code/dione-assurance-contracts",
+  "env_overrides": {},
+  "commands": [
+    {
+      "argv": [
+        "git",
+        "diff",
+        "--name-status",
+        "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+        "171732dad2810b391437903c3f59ef914671e7a5"
+      ],
+      "exit": 0,
+      "file": "00.log",
+      "sha256": "90db5497d738e2b750d089fbe66e7f23f45685c7ba3f63700804c3d2fda80507"
+    },
+    {
+      "argv": [
+        "git",
+        "diff",
+        "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+        "171732dad2810b391437903c3f59ef914671e7a5",
+        "--",
+        "README.md"
+      ],
+      "exit": 0,
+      "file": "01.log",
+      "sha256": "2c611f3b31a570e323c5839607a4f2f09b7dc35125e962f2c8f6f68a92d21449"
+    },
+    {
+      "argv": [
+        "git",
+        "show",
+        "171732dad2810b391437903c3f59ef914671e7a5:ARCHITECTURE.md"
+      ],
+      "exit": 0,
+      "file": "02.log",
+      "sha256": "29e1f8c1793343149b60372e313061a88bd38f688a44f89fab2b8301f0051d76"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "555,625p",
+        "src/pre_send.rs"
+      ],
+      "exit": 0,
+      "file": "03.log",
+      "sha256": "36266c51ecf1833159bde9eddaae10d5501675d9d6b9bb84e50082f6aae17828"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "710,748p",
+        "src/pre_send.rs"
+      ],
+      "exit": 0,
+      "file": "04.log",
+      "sha256": "6b8db6347b162c2f6414fb24b718277691e0085c3d1b1a16a9a42851d0751b57"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "250,322p",
+        "src/no_rly/consent.rs"
+      ],
+      "exit": 0,
+      "file": "05.log",
+      "sha256": "b6eae51cca31ace151f5799c32bc0bc18149dde487aa4b5d338b0266742be3aa"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "470,493p",
+        "src/no_rly/consent.rs"
+      ],
+      "exit": 0,
+      "file": "06.log",
+      "sha256": "a105e27ec509c631f9068d5781a5e87de4d57d6eac750e2343757aaa9421bdb8"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "125,180p",
+        "src/discord/verified_action_runtime.rs"
+      ],
+      "exit": 0,
+      "file": "07.log",
+      "sha256": "75885a446274259a865e020e66912fbe1143cad8b6666c0cb2ddbc8e73decb8e"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "322,359p",
+        "src/discord/verified_action_runtime.rs"
+      ],
+      "exit": 0,
+      "file": "08.log",
+      "sha256": "dc40126611602a2bb6ebd5a798487e5f927ebc887e866dc697bd80da7b5f7d3d"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "30,80p",
+        "src/queue.rs"
+      ],
+      "exit": 0,
+      "file": "09.log",
+      "sha256": "2b7b96978b4cbae3f4322d55997606ef46c4a42cb96d6451bcd7994277d031d8"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "163,179p",
+        "src/queue.rs"
+      ],
+      "exit": 0,
+      "file": "10.log",
+      "sha256": "6387be36f2f863a8999674ba8162b2a5c51b30536ac915665655040edfcf4a9e"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "424,452p",
+        "src/mute_store.rs"
+      ],
+      "exit": 0,
+      "file": "11.log",
+      "sha256": "63c0205b81059bedb834e7eab4b14434881271355738125c9e82dbac89dfafb0"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "95,128p",
+        "src/attention/runtime.rs"
+      ],
+      "exit": 0,
+      "file": "12.log",
+      "sha256": "d13036e1f6cb031cadca5592a2abe44bf0c4854d08478a7e0e1ebca96522ed42"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "687,718p",
+        "src/codex/app_server.rs"
+      ],
+      "exit": 0,
+      "file": "13.log",
+      "sha256": "9848da5b91da9ba286b086e6d9084e068c3e0001ee4ed4aa04e9afac88125af1"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "1,75p",
+        "src/bin/gaie_archive.rs"
+      ],
+      "exit": 0,
+      "file": "14.log",
+      "sha256": "06e939ff99504e6dfcb86838e9e0293c44b12f776ff6dc827b10614439a99a75"
+    },
+    {
+      "argv": [
+        "cat",
+        "Cargo.toml"
+      ],
+      "exit": 0,
+      "file": "15.log",
+      "sha256": "15abff209b32e7a59c6a38df9dfe44601440f0ff6f71fb44ac5f69bced7da94c"
+    },
+    {
+      "argv": [
+        "rg",
+        "-n",
+        "StreamableHttp|bounded|MAX_|deadline|timeout|TypeSafe|typesafe",
+        "src/bell_rings.rs",
+        "src/attention/provider.rs"
+      ],
+      "exit": 0,
+      "file": "16.log",
+      "sha256": "a8178489a3b51500788c25bb85655957a436b25d8711434324c9e17c74a44acb"
+    },
+    {
+      "argv": [
+        "rg",
+        "-n",
+        "receipt|enabled|fetch|read",
+        "src/vaelii.rs"
+      ],
+      "exit": 0,
+      "file": "17.log",
+      "sha256": "242b453c3a9ffac3d19f051b249e3e9465d1ba2afb6737fa20918e9953f6acf9"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "1534,1555p",
+        "src/config.rs"
+      ],
+      "exit": 0,
+      "file": "18.log",
+      "sha256": "763a1495b308e08ec7bbc17f76a9445eedad4ed8e6a704029dcab7107f56bd99"
+    },
+    {
+      "argv": [
+        "sed",
+        "-n",
+        "325,358p",
+        "src/gate.rs"
+      ],
+      "exit": 0,
+      "file": "19.log",
+      "sha256": "04b1a2b9bc0e6cd80f1c00f5013a41b17250736988536dfc617e7f26c1c9e61e"
+    }
+  ],
+  "source_allowlist": [
+    {
+      "file": "Cargo.toml",
+      "sha256": "f7c4b7932535d1027d3375040507e1965882b8c2596ec394835224e92555bbfe",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/attention/provider.rs",
+      "sha256": "bbad51376ca1145698f708392e843bb08abb6df0dc7e9787377c244cca15187d",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/attention/runtime.rs",
+      "sha256": "aa90a2c4f816926485bb9f3c8020524c9fa34ba973f20628517317809fa24071",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/bell_rings.rs",
+      "sha256": "d2264044180945963b5bef39b9af8960827e44f6410eb113c7ce43e036f2d841",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/bin/gaie_archive.rs",
+      "sha256": "e2460e3f87452356ffa7f80727385d81cb0bc8e532de4faa4ff206ad0a4e1bf6",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/codex/app_server.rs",
+      "sha256": "82331d4849056419beae48e0511e5ccda1e14c8657acd60911f162ad0a48bbbe",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/config.rs",
+      "sha256": "fff4640de0632fef740415226c41480000e7125ebfea1c0dcd4809962c9bfea8",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/discord/verified_action_runtime.rs",
+      "sha256": "64c6dd6e16146b37c41e6adc5dc7f795e7d5ecfb3f39095baf139f543b308082",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/gate.rs",
+      "sha256": "f47a559879a99bb354d94a9baec8a1ac73628ead7587868e31a0b6fd93b638d9",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/mute_store.rs",
+      "sha256": "62f746371b5eac2294548312cc93848aff2bbb62f72dffd815ddb337d3671493",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/no_rly/consent.rs",
+      "sha256": "8cc20a6dcb07fe894515963ec2bc200a5c9204a1b2020e8f92682848c8837139",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/pre_send.rs",
+      "sha256": "6a928e5898cee114d9d37858c8576d559aed02452502653786892e0747a78a60",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/queue.rs",
+      "sha256": "7d174e51ace691bd64b1abc78fa8f01f2d827b271d68d509daa0d62c4c084693",
+      "matches_candidate": true
+    },
+    {
+      "file": "src/vaelii.rs",
+      "sha256": "00c223a704dbc9b02f6e5f604458dd17bd561c9f00691a8e64eb1b998e2cd9a8",
+      "matches_candidate": true
+    }
+  ],
+  "tests_run": false,
+  "capture_correction": "Initial source-byte check incorrectly included baseline README from git diff arguments. Corrected to validate only directly read source files; candidate documentation is read via git show."
+}

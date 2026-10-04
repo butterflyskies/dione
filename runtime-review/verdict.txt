@@ -1,0 +1,28 @@
+PASS within the assigned runtime documentation scope.
+Candidate 171732dad2810b391437903c3f59ef914671e7a5.
+Base and actual parent 68e6da5efbbb59546abb5acd682ba6fa13a44350.
+Reviewer assurance.runtime. Parent review docs-item23-review.
+
+No blocking factual mismatch found. This is independent source inspection of the exact local candidate, not runtime validation or approval of later SHAs.
+
+Evidence and reasoning
+
+1. ARCHITECTURE.md:30-46 accurately describes default Claude Code mode, shared stdio JSON-RPC, Codex local inbox and WebSocket-over-Unix delivery. main.rs:39 chooses the default; mcp/server.rs:748-777 selects the sink; codex/app_server.rs:201-220 creates the transport. app_server.rs:279-391 distinguishes idle turn/start, ordinary active turn/steer, and deferred attention work. app_server.rs:704-715 persists the receipt and acknowledges after Dispatched. The document explicitly limits acceptance to a transport outcome. It does not promise agent observation or exactly-once delivery.
+
+2. ARCHITECTURE.md:61 and :76-85 accurately separate snapshot reads, admission buffering and persistence. discord/events.rs:510-511 loads the snapshot. main.rs:165 creates the 256-entry channel. mcp/server.rs:445-535 applies rate policy and attention admission before ordinary forwarding. delivery_buffer.rs:17-29 keeps process-local collections. The notification sink performs the Codex enqueue; entry into the channel is not the persistence boundary. The prose does not promise that every admitted gateway event survives rate limiting. AttentionConfig defaults to Off at attention/config.rs:105.
+
+3. ARCHITECTURE.md:92-96 correctly states that the request loop awaits a handler before reading another request. mcp/server.rs:571-632 supports both later-request delay and delayed observation of cancellation during that await. mcp/dispatch.rs:80 reads a fresh snapshot for each tool call.
+
+4. ARCHITECTURE.md:136-143 correctly describes process-global snapshots, generation watch and writer ownership. config.rs:1567-1599 defines the global snapshot/watch and in-memory load; :2026 defines the writer; :2383-2427 shows serialized persistence then publication. config_watcher.rs reloads through ConfigRuntime. main.rs:185-205 captures pronoun/nameplate construction inputs, :265-266 captures Codex preamble settings, and :339 captures prune expiry. The startup expiry statement is correct for this candidate. Unreviewed item4 changes do not alter this verdict's baseline.
+
+5. ARCHITECTURE.md:168-182 correctly qualifies lifecycle guarantees. main.rs retains the named handles but drops forwarder/pruning handles; config_watcher.rs:12 also spawns without returning a handle. tracing_channel.rs:98 bounds its channel. main.rs:376-400 handles signals/cancellation, aborts Discord/mute expiry and ignores the two-second timeout result. mcp/server.rs:632-633 independently ignores 500ms waits. Its notification task attempts flush_all; its sweeper calls drain_shutdown. no_rly/consent.rs:484-494 drains pending entries and awaits journal flush. The document's final caveat correctly avoids promising all tasks, events or journal writes finish. It does not claim the pending-hold drain owns in-flight sends.
+
+6. README.md Rust 1.98 requirement matches Cargo.toml:8. Candidate parent and changed-file list were checked directly. Only ARCHITECTURE.md and README.md differ; git diff --check passed. Every source excerpt captured in raw.log was also byte-compared with the candidate blob, so baseline working-source reads did not accidentally review another stack.
+
+Verification limits
+
+No Rust build, runtime test, service call, product edit, or publication. The assigned scope is process topology, buffering, acceptance, configuration ownership/capture, and lifecycle. Security-contract details, all external integration claims, all documentation links, and release/package policy remain the parent review's responsibility. Source evidence establishes documentary accuracy, not the runtime guarantees discussed by the document. Author token-match checks were not treated as semantic proof. Prove It Works drove exact-object and source checks rather than reliance on author reports. This verdict requires renewed review if the SHA changes.
+
+Reproduction
+
+From /home/USER/code/dione-assurance-runtime run python3 .openrig/item23-171732d/read.py. The script records exact Git read commands, candidate excerpts, changed-file and parent assertions, and whitespace checking. raw.log is its actual stdout/stderr capture. No environment values were overridden or dumped. manifest.json is the explicit sanitized SHA256 artifact allowlist.

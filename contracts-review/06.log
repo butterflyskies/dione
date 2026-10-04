@@ -1,0 +1,26 @@
+    /// Sweep entries past their deadline, journaling each as expired.
+    /// Returns how many expired. Run periodically by the server.
+    pub async fn expire_due(&self, now: Instant) -> usize {
+        let expired = self.queue.lock().await.sweep_expired(now);
+        for (handle, entry) in &expired {
+            self.journal_expired(handle, entry, now);
+        }
+        expired.len()
+    }
+
+    /// Drain every pending entry as expired. Called at shutdown: the queue
+    /// is in-memory, so anything still held would otherwise vanish without
+    /// an audit trail. Blocks until those records have actually reached disk
+    /// (in-flight sends own their own entries and are skipped by the drain).
+    pub async fn drain_shutdown(&self) -> usize {
+        let now = Instant::now();
+        let drained = self.queue.lock().await.drain();
+        for (handle, entry) in &drained {
+            self.journal_expired(handle, entry, now);
+        }
+        // The journal writer is asynchronous; make sure the drained records
+        // are durable before the process exits.
+        self.journal.flush().await;
+        drained.len()
+
+[stderr]

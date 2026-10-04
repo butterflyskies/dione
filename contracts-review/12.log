@@ -1,0 +1,36 @@
+    Stale,
+}
+
+impl AttentionRuntime {
+    /// Initializes persistent attention state without blocking the async runtime.
+    pub async fn new(resolver: SourceResolver, enforcement_supported: bool) -> Self {
+        let config = load_config(&resolver.state_dir);
+        let attention = &config.raw.attention;
+        let limits = StoreLimits {
+            max_records: attention.max_records,
+            max_record_ttl_ms: attention.retention_ms,
+            revalidation_interval_ms: attention.revalidate_ms,
+            ..StoreLimits::default()
+        };
+        let outage_retry_ms = attention.outage_retry_ms;
+        let store_path = resolver.state_dir.join("attention").join("records.json");
+        let health_path = resolver.state_dir.join("attention-status.json");
+        let initialized =
+            tokio::task::spawn_blocking(move || {
+                let store = AttentionStore::open_with_limits(store_path, limits)
+                    .map_err(|error| error.to_string());
+                let health =
+                    match std::fs::read(health_path) {
+                        Ok(bytes) => serde_json::from_slice::<AttentionHealth>(&bytes)
+                            .unwrap_or_else(|_| AttentionHealth {
+                                degraded: Some("attention status is corrupt".to_owned()),
+                                ..AttentionHealth::default()
+                            }),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            AttentionHealth::default()
+                        }
+                        Err(_) => AttentionHealth {
+                            degraded: Some("attention status is unreadable".to_owned()),
+                            ..AttentionHealth::default()
+
+[stderr]

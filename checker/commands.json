@@ -1,0 +1,13 @@
+{
+  "candidate": "171732dad2810b391437903c3f59ef914671e7a5",
+  "base": "68e6da5efbbb59546abb5acd682ba6fa13a44350",
+  "validation_argv": [
+    "python3",
+    ".openrig/validate-docs.py"
+  ],
+  "validation_cwd": "/home/USER/code/dione-refactor-checker/.openrig/item23-review/source",
+  "validation_exit": 0,
+  "diff_check_exit": 0,
+  "script_sha256": "ad3a9dd95ad2691f160958006f88be861965bd45cd242fe47af2c1adad10fa02",
+  "scope": "Independent rerun of author lightweight validator; no runtime or external-link/Mermaid validation. Full diff inspected; semantic peer reviews pending."
+}

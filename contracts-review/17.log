@@ -1,0 +1,36 @@
+1://! Narrow Vaelii bridge for explicit Discord message-read receipts.
+38:    pub fn is_enabled(&self) -> bool {
+48:    pub receipt: String,
+57:    #[error("Vaelii receipt request failed")]
+59:    #[error("Vaelii receipt write returned HTTP {0}")]
+61:    #[error("Vaelii receipt batch violates the naked_term invariant: {0}")]
+112:pub async fn write_get_message_receipt(
+129:    let receipt = GetMessageReceipt {
+131:        receipt: format!("Receipt{message_id}"),
+133:    let sentexes = get_message_sentexes(message_id, actor_term, &receipt);
+155:    Ok(Some(receipt))
+161:    receipt: &GetMessageReceipt,
+163:    let invocation = receipt.invocation.clone();
+164:    let receipt_term = receipt.receipt.clone();
+183:        sentex([symbol("tool_receipt"), symbol(&receipt_term)]),
+185:            symbol("receipt"),
+187:            symbol(&receipt_term),
+329:                let read = stream.read(&mut buffer).await.expect("read Vaelii request");
+330:                if read == 0 {
+333:                request.extend_from_slice(&buffer[..read]);
+366:        let receipt = GetMessageReceipt {
+368:            receipt: "Receipt1546542838244843671".to_owned(),
+370:        let sentexes = get_message_sentexes(1546542838244843671, "Syne", &receipt);
+380:                "[(tool_receipt Receipt1546542838244843671) CxWell] ",
+381:                "[(receipt Check1546542838244843671 Receipt1546542838244843671) CxWell]",
+428:    async fn no_configured_url_means_no_receipt_write() {
+429:        let result = write_get_message_receipt(&VaeliiConfig::default(), 42, "Syne")
+444:        let receipt = write_get_message_receipt(&config, 42, "ignored")
+449:        assert_eq!(receipt.invocation, "Check42");
+450:        assert_eq!(receipt.receipt, "Receipt42");
+472:                "[(tool_receipt Receipt42) CxWell] ",
+473:                "[(receipt Check42 Receipt42) CxWell]",
+488:        let error = write_get_message_receipt(&config, 42, "ignored")
+498:            "Vaelii receipt write returned HTTP 503 Service Unavailable"
+
+[stderr]

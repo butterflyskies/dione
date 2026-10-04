@@ -1,0 +1,1913 @@
+COMMAND ['git', 'rev-parse', '171732dad2810b391437903c3f59ef914671e7a5^']
+68e6da5efbbb59546abb5acd682ba6fa13a44350
+EXIT 0
+COMMAND ['git', 'diff', '--name-only', '68e6da5efbbb59546abb5acd682ba6fa13a44350', '171732dad2810b391437903c3f59ef914671e7a5']
+ARCHITECTURE.md
+README.md
+EXIT 0
+COMMAND ['git', 'diff', '--check', '68e6da5efbbb59546abb5acd682ba6fa13a44350', '171732dad2810b391437903c3f59ef914671e7a5']
+EXIT 0
+COMMAND ['git', 'diff', '68e6da5efbbb59546abb5acd682ba6fa13a44350', '171732dad2810b391437903c3f59ef914671e7a5', '--', 'ARCHITECTURE.md', 'README.md']
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index 7cefbef..23b17d7 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -1,168 +1,182 @@
+-# Dione — Architecture
+-
+-## Deployment topology
+-
++# Dione architecture
++
++Dione is a Rust Discord bridge for Claude Code and Codex. The agent host owns
++generative inference and conversation state. Dione owns Discord access policy,
++event delivery, and the MCP tools that read or act on Discord.
++
++This map describes the implementation assembled by [main.rs](src/main.rs).
++The former design on this page proposed direct Anthropic inference, SQLite,
++Qdrant, and local ONNX embeddings. Those are historical proposals, not the
++runtime or dependencies in [Cargo.toml](Cargo.toml).
++
++## Processes and transports
++
++```mermaid
++flowchart LR
++    Discord[Discord Gateway] --> Handler[Serenity event handler]
++    Handler --> Gates[Identity and access policy]
++    Gates --> Events[Bounded event channel]
++    Events --> Delivery[Admission and buffered delivery]
++    Delivery --> Claude[Claude Code channel notifications]
++    Delivery --> Inbox[Codex inbox on disk]
++    Inbox --> Worker[Codex delivery worker]
++    Worker --> Socket[App-server WebSocket over Unix socket]
++    Socket --> Thread[Explicitly bound Codex thread]
++    Host[Claude Code or Codex MCP client] <--> MCP[Stdio JSON-RPC server]
++    MCP --> Tools[Tool dispatch and outbound policy]
++    Tools --> REST[Discord REST API]
+ ```
+-┌─────────────────────────────────────────────────────┐
+-│  K8s Cluster                                        │
+-│                                                     │
+-│  ┌──────────────────────────────────────────────┐   │
+-│  │  Dione Pod (sandboxed)                       │   │
+-│  │  ┌────────────────┐  ┌───────────────────┐   │   │
+-│  │  │ dione binary   │  │ ort (embeddings)  │   │   │
+-│  │  │ (Rust)         │  │ in-process        │   │   │
+-│  │  └───────┬────────┘  └───────────────────┘   │   │
+-│  └──────────┼───────────────────────────────────┘   │
+-│             │                                       │
+-│       ┌─────┼──────────┬──────────────┐             │
+-│       │     │          │              │             │
+-│  ┌────▼──┐ ┌▼──────┐ ┌▼──────────┐ ┌─▼──────────┐  │
+-│  │Qdrant │ │SQLite  │ │MCP Srv A  │ │MCP Srv B   │  │
+-│  │(vec)  │ │(PVC)   │ │(tools)    │ │(tools)     │  │
+-│  └───────┘ └───────┘ └───────────┘ └────────────┘  │
+-│                                                     │
+-│  Anthropic API ◄──── HTTPS ────► dione              │
+-│  Discord API   ◄──── WSS ─────► dione              │
+-└─────────────────────────────────────────────────────┘
+-```
+-
+-## External services
+-
+-| Service | Protocol | Purpose |
+-|---------|----------|---------|
+-| Anthropic Messages API | HTTPS | Model inference (Haiku, Sonnet, Opus). |
+-| Discord Gateway | WSS | Bot events, messages, interactions. |
+-| Qdrant | gRPC (cluster-internal) | Vector similarity search for semantic memory. |
+-| MCP Servers | Streamable HTTP (cluster-internal) | Tool execution. |
+-
+-## Data stores
+-
+-| Store | Technology | Contents |
+-|-------|-----------|----------|
+-| SQLite (PVC) | `sqlx` | User profiles, permissions, message logs, metering, config, personality facts. |
+-| Qdrant (deployment) | `qdrant-client` | Embedded conversation chunks, memory vectors, personality vectors. |
+-
+-## Embeddings
+-
+-Local inference via `ort` (ONNX Runtime). Model runs in-process in the Dione
+-pod. No external API calls for embeddings. Zero marginal cost.
+-
+-Candidate models (384 dimensions):
+-- `all-MiniLM-L6-v2`
+-- `bge-small-en-v1.5`
+-
+-Final choice TBD after benchmarking.
+-
+-## Crate dependencies
+-
+-| Crate | Purpose |
+-|-------|---------|
+-| `poise` | Discord framework (slash commands, prefix, events). Built on serenity. |
+-| `reqwest` | HTTP client for Anthropic Messages API. |
+-| `rmcp` ≥ 0.15 | MCP client. Official Rust SDK. Streamable HTTP transport. |
+-| `qdrant-client` | Vector DB client (gRPC). |
+-| `ort` | ONNX Runtime for local embedding inference. |
+-| `sqlx` + SQLite | Structured data persistence. |
+-| `tokio` | Async runtime. |
+-| `serde` / `serde_json` | Serialization. |
+-| `thiserror` | Domain error types. |
+-| `color-eyre` | Rich error reports in `main()`. |
+-| `camino` | UTF-8 path types. |
+-| `tracing` / `tracing-subscriber` | Structured logging. |
+-| `insta` | Snapshot testing (dev). |
+-| `test-case` | Parameterized testing (dev). |
+-| `pretty_assertions` | Better test diffs (dev). |
+-
+-## Module structure
+-
+-```
+-src/
+-  main.rs              — entry point. Minimal. Calls into lib.
+-  lib.rs               — crate root. Re-exports public API.
+-
+-  bot/
+-    mod.rs             — re-exports.
+-    handler.rs         — poise framework setup, event dispatch.
+-    commands/
+-      mod.rs           — command registration.
+-      chat.rs          — conversation commands (slash + mention).
+-      admin.rs         — admin commands (budget, permissions, tools, model).
+-      memory.rs        — memory inspection / management commands.
+-      thread.rs        — thread lifecycle commands.
+-
+-  claude/
+-    mod.rs             — re-exports.
+-    client.rs          — Anthropic Messages API client.
+-    messages.rs        — request/response types.
+-    routing.rs         — model selection (Haiku / Sonnet / Opus).
+-    streaming.rs       — SSE streaming for responses.
+-
+-  memory/
+-    mod.rs             — re-exports. Memory system facade.
+-    store.rs           — SQLite-backed structured storage.
+-    embeddings.rs      — ort-based local embedding inference.
+-    semantic.rs        — Qdrant-backed vector search.
+-    context.rs         — context assembly (what goes into the prompt).
+-    global.rs          — global facts / knowledge base.
+-    user.rs            — per-user profiles and facts.
+-    channel.rs         — channel/thread topical context.
+-
+-  personality/
+-    mod.rs             — re-exports.
+-    core.rs            — personality state, system prompt assembly.
+-    reflection.rs      — self-reflection / personality evolution.
+-
+-  permissions/
+-    mod.rs             — re-exports.
+-    roles.rs           — role checks, admin detection, universal access flag.
+-    tools.rs           — tool allowlist management.
+-
+-  metering/
+-    mod.rs             — re-exports.
+-    tracker.rs         — token counting, budget tracking.
+-    limits.rs          — rate limiting, per-user quotas.
+-
+-  mcp/
+-    mod.rs             — re-exports.
+-    registry.rs        — MCP server connections, tool discovery.
+-    executor.rs        — tool invocation, result handling.
+-
+-  config.rs            — config types, TOML loading, env var overlay.
+-```
+-
+-## Model routing
+-
+-Automatic complexity detection routes messages to the appropriate model:
+-
+-| Model | Use case | Access |
+-|-------|----------|--------|
+-| Haiku 4.5 | Quick acknowledgments, simple Q&A, casual chat. | All users. |
+-| Sonnet 4.5 | Complex reasoning, code, long-form, technical. | All users. |
+-| Opus 4.6 | Deep analysis, nuanced conversation, creative. | Role-gated. |
+-
+-Routing signals: message length, code/technical content, conversation depth,
+-explicit user override via slash command.
+-
+-## Context assembly
+-
+-When a message arrives, the context builder assembles:
+-
+-1. **System prompt** — bot identity, personality state, guardrails.
+-2. **Global memories** — persistent facts about the world and users.
+-3. **User context** — what we know about this specific person.
+-4. **Channel/thread context** — recent conversation + semantically relevant
+-   older messages retrieved from Qdrant.
+-5. **The message** — the actual user input.
+-
+-Token budget is managed per-request to stay within model context limits while
+-maximizing relevant context.
+-
+-## MCP tool execution
+-
+-Dione acts as an MCP client connecting to MCP servers deployed as separate K8s
+-services via Streamable HTTP transport.
+ 
+-- Tool discovery via `tools/list` on connection.
+-- Tool invocation via `tools/call` when the model requests it.
+-- Tool allowlisting and role-based access control managed in Discord by admins.
+-- Each MCP server has its own ServiceAccount with minimal RBAC permissions.
++The default `dione` mode is `claude-code`. Both modes expose MCP requests and
++responses on stdin and stdout. Logs use stderr and an optional log file.
++[server.rs](src/mcp/server.rs) implements line-delimited JSON-RPC directly so
++responses and channel notifications can share stdout.
++
++In Claude Code mode, accepted events become channel notifications on stdout.
++In Codex mode, the notification sink writes events to the local inbox.
++[app_server.rs](src/codex/app_server.rs) leases events and sends them to an
++explicit thread through a WebSocket over the local app-server Unix socket.
++Ordinary delivery starts an idle turn or steers an active turn. Attention-managed
++ambient delivery waits for an idle opportunity and does not steer an active turn.
++
++The worker acknowledges an event after the app-server accepts its request.
++Acceptance is a transport outcome, not proof that the agent read or acted on the
++event. The MCP lease and acknowledgement tools also support explicit pull
++consumers. [codex.rs](src/codex.rs) owns consumer identity, leases, thread binding,
++and the inbox lock. The [Codex setup guide](README.md#codex-mode) describes binding
++and intentional backlog handoff.
++
++The repository contains one package with a library and three executables.
++`dione` runs the bridge. [dione-send](src/bin/dione-send.rs) sends once without
++the gateway. [gaie_archive](src/bin/gaie_archive.rs) owns archive capture and
++replay commands. There is no required Kubernetes or database deployment in
++the startup assembly.
++
++## Discord ingress and admission
++
++[client.rs](src/discord/client.rs) builds the Serenity client and requests
++gateway intents. [events.rs](src/discord/events.rs) handles messages, edits,
++deletions, reactions, interactions, and presence state.
++
++Each message handler loads the current immutable configuration snapshot.
++[gate.rs](src/gate.rs) applies DM policy, configured channels, allowlists,
++identity ignores, and targeting rules. Unknown DM senders can enter the bounded
++[access request queue](src/queue.rs) for admin review. Guild mutes suppress
++delivery through the [mute store](src/mute_store.rs).
++
++Webhook identity follows a separate path. The
++[runtime verifier](src/discord/verified_action_runtime.rs) observes the webhook
++creator and resolves supported PluralKit identity before the
++[verified-action gate](src/discord/verified_action.rs) admits an action.
++Display names and webhook payload IDs alone are not user authority.
++[principal_policy.rs](src/principal_policy.rs) holds the typed principal policy.
++The [ingress ledger](src/ingress_ledger.rs) retains admitted lifecycle evidence
++for edits, deletes, reply context, and subsequent reads.
++
++Admitted events enter a Tokio channel with capacity 256. The notification task
++in [server.rs](src/mcp/server.rs) applies rate limits and optional attention
++evaluation, then buffers and coalesces ordinary delivery through
++[delivery_buffer.rs](src/delivery_buffer.rs) and [coalesce.rs](src/coalesce.rs).
++[batch.rs](src/batch.rs) defines batch formatting. The buffer is in memory;
++entering the gateway channel is not a durable inbox commit.
++
++[Attention](src/attention/mod.rs) adds optional recipient-local ambient
++admission. Its runtime owns source validation, evaluation, learned-policy
++receipts, and transport outcome records. It is disabled by default. The
++[attention guide](docs/attention.md) describes modes and promotion requirements.
++[Bell evaluation](src/bell_rings.rs) can attach memory recall metadata from
++configured MCP providers in shadow or live mode.
++
++## Tools and outbound actions
++
++[protocol.rs](src/mcp/protocol.rs) defines MCP discovery and tool schemas.
++[dispatch.rs](src/mcp/dispatch.rs) loads a fresh configuration snapshot for a
++tool call and routes it to [tool handlers](src/mcp/tools).
++The current request loop awaits each handler before reading the next request.
++A slow handler can therefore delay later requests and cancellation handling.
++
++[Messaging handlers](src/mcp/tools/messaging.rs) perform destination access
++checks and use Serenity HTTP for Discord operations. File uploads pass the
++canonical-path guard in [gate.rs](src/gate.rs), which excludes the state
++directory except its attachment inbox. Fetch and download operations also
++have their own access checks; an MCP connection is not unrestricted Discord
++access.
++
++[pre_send.rs](src/pre_send.rs) installs the production hook pipeline in Observe
++mode. Observe records findings without changing or stopping output. Separately,
++the [no_rly consent gate](src/no_rly/consent.rs) can hold rejected message text
++for an explicit release or rephrase. Its pending handles are in memory, while
++resolved outcomes go to the journal. These are different mechanisms.
++
++[permissions.rs](src/permissions.rs) relays Claude Code permission requests to
++configured Discord admins. Permission button responses are separate from
++ordinary message admission. [oneshot.rs](src/oneshot.rs) implements the bounded
++one-shot send path with an explicit expected bot identity, described in the
++[one-shot guide](docs/oneshot-send.md).
++
++## State and ownership
++
++[config.rs](src/config.rs) resolves `DIONE_STATE_DIR`, defaulting to
++`~/.claude/channels/dione`. The config path can be overridden separately.
++Stores below have distinct commit and recovery rules; a file named here does
++not imply that all writes have the same durability guarantee.
++
++| State | Owner and representation |
++|-------|--------------------------|
++| Configuration | [ConfigRuntime](src/config.rs) serializes mutations and publishes immutable snapshots through ArcSwap. TOML, last-known-good, and quarantine files support recovery. [ConfigStore](src/config_store.rs) edits TOML without owning persistence. |
++| Access requests | [AccessQueue](src/queue.rs) keeps requests in memory and writes `queue.json` through a temporary file and rename. Persistence errors are logged after memory changes. |
++| Codex delivery | [CodexEventQueue](src/codex.rs) stores pending events, leases, consumers, and bindings in `codex-inbox.json`. A lifetime `codex-inbox.lock` excludes a second owner. |
++| Guild mutes | [MuteStore](src/mute_store.rs) rebuilds state from `guild_mute_receipts.jsonl`. Receipt append precedes snapshot publication. |
++| Attention | [AttentionRuntime](src/attention/runtime.rs) uses `attention/records.json` through the [attention store](src/attention/store.rs), plus `attention-status.json` for health reporting. |
++| Consent outcomes | [JournalHandle](src/no_rly/journal.rs) serializes writes to `no_rly_journal.jsonl`. Pending consent handles are owned by [HoldQueue](src/no_rly/queue.rs). |
++| Attachments | [Messaging](src/mcp/tools/messaging.rs) downloads Discord attachments into the state directory's `inbox/`. |
++| Transient Discord state | [SharedState](src/state.rs) holds entity caches, DM indexes, sent-message identities, and permission requests. The [ingress ledger](src/ingress_ledger.rs), delivery buffer, and rate limiter are also process-local. |
++| Archive data | The separate [GAIE archive](src/gaie/archive.rs) owns corpus NDJSON, checkpoints, attachment data, origin evidence, and archive locks. See the [archive guide](docs/gaie-archive.md). |
++
++The [config watcher](src/config_watcher.rs) reloads changed files through
++ConfigRuntime. Loading a snapshot does not re-read TOML on every message.
++Snapshots, generation notifications, and writer authority are process-global;
++separate ConfigRuntime values do not create independent configuration instances.
++At this implementation, startup captures pronoun and nameplate service
++settings, the access-request pruning expiry, and Codex preamble settings.
++Publishing a new snapshot does not reconstruct those captured values.
++[main.rs](src/main.rs) is the authority for those construction-time choices.
++
++## External integrations and dependencies
++
++| Integration | Implementing code and purpose |
++|-------------|-------------------------------|
++| Discord Gateway and REST | [Serenity client](src/discord/client.rs), [events](src/discord/events.rs), and [tools](src/mcp/tools) receive events and execute authorized operations. |
++| Codex app-server | [Delivery worker](src/codex/app_server.rs) addresses an exact local thread. |
++| PluralKit | [Identity resolver](src/pluralkit.rs) resolves supported proxy identity. |
++| Pronouns and nameplates | [Pronoun service](src/pronouns.rs) and [nameplate service](src/nameplates.rs) enrich display metadata when enabled. |
++| Memory MCP providers | [Bell evaluator](src/bell_rings.rs) uses `rmcp` Streamable HTTP clients for configured recall providers. This is separate from Dione's stdio MCP server. |
++| TypeSafe System One | [Attention provider](src/attention/provider.rs) scores eligible ambient text with bounded requests. It does not replace the agent host's generative inference. |
++| Vaelii | [Receipt bridge](src/vaelii.rs) writes provenance for explicit message reads when configured. Sentex locators are handled by [evidence.rs](src/evidence.rs). |
++
++[Cargo.toml](Cargo.toml) is the dependency inventory. The main runtime uses
++Tokio, Serenity, serde, ArcSwap, and tracing. Reqwest supports HTTP integrations.
++Typst, its renderer and fonts, and mitex support [render tools](src/mcp/tools/render.rs).
++The package currently requires Rust 1.98 and edition 2024. Unix sockets and Unix
++signal handling appear in the runtime, so this map does not claim native Windows
++support. The [justfile](justfile) defines `just check` and the broader
++`just pre-push`; [coding standards](CODING_STANDARDS.md#task-completion-checklist)
++describe the repository's code-change checks.
++
++## Task ownership and shutdown limits
++
++[main.rs](src/main.rs) retains handles for Discord, MCP, the Codex delivery
++worker, and mute expiry. Config watching, trace forwarding, coordination
++forwarding, and access-request pruning also run as background tasks.
++The trace channel is bounded by [tracing_channel.rs](src/tracing_channel.rs).
++
++SIGINT, SIGTERM, or internal cancellation starts shutdown. Main cancels the
++shared token, aborts Discord and mute expiry, and waits up to two seconds for
++MCP and Codex. MCP separately gives its notification and consent sweep tasks
++500 milliseconds each. The notification task attempts a final buffer flush;
++the consent sweeper resolves pending holds as expired.
++
++Both main and MCP currently ignore their timeout results. Several spawned task
++handles are not retained by main. The final `dione stopped` log is therefore
++not proof that every task drained, every buffered event reached a consumer,
++or every journal write reached disk.
+diff --git a/README.md b/README.md
+index cb2ba56..38951a8 100644
+--- a/README.md
++++ b/README.md
+@@ -231,7 +231,7 @@ just check   # fmt, clippy, test
+ just install # cargo install --path .
+ ```
+ 
+-Requires Rust 1.93+.
++Requires Rust 1.98+.
+ 
+ ## License
+ 
+EXIT 0
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/main.rs'] selected numbered excerpts [(24, 80), (110, 205), (260, 401)]
+src/main.rs:24: #[derive(Parser)]
+src/main.rs:25: #[command(version, about)]
+src/main.rs:26: struct Cli {
+src/main.rs:27:     /// Tracing filter level (e.g. "info", "debug", "dione=debug,serenity=warn")
+src/main.rs:28:     #[arg(long, default_value = "dione=info")]
+src/main.rs:29:     log_level: String,
+src/main.rs:30: 
+src/main.rs:31:     /// Path to config file (overrides default <state_dir>/config.toml)
+src/main.rs:32:     #[arg(long)]
+src/main.rs:33:     config: Option<Utf8PathBuf>,
+src/main.rs:34: 
+src/main.rs:35:     /// Path to a log file for persistent structured logs
+src/main.rs:36:     #[arg(long, env = "DIONE_LOG_FILE")]
+src/main.rs:37:     log_file: Option<Utf8PathBuf>,
+src/main.rs:38: 
+src/main.rs:39:     /// Agent harness transport for inbound Discord events
+src/main.rs:40:     #[arg(long, value_enum, default_value_t = TransportMode::ClaudeCode)]
+src/main.rs:41:     mode: TransportMode,
+src/main.rs:42: 
+src/main.rs:43:     /// Codex app-server Unix socket (defaults to the managed daemon socket)
+src/main.rs:44:     #[arg(long)]
+src/main.rs:45:     codex_app_server_socket: Option<Utf8PathBuf>,
+src/main.rs:46: 
+src/main.rs:47:     /// Exact Codex thread to receive Discord events (defaults to CODEX_THREAD_ID)
+src/main.rs:48:     #[arg(long)]
+src/main.rs:49:     codex_thread_id: Option<dione::codex::CodexThreadId>,
+src/main.rs:50: 
+src/main.rs:51:     /// Execute an attention JSON command file (or - for stdin) without starting the gateway.
+src/main.rs:52:     /// Metadata commands require exclusive store ownership; use MCP while the daemon runs.
+src/main.rs:53:     #[arg(long)]
+src/main.rs:54:     attention_command: Option<Utf8PathBuf>,
+src/main.rs:55: }
+src/main.rs:56: 
+src/main.rs:57: #[tokio::main]
+src/main.rs:58: async fn main() -> Result<()> {
+src/main.rs:59:     color_eyre::install()?;
+src/main.rs:60: 
+src/main.rs:61:     let cli = Cli::parse();
+src/main.rs:62: 
+src/main.rs:63:     if let Some(config_path) = cli.config {
+src/main.rs:64:         dione::config::set_config_path(config_path);
+src/main.rs:65:     }
+src/main.rs:66: 
+src/main.rs:67:     // Build a reloadable EnvFilter so trace level can be changed at runtime via MCP tool.
+src/main.rs:68:     // Respect RUST_LOG if set, otherwise use the CLI flag.
+src/main.rs:69:     let stderr_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+src/main.rs:70:         EnvFilter::try_new(&cli.log_level).expect("--log-level validated by clap")
+src/main.rs:71:     });
+src/main.rs:72:     let (stderr_filter_layer, stderr_reload_handle) = reload::Layer::new(stderr_filter);
+src/main.rs:73: 
+src/main.rs:74:     // Stderr logging layer — stdout is reserved for MCP transport.
+src/main.rs:75:     let stderr_layer = tracing_subscriber::fmt::layer()
+src/main.rs:76:         .with_writer(std::io::stderr)
+src/main.rs:77:         .with_filter(stderr_filter_layer);
+src/main.rs:78: 
+src/main.rs:79:     // File logging layer — persistent structured logs alongside MCP transport.
+src/main.rs:80:     let file_layer = if let Some(ref log_file_path) = cli.log_file {
+src/main.rs:110:         .init();
+src/main.rs:111: 
+src/main.rs:112:     let state_dir = dione::config::state_dir();
+src/main.rs:113:     // Boot-brick-proof startup: an invalid config with an on-disk LKG is
+src/main.rs:114:     // quarantined and restored; invalid with NO LKG follows the PROVISIONAL
+src/main.rs:115:     // `NoLkgPolicy::FailStartup` default (open decision #1, owner 🦋 — the
+src/main.rs:116:     // owner's answer flips this one variant).
+src/main.rs:117:     let (config, config_warning) = dione::config::ConfigRuntime::new(state_dir.clone())
+src/main.rs:118:         .startup_load(dione::config::NoLkgPolicy::default())
+src/main.rs:119:         .await
+src/main.rs:120:         .wrap_err("failed to load config at startup")?;
+src/main.rs:121:     if let Some(warning) = config_warning {
+src/main.rs:122:         tracing::warn!(warning = %warning, "config loaded with a startup warning");
+src/main.rs:123:     }
+src/main.rs:124:     // Keep the Observe pipeline installed for the process lifetime. Each
+src/main.rs:125:     // message's freshly loaded config decides whether it participates, so
+src/main.rs:126:     // `pre_send.enabled` hot reloads in both directions without a restart.
+src/main.rs:127:     let pre_send_pipeline = dione::pre_send::production_pipeline()
+src/main.rs:128:         .wrap_err("failed to configure Observe pre-send pipeline")?;
+src/main.rs:129:     dione::pre_send::install_pipeline(Some(pre_send_pipeline));
+src/main.rs:130: 
+src/main.rs:131:     // Initialize the guild mute store (persistent, lock-free reads).
+src/main.rs:132:     let mute_store = dione::mute_store::MuteStore::load(&state_dir)
+src/main.rs:133:         .await
+src/main.rs:134:         .map_err(|e| color_eyre::eyre::eyre!("failed to load guild mute store: {e}"))?;
+src/main.rs:135:     dione::mute_store::init_global(mute_store);
+src/main.rs:136: 
+src/main.rs:137:     if let Some(path) = &cli.attention_command {
+src/main.rs:138:         return run_attention_command(path, &state_dir, &config, cli.mode).await;
+src/main.rs:139:     }
+src/main.rs:140: 
+src/main.rs:141:     // Spawn the background expiry reconciliation task.
+src/main.rs:142:     let expiry_handle = dione::mute_store::global()
+src/main.rs:143:         .expect("mute store just initialized")
+src/main.rs:144:         .spawn_expiry_task();
+src/main.rs:145: 
+src/main.rs:146:     tracing::info!(
+src/main.rs:147:         ?state_dir,
+src/main.rs:148:         dm_policy = ?config.access.dm_policy,
+src/main.rs:149:         "dione starting"
+src/main.rs:150:     );
+src/main.rs:151: 
+src/main.rs:152:     let token = dione::config::resolve_token(&config).ok_or_else(|| {
+src/main.rs:153:         color_eyre::eyre::eyre!(
+src/main.rs:154:             "no Discord bot token found; set DISCORD_BOT_TOKEN or token in config.toml"
+src/main.rs:155:         )
+src/main.rs:156:     })?;
+src/main.rs:157: 
+src/main.rs:158:     let cancel = CancellationToken::new();
+src/main.rs:159:     let state = Arc::new(RwLock::new(SharedState::new()));
+src/main.rs:160:     let queue = Arc::new(tokio::sync::Mutex::new(dione::queue::AccessQueue::load(
+src/main.rs:161:         &state_dir,
+src/main.rs:162:     )));
+src/main.rs:163: 
+src/main.rs:164:     // Discord → MCP event channel.
+src/main.rs:165:     let (event_tx, event_rx) = mpsc::channel::<NotificationEvent>(256);
+src/main.rs:166: 
+src/main.rs:167:     // Config file watcher — reloads ArcSwap cache on config.toml changes.
+src/main.rs:168:     dione::config_watcher::spawn(state_dir.clone(), event_tx.clone(), cancel.clone());
+src/main.rs:169: 
+src/main.rs:170:     // MCP notification channel (for server-initiated writes, currently unused beyond event_rx).
+src/main.rs:171:     let (notif_tx, _notif_rx) = mpsc::channel::<serde_json::Value>(64);
+src/main.rs:172: 
+src/main.rs:173:     // One durable queue; its worker starts after the shared attention authority exists.
+src/main.rs:174:     let codex_queue = if cli.mode == TransportMode::Codex {
+src/main.rs:175:         Some(CodexEventQueue::load(&state_dir).wrap_err("failed to open Codex event queue")?)
+src/main.rs:176:     } else {
+src/main.rs:177:         None
+src/main.rs:178:     };
+src/main.rs:179: 
+src/main.rs:180:     // MCP → Discord gateway command channel (for presence updates, etc.).
+src/main.rs:181:     let (discord_cmd_tx, discord_cmd_rx) =
+src/main.rs:182:         mpsc::channel::<dione::mcp::tools::bot_state::DiscordCommand>(16);
+src/main.rs:183: 
+src/main.rs:184:     // Build pronoun service if enabled in this construct's config.
+src/main.rs:185:     let pronoun_service = if config.raw.pronouns.enabled {
+src/main.rs:186:         Some(std::sync::Arc::new(dione::pronouns::PronounService::new(
+src/main.rs:187:             config.pronoun_excluded.clone(),
+src/main.rs:188:             config.raw.pronouns.deadline_ms,
+src/main.rs:189:             std::time::Duration::from_secs(config.raw.pronouns.cache_ttl_seconds),
+src/main.rs:190:         )))
+src/main.rs:191:     } else {
+src/main.rs:192:         None
+src/main.rs:193:     };
+src/main.rs:194: 
+src/main.rs:195:     let nameplate_service = if config.raw.nameplates.enabled {
+src/main.rs:196:         Some(std::sync::Arc::new(
+src/main.rs:197:             dione::nameplates::NameplateService::new(
+src/main.rs:198:                 &config.raw.nameplates.url,
+src/main.rs:199:                 config.raw.nameplates.deadline_ms,
+src/main.rs:200:                 std::time::Duration::from_secs(config.raw.nameplates.cache_ttl_seconds),
+src/main.rs:201:                 &config.raw.nameplates.exclude_for,
+src/main.rs:202:             ),
+src/main.rs:203:         ))
+src/main.rs:204:     } else {
+src/main.rs:205:         None
+src/main.rs:260:     // The delivery worker shares the server's source/access and durable receipt authority.
+src/main.rs:261:     let (codex_handle, codex_thread_binding) = if let Some(codex_queue) = &codex_queue {
+src/main.rs:262:         let mut delivery_config = CodexDeliveryConfig::resolve(cli.codex_app_server_socket)
+src/main.rs:263:             .wrap_err("failed to configure Codex live delivery")?;
+src/main.rs:264:         delivery_config.preamble_mode = config.delivery.preamble_mode;
+src/main.rs:265:         delivery_config.preamble_template = config.delivery.preamble_template.clone();
+src/main.rs:266:         delivery_config.attention_guard = Some(server.attention.clone());
+src/main.rs:267:         let initial_thread = match cli.codex_thread_id {
+src/main.rs:268:             Some(thread_id) => Some(thread_id),
+src/main.rs:269:             None => env::var("CODEX_THREAD_ID")
+src/main.rs:270:                 .ok()
+src/main.rs:271:                 .map(|value| value.parse())
+src/main.rs:272:                 .transpose()
+src/main.rs:273:                 .wrap_err("invalid CODEX_THREAD_ID")?,
+src/main.rs:274:         };
+src/main.rs:275:         codex_queue
+src/main.rs:276:             .bind_live_thread(initial_thread.clone())
+src/main.rs:277:             .await
+src/main.rs:278:             .wrap_err("failed to persist initial Codex thread binding")?;
+src/main.rs:279:         let (binding_tx, binding_rx) = watch::channel(initial_thread);
+src/main.rs:280:         let delivery_queue = codex_queue.clone();
+src/main.rs:281:         let delivery_cancel = cancel.clone();
+src/main.rs:282:         let handle = tokio::spawn(async move {
+src/main.rs:283:             if let Err(error) = dione::codex::run_delivery_worker(
+src/main.rs:284:                 delivery_queue,
+src/main.rs:285:                 delivery_config,
+src/main.rs:286:                 binding_rx,
+src/main.rs:287:                 delivery_cancel,
+src/main.rs:288:             )
+src/main.rs:289:             .await
+src/main.rs:290:             {
+src/main.rs:291:                 tracing::error!(error = %error, "Codex live delivery worker exited");
+src/main.rs:292:             }
+src/main.rs:293:         });
+src/main.rs:294:         (Some(handle), Some(binding_tx))
+src/main.rs:295:     } else {
+src/main.rs:296:         (None, None)
+src/main.rs:297:     };
+src/main.rs:298:     let server = server.with_codex_thread_binding(codex_thread_binding);
+src/main.rs:299: 
+src/main.rs:300:     // Spawn the tracing-channel forwarder: converts tracing events into NotificationEvents.
+src/main.rs:301:     let trace_event_tx = event_tx.clone();
+src/main.rs:302:     tokio::spawn(async move {
+src/main.rs:303:         let mut rx = channel_event_rx;
+src/main.rs:304:         while let Some(trace_event) = rx.recv().await {
+src/main.rs:305:             if trace_event_tx.send(trace_event).await.is_err() {
+src/main.rs:306:                 break;
+src/main.rs:307:             }
+src/main.rs:308:         }
+src/main.rs:309:     });
+src/main.rs:310: 
+src/main.rs:311:     // The reply-coordination forwarder subscribes to the process-wide bus,
+src/main.rs:312:     // not to the startup config's coordinators, so it keeps working after a
+src/main.rs:313:     // config reload builds new ones (and when coordination is first
+src/main.rs:314:     // configured by a reload).
+src/main.rs:315:     let mut coordination_rx = dione::coordination::subscribe_shared();
+src/main.rs:316:     let coordination_tx = event_tx.clone();
+src/main.rs:317:     tokio::spawn(async move {
+src/main.rs:318:         loop {
+src/main.rs:319:             let event = match coordination_rx.recv().await {
+src/main.rs:320:                 Ok(event) => event,
+src/main.rs:321:                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+src/main.rs:322:                     tracing::warn!(skipped, "claim-once: coordination events dropped (lagged)");
+src/main.rs:323:                     continue;
+src/main.rs:324:                 }
+src/main.rs:325:                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+src/main.rs:326:             };
+src/main.rs:327:             if coordination_tx
+src/main.rs:328:                 .send(NotificationEvent::Coordination(event))
+src/main.rs:329:                 .await
+src/main.rs:330:                 .is_err()
+src/main.rs:331:             {
+src/main.rs:332:                 break;
+src/main.rs:333:             }
+src/main.rs:334:         }
+src/main.rs:335:     });
+src/main.rs:336: 
+src/main.rs:337:     // Spawn background pruning task.
+src/main.rs:338:     let prune_queue = queue.clone();
+src/main.rs:339:     let prune_expiry = Duration::from_secs(config.access_requests.expiry_seconds);
+src/main.rs:340:     let cancel_prune = cancel.clone();
+src/main.rs:341:     tokio::spawn(async move {
+src/main.rs:342:         let mut ticker = interval(Duration::from_secs(60));
+src/main.rs:343:         loop {
+src/main.rs:344:             tokio::select! {
+src/main.rs:345:                 biased;
+src/main.rs:346:                 _ = cancel_prune.cancelled() => break,
+src/main.rs:347:                 _ = ticker.tick() => {
+src/main.rs:348:                     prune_queue.lock().await.prune_expired(prune_expiry);
+src/main.rs:349:                 }
+src/main.rs:350:             }
+src/main.rs:351:         }
+src/main.rs:352:     });
+src/main.rs:353: 
+src/main.rs:354:     // Spawn Discord client.
+src/main.rs:355:     let cancel_discord = cancel.clone();
+src/main.rs:356:     let discord_handle = tokio::spawn(async move {
+src/main.rs:357:         if let Err(e) = discord_client.start().await {
+src/main.rs:358:             tracing::error!(error = ?e, "discord client exited with error");
+src/main.rs:359:             cancel_discord.cancel();
+src/main.rs:360:         }
+src/main.rs:361:     });
+src/main.rs:362: 
+src/main.rs:363:     // Spawn MCP server (owns stdin/stdout).
+src/main.rs:364:     let cancel_mcp = cancel.clone();
+src/main.rs:365:     let mcp_handle = tokio::spawn(async move {
+src/main.rs:366:         if let Err(e) = dione::mcp::server::run(server, event_rx, cancel_mcp).await {
+src/main.rs:367:             tracing::error!(error = ?e, "MCP server exited with error");
+src/main.rs:368:         }
+src/main.rs:369:     });
+src/main.rs:370: 
+src/main.rs:371:     // Wait for a shutdown signal. SIGTERM (service managers, container stop)
+src/main.rs:372:     // must trigger the same graceful path as SIGINT so the no_rly sweeper
+src/main.rs:373:     // drains pending handles into the journal before exit.
+src/main.rs:374:     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+src/main.rs:375:         .expect("install SIGTERM handler");
+src/main.rs:376:     tokio::select! {
+src/main.rs:377:         _ = tokio::signal::ctrl_c() => {
+src/main.rs:378:             tracing::info!("SIGINT received, shutting down");
+src/main.rs:379:         }
+src/main.rs:380:         _ = sigterm.recv() => {
+src/main.rs:381:             tracing::info!("SIGTERM received, shutting down");
+src/main.rs:382:         }
+src/main.rs:383:         _ = cancel.cancelled() => {
+src/main.rs:384:             tracing::info!("shutdown requested by internal cancellation");
+src/main.rs:385:         }
+src/main.rs:386:     }
+src/main.rs:387: 
+src/main.rs:388:     cancel.cancel();
+src/main.rs:389: 
+src/main.rs:390:     // Allow up to 2 seconds for tasks to wind down.
+src/main.rs:391:     let _ = tokio::time::timeout(Duration::from_secs(2), async {
+src/main.rs:392:         expiry_handle.abort();
+src/main.rs:393:         discord_handle.abort();
+src/main.rs:394:         let _ = mcp_handle.await;
+src/main.rs:395:         if let Some(codex_handle) = codex_handle {
+src/main.rs:396:             let _ = codex_handle.await;
+src/main.rs:397:         }
+src/main.rs:398:     })
+src/main.rs:399:     .await;
+src/main.rs:400: 
+src/main.rs:401:     tracing::info!("dione stopped");
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/mcp/server.rs'] selected numbered excerpts [(230, 290), (445, 535), (542, 658), (748, 792), (833, 903)]
+src/mcp/server.rs:230:     let stdin = BufReader::new(tokio::io::stdin());
+src/mcp/server.rs:231:     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+src/mcp/server.rs:232: 
+src/mcp/server.rs:233:     // Both rate limiter and delivery buffer configs are live-reloadable
+src/mcp/server.rs:234:     // via the ArcSwap config cache. Rate limiter config is refreshed per
+src/mcp/server.rs:235:     // event; existing bucket state is preserved across config changes.
+src/mcp/server.rs:236:     let config = crate::config::load_config(&server.state_dir);
+src/mcp/server.rs:237:     let mut rate_limiter = RateLimiter::new(config.rate_limit_runtime().clone());
+src/mcp/server.rs:238:     let mut delivery_buffer = DeliveryBuffer::new();
+src/mcp/server.rs:239:     let bell_evaluator = Arc::new(BellEvaluator::new());
+src/mcp/server.rs:240: 
+src/mcp/server.rs:241:     // Lazy-init: providers connect on first message, no pre-warming.
+src/mcp/server.rs:242: 
+src/mcp/server.rs:243:     // Resolve timezone once at startup so `deliver_flushed` doesn't need to
+src/mcp/server.rs:244:     // load config just for the tz. Updated opportunistically when we already
+src/mcp/server.rs:245:     // load config per-event for the rate limiter.
+src/mcp/server.rs:246:     let initial_tz = config.tz;
+src/mcp/server.rs:247:     let initial_evidence_markers_enabled = config.delivery.evidence_markers_enabled;
+src/mcp/server.rs:248: 
+src/mcp/server.rs:249:     let state_dir_notif = server.state_dir.clone();
+src/mcp/server.rs:250: 
+src/mcp/server.rs:251:     // Expiry sweeper for the no_rly hold queue. Expiry is enforced lazily at
+src/mcp/server.rs:252:     // claim time too — this task just makes sure abandoned handles get their
+src/mcp/server.rs:253:     // journal record promptly instead of at the next claim. On shutdown it
+src/mcp/server.rs:254:     // drains everything still pending as expired, so the in-memory queue
+src/mcp/server.rs:255:     // never swallows a bounce without an audit trail.
+src/mcp/server.rs:256:     let no_rly_sweeper = server.no_rly.clone();
+src/mcp/server.rs:257:     let cancel_sweep = cancel.clone();
+src/mcp/server.rs:258:     let sweep_task = tokio::spawn(async move {
+src/mcp/server.rs:259:         let mut tick = tokio::time::interval(Duration::from_secs(15));
+src/mcp/server.rs:260:         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+src/mcp/server.rs:261:         loop {
+src/mcp/server.rs:262:             tokio::select! {
+src/mcp/server.rs:263:                 biased;
+src/mcp/server.rs:264:                 _ = cancel_sweep.cancelled() => break,
+src/mcp/server.rs:265:                 _ = tick.tick() => {
+src/mcp/server.rs:266:                     let expired = no_rly_sweeper.expire_due(Instant::now()).await;
+src/mcp/server.rs:267:                     if expired > 0 {
+src/mcp/server.rs:268:                         tracing::info!(expired, "no_rly: expired abandoned handles");
+src/mcp/server.rs:269:                     }
+src/mcp/server.rs:270:                 }
+src/mcp/server.rs:271:             }
+src/mcp/server.rs:272:         }
+src/mcp/server.rs:273:         let drained = no_rly_sweeper.drain_shutdown().await;
+src/mcp/server.rs:274:         if drained > 0 {
+src/mcp/server.rs:275:             tracing::info!(drained, "no_rly: drained pending handles at shutdown");
+src/mcp/server.rs:276:         }
+src/mcp/server.rs:277:     });
+src/mcp/server.rs:278: 
+src/mcp/server.rs:279:     // Notification forwarding task.
+src/mcp/server.rs:280:     // Exits on cancellation or when the event channel closes.
+src/mcp/server.rs:281:     let notification_sink =
+src/mcp/server.rs:282:         NotificationSink::new(server.mode, stdout.clone(), server.codex_queue.clone())
+src/mcp/server.rs:283:             .map_err(std::io::Error::other)?;
+src/mcp/server.rs:284:     let cancel_notif = cancel.clone();
+src/mcp/server.rs:285:     let attention = server.attention.clone();
+src/mcp/server.rs:286:     let attention_codex_queue = server.codex_queue.clone();
+src/mcp/server.rs:287:     let notice_no_rly = server.no_rly.clone();
+src/mcp/server.rs:288:     let notice_event_tx = server.event_tx.clone();
+src/mcp/server.rs:289:     let notif_task = tokio::spawn(async move {
+src/mcp/server.rs:290:         let mut rx = event_rx;
+src/mcp/server.rs:445: 
+src/mcp/server.rs:446:                 // New event arrives from Discord.
+src/mcp/server.rs:447:                 event = rx.recv() => {
+src/mcp/server.rs:448:                     let Some(event) = event else { break };
+src/mcp/server.rs:449: 
+src/mcp/server.rs:450:                     // Reload config from ArcSwap (cheap Arc pointer load).
+src/mcp/server.rs:451:                     let cfg = crate::config::load_config(&state_dir_notif);
+src/mcp/server.rs:452: 
+src/mcp/server.rs:453:                     // Keep tz in sync with config changes so flushes use
+src/mcp/server.rs:454:                     // the current value without a separate config load.
+src/mcp/server.rs:455:                     tz = cfg.tz;
+src/mcp/server.rs:456:                     evidence_markers_enabled = cfg.delivery.evidence_markers_enabled;
+src/mcp/server.rs:457: 
+src/mcp/server.rs:458:                     // Live-reload rate limiter config before the check so
+src/mcp/server.rs:459:                     // changes apply to the current event, not the next one.
+src/mcp/server.rs:460:                     let new_rl_config = cfg.rate_limit_runtime();
+src/mcp/server.rs:461:                     if new_rl_config != rate_limiter.config_ref() {
+src/mcp/server.rs:462:                         tracing::info!("rate limiter config changed, applying");
+src/mcp/server.rs:463:                         rate_limiter.update_config(new_rl_config.clone());
+src/mcp/server.rs:464:                     }
+src/mcp/server.rs:465: 
+src/mcp/server.rs:466: 
+src/mcp/server.rs:467:                     // MessageEvent.user_id is already the admitted effective
+src/mcp/server.rs:468:                     // participant, independent of transport.
+src/mcp/server.rs:469:                     if let Some(key) = message_rate_limit_key(&event) {
+src/mcp/server.rs:470:                         let now = Instant::now();
+src/mcp/server.rs:471:                         match rate_limiter.check_message(&key.participant, &key.channel, &[], now) {
+src/mcp/server.rs:472:                             RateLimitDecision::Allowed { remaining, .. } => {
+src/mcp/server.rs:473:                                 tracing::trace!(
+src/mcp/server.rs:474:                                     user_id = key.user_id,
+src/mcp/server.rs:475:                                     chat_id = key.chat_id,
+src/mcp/server.rs:476:                                     remaining,
+src/mcp/server.rs:477:                                     "rate limiter: message allowed"
+src/mcp/server.rs:478:                                 );
+src/mcp/server.rs:479:                             }
+src/mcp/server.rs:480:                             RateLimitDecision::Denied { retry_after, overflow: _ } => {
+src/mcp/server.rs:481:                                 // All denied messages are dropped for now.
+src/mcp/server.rs:482:                                 // OverflowPolicy::Buffer is accepted by config but not
+src/mcp/server.rs:483:                                 // yet implemented — see #79 for sender class wiring.
+src/mcp/server.rs:484:                                 tracing::info!(
+src/mcp/server.rs:485:                                     user_id = key.user_id,
+src/mcp/server.rs:486:                                     chat_id = key.chat_id,
+src/mcp/server.rs:487:                                     retry_after_ms = retry_after.as_millis() as u64,
+src/mcp/server.rs:488:                                     "rate limiter: message denied, dropping"
+src/mcp/server.rs:489:                                 );
+src/mcp/server.rs:490:                                 continue;
+src/mcp/server.rs:491:                             }
+src/mcp/server.rs:492:                         }
+src/mcp/server.rs:493:                     }
+src/mcp/server.rs:494: 
+src/mcp/server.rs:495:                     use crate::attention::admission::Submission;
+src/mcp/server.rs:496:                     if let NotificationEvent::MessageEdit { chat_id, message_id, .. }
+src/mcp/server.rs:497:                         | NotificationEvent::MessageDelete { chat_id, message_id, .. } = &event {
+src/mcp/server.rs:498:                         let source = crate::attention::types::SourceKey { channel_id: *chat_id, message_id: *message_id };
+src/mcp/server.rs:499:                         let ready = admissions.invalidate(source);
+src/mcp/server.rs:500:                         if let Err(error) = attention.invalidate(source).await { attention.unknown(error); }
+src/mcp/server.rs:501:                         if let Some(queue) = &attention_codex_queue
+src/mcp/server.rs:502:                             && let Err(error) = queue.invalidate_attention(Some(*message_id), None).await {
+src/mcp/server.rs:503:                             attention.unknown(error.to_string());
+src/mcp/server.rs:504:                         }
+src/mcp/server.rs:505:                         if let Err(error) = forward_attention_results(
+src/mcp/server.rs:506:                             ready,
+src/mcp/server.rs:507:                             &mut admissions,
+src/mcp/server.rs:508:                             &attention,
+src/mcp/server.rs:509:                             &mut delivery_buffer,
+src/mcp/server.rs:510:                             &bell_evaluator,
+src/mcp/server.rs:511:                             &notification_sink,
+src/mcp/server.rs:512:                         )
+src/mcp/server.rs:513:                         .await
+src/mcp/server.rs:514:                         {
+src/mcp/server.rs:515:                             tracing::error!(%error, "attention lifecycle delivery failed"); cancel_notif.cancel(); break;
+src/mcp/server.rs:516:                         }
+src/mcp/server.rs:517:                     }
+src/mcp/server.rs:518:                     let submission = begin_attention(&mut admissions, attention.as_ref(), event, &cfg);
+src/mcp/server.rs:519:                     let ordinary = match submission {
+src/mcp/server.rs:520:                         Submission::Ordinary(event) => Some(event),
+src/mcp/server.rs:521:                         Submission::Unknown { event, .. } => Some(event),
+src/mcp/server.rs:522:                         Submission::Duplicate => None,
+src/mcp/server.rs:523:                         Submission::Judge { work, ordinary } => {
+src/mcp/server.rs:524:                             evaluations.spawn(attention.clone().evaluate(*work));
+src/mcp/server.rs:525:                             ordinary
+src/mcp/server.rs:526:                         }
+src/mcp/server.rs:527:                         Submission::Saturated { event } => Some(event),
+src/mcp/server.rs:528:                     };
+src/mcp/server.rs:529:                     if let Some(event) = ordinary
+src/mcp/server.rs:530:                         && let Err(error) = forward_ordinary(event, &cfg, &mut delivery_buffer, &bell_evaluator, &notification_sink).await {
+src/mcp/server.rs:531:                         tracing::error!(%error, "inbound delivery failed; shutting down"); cancel_notif.cancel(); break;
+src/mcp/server.rs:532:                     }
+src/mcp/server.rs:533: 
+src/mcp/server.rs:534:                     // Periodically prune idle rate limiter buckets to bound memory.
+src/mcp/server.rs:535:                     events_since_prune += 1;
+src/mcp/server.rs:542:         }
+src/mcp/server.rs:543:         drop(admissions);
+src/mcp/server.rs:544:         evaluations.abort_all();
+src/mcp/server.rs:545:         maintenance.abort_all();
+src/mcp/server.rs:546:         notices.abort_all();
+src/mcp/server.rs:547:         while maintenance.join_next().await.is_some() {}
+src/mcp/server.rs:548:         while notices.join_next().await.is_some() {}
+src/mcp/server.rs:549:         while evaluations.join_next().await.is_some() {}
+src/mcp/server.rs:550: 
+src/mcp/server.rs:551:         // Channel closed — flush any remaining buffered events.
+src/mcp/server.rs:552:         let remaining = delivery_buffer.flush_all();
+src/mcp/server.rs:553:         let outcome =
+src/mcp/server.rs:554:             deliver_flushed(&notification_sink, remaining, tz, evidence_markers_enabled).await;
+src/mcp/server.rs:555:         if !outcome.undelivered.is_empty() {
+src/mcp/server.rs:556:             tracing::error!(
+src/mcp/server.rs:557:                 dropped = outcome.undelivered.len(),
+src/mcp/server.rs:558:                 "final flush: {} evidence events could not be delivered",
+src/mcp/server.rs:559:                 outcome.undelivered.len()
+src/mcp/server.rs:560:             );
+src/mcp/server.rs:561:         }
+src/mcp/server.rs:562:         if let Some(error) = outcome.error {
+src/mcp/server.rs:563:             tracing::error!(error = %error, "failed to persist final inbound events");
+src/mcp/server.rs:564:             cancel_notif.cancel();
+src/mcp/server.rs:565:         }
+src/mcp/server.rs:566:     });
+src/mcp/server.rs:567: 
+src/mcp/server.rs:568:     // Main request loop.
+src/mcp/server.rs:569:     let mut lines = stdin.lines();
+src/mcp/server.rs:570:     loop {
+src/mcp/server.rs:571:         tokio::select! {
+src/mcp/server.rs:572:             biased;
+src/mcp/server.rs:573: 
+src/mcp/server.rs:574:             _ = cancel.cancelled() => {
+src/mcp/server.rs:575:                 tracing::info!("MCP server shutting down");
+src/mcp/server.rs:576:                 break;
+src/mcp/server.rs:577:             }
+src/mcp/server.rs:578: 
+src/mcp/server.rs:579:             line = lines.next_line() => {
+src/mcp/server.rs:580:                 match line {
+src/mcp/server.rs:581:                     Ok(Some(text)) => {
+src/mcp/server.rs:582:                         let trimmed = text.trim();
+src/mcp/server.rs:583:                         if trimmed.is_empty() {
+src/mcp/server.rs:584:                             continue;
+src/mcp/server.rs:585:                         }
+src/mcp/server.rs:586:                         match serde_json::from_str::<Value>(trimmed) {
+src/mcp/server.rs:587:                             Ok(req) => {
+src/mcp/server.rs:588:                                 let resp = handle_request(&server, req).await;
+src/mcp/server.rs:589:                                 if let Some(resp_value) = resp {
+src/mcp/server.rs:590:                                     write_line(&stdout, &resp_value).await;
+src/mcp/server.rs:591:                                 }
+src/mcp/server.rs:592:                             }
+src/mcp/server.rs:593:                             Err(e) => {
+src/mcp/server.rs:594:                                 tracing::warn!(error = %e, "failed to parse JSON-RPC line");
+src/mcp/server.rs:595:                                 let err_resp = json!({
+src/mcp/server.rs:596:                                     "jsonrpc": "2.0",
+src/mcp/server.rs:597:                                     "id": null,
+src/mcp/server.rs:598:                                     "error": { "code": -32700, "message": "parse error" }
+src/mcp/server.rs:599:                                 });
+src/mcp/server.rs:600:                                 write_line(&stdout, &err_resp).await;
+src/mcp/server.rs:601:                             }
+src/mcp/server.rs:602:                         }
+src/mcp/server.rs:603:                     }
+src/mcp/server.rs:604:                     Ok(None) => {
+src/mcp/server.rs:605:                         // EOF — the MCP client closed the pipe. This is the
+src/mcp/server.rs:606:                         // normal way the client dies, and it must trigger the
+src/mcp/server.rs:607:                         // same graceful shutdown as Ctrl-C: fire the cancel so
+src/mcp/server.rs:608:                         // the sweeper drains pending no_rly handles into the
+src/mcp/server.rs:609:                         // journal instead of parking until the timeout.
+src/mcp/server.rs:610:                         tracing::info!("stdin EOF, MCP server shutting down");
+src/mcp/server.rs:611:                         cancel.cancel();
+src/mcp/server.rs:612:                         break;
+src/mcp/server.rs:613:                     }
+src/mcp/server.rs:614:                     Err(e) => {
+src/mcp/server.rs:615:                         // A read error is also a terminal exit — cancel so the
+src/mcp/server.rs:616:                         // background tasks run their drain paths.
+src/mcp/server.rs:617:                         tracing::warn!(error = %e, "stdin read error, shutting down");
+src/mcp/server.rs:618:                         cancel.cancel();
+src/mcp/server.rs:619:                         break;
+src/mcp/server.rs:620:                     }
+src/mcp/server.rs:621:                 }
+src/mcp/server.rs:622:             }
+src/mcp/server.rs:623:         }
+src/mcp/server.rs:624:     }
+src/mcp/server.rs:625: 
+src/mcp/server.rs:626:     // Every exit from the loop above has fired `cancel` (the cancellation
+src/mcp/server.rs:627:     // branch by definition, the EOF/read-error branches explicitly). So
+src/mcp/server.rs:628:     // notif_task will break out of its loop and flush_all() any buffered
+src/mcp/server.rs:629:     // events, and the sweeper will drain pending no_rly handles into the
+src/mcp/server.rs:630:     // journal. Give them a short window.
+src/mcp/server.rs:631:     drop(server);
+src/mcp/server.rs:632:     let _ = tokio::time::timeout(Duration::from_millis(500), notif_task).await;
+src/mcp/server.rs:633:     let _ = tokio::time::timeout(Duration::from_millis(500), sweep_task).await;
+src/mcp/server.rs:634: 
+src/mcp/server.rs:635:     Ok(())
+src/mcp/server.rs:636: }
+src/mcp/server.rs:637: 
+src/mcp/server.rs:638: // ── Request dispatch ──────────────────────────────────────────────────────────
+src/mcp/server.rs:639: 
+src/mcp/server.rs:640: async fn handle_request(server: &DioneServer, req: Value) -> Option<Value> {
+src/mcp/server.rs:641:     let id = req.get("id").cloned();
+src/mcp/server.rs:642:     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+src/mcp/server.rs:643:     let params = req.get("params").cloned().unwrap_or(json!({}));
+src/mcp/server.rs:644: 
+src/mcp/server.rs:645:     // Notifications (no id) from client — process but don't respond.
+src/mcp/server.rs:646:     let is_notification = id.is_none();
+src/mcp/server.rs:647: 
+src/mcp/server.rs:648:     let result = dispatch(server, method, params).await;
+src/mcp/server.rs:649: 
+src/mcp/server.rs:650:     if is_notification {
+src/mcp/server.rs:651:         return None;
+src/mcp/server.rs:652:     }
+src/mcp/server.rs:653: 
+src/mcp/server.rs:654:     let id = id.unwrap();
+src/mcp/server.rs:655:     Some(match result {
+src/mcp/server.rs:656:         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+src/mcp/server.rs:657:         Err(msg) => json!({
+src/mcp/server.rs:658:             "jsonrpc": "2.0",
+src/mcp/server.rs:748: }
+src/mcp/server.rs:749: 
+src/mcp/server.rs:750: impl NotificationSink {
+src/mcp/server.rs:751:     fn new(
+src/mcp/server.rs:752:         mode: TransportMode,
+src/mcp/server.rs:753:         stdout: Arc<Mutex<tokio::io::Stdout>>,
+src/mcp/server.rs:754:         codex_queue: Option<CodexEventQueue>,
+src/mcp/server.rs:755:     ) -> Result<Self, &'static str> {
+src/mcp/server.rs:756:         match mode {
+src/mcp/server.rs:757:             // Claude Code must always retain the original MCP stdout path,
+src/mcp/server.rs:758:             // even if a stray Codex sender is present in the server fixture.
+src/mcp/server.rs:759:             TransportMode::ClaudeCode => Ok(Self::ClaudeCode(stdout)),
+src/mcp/server.rs:760:             TransportMode::Codex => codex_queue
+src/mcp/server.rs:761:                 .map(Self::Codex)
+src/mcp/server.rs:762:                 .ok_or("Codex mode requires a durable event queue"),
+src/mcp/server.rs:763:         }
+src/mcp/server.rs:764:     }
+src/mcp/server.rs:765: 
+src/mcp/server.rs:766:     async fn deliver(&self, value: &Value) -> Result<(), String> {
+src/mcp/server.rs:767:         match self {
+src/mcp/server.rs:768:             Self::ClaudeCode(stdout) => {
+src/mcp/server.rs:769:                 write_line(stdout, value).await;
+src/mcp/server.rs:770:                 Ok(())
+src/mcp/server.rs:771:             }
+src/mcp/server.rs:772:             Self::Codex(queue) => queue
+src/mcp/server.rs:773:                 .enqueue(value.clone())
+src/mcp/server.rs:774:                 .await
+src/mcp/server.rs:775:                 .map(|_| ())
+src/mcp/server.rs:776:                 .map_err(|error| error.to_string()),
+src/mcp/server.rs:777:         }
+src/mcp/server.rs:778:     }
+src/mcp/server.rs:779: }
+src/mcp/server.rs:780: 
+src/mcp/server.rs:781: async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, value: &Value) {
+src/mcp/server.rs:782:     let mut line = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+src/mcp/server.rs:783:     line.push('\n');
+src/mcp/server.rs:784:     let mut out = stdout.lock().await;
+src/mcp/server.rs:785:     if let Err(e) = out.write_all(line.as_bytes()).await {
+src/mcp/server.rs:786:         tracing::warn!(error = %e, "failed to write MCP response to stdout");
+src/mcp/server.rs:787:     }
+src/mcp/server.rs:788:     if let Err(e) = out.flush().await {
+src/mcp/server.rs:789:         tracing::warn!(error = %e, "failed to flush stdout");
+src/mcp/server.rs:790:     }
+src/mcp/server.rs:791: }
+src/mcp/server.rs:792: 
+src/mcp/server.rs:833:         return DeliverOutcome::ok();
+src/mcp/server.rs:834:     }
+src/mcp/server.rs:835: 
+src/mcp/server.rs:836:     let event_count = events.len();
+src/mcp/server.rs:837: 
+src/mcp/server.rs:838:     // The legacy coalesced format is intentionally compact and cannot carry
+src/mcp/server.rs:839:     // author-bound structured evidence per event. If any delayed event bears
+src/mcp/server.rs:840:     // evidence, preserve the entire FIFO as individual notifications at the
+src/mcp/server.rs:841:     // normal flush deadline rather than silently erasing provenance.
+src/mcp/server.rs:842:     if evidence_markers_enabled && events.iter().any(NotificationEvent::has_offered_evidence) {
+src/mcp/server.rs:843:         tracing::debug!(
+src/mcp/server.rs:844:             event_count,
+src/mcp/server.rs:845:             "delivering evidence-bearing flush as individual FIFO notifications"
+src/mcp/server.rs:846:         );
+src/mcp/server.rs:847:         let mut events = events;
+src/mcp/server.rs:848:         let mut index = 0;
+src/mcp/server.rs:849:         while index < events.len() {
+src/mcp/server.rs:850:             // Clone to build the notification — the original stays in the
+src/mcp/server.rs:851:             // Vec so it can be returned on failure.
+src/mcp/server.rs:852:             let notification = events[index].clone().into_notification_with_evidence(true);
+src/mcp/server.rs:853:             match sink.deliver(&notification).await {
+src/mcp/server.rs:854:                 Ok(()) => index += 1,
+src/mcp/server.rs:855:                 Err(error) => {
+src/mcp/server.rs:856:                     // Preserve the failed event AND the unattempted tail.
+src/mcp/server.rs:857:                     let undelivered = events.split_off(index);
+src/mcp/server.rs:858:                     tracing::warn!(
+src/mcp/server.rs:859:                         remaining = undelivered.len(),
+src/mcp/server.rs:860:                         "mid-FIFO sink error; preserving {} undelivered evidence events for requeue",
+src/mcp/server.rs:861:                         undelivered.len()
+src/mcp/server.rs:862:                     );
+src/mcp/server.rs:863:                     return DeliverOutcome {
+src/mcp/server.rs:864:                         error: Some(error),
+src/mcp/server.rs:865:                         undelivered,
+src/mcp/server.rs:866:                     };
+src/mcp/server.rs:867:                 }
+src/mcp/server.rs:868:             }
+src/mcp/server.rs:869:         }
+src/mcp/server.rs:870:         return DeliverOutcome::ok();
+src/mcp/server.rs:871:     }
+src/mcp/server.rs:872: 
+src/mcp/server.rs:873:     match coalesce(events, tz) {
+src/mcp/server.rs:874:         Some(CoalesceResult::Single(event)) => {
+src/mcp/server.rs:875:             let notification = event.into_notification_with_evidence(evidence_markers_enabled);
+src/mcp/server.rs:876:             if let Err(error) = sink.deliver(&notification).await {
+src/mcp/server.rs:877:                 return DeliverOutcome {
+src/mcp/server.rs:878:                     error: Some(error),
+src/mcp/server.rs:879:                     undelivered: Vec::new(),
+src/mcp/server.rs:880:                 };
+src/mcp/server.rs:881:             }
+src/mcp/server.rs:882:         }
+src/mcp/server.rs:883:         Some(CoalesceResult::Coalesced(notification)) => {
+src/mcp/server.rs:884:             tracing::debug!(
+src/mcp/server.rs:885:                 event_count,
+src/mcp/server.rs:886:                 "coalesced {event_count} events into single delivery"
+src/mcp/server.rs:887:             );
+src/mcp/server.rs:888:             if let Err(error) = sink.deliver(&notification).await {
+src/mcp/server.rs:889:                 return DeliverOutcome {
+src/mcp/server.rs:890:                     error: Some(error),
+src/mcp/server.rs:891:                     undelivered: Vec::new(),
+src/mcp/server.rs:892:                 };
+src/mcp/server.rs:893:             }
+src/mcp/server.rs:894:         }
+src/mcp/server.rs:895:         None => {
+src/mcp/server.rs:896:             // Empty — nothing to deliver.
+src/mcp/server.rs:897:         }
+src/mcp/server.rs:898:     }
+src/mcp/server.rs:899:     DeliverOutcome::ok()
+src/mcp/server.rs:900: }
+src/mcp/server.rs:901: 
+src/mcp/server.rs:902: struct MessageRateLimitKey {
+src/mcp/server.rs:903:     participant: ParticipantId,
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/config.rs'] selected numbered excerpts [(1538, 1601), (1988, 2026), (2383, 2427)]
+src/config.rs:1538: pub fn state_dir() -> Utf8PathBuf {
+src/config.rs:1539:     if let Ok(dir) = std::env::var("DIONE_STATE_DIR") {
+src/config.rs:1540:         return Utf8PathBuf::from(dir);
+src/config.rs:1541:     }
+src/config.rs:1542:     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+src/config.rs:1543:     Utf8PathBuf::from(home).join(".claude/channels/dione")
+src/config.rs:1544: }
+src/config.rs:1545: 
+src/config.rs:1546: static CONFIG_PATH_OVERRIDE: std::sync::OnceLock<Utf8PathBuf> = std::sync::OnceLock::new();
+src/config.rs:1547: 
+src/config.rs:1548: /// Set a custom config file path, overriding the default `state_dir/config.toml`.
+src/config.rs:1549: ///
+src/config.rs:1550: /// Must be called before [`reload_config`]. Can only be set once; subsequent
+src/config.rs:1551: /// calls are no-ops.
+src/config.rs:1552: pub fn set_config_path(path: Utf8PathBuf) {
+src/config.rs:1553:     CONFIG_PATH_OVERRIDE.set(path).ok();
+src/config.rs:1554: }
+src/config.rs:1555: 
+src/config.rs:1556: /// Returns the config file path.
+src/config.rs:1557: ///
+src/config.rs:1558: /// If [`set_config_path`] was called, returns the override path.
+src/config.rs:1559: /// Otherwise returns `state_dir/config.toml`.
+src/config.rs:1560: pub fn config_path(state_dir: &Utf8Path) -> Utf8PathBuf {
+src/config.rs:1561:     CONFIG_PATH_OVERRIDE
+src/config.rs:1562:         .get()
+src/config.rs:1563:         .cloned()
+src/config.rs:1564:         .unwrap_or_else(|| state_dir.join("config.toml"))
+src/config.rs:1565: }
+src/config.rs:1566: 
+src/config.rs:1567: static LAST_VALID_CONFIG: std::sync::LazyLock<ArcSwap<LoadedConfig>> =
+src/config.rs:1568:     std::sync::LazyLock::new(|| {
+src/config.rs:1569:         ArcSwap::from_pointee(LoadedConfig::from_raw_with_generation(Config::default(), 0))
+src/config.rs:1570:     });
+src/config.rs:1571: 
+src/config.rs:1572: static CONFIG_GENERATION: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+src/config.rs:1573:     std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+src/config.rs:1574: 
+src/config.rs:1575: /// Observe actual published configuration changes without polling or a second reader.
+src/config.rs:1576: pub(crate) fn subscribe_generation() -> tokio::sync::watch::Receiver<u64> {
+src/config.rs:1577:     CONFIG_GENERATION.subscribe()
+src/config.rs:1578: }
+src/config.rs:1579: 
+src/config.rs:1580: #[cfg(test)]
+src/config.rs:1581: fn build_and_store_raw_config(
+src/config.rs:1582:     raw: Config,
+src/config.rs:1583:     counter: &AtomicU64,
+src/config.rs:1584:     cache: &ArcSwap<LoadedConfig>,
+src/config.rs:1585: ) -> Result<LoadedConfig, ConfigGenerationError> {
+src/config.rs:1586:     let loaded = compose_candidate(raw, Vec::new(), counter)?;
+src/config.rs:1587:     cache.store(Arc::new(loaded.clone()));
+src/config.rs:1588:     Ok(loaded)
+src/config.rs:1589: }
+src/config.rs:1590: 
+src/config.rs:1591: /// Returns the current config from the in-memory cache.
+src/config.rs:1592: ///
+src/config.rs:1593: /// Returns an `Arc<LoadedConfig>` loaded from the ArcSwap without cloning
+src/config.rs:1594: /// the inner config. Callers that need ownership can `Arc::clone()`.
+src/config.rs:1595: ///
+src/config.rs:1596: /// If the cache has not been populated by [`reload_config`] yet, returns
+src/config.rs:1597: /// defaults. In practice, `reload_config` is called at startup before any
+src/config.rs:1598: /// reader.
+src/config.rs:1599: pub fn load_config(_state_dir: &Utf8Path) -> Arc<LoadedConfig> {
+src/config.rs:1600:     LAST_VALID_CONFIG.load_full()
+src/config.rs:1601: }
+src/config.rs:1988: ///
+src/config.rs:1989: /// Runtime values are cheap handles: the published snapshot
+src/config.rs:1990: /// (`LAST_VALID_CONFIG`), the generation counter, and the mutation writer lock
+src/config.rs:1991: /// are all process-scoped, because the resource they guard — one config file
+src/config.rs:1992: /// feeding one process-wide snapshot — is process-scoped.
+src/config.rs:1993: pub struct ConfigRuntime {
+src/config.rs:1994:     state_dir: Utf8PathBuf,
+src/config.rs:1995: }
+src/config.rs:1996: 
+src/config.rs:1997: /// Durability of an applied configuration mutation.
+src/config.rs:1998: #[derive(Debug, Clone, PartialEq, Eq)]
+src/config.rs:1999: pub enum ConfigDurability {
+src/config.rs:2000:     /// The canonical rename and its parent-directory entry were fsynced.
+src/config.rs:2001:     Durable,
+src/config.rs:2002:     /// The rename applied, but the parent-directory fsync failed, so crash
+src/config.rs:2003:     /// persistence is unknown. The live snapshot is reconciled to the bytes
+src/config.rs:2004:     /// visible at the canonical pathname.
+src/config.rs:2005:     Unknown { warning: String },
+src/config.rs:2006: }
+src/config.rs:2007: 
+src/config.rs:2008: /// Receipt for one applied configuration mutation.
+src/config.rs:2009: #[derive(Debug, Clone, PartialEq, Eq)]
+src/config.rs:2010: pub struct ConfigMutationOutcome {
+src/config.rs:2011:     /// Generation published to the process-wide snapshot.
+src/config.rs:2012:     pub generation: u64,
+src/config.rs:2013:     /// Whether the canonical directory entry is known durable.
+src/config.rs:2014:     pub durability: ConfigDurability,
+src/config.rs:2015: }
+src/config.rs:2016: 
+src/config.rs:2017: /// The runtime's single-writer primitive: serializes EVERY canonical writer
+src/config.rs:2018: /// and publisher — tool mutations ([`ConfigRuntime::mutate`]), reloads
+src/config.rs:2019: /// ([`ConfigRuntime::reload`]), and startup ([`ConfigRuntime::startup_load`]).
+src/config.rs:2020: ///
+src/config.rs:2021: /// Private to this module: with `ConfigStore` unable to persist or publish,
+src/config.rs:2022: /// there is no code path that can write `config.toml` or publish a snapshot
+src/config.rs:2023: /// around this lock. Process-global rather than per-instance because runtime
+src/config.rs:2024: /// values are transient handles to the one process-scoped pipeline — a
+src/config.rs:2025: /// per-instance lock would serialize nothing.
+src/config.rs:2026: static CONFIG_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+src/config.rs:2383:     pub async fn mutate<F>(&self, edit: F) -> Result<ConfigMutationOutcome, BoxError>
+src/config.rs:2384:     where
+src/config.rs:2385:         F: FnOnce(&mut ConfigStore) -> Result<(), BoxError> + Send + 'static,
+src/config.rs:2386:     {
+src/config.rs:2387:         let state_dir = self.state_dir.clone();
+src/config.rs:2388:         let task = tokio::spawn(async move {
+src/config.rs:2389:             // Cancellation safety is ownership, not caller discipline: this
+src/config.rs:2390:             // task owns the writer until every blocking effect and publish is
+src/config.rs:2391:             // complete, even if the request awaiting it is dropped.
+src/config.rs:2392:             let _writer = CONFIG_WRITER.lock().await;
+src/config.rs:2393:             tokio::task::spawn_blocking(move || {
+src/config.rs:2394:                 let config_path = config_path(&state_dir);
+src/config.rs:2395:                 let mut editor = ConfigStore::load_blocking(&state_dir)?;
+src/config.rs:2396:                 edit(&mut editor)?;
+src/config.rs:2397:                 let serialized = editor.document();
+src/config.rs:2398: 
+src/config.rs:2399:                 // Validate and compose before touching disk. The sidecar is
+src/config.rs:2400:                 // merged at the same boundary as reload.
+src/config.rs:2401:                 let raw: Config = toml::from_str(&serialized)?;
+src/config.rs:2402:                 let sidecar_entries = load_sidecar_for(&config_path, &raw)?;
+src/config.rs:2403:                 let loaded = compose_candidate(raw, sidecar_entries, &NEXT_CONFIG_GENERATION)?;
+src/config.rs:2404:                 let persisted = persist_canonical(&config_path, serialized.as_bytes())?;
+src/config.rs:2405: 
+src/config.rs:2406:                 // Rename already applied. Publish the validated bytes even
+src/config.rs:2407:                 // when parent fsync failed so disk and live policy agree.
+src/config.rs:2408:                 let generation = loaded.generation();
+src/config.rs:2409:                 LAST_VALID_CONFIG.store(Arc::new(loaded));
+src/config.rs:2410:                 CONFIG_GENERATION.send_replace(generation);
+src/config.rs:2411:                 let durability = match persisted.durability_error {
+src/config.rs:2412:                     None => ConfigDurability::Durable,
+src/config.rs:2413:                     Some(error) => {
+src/config.rs:2414:                         tracing::warn!(
+src/config.rs:2415:                             path = %config_path,
+src/config.rs:2416:                             error = %error,
+src/config.rs:2417:                             generation,
+src/config.rs:2418:                             "config mutation applied but parent-directory durability is unknown"
+src/config.rs:2419:                         );
+src/config.rs:2420:                         ConfigDurability::Unknown {
+src/config.rs:2421:                             warning: format!(
+src/config.rs:2422:                                 "config applied at generation {generation}, but parent-directory fsync failed: {error}"
+src/config.rs:2423:                             ),
+src/config.rs:2424:                         }
+src/config.rs:2425:                     }
+src/config.rs:2426:                 };
+src/config.rs:2427: 
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/config_watcher.rs'] selected numbered excerpts [(1, 86)]
+src/config_watcher.rs:1: use crate::discord::events::NotificationEvent;
+src/config_watcher.rs:2: use camino::Utf8PathBuf;
+src/config_watcher.rs:3: use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+src/config_watcher.rs:4: use tokio::sync::mpsc;
+src/config_watcher.rs:5: use tokio_util::sync::CancellationToken;
+src/config_watcher.rs:6: 
+src/config_watcher.rs:7: pub fn spawn(
+src/config_watcher.rs:8:     state_dir: Utf8PathBuf,
+src/config_watcher.rs:9:     event_tx: mpsc::Sender<NotificationEvent>,
+src/config_watcher.rs:10:     cancel: CancellationToken,
+src/config_watcher.rs:11: ) {
+src/config_watcher.rs:12:     tokio::spawn(async move {
+src/config_watcher.rs:13:         let (tx, mut rx) = mpsc::channel::<()>(16);
+src/config_watcher.rs:14: 
+src/config_watcher.rs:15:         let cfg_path = crate::config::config_path(&state_dir);
+src/config_watcher.rs:16:         let watch_dir = cfg_path
+src/config_watcher.rs:17:             .parent()
+src/config_watcher.rs:18:             .unwrap_or(state_dir.as_path())
+src/config_watcher.rs:19:             .as_std_path()
+src/config_watcher.rs:20:             .to_path_buf();
+src/config_watcher.rs:21:         let config_filename = cfg_path.file_name().unwrap_or("config.toml").to_string();
+src/config_watcher.rs:22:         let mut watcher: RecommendedWatcher = match Watcher::new(
+src/config_watcher.rs:23:             move |res: Result<notify::Event, notify::Error>| {
+src/config_watcher.rs:24:                 if let Ok(event) = res {
+src/config_watcher.rs:25:                     let is_config = event
+src/config_watcher.rs:26:                         .paths
+src/config_watcher.rs:27:                         .iter()
+src/config_watcher.rs:28:                         .any(|p| p.file_name().is_some_and(|n| n == config_filename.as_str()));
+src/config_watcher.rs:29:                     if is_config
+src/config_watcher.rs:30:                         && matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_))
+src/config_watcher.rs:31:                     {
+src/config_watcher.rs:32:                         let _ = tx.blocking_send(());
+src/config_watcher.rs:33:                     }
+src/config_watcher.rs:34:                 }
+src/config_watcher.rs:35:             },
+src/config_watcher.rs:36:             notify::Config::default(),
+src/config_watcher.rs:37:         ) {
+src/config_watcher.rs:38:             Ok(w) => w,
+src/config_watcher.rs:39:             Err(e) => {
+src/config_watcher.rs:40:                 tracing::warn!(error = %e, "failed to create config file watcher");
+src/config_watcher.rs:41:                 return;
+src/config_watcher.rs:42:             }
+src/config_watcher.rs:43:         };
+src/config_watcher.rs:44: 
+src/config_watcher.rs:45:         if let Err(e) = watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+src/config_watcher.rs:46:             tracing::warn!(error = %e, path = %state_dir, "failed to watch config directory");
+src/config_watcher.rs:47:             return;
+src/config_watcher.rs:48:         }
+src/config_watcher.rs:49: 
+src/config_watcher.rs:50:         tracing::info!(path = %state_dir, "config file watcher started");
+src/config_watcher.rs:51: 
+src/config_watcher.rs:52:         loop {
+src/config_watcher.rs:53:             tokio::select! {
+src/config_watcher.rs:54:                 biased;
+src/config_watcher.rs:55:                 _ = cancel.cancelled() => break,
+src/config_watcher.rs:56:                 Some(()) = rx.recv() => {
+src/config_watcher.rs:57:                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+src/config_watcher.rs:58:                     while rx.try_recv().is_ok() {}
+src/config_watcher.rs:59: 
+src/config_watcher.rs:60:                     // The runtime's async reload serializes under the single
+src/config_watcher.rs:61:                     // config writer and runs its file I/O on the blocking
+src/config_watcher.rs:62:                     // pool internally.
+src/config_watcher.rs:63:                     let dir = state_dir.clone();
+src/config_watcher.rs:64:                     let (_, error) = crate::config::ConfigRuntime::new(dir).reload().await;
+src/config_watcher.rs:65:                     match error {
+src/config_watcher.rs:66:                         Some(error) => {
+src/config_watcher.rs:67:                             let _ = event_tx.send(NotificationEvent::ConfigError { error }).await;
+src/config_watcher.rs:68:                         }
+src/config_watcher.rs:69:                         None => {
+src/config_watcher.rs:70:                             tracing::debug!("config reloaded via file watcher");
+src/config_watcher.rs:71:                         }
+src/config_watcher.rs:72:                     }
+src/config_watcher.rs:73:                 }
+src/config_watcher.rs:74:             }
+src/config_watcher.rs:75:         }
+src/config_watcher.rs:76: 
+src/config_watcher.rs:77:         tracing::debug!("config file watcher stopped");
+src/config_watcher.rs:78:     });
+src/config_watcher.rs:79: }
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/mcp/dispatch.rs'] selected numbered excerpts [(71, 111)]
+src/mcp/dispatch.rs:71: /// Dispatch a `tools/call` request to the appropriate handler.
+src/mcp/dispatch.rs:72: ///
+src/mcp/dispatch.rs:73: /// Returns an MCP tool-result `Value` on success, or a `String` error message
+src/mcp/dispatch.rs:74: /// that the caller wraps into a JSON-RPC error response.
+src/mcp/dispatch.rs:75: pub(crate) async fn call_tool(
+src/mcp/dispatch.rs:76:     server: &DioneServer,
+src/mcp/dispatch.rs:77:     name: &str,
+src/mcp/dispatch.rs:78:     args: Value,
+src/mcp/dispatch.rs:79: ) -> Result<Value, String> {
+src/mcp/dispatch.rs:80:     let config = crate::config::load_config(&server.state_dir);
+src/mcp/dispatch.rs:81: 
+src/mcp/dispatch.rs:82:     let result = match name {
+src/mcp/dispatch.rs:83:         // Durable Codex receive loop
+src/mcp/dispatch.rs:84:         "bind_codex_thread" => {
+src/mcp/dispatch.rs:85:             let binding = server
+src/mcp/dispatch.rs:86:                 .codex_thread_binding
+src/mcp/dispatch.rs:87:                 .as_ref()
+src/mcp/dispatch.rs:88:                 .ok_or_else(|| "bind_codex_thread is only available in Codex mode".to_string())?;
+src/mcp/dispatch.rs:89:             let thread_id = CodexThreadId::parse(parse_str(&args, "thread_id")?)
+src/mcp/dispatch.rs:90:                 .map_err(|error| error.to_string())?;
+src/mcp/dispatch.rs:91:             server
+src/mcp/dispatch.rs:92:                 .codex_queue
+src/mcp/dispatch.rs:93:                 .as_ref()
+src/mcp/dispatch.rs:94:                 .ok_or_else(|| "Codex queue is unavailable".to_string())?
+src/mcp/dispatch.rs:95:                 .bind_live_thread(Some(thread_id.clone()))
+src/mcp/dispatch.rs:96:                 .await
+src/mcp/dispatch.rs:97:                 .map_err(|error| error.to_string())?;
+src/mcp/dispatch.rs:98:             if binding.receiver_count() == 0 {
+src/mcp/dispatch.rs:99:                 return Err("Codex live delivery worker is unavailable".to_string());
+src/mcp/dispatch.rs:100:             }
+src/mcp/dispatch.rs:101:             binding.send_if_modified(|current| {
+src/mcp/dispatch.rs:102:                 if current.as_ref() == Some(&thread_id) {
+src/mcp/dispatch.rs:103:                     false
+src/mcp/dispatch.rs:104:                 } else {
+src/mcp/dispatch.rs:105:                     *current = Some(thread_id.clone());
+src/mcp/dispatch.rs:106:                     true
+src/mcp/dispatch.rs:107:                 }
+src/mcp/dispatch.rs:108:             });
+src/mcp/dispatch.rs:109:             json!({ "bound": true, "thread_id": thread_id })
+src/mcp/dispatch.rs:110:         }
+src/mcp/dispatch.rs:111:         "next_event" => {
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/discord/events.rs'] selected numbered excerpts [(510, 518)]
+src/discord/events.rs:510:     async fn message(&self, ctx: Context, msg: Message) {
+src/discord/events.rs:511:         let config = crate::config::load_config(&self.state_dir);
+src/discord/events.rs:512: 
+src/discord/events.rs:513:         // Quick bot filter for non-webhook bots — no expensive lookups needed.
+src/discord/events.rs:514:         let is_webhook = msg.webhook_id.is_some();
+src/discord/events.rs:515:         if msg.author.bot && !config.is_allowed(msg.author.id.get()) && !is_webhook {
+src/discord/events.rs:516:             return;
+src/discord/events.rs:517:         }
+src/discord/events.rs:518: 
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/discord/client.rs'] selected numbered excerpts [(1, 26)]
+src/discord/client.rs:1: use serenity::{client::Client, model::gateway::GatewayIntents};
+src/discord/client.rs:2: 
+src/discord/client.rs:3: /// Builds a serenity Discord [`Client`] with the standard intents and the given event handler.
+src/discord/client.rs:4: // `allow` rather than `expect`: the lint fires only on Rust 1.98+, so an expectation
+src/discord/client.rs:5: // would itself warn as unfulfilled on older toolchains (MSRV 1.95). `serenity::Error`'s
+src/discord/client.rs:6: // size is upstream's; boxing it would tax the single startup call site for nothing.
+src/discord/client.rs:7: #[allow(clippy::result_large_err)]
+src/discord/client.rs:8: pub async fn build_client(
+src/discord/client.rs:9:     token: &str,
+src/discord/client.rs:10:     handler: crate::discord::events::Handler,
+src/discord/client.rs:11: ) -> serenity::Result<Client> {
+src/discord/client.rs:12:     let intents = GatewayIntents::DIRECT_MESSAGES
+src/discord/client.rs:13:         | GatewayIntents::DIRECT_MESSAGE_REACTIONS
+src/discord/client.rs:14:         | GatewayIntents::GUILDS
+src/discord/client.rs:15:         | GatewayIntents::GUILD_MESSAGES
+src/discord/client.rs:16:         | GatewayIntents::MESSAGE_CONTENT
+src/discord/client.rs:17:         | GatewayIntents::GUILD_MESSAGE_REACTIONS
+src/discord/client.rs:18:         | GatewayIntents::GUILD_VOICE_STATES;
+src/discord/client.rs:19: 
+src/discord/client.rs:20:     Client::builder(token, intents).event_handler(handler).await
+src/discord/client.rs:21: }
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/codex/app_server.rs'] selected numbered excerpts [(201, 221), (279, 391), (574, 611), (682, 722)]
+src/codex/app_server.rs:201:     async fn connect(
+src/codex/app_server.rs:202:         config: CodexDeliveryConfig,
+src/codex/app_server.rs:203:         thread_id: CodexThreadId,
+src/codex/app_server.rs:204:     ) -> Result<Self, CodexDeliveryError> {
+src/codex/app_server.rs:205:         let unix_stream = UnixStream::connect(config.socket_path.as_std_path())
+src/codex/app_server.rs:206:             .await
+src/codex/app_server.rs:207:             .map_err(|source| CodexDeliveryError::Connect {
+src/codex/app_server.rs:208:                 path: config.socket_path.clone(),
+src/codex/app_server.rs:209:                 source,
+src/codex/app_server.rs:210:             })?;
+src/codex/app_server.rs:211:         let handshake =
+src/codex/app_server.rs:212:             client_async_with_config("ws://localhost/", unix_stream, Some(websocket_config()));
+src/codex/app_server.rs:213:         let (stream, _) = tokio::time::timeout(config.request_timeout, handshake)
+src/codex/app_server.rs:214:             .await
+src/codex/app_server.rs:215:             .map_err(|_| CodexDeliveryError::HandshakeTimeout {
+src/codex/app_server.rs:216:                 path: config.socket_path.clone(),
+src/codex/app_server.rs:217:             })?
+src/codex/app_server.rs:218:             .map_err(|source| CodexDeliveryError::Handshake {
+src/codex/app_server.rs:219:                 path: config.socket_path.clone(),
+src/codex/app_server.rs:220:                 source: Box::new(source),
+src/codex/app_server.rs:221:             })?;
+src/codex/app_server.rs:279:     async fn deliver_transport(
+src/codex/app_server.rs:280:         &mut self,
+src/codex/app_server.rs:281:         event: &LeasedEvent,
+src/codex/app_server.rs:282:         preamble: Option<&str>,
+src/codex/app_server.rs:283:         pending_receipt: &mut Option<PendingAttentionReceipt>,
+src/codex/app_server.rs:284:     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
+src/codex/app_server.rs:285:         let result = self
+src/codex/app_server.rs:286:             .request(
+src/codex/app_server.rs:287:                 "thread/read",
+src/codex/app_server.rs:288:                 json!({
+src/codex/app_server.rs:289:                     "threadId": self.thread_id,
+src/codex/app_server.rs:290:                     "includeTurns": false
+src/codex/app_server.rs:291:                 }),
+src/codex/app_server.rs:292:             )
+src/codex/app_server.rs:293:             .await?;
+src/codex/app_server.rs:294:         let thread = result.get("thread").cloned().unwrap_or(Value::Null);
+src/codex/app_server.rs:295:         let status = thread.pointer("/status/type").and_then(Value::as_str);
+src/codex/app_server.rs:296:         if status == Some("active") && event.attention.is_some() {
+src/codex/app_server.rs:297:             // Attention-managed ambient work never steers an active turn. The
+src/codex/app_server.rs:298:             // worker releases its lease so ordinary/direct work can pass it.
+src/codex/app_server.rs:299:             return Ok(DeliveryOutcome::DeferredAttention);
+src/codex/app_server.rs:300:         }
+src/codex/app_server.rs:301: 
+src/codex/app_server.rs:302:         let input = event_input(event, preamble);
+src/codex/app_server.rs:303:         let client_message_id = event.attention.as_ref().map_or_else(
+src/codex/app_server.rs:304:             || format!("dione-{}", event.event_id),
+src/codex/app_server.rs:305:             |attention| format!("dione-attention-{}", attention.record_id),
+src/codex/app_server.rs:306:         );
+src/codex/app_server.rs:307:         match status {
+src/codex/app_server.rs:308:             Some("idle") => {
+src/codex/app_server.rs:309:                 let guard = if event.attention.is_some() {
+src/codex/app_server.rs:310:                     let Some(guard) = self.config.attention_guard.as_ref() else {
+src/codex/app_server.rs:311:                         return Ok(DeliveryOutcome::DeferredAttention);
+src/codex/app_server.rs:312:                     };
+src/codex/app_server.rs:313:                     // This is deliberately after thread/read and immediately
+src/codex/app_server.rs:314:                     // before the dispatch request: asynchronous work cannot
+src/codex/app_server.rs:315:                     // turn a stale admission into an effect.
+src/codex/app_server.rs:316:                     match guard.check(&event.event) {
+src/codex/app_server.rs:317:                         Ok(()) => {}
+src/codex/app_server.rs:318:                         Err(AttentionGuardFailure::Unavailable) => {
+src/codex/app_server.rs:319:                             return Ok(DeliveryOutcome::DeferredAttention);
+src/codex/app_server.rs:320:                         }
+src/codex/app_server.rs:321:                         Err(error @ AttentionGuardFailure::Invalidated) => {
+src/codex/app_server.rs:322:                             return Ok(DeliveryOutcome::RejectedAttention {
+src/codex/app_server.rs:323:                                 reason: error.to_string(),
+src/codex/app_server.rs:324:                             });
+src/codex/app_server.rs:325:                         }
+src/codex/app_server.rs:326:                     }
+src/codex/app_server.rs:327:                     Some(Arc::clone(guard))
+src/codex/app_server.rs:328:                 } else {
+src/codex/app_server.rs:329:                     None
+src/codex/app_server.rs:330:                 };
+src/codex/app_server.rs:331:                 let dispatch = self
+src/codex/app_server.rs:332:                     .request(
+src/codex/app_server.rs:333:                         "turn/start",
+src/codex/app_server.rs:334:                         json!({
+src/codex/app_server.rs:335:                             "threadId": self.thread_id,
+src/codex/app_server.rs:336:                             "clientUserMessageId": client_message_id,
+src/codex/app_server.rs:337:                             "input": input
+src/codex/app_server.rs:338:                         }),
+src/codex/app_server.rs:339:                     )
+src/codex/app_server.rs:340:                     .await;
+src/codex/app_server.rs:341:                 if let Some(guard) = guard {
+src/codex/app_server.rs:342:                     let outcome = match &dispatch {
+src/codex/app_server.rs:343:                         Ok(_) => Some(AttentionDeliveryReceipt::Accepted),
+src/codex/app_server.rs:344:                         Err(AppServerRequestError::Delivery(_)) => {
+src/codex/app_server.rs:345:                             Some(AttentionDeliveryReceipt::Uncertain)
+src/codex/app_server.rs:346:                         }
+src/codex/app_server.rs:347:                         // A JSON-RPC error response is a definitive negative
+src/codex/app_server.rs:348:                         // acknowledgement, not an ambiguous transport loss.
+src/codex/app_server.rs:349:                         Err(AppServerRequestError::Rejected { .. }) => None,
+src/codex/app_server.rs:350:                     };
+src/codex/app_server.rs:351:                     if let Some(outcome) = outcome {
+src/codex/app_server.rs:352:                         *pending_receipt = Some(PendingAttentionReceipt { guard, outcome });
+src/codex/app_server.rs:353:                     }
+src/codex/app_server.rs:354:                 }
+src/codex/app_server.rs:355:                 dispatch?;
+src/codex/app_server.rs:356:             }
+src/codex/app_server.rs:357:             Some("active") => {
+src/codex/app_server.rs:358:                 let turns = self
+src/codex/app_server.rs:359:                     .request(
+src/codex/app_server.rs:360:                         "thread/turns/list",
+src/codex/app_server.rs:361:                         json!({
+src/codex/app_server.rs:362:                             "threadId": self.thread_id,
+src/codex/app_server.rs:363:                             "limit": 1,
+src/codex/app_server.rs:364:                             "sortDirection": "desc",
+src/codex/app_server.rs:365:                             "itemsView": "notLoaded"
+src/codex/app_server.rs:366:                         }),
+src/codex/app_server.rs:367:                     )
+src/codex/app_server.rs:368:                     .await?;
+src/codex/app_server.rs:369:                 let turn_id = active_turn_id(&turns)?;
+src/codex/app_server.rs:370:                 let mut params = json!({
+src/codex/app_server.rs:371:                     "threadId": self.thread_id,
+src/codex/app_server.rs:372:                     "expectedTurnId": turn_id,
+src/codex/app_server.rs:373:                     "clientUserMessageId": client_message_id,
+src/codex/app_server.rs:374:                     "input": input
+src/codex/app_server.rs:375:                 });
+src/codex/app_server.rs:376:                 if let Err(error) = self.request("turn/steer", params.clone()).await {
+src/codex/app_server.rs:377:                     let Some(current_turn_id) = stale_turn_mismatch(&error, &turn_id) else {
+src/codex/app_server.rs:378:                         return Err(error.into());
+src/codex/app_server.rs:379:                     };
+src/codex/app_server.rs:380:                     params["expectedTurnId"] = Value::String(current_turn_id);
+src/codex/app_server.rs:381:                     self.request("turn/steer", params).await?;
+src/codex/app_server.rs:382:                 }
+src/codex/app_server.rs:383:             }
+src/codex/app_server.rs:384:             status => {
+src/codex/app_server.rs:385:                 return Err(CodexDeliveryError::UnsupportedThreadStatus {
+src/codex/app_server.rs:386:                     status: status.unwrap_or("missing").to_owned(),
+src/codex/app_server.rs:387:                 });
+src/codex/app_server.rs:388:             }
+src/codex/app_server.rs:389:         }
+src/codex/app_server.rs:390:         Ok(DeliveryOutcome::Dispatched)
+src/codex/app_server.rs:391:     }
+src/codex/app_server.rs:574: async fn run_delivery_worker_with_lease(
+src/codex/app_server.rs:575:     queue: CodexEventQueue,
+src/codex/app_server.rs:576:     config: CodexDeliveryConfig,
+src/codex/app_server.rs:577:     mut thread_binding: tokio::sync::watch::Receiver<Option<CodexThreadId>>,
+src/codex/app_server.rs:578:     cancel: CancellationToken,
+src/codex/app_server.rs:579:     event_lease: Duration,
+src/codex/app_server.rs:580: ) -> Result<(), CodexDeliveryError> {
+src/codex/app_server.rs:581:     let consumer_id = queue.register_live_consumer().await?;
+src/codex/app_server.rs:582:     let mut client = None;
+src/codex/app_server.rs:583:     let mut retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:584:     let mut attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:585:     // Track first-mode preamble state outside the disposable WebSocket
+src/codex/app_server.rs:586:     // client so it survives reconnects within the same thread binding.
+src/codex/app_server.rs:587:     // Reset when the thread binding changes.
+src/codex/app_server.rs:588:     let mut preamble_sent = false;
+src/codex/app_server.rs:589: 
+src/codex/app_server.rs:590:     loop {
+src/codex/app_server.rs:591:         let Some(thread_id) = thread_binding.borrow_and_update().clone() else {
+src/codex/app_server.rs:592:             tokio::select! {
+src/codex/app_server.rs:593:                 biased;
+src/codex/app_server.rs:594:                 _ = cancel.cancelled() => return Ok(()),
+src/codex/app_server.rs:595:                 changed = thread_binding.changed() => {
+src/codex/app_server.rs:596:                     if changed.is_err() {
+src/codex/app_server.rs:597:                         return Ok(());
+src/codex/app_server.rs:598:                     }
+src/codex/app_server.rs:599:                     continue;
+src/codex/app_server.rs:600:                 }
+src/codex/app_server.rs:601:             }
+src/codex/app_server.rs:602:         };
+src/codex/app_server.rs:603:         let event = tokio::select! {
+src/codex/app_server.rs:604:             biased;
+src/codex/app_server.rs:605:             _ = cancel.cancelled() => return Ok(()),
+src/codex/app_server.rs:606:             changed = thread_binding.changed() => {
+src/codex/app_server.rs:607:                 if changed.is_err() {
+src/codex/app_server.rs:608:                     return Ok(());
+src/codex/app_server.rs:609:                 }
+src/codex/app_server.rs:610:                 client = None;
+src/codex/app_server.rs:611:                 preamble_sent = false;
+src/codex/app_server.rs:682:             };
+src/codex/app_server.rs:683:             let preamble = active_client.resolve_preamble(preamble_sent);
+src/codex/app_server.rs:684:             let mut receipt = None;
+src/codex/app_server.rs:685:             let delivery = tokio::select! {
+src/codex/app_server.rs:686:                 biased;
+src/codex/app_server.rs:687:                 _ = cancel.cancelled() => return Ok(()),
+src/codex/app_server.rs:688:                 changed = thread_binding.changed() => {
+src/codex/app_server.rs:689:                     if changed.is_err() {
+src/codex/app_server.rs:690:                         return Ok(());
+src/codex/app_server.rs:691:                     }
+src/codex/app_server.rs:692:                     client = None;
+src/codex/app_server.rs:693:                     preamble_sent = false;
+src/codex/app_server.rs:694:                     attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:695:                     break;
+src/codex/app_server.rs:696:                 },
+src/codex/app_server.rs:697:                 delivery = active_client.deliver_transport(
+src/codex/app_server.rs:698:                     &event,
+src/codex/app_server.rs:699:                     preamble.as_deref(),
+src/codex/app_server.rs:700:                     &mut receipt,
+src/codex/app_server.rs:701:                 ) => delivery,
+src/codex/app_server.rs:702:             };
+src/codex/app_server.rs:703:             // Once transport has produced a receipt, complete its durable write
+src/codex/app_server.rs:704:             // before observing cancellation, rebinding, retrying, or acknowledging.
+src/codex/app_server.rs:705:             persist_attention_receipt(receipt, &event).await;
+src/codex/app_server.rs:706:             match delivery {
+src/codex/app_server.rs:707:                 Ok(DeliveryOutcome::Dispatched) => {
+src/codex/app_server.rs:708:                     // A successful request is only an app-server acceptance,
+src/codex/app_server.rs:709:                     // not proof that the recipient observed the notification.
+src/codex/app_server.rs:710:                     if preamble.is_some() {
+src/codex/app_server.rs:711:                         preamble_sent = true;
+src/codex/app_server.rs:712:                     }
+src/codex/app_server.rs:713:                     acknowledge_with_retry(&queue, &consumer_id, &event, &cancel).await?;
+src/codex/app_server.rs:714:                     retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:715:                     if event.attention.is_some() {
+src/codex/app_server.rs:716:                         attention_retry_delay = INITIAL_RETRY_DELAY;
+src/codex/app_server.rs:717:                     }
+src/codex/app_server.rs:718:                     break;
+src/codex/app_server.rs:719:                 }
+src/codex/app_server.rs:720:                 Ok(DeliveryOutcome::DeferredAttention) => {
+src/codex/app_server.rs:721:                     let Some(attention) = event.attention.as_ref() else {
+src/codex/app_server.rs:722:                         return Err(CodexQueueError::NotAttentionManaged.into());
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/codex.rs'] selected numbered excerpts [(383, 425), (934, 992)]
+src/codex.rs:383:     fn load(state_dir: &Utf8Path) -> Result<Self, CodexQueueError> {
+src/codex.rs:384:         std::fs::create_dir_all(state_dir.as_std_path()).map_err(|source| {
+src/codex.rs:385:             CodexQueueError::InboxIo {
+src/codex.rs:386:                 path: state_dir.to_owned(),
+src/codex.rs:387:                 source,
+src/codex.rs:388:             }
+src/codex.rs:389:         })?;
+src/codex.rs:390: 
+src/codex.rs:391:         let lock_path = state_dir.join(LOCK_FILE_NAME);
+src/codex.rs:392:         let lock_file = OpenOptions::new()
+src/codex.rs:393:             .create(true)
+src/codex.rs:394:             .read(true)
+src/codex.rs:395:             .write(true)
+src/codex.rs:396:             .truncate(false)
+src/codex.rs:397:             .open(lock_path.as_std_path())
+src/codex.rs:398:             .map_err(|source| CodexQueueError::InboxIo {
+src/codex.rs:399:                 path: lock_path.clone(),
+src/codex.rs:400:                 source,
+src/codex.rs:401:             })?;
+src/codex.rs:402:         lock_file
+src/codex.rs:403:             .try_lock_exclusive()
+src/codex.rs:404:             .map_err(|_| CodexQueueError::InboxLocked {
+src/codex.rs:405:                 path: lock_path.clone(),
+src/codex.rs:406:             })?;
+src/codex.rs:407: 
+src/codex.rs:408:         let path = state_dir.join(INBOX_FILE_NAME);
+src/codex.rs:409:         let temporary_path = state_dir.join(format!("{INBOX_FILE_NAME}.tmp"));
+src/codex.rs:410:         let mut state: InboxState = match std::fs::read(path.as_std_path()) {
+src/codex.rs:411:             Ok(bytes) => {
+src/codex.rs:412:                 serde_json::from_slice(&bytes).map_err(|source| CodexQueueError::InboxDecode {
+src/codex.rs:413:                     path: path.clone(),
+src/codex.rs:414:                     source,
+src/codex.rs:415:                 })?
+src/codex.rs:416:             }
+src/codex.rs:417:             Err(source) if source.kind() == io::ErrorKind::NotFound => InboxState::default(),
+src/codex.rs:418:             Err(source) => {
+src/codex.rs:419:                 return Err(CodexQueueError::InboxIo {
+src/codex.rs:420:                     path: path.clone(),
+src/codex.rs:421:                     source,
+src/codex.rs:422:                 });
+src/codex.rs:423:             }
+src/codex.rs:424:         };
+src/codex.rs:425:         for event in &mut state.entries {
+src/codex.rs:934:     fn persist(&self) -> Result<(), CodexQueueError> {
+src/codex.rs:935:         let bytes = serde_json::to_vec_pretty(&self.state).map_err(|source| {
+src/codex.rs:936:             CodexQueueError::InboxDecode {
+src/codex.rs:937:                 path: self.path.clone(),
+src/codex.rs:938:                 source,
+src/codex.rs:939:             }
+src/codex.rs:940:         })?;
+src/codex.rs:941:         let mut temporary = OpenOptions::new()
+src/codex.rs:942:             .create(true)
+src/codex.rs:943:             .write(true)
+src/codex.rs:944:             .truncate(true)
+src/codex.rs:945:             .open(self.temporary_path.as_std_path())
+src/codex.rs:946:             .map_err(|source| CodexQueueError::InboxIo {
+src/codex.rs:947:                 path: self.temporary_path.clone(),
+src/codex.rs:948:                 source,
+src/codex.rs:949:             })?;
+src/codex.rs:950:         temporary
+src/codex.rs:951:             .write_all(&bytes)
+src/codex.rs:952:             .and_then(|()| temporary.sync_all())
+src/codex.rs:953:             .map_err(|source| CodexQueueError::InboxIo {
+src/codex.rs:954:                 path: self.temporary_path.clone(),
+src/codex.rs:955:                 source,
+src/codex.rs:956:             })?;
+src/codex.rs:957:         std::fs::rename(self.temporary_path.as_std_path(), self.path.as_std_path()).map_err(
+src/codex.rs:958:             |source| CodexQueueError::InboxIo {
+src/codex.rs:959:                 path: self.path.clone(),
+src/codex.rs:960:                 source,
+src/codex.rs:961:             },
+src/codex.rs:962:         )?;
+src/codex.rs:963:         let Some(parent) = self.path.parent() else {
+src/codex.rs:964:             return Ok(());
+src/codex.rs:965:         };
+src/codex.rs:966:         File::open(parent.as_std_path())
+src/codex.rs:967:             .and_then(|directory| directory.sync_all())
+src/codex.rs:968:             .map_err(|source| CodexQueueError::InboxIo {
+src/codex.rs:969:                 path: parent.to_owned(),
+src/codex.rs:970:                 source,
+src/codex.rs:971:             })
+src/codex.rs:972:     }
+src/codex.rs:973: }
+src/codex.rs:974: 
+src/codex.rs:975: impl CodexEventQueue {
+src/codex.rs:976:     pub fn load(state_dir: &Utf8Path) -> Result<Self, CodexQueueError> {
+src/codex.rs:977:         Ok(Self {
+src/codex.rs:978:             inbox: Arc::new(Mutex::new(DurableInbox::load(state_dir)?)),
+src/codex.rs:979:             changed: Arc::new(Notify::new()),
+src/codex.rs:980:         })
+src/codex.rs:981:     }
+src/codex.rs:982: 
+src/codex.rs:983:     /// Persist an event before making it visible to consumers.
+src/codex.rs:984:     ///
+src/codex.rs:985:     /// Returns `false` when the Discord message id is already queued.
+src/codex.rs:986:     pub async fn enqueue(&self, payload: Value) -> Result<bool, CodexQueueError> {
+src/codex.rs:987:         let inserted = self.inbox.lock().await.enqueue(payload)?;
+src/codex.rs:988:         if inserted {
+src/codex.rs:989:             self.changed.notify_waiters();
+src/codex.rs:990:         }
+src/codex.rs:991:         Ok(inserted)
+src/codex.rs:992:     }
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/tracing_channel.rs'] selected numbered excerpts [(85, 128)]
+src/tracing_channel.rs:85: 
+src/tracing_channel.rs:86: impl TracingChannelLayer {
+src/tracing_channel.rs:87:     /// Create the layer and its receiving end.
+src/tracing_channel.rs:88:     ///
+src/tracing_channel.rs:89:     /// The receiver yields `NotificationEvent::Trace` values that should be
+src/tracing_channel.rs:90:     /// forwarded to the MCP notification stream alongside Discord events.
+src/tracing_channel.rs:91:     pub fn new() -> (Self, mpsc::Receiver<NotificationEvent>) {
+src/tracing_channel.rs:92:         let (tx, rx) = mpsc::channel(256);
+src/tracing_channel.rs:93:         (Self { tx }, rx)
+src/tracing_channel.rs:94:     }
+src/tracing_channel.rs:95: }
+src/tracing_channel.rs:96: 
+src/tracing_channel.rs:97: impl<S> Layer<S> for TracingChannelLayer
+src/tracing_channel.rs:98: where
+src/tracing_channel.rs:99:     S: Subscriber + for<'a> LookupSpan<'a>,
+src/tracing_channel.rs:100: {
+src/tracing_channel.rs:101:     fn on_event(
+src/tracing_channel.rs:102:         &self,
+src/tracing_channel.rs:103:         event: &tracing::Event<'_>,
+src/tracing_channel.rs:104:         _ctx: tracing_subscriber::layer::Context<'_, S>,
+src/tracing_channel.rs:105:     ) {
+src/tracing_channel.rs:106:         let metadata = event.metadata();
+src/tracing_channel.rs:107:         let level = metadata.level().to_string();
+src/tracing_channel.rs:108:         let target = metadata.target().to_string();
+src/tracing_channel.rs:109: 
+src/tracing_channel.rs:110:         let mut visitor = MessageVisitor::default();
+src/tracing_channel.rs:111:         event.record(&mut visitor);
+src/tracing_channel.rs:112:         let message = visitor.message.unwrap_or_default();
+src/tracing_channel.rs:113: 
+src/tracing_channel.rs:114:         let trace_event = NotificationEvent::Trace {
+src/tracing_channel.rs:115:             level,
+src/tracing_channel.rs:116:             target,
+src/tracing_channel.rs:117:             message,
+src/tracing_channel.rs:118:             fields: visitor.fields,
+src/tracing_channel.rs:119:         };
+src/tracing_channel.rs:120: 
+src/tracing_channel.rs:121:         // Best-effort send — don't block the tracing pipeline.
+src/tracing_channel.rs:122:         let _ = self.tx.try_send(trace_event);
+src/tracing_channel.rs:123:     }
+src/tracing_channel.rs:124: }
+src/tracing_channel.rs:125: 
+src/tracing_channel.rs:126: /// Visitor that extracts the message field and any additional key-value pairs.
+src/tracing_channel.rs:127: #[derive(Default)]
+src/tracing_channel.rs:128: struct MessageVisitor {
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/delivery_buffer.rs'] selected numbered excerpts [(1, 50)]
+src/delivery_buffer.rs:1: //! Per-channel coalescing buffer for notification events.
+src/delivery_buffer.rs:2: //!
+src/delivery_buffer.rs:3: //! When a channel has `delivery_delay_ms > 0`, incoming channel events
+src/delivery_buffer.rs:4: //! (Message, MessageEdit, MessageDelete, Reaction) are buffered and flushed
+src/delivery_buffer.rs:5: //! together after the delay expires. Non-channel events (Trace,
+src/delivery_buffer.rs:6: //! PermissionResponse, ConfigError) pass through immediately.
+src/delivery_buffer.rs:7: 
+src/delivery_buffer.rs:8: use crate::discord::events::NotificationEvent;
+src/delivery_buffer.rs:9: use std::collections::{BTreeMap, VecDeque};
+src/delivery_buffer.rs:10: use tokio::time::Instant;
+src/delivery_buffer.rs:11: 
+src/delivery_buffer.rs:12: const EVIDENCE_IMMEDIATE_BURST: u8 = 4;
+src/delivery_buffer.rs:13: const EVIDENCE_IMMEDIATE_WINDOW: tokio::time::Duration = tokio::time::Duration::from_secs(1);
+src/delivery_buffer.rs:14: 
+src/delivery_buffer.rs:15: /// Per-channel coalescing buffer.
+src/delivery_buffer.rs:16: #[derive(Default)]
+src/delivery_buffer.rs:17: pub struct DeliveryBuffer {
+src/delivery_buffer.rs:18:     /// Buffered events per channel ID, with the flush deadline.
+src/delivery_buffer.rs:19:     /// BTreeMap gives deterministic cross-channel ordering in flush_all/flush_ready.
+src/delivery_buffer.rs:20:     channels: BTreeMap<u64, ChannelBuffer>,
+src/delivery_buffer.rs:21:     /// Per-channel cap on evidence-triggered immediate flushes. This prevents
+src/delivery_buffer.rs:22:     /// a syntactically valid opaque marker from becoming an unbounded batching
+src/delivery_buffer.rs:23:     /// bypass while preserving a small low-latency burst for real evidence.
+src/delivery_buffer.rs:24:     evidence_immediate: BTreeMap<u64, EvidenceImmediateBudget>,
+src/delivery_buffer.rs:25: }
+src/delivery_buffer.rs:26: 
+src/delivery_buffer.rs:27: struct ChannelBuffer {
+src/delivery_buffer.rs:28:     events: VecDeque<NotificationEvent>,
+src/delivery_buffer.rs:29:     flush_at: Instant,
+src/delivery_buffer.rs:30: }
+src/delivery_buffer.rs:31: 
+src/delivery_buffer.rs:32: struct EvidenceImmediateBudget {
+src/delivery_buffer.rs:33:     window_started: Instant,
+src/delivery_buffer.rs:34:     used: u8,
+src/delivery_buffer.rs:35: }
+src/delivery_buffer.rs:36: 
+src/delivery_buffer.rs:37: /// Result of offering an event to the buffer.
+src/delivery_buffer.rs:38: #[must_use]
+src/delivery_buffer.rs:39: pub enum BufferResult {
+src/delivery_buffer.rs:40:     /// Event should be forwarded immediately (not buffered).
+src/delivery_buffer.rs:41:     Immediate(Box<NotificationEvent>),
+src/delivery_buffer.rs:42:     /// Older same-channel events must be delivered before this immediate event.
+src/delivery_buffer.rs:43:     FlushThenImmediate {
+src/delivery_buffer.rs:44:         preceding: Vec<NotificationEvent>,
+src/delivery_buffer.rs:45:         event: Box<NotificationEvent>,
+src/delivery_buffer.rs:46:     },
+src/delivery_buffer.rs:47:     /// Event was buffered; will be flushed at the channel's deadline.
+src/delivery_buffer.rs:48:     Buffered,
+src/delivery_buffer.rs:49: }
+src/delivery_buffer.rs:50: 
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/no_rly/consent.rs'] selected numbered excerpts [(480, 497)]
+src/no_rly/consent.rs:480:     /// Drain every pending entry as expired. Called at shutdown: the queue
+src/no_rly/consent.rs:481:     /// is in-memory, so anything still held would otherwise vanish without
+src/no_rly/consent.rs:482:     /// an audit trail. Blocks until those records have actually reached disk
+src/no_rly/consent.rs:483:     /// (in-flight sends own their own entries and are skipped by the drain).
+src/no_rly/consent.rs:484:     pub async fn drain_shutdown(&self) -> usize {
+src/no_rly/consent.rs:485:         let now = Instant::now();
+src/no_rly/consent.rs:486:         let drained = self.queue.lock().await.drain();
+src/no_rly/consent.rs:487:         for (handle, entry) in &drained {
+src/no_rly/consent.rs:488:             self.journal_expired(handle, entry, now);
+src/no_rly/consent.rs:489:         }
+src/no_rly/consent.rs:490:         // The journal writer is asynchronous; make sure the drained records
+src/no_rly/consent.rs:491:         // are durable before the process exits.
+src/no_rly/consent.rs:492:         self.journal.flush().await;
+src/no_rly/consent.rs:493:         drained.len()
+src/no_rly/consent.rs:494:     }
+src/no_rly/consent.rs:495: 
+src/no_rly/consent.rs:496:     /// Reserve a live entry for delivery (marking it in-flight) or map the
+src/no_rly/consent.rs:497:     /// failure, journaling lazy expiry.
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:src/attention/config.rs'] selected numbered excerpts [(10, 18), (102, 124)]
+src/attention/config.rs:10: /// Delivery policy; enabling attention never grants source access or provider export.
+src/attention/config.rs:11: #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+src/attention/config.rs:12: #[serde(rename_all = "snake_case")]
+src/attention/config.rs:13: pub enum AttentionMode {
+src/attention/config.rs:14:     #[default]
+src/attention/config.rs:15:     Off,
+src/attention/config.rs:16:     Log,
+src/attention/config.rs:17:     On,
+src/attention/config.rs:18: }
+src/attention/config.rs:102:     fn default() -> Self {
+src/attention/config.rs:103:         Self {
+src/attention/config.rs:104:             recipient: "default".into(),
+src/attention/config.rs:105:             mode: AttentionMode::Off,
+src/attention/config.rs:106:             emergency_off: false,
+src/attention/config.rs:107:             rooms: BTreeMap::new(),
+src/attention/config.rs:108:             brief: None,
+src/attention/config.rs:109:             model: DEFAULT_MODEL.into(),
+src/attention/config.rs:110:             api_key_env: "TYPESAFE_API_KEY".into(),
+src/attention/config.rs:111:             request_timeout_ms: 3_000,
+src/attention/config.rs:112:             outage_retry_ms: 30_000,
+src/attention/config.rs:113:             max_segment_bytes: 16_384,
+src/attention/config.rs:114:             max_antecedents: 8,
+src/attention/config.rs:115:             max_in_flight: 8,
+src/attention/config.rs:116:             retention_ms: 7 * 24 * 60 * 60 * 1_000,
+src/attention/config.rs:117:             revalidate_ms: 60_000,
+src/attention/config.rs:118:             max_records: 10_000,
+src/attention/config.rs:119:             notices: NoticeMode::FailuresAndRecovery,
+src/attention/config.rs:120:             notice_cooldown_ms: 60_000,
+src/attention/config.rs:121:             notice_channel: None,
+src/attention/config.rs:122:         }
+src/attention/config.rs:123:     }
+src/attention/config.rs:124: }
+EXIT 0; working source matches candidate
+COMMAND ['git', 'show', '171732dad2810b391437903c3f59ef914671e7a5:Cargo.toml'] selected numbered excerpts [(1, 70)]
+Cargo.toml:1: [workspace]
+Cargo.toml:2: members = ["."]
+Cargo.toml:3: 
+Cargo.toml:4: [package]
+Cargo.toml:5: name = "dione"
+Cargo.toml:6: version = "0.48.0"
+Cargo.toml:7: edition = "2024"
+Cargo.toml:8: rust-version = "1.98"
+Cargo.toml:9: license = "MIT OR Apache-2.0"
+Cargo.toml:10: description = "Discord MCP channel server for Claude Code and Codex"
+Cargo.toml:11: repository = "https://github.com/butterflyskies/dione"
+Cargo.toml:12: readme = "README.md"
+Cargo.toml:13: keywords = ["discord", "mcp", "claude-code", "codex", "bot"]
+Cargo.toml:14: categories = ["command-line-utilities"]
+Cargo.toml:15: 
+Cargo.toml:16: [dependencies]
+Cargo.toml:17: arc-swap = "1"
+Cargo.toml:18: clap = { version = "4", features = ["derive", "env"] }
+Cargo.toml:19: serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "http", "rustls_backend", "cache"] }
+Cargo.toml:20: tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "fs", "io-util", "io-std", "net", "time"] }
+Cargo.toml:21: tokio-util = { version = "0.7", features = ["rt"] }
+Cargo.toml:22: serde = { version = "1", features = ["derive"] }
+Cargo.toml:23: serde_json = "1"
+Cargo.toml:24: serde_yaml_ng = "0.10"
+Cargo.toml:25: toml = "1"
+Cargo.toml:26: toml_edit = "0.25"
+Cargo.toml:27: tracing = "0.1"
+Cargo.toml:28: tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+Cargo.toml:29: thiserror = "2"
+Cargo.toml:30: color-eyre = "0.6"
+Cargo.toml:31: fs2 = "0.4"
+Cargo.toml:32: libc = "0.2"
+Cargo.toml:33: regex = "1"
+Cargo.toml:34: aho-corasick = "1"
+Cargo.toml:35: base64 = "0.22"
+Cargo.toml:36: chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+Cargo.toml:37: chrono-tz = "0.10"
+Cargo.toml:38: camino = { version = "1", features = ["serde1"] }
+Cargo.toml:39: futures-util = "0.3"
+Cargo.toml:40: notify = "8"
+Cargo.toml:41: reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+Cargo.toml:42: sha2 = "0.10"
+Cargo.toml:43: uuid = { version = "1", features = ["v4"] }
+Cargo.toml:44: rmcp = { version = "1.1", features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
+Cargo.toml:45: tokio-tungstenite = { version = "0.21", default-features = false, features = ["handshake"] }
+Cargo.toml:46: typst = "0.14.2"
+Cargo.toml:47: typst-render = "0.14.2"
+Cargo.toml:48: typst-assets = { version = "0.14.2", features = ["fonts"] }
+Cargo.toml:49: typst-as-lib = "0.15.4"
+Cargo.toml:50: mitex = "0.2.4"
+Cargo.toml:51: tempfile = "3"
+Cargo.toml:52: 
+Cargo.toml:53: [features]
+Cargo.toml:54: # Compile-time test seam: lets the one-shot binary and `oneshot::run` be
+Cargo.toml:55: # pointed at a mock Discord. NOT in default; production bytes have no
+Cargo.toml:56: # endpoint override at all.
+Cargo.toml:57: oneshot-test-seam = []
+Cargo.toml:58: 
+Cargo.toml:59: [dev-dependencies]
+Cargo.toml:60: insta = { version = "1", features = ["json", "redactions"] }
+Cargo.toml:61: proptest = "1"
+Cargo.toml:62: test-case = "3"
+Cargo.toml:63: pretty_assertions = "1"
+Cargo.toml:64: parking_lot = "0.12"
+Cargo.toml:65: tempfile = "3"
+Cargo.toml:66: tokio = { version = "1", features = ["test-util"] }
+Cargo.toml:67: trybuild = "1"
+Cargo.toml:68: 
+Cargo.toml:69: [profile.release]
+Cargo.toml:70: lto = true
+EXIT 0; working source matches candidate
+PASS object identity, source equality, changed-file scope and diff whitespace checks. Semantic verdict is in verdict.txt. No builds or runtime tests.

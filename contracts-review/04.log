@@ -1,0 +1,41 @@
+            };
+            let (construct_assessments, audit_assessments) = result.routed();
+            if self.mode == PipelineMode::Enforce {
+                to_construct.append_attributed(&hook_name, construct_assessments);
+            }
+            to_audit.append_attributed(&hook_name, audit_assessments);
+
+            if self.mode == PipelineMode::Observe {
+                continue;
+            }
+
+            if let HookDecision::Rewrite { text } = result.decision() {
+                working_context.text.clone_from(text);
+            }
+            if strictest.as_ref().is_none_or(|current: &HookDecision| {
+                result.decision().strictness() >= current.strictness()
+            }) {
+                strictest = Some(result.decision().clone());
+            }
+            if matches!(result.decision(), HookDecision::Halt { .. }) {
+                break;
+            }
+        }
+
+        let decision = if self.mode == PipelineMode::Observe {
+            HookDecision::Continue
+        } else {
+            strictest.unwrap_or(HookDecision::Continue)
+        };
+        let final_text = if self.mode == PipelineMode::Observe {
+            Some(original_text)
+        } else if matches!(decision, HookDecision::Halt { .. }) {
+            None
+        } else {
+            Some(working_context.text.clone())
+        };
+        let sink_context = HookContext {
+            text: final_text.clone().unwrap_or(working_context.text),
+            ..context.clone()
+
+[stderr]

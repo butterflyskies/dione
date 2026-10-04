@@ -1,0 +1,115 @@
+src/attention/provider.rs:1://! Bounded TypeSafe System One HTTP client for attention judgments.
+src/attention/provider.rs:14:const SYSTEM_ONE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+src/attention/provider.rs:15:const MAX_API_KEY_BYTES: usize = 4_096;
+src/attention/provider.rs:16:const MAX_MODEL_BYTES: usize = 128;
+src/attention/provider.rs:17:const MAX_BRIEF_BYTES: usize = 16_384;
+src/attention/provider.rs:18:const MAX_SEGMENT_BYTES: usize = 65_536;
+src/attention/provider.rs:19:const MAX_ANTECEDENTS: usize = 32;
+src/attention/provider.rs:20:const MAX_REQUEST_BYTES: usize = 131_072;
+src/attention/provider.rs:21:const MAX_CONVERSATION_BYTES: usize = 1_024;
+src/attention/provider.rs:22:const MAX_RESPONSE_BYTES: usize = 65_536;
+src/attention/provider.rs:23:const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+src/attention/provider.rs:24:const MAX_RETRIES: usize = 2;
+src/attention/provider.rs:31:const PROMPT_TRUE: &str = "Delay is likely to lose value, block a pending exchange, miss a deadline, or leave a time-sensitive development unseen.";
+src/attention/provider.rs:51:/// Complete, bounded state for one attention judgment.
+src/attention/provider.rs:62:/// Sanitized failures from the TypeSafe provider boundary.
+src/attention/provider.rs:65:    #[error("invalid TypeSafe provider configuration")]
+src/attention/provider.rs:71:    #[error("provider request exceeded its total deadline")]
+src/attention/provider.rs:93:/// Native client for the TypeSafe v1 System One endpoint.
+src/attention/provider.rs:95:pub struct TypeSafeProvider {
+src/attention/provider.rs:98:    timeout: Duration,
+src/attention/provider.rs:101:impl fmt::Debug for TypeSafeProvider {
+src/attention/provider.rs:104:            .debug_struct("TypeSafeProvider")
+src/attention/provider.rs:106:            .field("timeout", &self.timeout)
+src/attention/provider.rs:111:impl TypeSafeProvider {
+src/attention/provider.rs:112:    /// Builds a bounded client; credentials are validated and redacted from diagnostics.
+src/attention/provider.rs:113:    pub fn new(api_key: String, timeout: Duration) -> Result<Self, ProviderFailure> {
+src/attention/provider.rs:116:        Self::build(api_key, timeout, endpoint)
+src/attention/provider.rs:124:        timeout: Duration,
+src/attention/provider.rs:130:        Self::build(api_key, timeout, endpoint)
+src/attention/provider.rs:133:    fn build(api_key: String, timeout: Duration, endpoint: Url) -> Result<Self, ProviderFailure> {
+src/attention/provider.rs:135:            || api_key.len() > MAX_API_KEY_BYTES
+src/attention/provider.rs:137:            || timeout.is_zero()
+src/attention/provider.rs:138:            || timeout > MAX_TIMEOUT
+src/attention/provider.rs:155:            .connect_timeout(timeout)
+src/attention/provider.rs:156:            .timeout(timeout)
+src/attention/provider.rs:163:            timeout,
+src/attention/provider.rs:203:        if body.len() > MAX_REQUEST_BYTES {
+src/attention/provider.rs:208:        // reserializing it for each bounded retry.
+src/attention/provider.rs:215:        let deadline = started + self.timeout;
+src/attention/provider.rs:226:            if Instant::now() >= deadline {
+src/attention/provider.rs:233:                result = tokio::time::timeout_at(
+src/attention/provider.rs:234:                    deadline,
+src/attention/provider.rs:258:                AttemptOutcome::Retry(retry) if retries < MAX_RETRIES => retry,
+src/attention/provider.rs:264:            let remaining = deadline.saturating_duration_since(Instant::now());
+src/attention/provider.rs:295:    if input.model.len() > MAX_MODEL_BYTES
+src/attention/provider.rs:297:        || input.brief.len() > MAX_BRIEF_BYTES
+src/attention/provider.rs:298:        || input.antecedents.len() > MAX_ANTECEDENTS
+src/attention/provider.rs:311:    if segment_bytes.is_none_or(|bytes| bytes > MAX_SEGMENT_BYTES) {
+src/attention/provider.rs:329:        && source.conversation.len() <= MAX_CONVERSATION_BYTES
+src/attention/provider.rs:384:    if error.is_timeout() {
+src/attention/provider.rs:396:    if content_length.is_some_and(|length| length > MAX_RESPONSE_BYTES as u64) {
+src/attention/provider.rs:409:        if new_length > MAX_RESPONSE_BYTES {
+src/attention/provider.rs:648:        timeout: Duration,
+src/attention/provider.rs:650:        TypeSafeProvider,
+src/attention/provider.rs:671:            TypeSafeProvider::with_test_endpoint(API_KEY.into(), timeout, endpoint).unwrap();
+src/attention/provider.rs:708:        tokio::time::timeout(Duration::from_secs(1), async {
+src/attention/provider.rs:877:            tokio::time::timeout(Duration::from_millis(50), &mut judgment)
+src/attention/provider.rs:888:    async fn retry_after_cannot_extend_the_total_deadline() {
+src/attention/provider.rs:933:    async fn finite_total_timeout_aborts_a_slow_response() {
+src/attention/provider.rs:1033:        let body = vec![b'x'; MAX_RESPONSE_BYTES + 1];
+src/attention/provider.rs:1079:            tokio::time::timeout(Duration::from_millis(100), redirect_target.accept())
+src/attention/provider.rs:1121:            let responses = (0..=MAX_RETRIES)
+src/attention/provider.rs:1131:            assert_eq!(requests.lock().await.len(), MAX_RETRIES + 1);
+src/attention/provider.rs:1144:            TypeSafeProvider::with_test_endpoint(API_KEY.into(), Duration::from_secs(1), endpoint)
+src/attention/provider.rs:1162:        oversized.brief = "x".repeat(MAX_BRIEF_BYTES + 1);
+src/attention/provider.rs:1167:        let segment = "x".repeat(MAX_SEGMENT_BYTES + 1);
+src/attention/provider.rs:1178:        too_many_antecedents.antecedents = (0..=MAX_ANTECEDENTS)
+src/attention/provider.rs:1189:            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+src/attention/provider.rs:1210:            TypeSafeProvider::with_test_endpoint(API_KEY.into(), Duration::from_secs(1), endpoint)
+src/attention/provider.rs:1237:            TypeSafeProvider::with_test_endpoint(
+src/attention/provider.rs:1246:            TypeSafeProvider::with_test_endpoint(
+src/attention/provider.rs:1257:    fn constructor_requires_a_bounded_secret_and_finite_timeout() {
+src/attention/provider.rs:1259:            TypeSafeProvider::new(String::new(), Duration::from_secs(1)).unwrap_err(),
+src/attention/provider.rs:1263:            TypeSafeProvider::new(API_KEY.into(), Duration::ZERO).unwrap_err(),
+src/attention/provider.rs:1267:            TypeSafeProvider::new(API_KEY.into(), MAX_TIMEOUT + Duration::from_millis(1))
+src/bell_rings.rs:17:    transport::StreamableHttpClientTransport,
+src/bell_rings.rs:67:    /// Some providers completed, others failed (non-timeout). Partial results available.
+src/bell_rings.rs:69:    /// Total deadline elapsed before retrieval completed.
+src/bell_rings.rs:79:            BellStatus::PartialTimeout => "partial_timeout",
+src/bell_rings.rs:81:            BellStatus::Timeout => "timeout",
+src/bell_rings.rs:102:    /// The total hard deadline elapsed.
+src/bell_rings.rs:162:    /// Ensure the client is connected. Called outside the per-message deadline
+src/bell_rings.rs:167:            let transport = StreamableHttpClientTransport::from_uri(self.endpoint.clone());
+src/bell_rings.rs:378:    // deadline). Each provider gets a bounded timeout so a hanging handshake
+src/bell_rings.rs:388:                match tokio::time::timeout(CONNECT_TIMEOUT, p.ensure_connected()).await {
+src/bell_rings.rs:403:    let connect_timeout_count = connect_results
+src/bell_rings.rs:419:        let status = if connect_timeout_count > 0 && connect_error_count == 0 {
+src/bell_rings.rs:421:        } else if connect_error_count > 0 && connect_timeout_count == 0 {
+src/bell_rings.rs:429:    // Phase 2: recall within the per-message deadline. Init cost is already paid.
+src/bell_rings.rs:430:    let deadline = Duration::from_millis(config.deadline_ms);
+src/bell_rings.rs:442:                let result = tokio::time::timeout(deadline, p.recall(request)).await;
+src/bell_rings.rs:455:    let mut any_timeout = false;
+src/bell_rings.rs:476:                any_timeout = true;
+src/bell_rings.rs:497:    let any_connect_timeout = connect_timeout_count > 0;
+src/bell_rings.rs:499:    let any_timed_out = any_timeout || any_connect_timeout;
+src/bell_rings.rs:520:    } else if any_timeout || any_connect_timeout {
+src/bell_rings.rs:578:    let recall = tokio::time::timeout(
+src/bell_rings.rs:579:        Duration::from_millis(config.deadline_ms),
+src/bell_rings.rs:710:            tracing::warn!(outcome = "timeout", "bell evaluation degraded");
+src/bell_rings.rs:789:            deadline_ms: 300,
+src/bell_rings.rs:896:        assert_eq!(defaults.bell_rings.deadline_ms, 300);
+src/bell_rings.rs:907:            "[bell_rings]\ndeadline_ms=0",
+src/bell_rings.rs:908:            "[bell_rings]\ndeadline_ms=2001",
+src/bell_rings.rs:952:    async fn timeout_error_and_malformed_fail_open() {
+src/bell_rings.rs:988:        short.deadline_ms = 1;
+src/bell_rings.rs:1263:    async fn multi_provider_hanging_connect_is_bounded() {
+src/bell_rings.rs:1290:            deadline_ms: 300,
+src/bell_rings.rs:1303:            "hanging connect must be bounded, took {:?}",
+src/bell_rings.rs:1313:            "hanging provider (timeout, not error) should produce Timeout, got {status:?}"
+src/bell_rings.rs:1318:    async fn multi_provider_connect_error_reports_error_not_timeout() {
+src/bell_rings.rs:1333:            deadline_ms: 300,
+src/bell_rings.rs:1366:            deadline_ms: 300,
+src/bell_rings.rs:1379:            "all-error (no timeouts) should produce Error, got {status:?}"
+
+[stderr]

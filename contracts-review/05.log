@@ -1,0 +1,75 @@
+        self.queue.lock().await.len()
+    }
+
+    /// Park a bounced request and mint its ticket.
+    ///
+    /// `max_pending` caps the queue (values below 1 are treated as 1): a
+    /// bounce arriving at capacity first evicts the held entry closest to
+    /// expiry and journals it as expired, so a runaway loop cannot grow the
+    /// queue without bound between sweeps.
+    pub async fn bounce(
+        &self,
+        request: ReplyRequest,
+        reason: RejectReason,
+        ttl: Duration,
+        max_pending: usize,
+        now: Instant,
+    ) -> BounceTicket {
+        let mut queue = self.queue.lock().await;
+        while queue.len() >= max_pending.max(1) {
+            let Some((evicted_handle, entry)) = queue.evict_next_expiring() else {
+                break;
+            };
+            tracing::warn!(
+                handle = %evicted_handle,
+                "no_rly hold queue at capacity; evicting entry closest to expiry"
+            );
+            self.journal_expired(&evicted_handle, &entry, now);
+        }
+        let handle = queue.hold(request, reason.clone(), None, ttl, now);
+        BounceTicket {
+            handle,
+            reason,
+            expires_in: ttl,
+            parent: None,
+        }
+    }
+
+    /// Release: send the byte-identical held message. On success the handle
+    /// is consumed and the bounce is journaled as [`Outcome::Released`].
+    ///
+    /// Ordering semantic: the message lands **when released**, not at its
+    /// original position in the conversation. That is inherent to the design
+    /// — the pause for judgment is the feature — and is documented rather
+    /// than fought.
+    pub async fn release<D: DeliverReply>(
+        &self,
+        deliver: &D,
+        handle: &HoldHandle,
+        now: Instant,
+    ) -> Result<Released, RejectedHandle> {
+        // Reserve under the lock (marks the entry in-flight), then drop the
+        // lock for the send.
+        let entry = {
+            let mut queue = self.queue.lock().await;
+            self.reserve_live(&mut queue, handle, now)?
+        };
+
+        match deliver.deliver(&entry.payload).await {
+            Ok(ids) => {
+                {
+                    let mut queue = self.queue.lock().await;
+                    queue.settle(handle);
+                }
+                let latency_ms = entry.latency(now).as_millis() as u64;
+                let mut message_ids = entry.sent_ids.clone();
+                message_ids.extend(ids);
+                self.journal_release(handle, &entry, latency_ms);
+                Ok(Released {
+                    message_ids,
+                    latency_ms,
+                })
+            }
+            Err(DeliverError {
+
+[stderr]

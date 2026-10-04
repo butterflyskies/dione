@@ -1,0 +1,34 @@
+                _ = cancel.cancelled() => return Ok(()),
+                changed = thread_binding.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    client = None;
+                    preamble_sent = false;
+                    attention_retry_delay = INITIAL_RETRY_DELAY;
+                    break;
+                },
+                delivery = active_client.deliver_transport(
+                    &event,
+                    preamble.as_deref(),
+                    &mut receipt,
+                ) => delivery,
+            };
+            // Once transport has produced a receipt, complete its durable write
+            // before observing cancellation, rebinding, retrying, or acknowledging.
+            persist_attention_receipt(receipt, &event).await;
+            match delivery {
+                Ok(DeliveryOutcome::Dispatched) => {
+                    // A successful request is only an app-server acceptance,
+                    // not proof that the recipient observed the notification.
+                    if preamble.is_some() {
+                        preamble_sent = true;
+                    }
+                    acknowledge_with_retry(&queue, &consumer_id, &event, &cancel).await?;
+                    retry_delay = INITIAL_RETRY_DELAY;
+                    if event.attention.is_some() {
+                        attention_retry_delay = INITIAL_RETRY_DELAY;
+                    }
+                    break;
+
+[stderr]
