@@ -437,6 +437,7 @@ mod tests {
             .route("/v1/keys", get(jwks));
         let server = tokio::spawn(async move {
             axum_server::from_tcp_rustls(listener, tls)
+                .expect("configure TLS fixture server")
                 .serve(app.into_make_service())
                 .await
         });
@@ -502,6 +503,7 @@ mod tests {
             .route("/redirected-keys", get(jwks));
         let server = tokio::spawn(async move {
             axum_server::from_tcp_rustls(listener, tls)
+                .expect("configure TLS fixture server")
                 .serve(app.into_make_service())
                 .await
         });
@@ -563,6 +565,7 @@ mod tests {
             .with_state(fixture.clone());
         let server = tokio::spawn(async move {
             axum_server::from_tcp_rustls(listener, tls)
+                .expect("configure TLS fixture server")
                 .serve(app.into_make_service())
                 .await
         });
