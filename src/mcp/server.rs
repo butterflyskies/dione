@@ -1329,7 +1329,10 @@ mod tests {
 
     #[tokio::test]
     async fn resident_shutdown_waits_for_accepted_reply_after_client_disconnect() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::atomic::{AtomicBool, Ordering},
+        };
         use tokio::{io::AsyncWriteExt, sync::oneshot};
 
         struct HeldReply {
@@ -1380,9 +1383,11 @@ mod tests {
         }
 
         let dir = tempfile::TempDir::new().expect("private socket directory");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("owned mode-0700 socket directory");
         let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
             .expect("UTF-8 fixture path");
-        let socket_path = state_dir.join("resident.sock");
+        let socket_path = state_dir.join("s");
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         let settled = Arc::new(AtomicBool::new(false));
@@ -1415,6 +1420,10 @@ mod tests {
             loop {
                 if let Ok(stream) = UnixStream::connect(socket_path.as_std_path()).await {
                     break stream;
+                }
+                if listener.is_finished() {
+                    let result = (&mut listener).await;
+                    panic!("resident listener exited before bind: {result:?}");
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
