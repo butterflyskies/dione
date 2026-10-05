@@ -170,14 +170,14 @@ impl ProviderEventKey {
         bot_id: &str,
         conversation_id: &str,
         activity_id: &str,
-    ) -> Result<Self, CodexQueueError> {
+    ) -> Result<Self, LiveQueueError> {
         if [tenant_id, bot_id, conversation_id, activity_id]
             .into_iter()
             .any(|value| {
                 value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
             })
         {
-            return Err(CodexQueueError::InvalidProviderEventId);
+            return Err(LiveQueueError::InvalidProviderEventId);
         }
         Ok(Self::Teams {
             tenant_id: tenant_id.to_owned(),
@@ -483,24 +483,14 @@ pub enum CodexQueueError {
     InvalidDeliveryToken,
     #[error("invalid consumer id")]
     InvalidConsumerId,
-    #[error("reserved live consumer label")]
-    ReservedLiveConsumerLabel,
-    #[error("live consumer is reserved for the resident delivery worker")]
-    LiveConsumerRestricted,
     #[error("invalid Codex thread id")]
     InvalidThreadId,
-    #[error("invalid provider event id")]
-    InvalidProviderEventId,
     #[error("consumer is unknown or expired")]
     UnknownConsumer,
     #[error("consumer is not the active primary")]
     NotPrimaryConsumer,
     #[error("an active primary consumer already exists")]
     PrimaryConsumerExists,
-    #[error("no exact live resident route is ready")]
-    LiveResidentUnavailable,
-    #[error("Teams replay-identity capacity is full")]
-    TeamsReplayCapacity,
     #[error("delivery token is unknown or its lease expired")]
     UnknownDeliveryToken,
     #[error("malformed attention scheduling metadata: {reason}")]
@@ -509,6 +499,20 @@ pub enum CodexQueueError {
     AttentionSelectorRequired,
     #[error("delivery token does not identify an attention-managed event")]
     NotAttentionManaged,
+}
+
+/// Teams-only route and replay failures stay crate-private so the public
+/// exhaustive Codex queue error remains stable across this feature release.
+#[derive(Debug, Error)]
+pub(crate) enum LiveQueueError {
+    #[error(transparent)]
+    Queue(#[from] CodexQueueError),
+    #[error("invalid provider event id")]
+    InvalidProviderEventId,
+    #[error("no exact live resident route is ready")]
+    ResidentUnavailable,
+    #[error("Teams replay-identity capacity is full")]
+    ReplayCapacity,
 }
 
 impl DurableInbox {
@@ -640,7 +644,7 @@ impl DurableInbox {
         &mut self,
         payload: Value,
         provider_event_key: ProviderEventKey,
-    ) -> Result<LiveEnqueueReceipt, CodexQueueError> {
+    ) -> Result<LiveEnqueueReceipt, LiveQueueError> {
         self.sync_directory()?;
         let now = Utc::now();
         if self.contains_provider_event(&provider_event_key, now) {
@@ -650,11 +654,11 @@ impl DurableInbox {
         let result = self.transaction(move |inbox| {
             inbox.prune_processed_provider_events(now);
             if inbox.teams_event_capacity_used() >= MAX_RETAINED_TEAMS_EVENT_KEYS {
-                return Err(CodexQueueError::TeamsReplayCapacity);
+                return Err(LiveQueueError::ReplayCapacity);
             }
             inbox.expire_consumers(now);
             let Some(consumer_id) = inbox.state.primary_consumer.clone() else {
-                return Err(CodexQueueError::LiveResidentUnavailable);
+                return Err(LiveQueueError::ResidentUnavailable);
             };
             let Some(consumer) = inbox
                 .state
@@ -662,13 +666,13 @@ impl DurableInbox {
                 .iter()
                 .find(|consumer| consumer.id == consumer_id)
             else {
-                return Err(CodexQueueError::LiveResidentUnavailable);
+                return Err(LiveQueueError::ResidentUnavailable);
             };
             if consumer.kind != ConsumerKind::Live || consumer.label != LIVE_CONSUMER_LABEL {
-                return Err(CodexQueueError::LiveResidentUnavailable);
+                return Err(LiveQueueError::ResidentUnavailable);
             }
             let Some(live_thread_id) = inbox.state.live_thread_id.clone() else {
-                return Err(CodexQueueError::LiveResidentUnavailable);
+                return Err(LiveQueueError::ResidentUnavailable);
             };
 
             let id = EventId::new(inbox.state.next_id);
@@ -689,9 +693,9 @@ impl DurableInbox {
         });
         match result {
             Ok(()) => Ok(LiveEnqueueReceipt::Committed),
-            Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => {
-                Ok(LiveEnqueueReceipt::CommittedDurabilityUncertain(error))
-            }
+            Err(LiveQueueError::Queue(
+                error @ CodexQueueError::InboxDurabilityUncertain { .. },
+            )) => Ok(LiveEnqueueReceipt::CommittedDurabilityUncertain(error)),
             Err(error) => Err(error),
         }
     }
@@ -829,7 +833,7 @@ impl DurableInbox {
                 return Err(CodexQueueError::UnknownDeliveryToken);
             };
             if !allow_live && inbox.state.entries[index].is_live_bound() {
-                return Err(CodexQueueError::LiveConsumerRestricted);
+                return Err(CodexQueueError::UnknownConsumer);
             }
             let Some(removed) = inbox.state.entries.remove(index) else {
                 return Err(CodexQueueError::UnknownDeliveryToken);
@@ -986,7 +990,7 @@ impl DurableInbox {
     ) -> Result<ConsumerRegistrationResult, CodexQueueError> {
         self.transaction(move |inbox| {
             if label.trim() == LIVE_CONSUMER_LABEL {
-                return Err(CodexQueueError::ReservedLiveConsumerLabel);
+                return Err(CodexQueueError::InvalidConsumerId);
             }
             inbox.expire_consumers(now);
             if make_primary && inbox.state.primary_consumer.is_some() {
@@ -1172,10 +1176,10 @@ impl DurableInbox {
         {
             if live_call {
                 if consumer.kind != ConsumerKind::Live || consumer.label != LIVE_CONSUMER_LABEL {
-                    return Err(CodexQueueError::LiveResidentUnavailable);
+                    return Err(CodexQueueError::UnknownConsumer);
                 }
             } else if consumer.kind == ConsumerKind::Live {
-                return Err(CodexQueueError::LiveConsumerRestricted);
+                return Err(CodexQueueError::UnknownConsumer);
             }
         }
         Ok(())
@@ -1228,11 +1232,11 @@ impl DurableInbox {
             .retain(|_, acknowledged_at| *acknowledged_at > cutoff);
     }
 
-    fn transaction<T>(
-        &mut self,
-        mutate: impl FnOnce(&mut Self) -> Result<T, CodexQueueError>,
-    ) -> Result<T, CodexQueueError> {
-        self.sync_directory()?;
+    fn transaction<T, E>(&mut self, mutate: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<CodexQueueError>,
+    {
+        self.sync_directory().map_err(E::from)?;
         let state = self.state.clone();
         let message_ids = self.message_ids.clone();
         let processed_message_ids = self.processed_message_ids.clone();
@@ -1242,14 +1246,16 @@ impl DurableInbox {
         match result {
             Ok(value) => match self.persist() {
                 Ok(()) => Ok(value),
-                Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => Err(error),
+                Err(error @ CodexQueueError::InboxDurabilityUncertain { .. }) => {
+                    Err(E::from(error))
+                }
                 Err(error) => {
                     self.state = state;
                     self.message_ids = message_ids;
                     self.processed_message_ids = processed_message_ids;
                     self.provider_event_keys = provider_event_keys;
                     self.processed_provider_event_keys = processed_provider_event_keys;
-                    Err(error)
+                    Err(E::from(error))
                 }
             },
             Err(error) => {
@@ -1376,7 +1382,7 @@ impl CodexEventQueue {
         &self,
         payload: Value,
         provider_event_key: ProviderEventKey,
-    ) -> Result<LiveEnqueueReceipt, CodexQueueError> {
+    ) -> Result<LiveEnqueueReceipt, LiveQueueError> {
         let mut inbox = self.inbox.lock().await;
         let result = inbox.enqueue_live(payload, provider_event_key);
         if matches!(
@@ -2848,14 +2854,14 @@ mod tests {
             queue
                 .enqueue_live(message("1", "no resident"), teams_key("1"))
                 .await,
-            Err(CodexQueueError::LiveResidentUnavailable)
+            Err(LiveQueueError::ResidentUnavailable)
         ));
         let consumer = queue.register_live_consumer().await.unwrap();
         assert!(matches!(
             queue
                 .enqueue_live(message("2", "no thread"), teams_key("2"))
                 .await,
-            Err(CodexQueueError::LiveResidentUnavailable)
+            Err(LiveQueueError::ResidentUnavailable)
         ));
         assert_eq!(queue.status().await.queued, 0);
 
@@ -2882,7 +2888,7 @@ mod tests {
             queue
                 .enqueue_live(message("4", "expired route"), teams_key("4"))
                 .await,
-            Err(CodexQueueError::LiveResidentUnavailable)
+            Err(LiveQueueError::ResidentUnavailable)
         ));
         let inbox = queue.inbox.lock().await;
         assert_eq!(inbox.state.primary_consumer.as_ref(), Some(&consumer));
@@ -3185,7 +3191,7 @@ mod tests {
             queue
                 .next_event(&resident, Duration::ZERO, DEFAULT_LEASE)
                 .await,
-            Err(CodexQueueError::LiveConsumerRestricted)
+            Err(CodexQueueError::UnknownConsumer)
         ));
         assert_eq!(queue.status().await.queued, 1);
     }
@@ -3218,7 +3224,7 @@ mod tests {
             reloaded
                 .enqueue_live(message("1", "must reject"), teams_key("activity-1"))
                 .await,
-            Err(CodexQueueError::LiveResidentUnavailable)
+            Err(LiveQueueError::ResidentUnavailable)
         ));
         assert!(matches!(
             reloaded.register_live_consumer().await,
@@ -3279,7 +3285,7 @@ mod tests {
                     true,
                 )
                 .await,
-            Err(CodexQueueError::ReservedLiveConsumerLabel)
+            Err(CodexQueueError::InvalidConsumerId)
         ));
         assert_eq!(queue.status().await.consumers.len(), 1);
     }
@@ -3512,15 +3518,15 @@ mod tests {
     async fn live_enqueue_replay_key_validates_identity_and_expires_after_ack_window() {
         assert!(matches!(
             ProviderEventKey::teams("", "bot", "conversation", "activity"),
-            Err(CodexQueueError::InvalidProviderEventId)
+            Err(LiveQueueError::InvalidProviderEventId)
         ));
         assert!(matches!(
             ProviderEventKey::teams("tenant", "bot", "conversation", "x\n"),
-            Err(CodexQueueError::InvalidProviderEventId)
+            Err(LiveQueueError::InvalidProviderEventId)
         ));
         assert!(matches!(
             ProviderEventKey::teams("tenant", "bot", "conversation", &"x".repeat(513)),
-            Err(CodexQueueError::InvalidProviderEventId)
+            Err(LiveQueueError::InvalidProviderEventId)
         ));
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
@@ -3651,7 +3657,7 @@ mod tests {
             queue
                 .enqueue_live(message("2", "new"), teams_key("activity-new"))
                 .await,
-            Err(CodexQueueError::TeamsReplayCapacity)
+            Err(LiveQueueError::ReplayCapacity)
         ));
         assert_eq!(
             std::fs::read(queue.inbox.lock().await.path.as_std_path()).unwrap(),
