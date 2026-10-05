@@ -66,14 +66,6 @@ pub(crate) fn tools_list_with_teams(
                     "citation_handles": sentex_handles_schema("Claims cited as support or context")
                 }
             })),
-            tool("teams_reply", "Reply once to an authenticated Microsoft Teams Activity using the opaque single-use authority handle delivered with that event.", json!({
-                "type": "object",
-                "required": ["reply_handle", "content"],
-                "properties": {
-                    "reply_handle": { "type": "string", "description": "Opaque single-use reply authority from a Teams inbound event" },
-                    "content": { "type": "string", "description": "Reply text" }
-                }
-            })),
             tool("no_rly", "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry. Ordering: the message lands when released, not at its original position in the conversation.", json!({
                 "type": "object",
                 "required": ["handle"],
@@ -550,11 +542,18 @@ pub(crate) fn tools_list_with_teams(
             }
         }
     }
-    if !teams_enabled {
+    if teams_enabled {
         response["tools"]
             .as_array_mut()
             .expect("tool list is an array")
-            .retain(|tool| tool["name"] != "teams_reply");
+            .push(tool("teams_reply", "Reply once to an authenticated Microsoft Teams Activity using the opaque single-use authority handle delivered with that event.", json!({
+                "type": "object",
+                "required": ["reply_handle", "content"],
+                "properties": {
+                    "reply_handle": { "type": "string", "description": "Opaque single-use reply authority from a Teams inbound event" },
+                    "content": { "type": "string", "description": "Reply text" }
+                }
+            })));
     }
     response
 }
@@ -597,6 +596,26 @@ mod tests {
             .find(|t| t["name"] == "fetch_messages")
             .expect("fetch_messages must be in tools list")
             .clone()
+    }
+
+    #[test]
+    fn teams_reply_is_discoverable_only_with_a_live_authority() {
+        for enabled in [false, true] {
+            let list = tools_list_with_teams(TransportMode::Codex, false, enabled);
+            let advertised = list["tools"]
+                .as_array()
+                .expect("tools list")
+                .iter()
+                .any(|tool| tool["name"] == "teams_reply");
+            assert_eq!(advertised, enabled);
+        }
+        assert!(
+            !tools_list(TransportMode::ClaudeCode, false)["tools"]
+                .as_array()
+                .expect("tools list")
+                .iter()
+                .any(|tool| tool["name"] == "teams_reply")
+        );
     }
 
     /// Boundary pin for the presence tools: deleting either from the
