@@ -1,0 +1,25 @@
+diff --git a/src/mcp/protocol.rs b/src/mcp/protocol.rs
+index b12a92a..56059fa 100644
+--- a/src/mcp/protocol.rs
++++ b/src/mcp/protocol.rs
+@@ -542,17 +542,15 @@ pub(crate) fn tools_list_with_teams(
+             }
+         }
+     }
+-    if teams_enabled {
+-        if let Some(tools) = response["tools"].as_array_mut() {
+-            tools.push(tool("teams_reply", "Reply once to an authenticated Microsoft Teams Activity using the opaque single-use authority handle delivered with that event.", json!({
++    if teams_enabled && let Some(tools) = response["tools"].as_array_mut() {
++        tools.push(tool("teams_reply", "Reply once to an authenticated Microsoft Teams Activity using the opaque single-use authority handle delivered with that event.", json!({
+                 "type": "object",
+                 "required": ["reply_handle", "content"],
+                 "properties": {
+                     "reply_handle": { "type": "string", "description": "Opaque single-use reply authority from a Teams inbound event" },
+                     "content": { "type": "string", "description": "Reply text" }
+                 }
+-            })));
+-        }
++        })));
+     }
+     response
+ }

@@ -1,0 +1,53 @@
+   Compiling dione v0.51.0 (<author-workspace>/.openrig/pr471-callisto-trial)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 38s
+────────────
+ Nextest run ID 746c43d9-8d0c-4c1d-89ee-512766894a83 with nextest profile: default
+    Starting 2 tests across 1 binary (1327 tests skipped)
+        FAIL [   0.022s] (1/2) dione teams_runtime::tests::teams_error_display_fragments_start_lowercase
+  stdout ───
+
+    running 1 test
+    test teams_runtime::tests::teams_error_display_fragments_start_lowercase ... FAILED
+
+    failures:
+
+    failures:
+        teams_runtime::tests::teams_error_display_fragments_start_lowercase
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1328 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'teams_runtime::tests::teams_error_display_fragments_start_lowercase' (2348547) panicked at src/teams_runtime.rs:403:9:
+    assertion `left == right` failed
+      left: "Teams reply registry is full"
+     right: "teams reply registry is full"
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.265s] (2/2) dione teams_edge::tests::composed_edge_confines_reply_and_stops_before_token_on_failed_admission
+  stdout ───
+
+    running 1 test
+    test teams_edge::tests::composed_edge_confines_reply_and_stops_before_token_on_failed_admission ... FAILED
+
+    failures:
+
+    failures:
+        teams_edge::tests::composed_edge_confines_reply_and_stops_before_token_on_failed_admission
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1328 filtered out; finished in 0.23s
+
+  stderr ───
+
+    thread '<unnamed>' (2348602) panicked at src/teams_runtime.rs:82:13:
+    deliberately poison reply registry
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+    thread 'teams_edge::tests::composed_edge_confines_reply_and_stops_before_token_on_failed_admission' (2348548) panicked at src/teams_runtime.rs:231:51:
+    Teams reply registry poisoned: PoisonError { .. }
+
+────────────
+     Summary [   0.269s] 2 tests run: 0 passed, 2 failed, 1327 skipped
+        FAIL [   0.022s] (1/2) dione teams_runtime::tests::teams_error_display_fragments_start_lowercase
+        FAIL [   0.265s] (2/2) dione teams_edge::tests::composed_edge_confines_reply_and_stops_before_token_on_failed_admission
+error: test run failed
