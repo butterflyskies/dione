@@ -2701,7 +2701,10 @@ mod tests {
                     Err(CodexQueueError::InboxDurabilityUncertain { .. })
                 ));
             } else {
-                assert!(matches!(result, Err(CodexQueueError::InboxIo { .. })));
+                assert!(matches!(
+                    result,
+                    Err(LiveQueueError::Queue(CodexQueueError::InboxIo { .. }))
+                ));
             }
             assert_eq!(queue.status().await.queued, if committed { 2 } else { 1 });
             let visible = std::fs::read(path.join(INBOX_FILE_NAME)).unwrap();
@@ -2720,7 +2723,9 @@ mod tests {
             if committed {
                 assert!(matches!(
                     queue.enqueue(message("2", "duplicate")).await,
-                    Err(CodexQueueError::InboxDurabilityUncertain { .. })
+                    Err(LiveQueueError::Queue(
+                        CodexQueueError::InboxDurabilityUncertain { .. }
+                    ))
                 ));
                 assert!(matches!(
                     queue.enqueue(message("3", "blocked")).await,
@@ -3382,7 +3387,9 @@ mod tests {
             queue
                 .enqueue_live(message("2", "must not insert"), teams_key("2"))
                 .await,
-            Err(CodexQueueError::InboxDurabilityUncertain { .. })
+            Err(LiveQueueError::Queue(
+                CodexQueueError::InboxDurabilityUncertain { .. }
+            ))
         ));
         assert_eq!(
             std::fs::read(queue.inbox.lock().await.path.as_std_path()).unwrap(),
@@ -3418,7 +3425,9 @@ mod tests {
             reloaded
                 .enqueue_live(message("1", "not inserted"), teams_key("1"))
                 .await,
-            Err(CodexQueueError::InboxDurabilityUncertain { .. })
+            Err(LiveQueueError::Queue(
+                CodexQueueError::InboxDurabilityUncertain { .. }
+            ))
         ));
         assert_eq!(std::fs::read(path.join(INBOX_FILE_NAME)).unwrap(), before);
         assert_eq!(reloaded.status().await.queued, 0);
@@ -3602,7 +3611,9 @@ mod tests {
             queue
                 .enqueue_live(message("1", "before sync"), key.clone())
                 .await,
-            Err(CodexQueueError::InboxDurabilityUncertain { .. })
+            Err(LiveQueueError::Queue(
+                CodexQueueError::InboxDurabilityUncertain { .. }
+            ))
         ));
         queue.inbox.lock().await.persist_failure = None;
         assert!(matches!(
