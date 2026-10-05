@@ -42,6 +42,14 @@ pub(crate) fn initialize_response(
 
 /// Build the MCP `tools/list` response.
 pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) -> Value {
+    tools_list_with_teams(mode, evidence_markers_enabled, false)
+}
+
+pub(crate) fn tools_list_with_teams(
+    mode: TransportMode,
+    evidence_markers_enabled: bool,
+    teams_enabled: bool,
+) -> Value {
     let mut response = json!({
         "tools": [
             tool("attention", "Recipient-local attention controls: status/configure, authorized source review/retrieval and feedback, offline replay/fitting, held-out evaluation and explicit digest promotion/rollback. Configure replaces settings from status. No command is accepted from Discord message text; this authenticated seat supplies recipient identity.", crate::attention::control::schema()),
@@ -56,6 +64,14 @@ pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) ->
                     "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass for this send. Every bypass is audited. This does not bypass the contradictionary; use the no_rly(handle) tool for that." },
                     "claim_handles": sentex_handles_schema("Claims asserted by this message"),
                     "citation_handles": sentex_handles_schema("Claims cited as support or context")
+                }
+            })),
+            tool("teams_reply", "Reply once to an authenticated Microsoft Teams Activity using the opaque single-use authority handle delivered with that event.", json!({
+                "type": "object",
+                "required": ["reply_handle", "content"],
+                "properties": {
+                    "reply_handle": { "type": "string", "description": "Opaque single-use reply authority from a Teams inbound event" },
+                    "content": { "type": "string", "description": "Reply text" }
                 }
             })),
             tool("no_rly", "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry. Ordering: the message lands when released, not at its original position in the conversation.", json!({
@@ -533,6 +549,12 @@ pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) ->
                     .remove("citation_handles");
             }
         }
+    }
+    if !teams_enabled {
+        response["tools"]
+            .as_array_mut()
+            .expect("tool list is an array")
+            .retain(|tool| tool["name"] != "teams_reply");
     }
     response
 }
