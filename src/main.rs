@@ -63,6 +63,12 @@ struct Cli {
     attention_command: Option<Utf8PathBuf>,
 }
 
+struct TeamsStartup {
+    reply: Option<Arc<dyn TeamsReplyAuthority>>,
+    bridge: Option<Arc<TeamsResidentBridge<ClientSecretTokenProvider>>>,
+    listen: Option<SocketAddr>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     color_eyre::install()?;
@@ -188,11 +194,11 @@ async fn main() -> Result<()> {
 
     // Restore Teams reply authority before starting any ingress listener. The
     // listener starts only after the Codex delivery worker is installed.
-    let (teams_reply, teams_bridge, teams_listen): (
-        Option<Arc<dyn TeamsReplyAuthority>>,
-        Option<Arc<TeamsResidentBridge<ClientSecretTokenProvider>>>,
-        Option<SocketAddr>,
-    ) = if let Ok(app_id) = env::var("TEAMS_APP_ID") {
+    let TeamsStartup {
+        reply: teams_reply,
+        bridge: teams_bridge,
+        listen: teams_listen,
+    } = if let Ok(app_id) = env::var("TEAMS_APP_ID") {
         let live_queue = codex_queue.clone().ok_or_else(|| {
             color_eyre::eyre::eyre!("Teams resident ingress requires --mode codex")
         })?;
@@ -241,9 +247,17 @@ async fn main() -> Result<()> {
                 .wrap_err("failed to restore Teams reply authority")?,
         );
         let authority: Arc<dyn TeamsReplyAuthority> = bridge.clone();
-        (Some(authority), Some(bridge), Some(listen))
+        TeamsStartup {
+            reply: Some(authority),
+            bridge: Some(bridge),
+            listen: Some(listen),
+        }
     } else {
-        (None, None, None)
+        TeamsStartup {
+            reply: None,
+            bridge: None,
+            listen: None,
+        }
     };
 
     // MCP → Discord gateway command channel (for presence updates, etc.).
