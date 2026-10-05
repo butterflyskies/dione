@@ -1,0 +1,21 @@
+HEAD=c1d9692b6dffb216f081e3a095d86bea12cd59f0
+VERSION=0.51.0
+ARCHIVE=<TARGET>/package/dione-0.51.0.crate
+a0611998af66423b0632d11248ca837c4b5c37b55fd96c8d50eb4cae1d70bde1  <TARGET>/package/dione-0.51.0.crate
+{
+  "git": {
+    "sha1": "c1d9692b6dffb216f081e3a095d86bea12cd59f0"
+  },
+  "path_in_vcs": ""
+}
+
+src/main.rs archive=9057586336df75d51d0969bcc1c97ea56a4264a376118454386342e285e218d0
+src/main.rs worktree=9057586336df75d51d0969bcc1c97ea56a4264a376118454386342e285e218d0
+src/codex.rs archive=9b3f3d469de44f3b4407dbc8b9d41f107ad74879cec9dadf0260ddd1669a770c
+src/codex.rs worktree=9b3f3d469de44f3b4407dbc8b9d41f107ad74879cec9dadf0260ddd1669a770c
+src/teams_edge.rs archive=884fb461437bdb07563ca24dd52096d61747bbee31ae872bee9d0b8348a71cc5
+src/teams_edge.rs worktree=884fb461437bdb07563ca24dd52096d61747bbee31ae872bee9d0b8348a71cc5
+src/teams_runtime.rs archive=c3b6cc645ac970e0e783d885d3ac8f1de983731bd11489b1b0189da9db436d11
+src/teams_runtime.rs worktree=c3b6cc645ac970e0e783d885d3ac8f1de983731bd11489b1b0189da9db436d11
+src/teams_reply_store.rs archive=48c28083218b6432773b0c425eb52718a1ee1001dae5c18bc8a21a282174e548
+src/teams_reply_store.rs worktree=48c28083218b6432773b0c425eb52718a1ee1001dae5c18bc8a21a282174e548

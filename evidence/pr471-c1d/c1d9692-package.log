@@ -1,0 +1,26 @@
+   Packaging dione v0.51.0 (<CHECKOUT>)
+    Updating crates.io index
+warning: package `yoke-derive v0.8.3` in Cargo.lock is yanked in registry `crates-io`
+  |
+  = help: consider updating to a version that is not yanked
+    Packaged 238 files, 4.1MiB (911.4KiB compressed)
+   Verifying dione v0.51.0 (<CHECKOUT>)
+   Compiling typst-library v0.14.2
+   Compiling tokio-rustls v0.26.5
+   Compiling hyper-rustls v0.27.10
+   Compiling tokio-rustls v0.25.0
+   Compiling tokio-tungstenite v0.21.0
+   Compiling reqwest v0.13.5
+   Compiling reqwest v0.12.28
+   Compiling serenity v0.12.5
+   Compiling typst-svg v0.14.2
+   Compiling typst-html v0.14.2
+   Compiling typst-realize v0.14.2
+   Compiling typst-eval v0.14.2
+   Compiling typst-layout v0.14.2
+   Compiling typst v0.14.2
+   Compiling typst-as-lib v0.15.5
+   Compiling typst-render v0.14.2
+   Compiling rmcp v1.8.0
+   Compiling dione v0.51.0 (<TARGET>/package/dione-0.51.0)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3m 01s

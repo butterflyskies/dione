@@ -1,0 +1,8 @@
+   Compiling dione v0.51.0 (<CHECKOUT>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 30s
+────────────
+ Nextest run ID 49318409-e387-4ce0-9652-e8460ccea306 with nextest profile: default
+    Starting 1 test across 1 binary (1327 tests skipped)
+        PASS [   0.156s] (1/1) dione mcp::server::tests::resident_shutdown_waits_for_accepted_reply_after_client_disconnect
+────────────
+     Summary [   0.159s] 1 test run: 1 passed, 1327 skipped

@@ -1,0 +1,5 @@
+HEAD=c1d9692b6dffb216f081e3a095d86bea12cd59f0
+CARGO_BUILD_JOBS=2
+CARGO_TARGET_DIR=<TARGET>
+LIVE_TEAMS_ENV=unset
+COMMAND=cargo nextest run --locked --no-fail-fast --lib -E test(teams::) | test(teams_edge::tests::)

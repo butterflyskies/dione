@@ -1,0 +1,29 @@
+   Compiling dione v0.51.0 (<MUTANT_CHECKOUT>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 02s
+────────────
+ Nextest run ID 47c0b385-daa2-4b68-800e-4a3059a44340 with nextest profile: default
+    Starting 1 test across 1 binary (1327 tests skipped)
+        FAIL [   0.048s] (1/1) dione mcp::server::tests::resident_shutdown_waits_for_accepted_reply_after_client_disconnect
+  stdout ───
+
+    running 1 test
+    test mcp::server::tests::resident_shutdown_waits_for_accepted_reply_after_client_disconnect ... FAILED
+
+    failures:
+
+    failures:
+        mcp::server::tests::resident_shutdown_waits_for_accepted_reply_after_client_disconnect
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1327 filtered out; finished in 0.02s
+
+  stderr ───
+
+    thread 'mcp::server::tests::resident_shutdown_waits_for_accepted_reply_after_client_disconnect' (543006) panicked at src/mcp/server.rs:1452:9:
+    shutdown must wait for accepted request settlement
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  Cancelling due to test failure: 
+────────────
+     Summary [   0.054s] 1 test run: 0 passed, 1 failed, 1327 skipped
+        FAIL [   0.048s] (1/1) dione mcp::server::tests::resident_shutdown_waits_for_accepted_reply_after_client_disconnect
+error: test run failed
