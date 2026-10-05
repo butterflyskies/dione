@@ -2913,7 +2913,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(forged.contains("reserved live consumer label"));
+        assert_eq!(forged, CodexQueueError::InvalidConsumerId.to_string());
         assert!(queue.status().await.primary_consumer.is_none());
 
         let resident = queue.register_live_consumer().await.unwrap();
