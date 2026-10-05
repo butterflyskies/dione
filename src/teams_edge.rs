@@ -755,7 +755,7 @@ mod tests {
         ));
 
         queue
-            .acknowledge(&consumer, &delivered.delivery_token)
+            .acknowledge_live(&consumer, &delivered.delivery_token)
             .await
             .expect("acknowledge accepted resident event");
         bridge
