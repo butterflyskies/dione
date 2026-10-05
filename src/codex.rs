@@ -2701,10 +2701,7 @@ mod tests {
                     Err(CodexQueueError::InboxDurabilityUncertain { .. })
                 ));
             } else {
-                assert!(matches!(
-                    result,
-                    Err(LiveQueueError::Queue(CodexQueueError::InboxIo { .. }))
-                ));
+                assert!(matches!(result, Err(CodexQueueError::InboxIo { .. })));
             }
             assert_eq!(queue.status().await.queued, if committed { 2 } else { 1 });
             let visible = std::fs::read(path.join(INBOX_FILE_NAME)).unwrap();
@@ -2723,9 +2720,7 @@ mod tests {
             if committed {
                 assert!(matches!(
                     queue.enqueue(message("2", "duplicate")).await,
-                    Err(LiveQueueError::Queue(
-                        CodexQueueError::InboxDurabilityUncertain { .. }
-                    ))
+                    Err(CodexQueueError::InboxDurabilityUncertain { .. })
                 ));
                 assert!(matches!(
                     queue.enqueue(message("3", "blocked")).await,
@@ -3324,7 +3319,10 @@ mod tests {
                     ))
                 ));
             } else {
-                assert!(matches!(result, Err(CodexQueueError::InboxIo { .. })));
+                assert!(matches!(
+                    result,
+                    Err(LiveQueueError::Queue(CodexQueueError::InboxIo { .. }))
+                ));
             }
             assert_eq!(queue.status().await.queued, usize::from(committed));
             if committed {
@@ -3335,7 +3333,9 @@ mod tests {
                     queue
                         .enqueue_live(message("1", "replay while unsynced"), teams_key("1"))
                         .await,
-                    Err(CodexQueueError::InboxDurabilityUncertain { .. })
+                    Err(LiveQueueError::Queue(
+                        CodexQueueError::InboxDurabilityUncertain { .. }
+                    ))
                 ));
             } else {
                 assert!(
