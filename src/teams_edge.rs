@@ -421,6 +421,9 @@ mod tests {
         .await
         .expect("load fixture TLS certificate");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture server");
+        listener
+            .set_nonblocking(true)
+            .expect("configure nonblocking TLS fixture listener");
         let address = listener.local_addr().expect("fixture address");
         let app = Router::new()
             .route(
@@ -488,6 +491,9 @@ mod tests {
         .await
         .expect("load fixture TLS certificate");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture server");
+        listener
+            .set_nonblocking(true)
+            .expect("configure nonblocking TLS fixture listener");
         let address = listener.local_addr().expect("fixture address");
         let app = Router::new()
             .route("/openid", get(openid))
@@ -556,6 +562,9 @@ mod tests {
         .await
         .expect("load fixture TLS certificate");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture server");
+        listener
+            .set_nonblocking(true)
+            .expect("configure nonblocking TLS fixture listener");
         let address = listener.local_addr().expect("fixture address");
         let app = Router::new()
             .route("/openid", get(openid))
