@@ -155,6 +155,7 @@ impl Default for ReplyAuthorityState {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum StoreReceipt<T> {
     Persisted(T),
     VisibleDurabilityUncertain(T, io::Error),

@@ -22,7 +22,7 @@ use crate::{
     mcp::{
         dispatch::call_tool,
         notifications::IntoNotification,
-        protocol::{initialize_response, tools_list, tools_list_with_teams},
+        protocol::{initialize_response, tools_list_with_teams},
         tools::{
             access::AccessCtx,
             bot_state::{BotStateCtx, DiscordCommand},
@@ -1021,7 +1021,7 @@ impl NotificationSink {
     }
 }
 
-async fn write_line(stdout: &Arc<Mutex<tokio::io::Stdout>>, value: &Value) {
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(stdout: &Arc<Mutex<W>>, value: &Value) {
     let mut line = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     line.push('\n');
     let mut out = stdout.lock().await;
