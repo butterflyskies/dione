@@ -1328,6 +1328,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resident_shutdown_waits_for_accepted_reply_after_client_disconnect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::{io::AsyncWriteExt, sync::oneshot};
+
+        struct HeldReply {
+            started: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+            release: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
+            settled: Arc<AtomicBool>,
+        }
+
+        impl crate::teams_runtime::TeamsReplyAuthority for HeldReply {
+            fn reply<'a>(
+                &'a self,
+                _handle: &'a str,
+                _text: &'a str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                crate::teams_edge::LiveReplyReceipt,
+                                crate::teams_runtime::TeamsRuntimeError,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async move {
+                    self.started
+                        .lock()
+                        .expect("started lock")
+                        .take()
+                        .expect("single accepted request")
+                        .send(())
+                        .expect("test waits for acceptance");
+                    let release = self
+                        .release
+                        .lock()
+                        .expect("release lock")
+                        .take()
+                        .expect("single release");
+                    release.await.expect("test releases settlement");
+                    self.settled.store(true, Ordering::SeqCst);
+                    Ok(crate::teams_edge::LiveReplyReceipt {
+                        incoming_activity_id: "inbound".to_owned(),
+                        outgoing_activity_id: "outbound".to_owned(),
+                        conversation_id: "conversation".to_owned(),
+                    })
+                })
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("private socket directory");
+        let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .expect("UTF-8 fixture path");
+        let socket_path = state_dir.join("resident.sock");
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let settled = Arc::new(AtomicBool::new(false));
+        let authority = Arc::new(HeldReply {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            release: std::sync::Mutex::new(Some(release_rx)),
+            settled: settled.clone(),
+        });
+        let (notification_tx, _notification_rx) = mpsc::channel(1);
+        let server = DioneServer::new(
+            crate::state::new_state(),
+            Arc::new(Mutex::new(crate::queue::AccessQueue::load(&state_dir))),
+            Arc::new(serenity::http::Http::new("fake")),
+            state_dir.clone(),
+            notification_tx,
+            TraceLevelController::noop(),
+            TransportMode::Codex,
+            Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
+            Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        )
+        .await
+        .with_teams_reply(Some(authority));
+        let cancel = CancellationToken::new();
+        let mut listener = tokio::spawn(run_resident_control(
+            Arc::new(server),
+            socket_path.clone(),
+            cancel.clone(),
+        ));
+        let mut client = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(stream) = UnixStream::connect(socket_path.as_std_path()).await {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resident socket binds");
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "teams_reply",
+                "arguments": { "reply_handle": "opaque", "content": "resident reply" }
+            }
+        });
+        client
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("write accepted tool request");
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("request reaches authority")
+            .expect("acceptance signal survives");
+
+        drop(client);
+        cancel.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut listener)
+                .await
+                .is_err(),
+            "shutdown must wait for accepted request settlement"
+        );
+        assert!(!settled.load(Ordering::SeqCst));
+        release_tx.send(()).expect("release accepted settlement");
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("resident server drains")
+            .expect("resident task joins")
+            .expect("resident server exits cleanly");
+        assert!(settled.load(Ordering::SeqCst));
+        assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
     async fn messaging_context_uses_process_installed_pipeline() {
         let pipeline = crate::pre_send::configured_pipeline(true, Vec::new())
             .expect("configured pipeline")
