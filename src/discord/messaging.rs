@@ -2,6 +2,7 @@
 
 /// Discord message reads and attachment downloads.
 pub mod queries;
+pub(crate) mod search;
 mod types;
 use crate::{
     config::{ChunkMode, DmPolicy, LoadedConfig},

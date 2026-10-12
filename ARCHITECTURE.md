@@ -109,7 +109,12 @@ Discord replies, DMs, and consent actions return typed outcomes. The
 receipt attempts, and attachment downloads. Their private result fields preserve
 message ordering and derive page metadata. The [MCP query adapter](src/mcp/query_wire.rs)
 formats these results, including receipt failures that leave a message read successful.
-Search shares the typed message observation while retaining its transport order.
+[Discord search](src/discord/messaging/search.rs) owns prepared search requests,
+HTTP execution, current channel permission checks, and typed result pages. Search
+shares the message observation while retaining transport order and duplicates.
+Its continuation hint measures raw Discord result groups before filtering.
+The [MCP search adapter](src/mcp/search_wire.rs) preserves argument parsing and
+response formatting, including the separate argument and tool-result errors.
 
 [Consent delivery types](src/no_rly/delivery.rs) distinguish total failure from
 nonempty partial progress and retain retry state privately. Attention consumes

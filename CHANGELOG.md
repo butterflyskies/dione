@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.55.0]
+
+### Changed
+- Move guild message search into the internal `discord::messaging::search` owner with validated requests, typed result pages, and typed execution failures. MCP owns search argument parsing and response formatting.
+- Remove the public Rust `mcp::tools::search` module and its types and functions. The replacement is crate-private; this release does not provide a public Rust search API.
+- Preserve MCP search inputs, query ordering, response fields, error placement, live channel permissions, transport result ordering, and pagination based on raw Discord result groups.
+
 ## [0.54.0]
 
 ### Changed

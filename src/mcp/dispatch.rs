@@ -14,14 +14,15 @@ use crate::{
                 download_attachment, fetch_messages, fetch_new_since, fetch_pins, get_message,
             },
             react as discord_react, release_held, rephrase_held,
-            reply_with_evidence_and_hook_overrides, send_dm_with_evidence_and_hook_overrides,
-            send_file_with_hook_overrides,
+            reply_with_evidence_and_hook_overrides,
+            search::search_messages,
+            send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
         },
         typing::send_typing,
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        messaging_wire, presence_wire, query_wire,
+        messaging_wire, presence_wire, query_wire, search_wire,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
@@ -33,7 +34,6 @@ use crate::{
             management::{create_thread, delete_message, pin_message, unpin_message},
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
             render::{render_latex, render_latex_to_channel_with_hook_overrides},
-            search::{SearchParams, search_messages},
         },
     },
     no_rly::queue::HoldHandle,
@@ -349,9 +349,10 @@ pub(crate) async fn call_tool(
         "search_messages" => {
             let ctx = server.messaging_ctx(config.clone());
             let guild_id = parse_id(&args, "guild_id")?.guild();
-            let params: SearchParams =
-                serde_json::from_value(args).map_err(|e| format!("invalid search params: {e}"))?;
-            search_messages(&ctx, guild_id, params).await
+            match search_wire::parse_request(guild_id, args)? {
+                Ok(request) => search_wire::result(search_messages(&ctx, request).await),
+                Err(error) => search_wire::invalid_request(error),
+            }
         }
 
         "send_file" => {
@@ -961,6 +962,68 @@ fn parse_hook_overrides(args: &Value) -> Result<Vec<HookName>, String> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[tokio::test]
+    async fn search_contract_dispatch_guild_then_arguments_and_tool_errors() {
+        let (_dir, server) = presence_test_server().await;
+        for (args, expected) in [
+            (json!({"limit":0}), "missing guild_id"),
+            (
+                json!({"guild_id":0,"limit":0}),
+                "invalid guild_id: must be a nonzero Discord snowflake",
+            ),
+            (
+                json!({"guild_id":"bad","has":null}),
+                "invalid guild_id: not a valid u64",
+            ),
+            (
+                json!({"guild_id":"7","limit":0}),
+                "invalid search params: search limit must be 1..=25, got 0",
+            ),
+            (
+                json!({"guild_id":"7","before":"bad","after":"also-bad"}),
+                "invalid search params: expected snowflake ID or YYYY-MM-DD, got 'also-bad'",
+            ),
+            (
+                json!({"guild_id":"7","has":null}),
+                "invalid search params: invalid type: null, expected a sequence",
+            ),
+        ] {
+            assert_eq!(
+                call_tool(&server, "search_messages", args)
+                    .await
+                    .unwrap_err(),
+                expected
+            );
+        }
+        for args in [
+            json!({"guild_id":7}),
+            json!({"guild_id":"7","sort_by":"timestamp","sort_order":"desc","author_id":null}),
+        ] {
+            assert_eq!(
+                call_tool(&server, "search_messages", args).await.unwrap(),
+                json!({
+                    "content":[{"type":"text","text":"{\"error\":\"at least one search filter is required (content, author_id, mentions, has, before, after, or channel_id)\"}"}],
+                    "isError":true
+                })
+            );
+        }
+        assert_eq!(
+            call_tool(
+                &server,
+                "search_messages",
+                json!({
+                    "guild_id":"7","before":"2014-01-01","after":"2013-01-01"
+                })
+            )
+            .await
+            .unwrap(),
+            json!({
+                "content":[{"type":"text","text":"{\"error\":\"invalid date '2014-01-01: date is before Discord epoch (2015-01-01)': expected YYYY-MM-DD\"}"}],
+                "isError":true
+            })
+        );
+    }
 
     async fn presence_test_server() -> (tempfile::TempDir, DioneServer) {
         let dir = tempfile::TempDir::new().expect("temp dir");

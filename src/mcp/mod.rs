@@ -4,6 +4,7 @@ pub mod notifications;
 pub(crate) mod presence_wire;
 pub mod protocol;
 pub(crate) mod query_wire;
+pub(crate) mod search_wire;
 pub mod server;
 pub mod tools;
 

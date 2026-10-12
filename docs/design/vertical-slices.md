@@ -67,7 +67,7 @@ Version 0.53.0 removes `discord::bot_state`, its MCP compatibility alias, the si
 
 Behavior tests pin literal MCP results before and after the move, SDK conversion including custom text, immediate requested-state reads, queue ordering and closure, replay timestamps, and later queued delivery to the replacement sink. Typing tests change live DM and thread authorization between calls and preserve the original failure cause. The parent verification pass runs a replay mutation and the full exact-commit gate after review.
 
-Remaining type debt includes legacy query success JSON, existing edit preview flags, and public contexts outside this slice. The optional queue consumer retains its existing detached task lifecycle; a future queue-only integration needs an explicit shutdown owner. Production uses no queue consumer. Harness separation and broader composition cleanup remain later work.
+At the end of the presence slice, remaining type debt included legacy query success JSON, existing edit preview flags, and public contexts outside that slice. The query and search slices below replace those query success contracts. The optional queue consumer retains its existing detached task lifecycle; a future queue-only integration needs an explicit shutdown owner. Production uses no queue consumer. Harness separation and broader composition cleanup remain later work.
 
 ## Typed Discord queries slice
 
@@ -80,6 +80,18 @@ MCP's `query_wire` module owns response envelopes, string identities, omitted co
 The design selected complete query ownership over keeping I/O in the large messaging module. It adds no forwarding service or second context. Existing local HTTP fixtures remain in use; this slice adds no mock transport. Five literal characterization tests passed against the old implementation before migration. The search envelope's raw-count expression remains unchanged; the pure filter test exercises filtering and order, not the HTTP envelope.
 
 Version 0.54.0 acknowledges the public Rust import and result-type changes. Attachment URLs still preserve Discord's supplied text without new validation. The best-effort download helper retains boxed errors and string-generated size failures. Public context fields and edit preview flags remain outside this slice. These retained constraints do not establish repository-wide type compliance.
+
+## Typed Discord search slice
+
+`discord::messaging::search` owns search preparation, HTTP execution, current authorization, tolerant Discord response decoding, and typed observations. A consuming builder produces a private `SearchRequest` only after checking for a filter and converting the before bound followed by the after bound. The completed request retains the guild, canonical query pairs, limit, and offset. Direct message bounds use `MessageId`; calendar bounds preserve the existing epoch-zero and wrapping date behavior.
+
+`SearchHit` pairs a typed channel identity with the shared `MessageView`. `SearchPage` keeps ordered hits, the requested offset, and a continuation hint computed from the raw outer group count. Visible count derives from the hits. A missing or non-array `messages` field produces an empty page. The owner still checks the first group member's string channel ID and current DM/thread permissions before SDK message decoding. Denied and malformed records are omitted, while allowed duplicates and transport order survive.
+
+MCP's `search_wire` module owns a private argument DTO, scalar/date and ID-array visitors, and JSON projection. Domain leaf types retain their validating deserialization. Guild parsing still precedes argument parsing; syntax failures remain dispatch errors, while preparation and HTTP failures remain tool error payloads. Execution errors retain request, read, and parse causes, HTTP status and body, or an optional raw UTF-8 retry header. Only the MCP adapter supplies the missing-header text `unknown` and legacy protocol error strings.
+
+The design selected a prepared request and one nested owner rather than a shared public serde options struct or a forwarding service. The crate-private entry point builds the production URL, fresh client, and authorization header. A private execution function accepts the concrete request builder, allowing real loopback HTTP characterization without exposing an injectable endpoint. This extraction was a production change before characterization, not evidence from an untouched implementation. Ten new characterization tests passed before the typed migration, including raw pagination and response-coordinated permission updates. The migrated tests retain their literal protocol expectations.
+
+Version 0.55.0 removes the formerly public `mcp::tools::search` API. Its replacement is crate-private, and external Rust consumer compatibility is not claimed. The broad messaging context, fresh HTTP client per call, buffered bodies, existing timeout and cancellation behavior, raw error bodies, and lack of retries remain unchanged. Other Discord tools and harness composition remain later work. This slice does not establish repository-wide type compliance.
 
 ## Later slices
 
