@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.57.0]
+
+### Changed
+- Move seven Discord metadata reads into the crate-private `discord::introspection` owner with operation-specific observations, typed failure targets, and a distinct role hierarchy position type.
+- Remove the public Rust `mcp::tools::introspection` module, `IntrospectionCtx`, and its seven operation functions. The replacement is crate-private; external Rust consumer compatibility is not claimed.
+- Preserve MCP argument parsing, response fields, SDK order and error text, private-channel names, and member timestamp localization. MCP formats the typed observations; these reads retain their existing absence of local authorization checks.
+
 ## [0.56.0]
 
 ### Changed

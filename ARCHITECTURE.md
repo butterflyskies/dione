@@ -123,6 +123,14 @@ before returning. The narrow context contains HTTP, state, configuration, and
 the ingress ledger. The [MCP management adapter](src/mcp/management_wire.rs)
 formats outcomes and errors while dispatch retains argument parsing.
 
+[Discord introspection](src/discord/introspection.rs) owns guild, channel, user,
+member, role, and emoji reads. It returns typed observations and failures,
+resolves private-channel names through the SDK, and localizes member join times
+using the configuration selected at call entry. These reads use the bot HTTP
+client's authority and have no local allowlist or ingress checks. The
+[MCP introspection adapter](src/mcp/introspection_wire.rs) formats results and
+original SDK error text; dispatch retains argument parsing.
+
 [Consent delivery types](src/no_rly/delivery.rs) distinguish total failure from
 nonempty partial progress and retain retry state privately. Attention consumes
 the same typed outcomes and treats only complete delivery as success.

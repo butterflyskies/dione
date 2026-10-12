@@ -116,6 +116,31 @@ HTTP behavior, and cancellation semantics remain unchanged. No retry or
 after-HTTP authorization check was added. The construct test with Oh My Pi
 remains required before considering a merge to `main`.
 
+## Typed Discord introspection slice
+
+Seven complete metadata reads now belong to `discord::introspection`. Each
+operation returns its own observation type with typed Discord IDs. Channel
+observations distinguish guild, private, and unknown categories; list-channel
+subtypes retain the SDK's authoritative `ChannelType`. Role hierarchy positions
+use a private-field `RolePosition`, preserving SDK normalization without adding
+range restrictions. Failure context pairs each operation with its required IDs
+and retains the SDK cause.
+
+The owner resolves private-channel names and localizes member join times with
+the configuration snapshot selected at call entry. MCP projects IDs,
+discriminators, emoji mentions, channel vocabularies, and original SDK error
+text. The existing null fields, response order, and absence of local
+introspection authorization checks remain unchanged. Discord's own HTTP
+permissions still apply.
+
+The design selected seven concrete free functions and a narrow immutable
+context. Channel variants prevent an arbitrary name in the unknown category;
+no request dispatcher, forwarding service, or duplicate SDK subtype enum is
+needed. Literal HTTP fixtures were characterized before moving the operations.
+Version 0.57.0 removes the public `mcp::tools::introspection` API; external Rust
+consumer compatibility is not claimed. Harness adapters and construct testing
+remain later work.
+
 ## Later slices
 
 - Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.
@@ -129,6 +154,10 @@ harness and test Dione on a construct using it. This is a required validation
 step before considering a merge to `main`. Resolve issues found during that
 test and review the results before merging. The implementation estimate for
 the structural refactor excludes Oh My Pi support and testing fixes.
+
+Before beginning Oh My Pi support, notify the user and review Oh My Pi's source
+and documentation in a separate location. Do not add those sources or documents
+to the Dione repository. Use that investigation to decide the integration shape.
 
 Slack and other additional platforms remain outside this refactor. Build their
 adapters when a concrete use case supplies the requirements.

@@ -8,6 +8,7 @@ use crate::{
     config_store::{ConfigStore, DiscordId},
     discord::{
         ids::Snowflake,
+        introspection,
         management::{MessageAction, MessageCommand, create_thread, mutate_message},
         messaging::{
             LinkPreviews, ReplyPing, ReplyToolOptions, edit_message_with_embed_control,
@@ -23,15 +24,12 @@ use crate::{
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        management_wire, messaging_wire, presence_wire, query_wire, search_wire,
+        introspection_wire, management_wire, messaging_wire, presence_wire, query_wire,
+        search_wire,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
             diagnostics::{get_version, set_stderr_level, set_trace_level},
-            introspection::{
-                get_channel, get_member, get_user, list_channels, list_emojis, list_guilds,
-                list_roles,
-            },
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
             render::{render_latex, render_latex_to_channel_with_hook_overrides},
         },
@@ -395,41 +393,40 @@ pub(crate) async fn call_tool(
             )
         }
 
-        // Introspection
         "list_guilds" => {
             let ctx = server.introspection_ctx(config.clone());
-            list_guilds(&ctx).await
+            introspection_wire::guilds(introspection::list_guilds(&ctx).await)
         }
         "list_channels" => {
             let ctx = server.introspection_ctx(config.clone());
             let guild_id = parse_id(&args, "guild_id")?.guild();
-            list_channels(&ctx, guild_id).await
+            introspection_wire::channels(introspection::list_channels(&ctx, guild_id).await)
         }
         "get_channel" => {
             let ctx = server.introspection_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
-            get_channel(&ctx, channel_id).await
+            introspection_wire::channel(introspection::get_channel(&ctx, channel_id).await)
         }
         "get_user" => {
             let ctx = server.introspection_ctx(config.clone());
             let user_id = parse_id(&args, "user_id")?.user();
-            get_user(&ctx, user_id).await
+            introspection_wire::user(introspection::get_user(&ctx, user_id).await)
         }
         "get_member" => {
             let ctx = server.introspection_ctx(config.clone());
             let guild_id = parse_id(&args, "guild_id")?.guild();
             let user_id = parse_id(&args, "user_id")?.user();
-            get_member(&ctx, guild_id, user_id).await
+            introspection_wire::member(introspection::get_member(&ctx, guild_id, user_id).await)
         }
         "list_roles" => {
             let ctx = server.introspection_ctx(config.clone());
             let guild_id = parse_id(&args, "guild_id")?.guild();
-            list_roles(&ctx, guild_id).await
+            introspection_wire::roles(introspection::list_roles(&ctx, guild_id).await)
         }
         "list_emojis" => {
             let ctx = server.introspection_ctx(config.clone());
             let guild_id = parse_id(&args, "guild_id")?.guild();
-            list_emojis(&ctx, guild_id).await
+            introspection_wire::emojis(introspection::list_emojis(&ctx, guild_id).await)
         }
 
         // Management
@@ -993,6 +990,134 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[tokio::test]
+    async fn introspection_contract_dispatch_parsing_and_http_envelopes() {
+        let (ctx, requests) = crate::mcp::introspection_wire::tests::fixture(vec![
+            ("200 OK", json!([])),
+            ("200 OK", json!([])),
+            ("200 OK", json!({"id":"91","type":0,"name":"returned-channel"})),
+            ("200 OK", json!({"id":"92","username":"returned-user","discriminator":"7","bot":true})),
+            ("200 OK", json!({"user":{"id":"93","username":"returned-member"},"nick":null,"roles":["9","2"],"joined_at":null,"deaf":false,"mute":false,"flags":0})),
+            ("200 OK", json!([])),
+            ("200 OK", json!([])),
+            ("403 Forbidden", json!({"code":50013,"message":"Missing Permissions"})),
+        ]).await;
+        let (_dir, mut server) = presence_test_server().await;
+        server.http = ctx.http;
+        for (tool, args, expected) in [
+            ("list_channels", json!({}), "missing guild_id"),
+            (
+                "list_roles",
+                json!({"guild_id":null}),
+                "invalid guild_id: expected a numeric or string ID",
+            ),
+            (
+                "list_emojis",
+                json!({"guild_id":0}),
+                "invalid guild_id: must be a nonzero Discord snowflake",
+            ),
+            (
+                "get_channel",
+                json!({"channel_id":"bad"}),
+                "invalid channel_id: not a valid u64",
+            ),
+            (
+                "get_channel",
+                json!({"channel_id":-1}),
+                "invalid channel_id: expected a numeric or string ID",
+            ),
+            (
+                "get_user",
+                json!({"user_id":1.5}),
+                "invalid user_id: expected a numeric or string ID",
+            ),
+            (
+                "get_user",
+                json!({"user_id":[]}),
+                "invalid user_id: expected a numeric or string ID",
+            ),
+            (
+                "get_user",
+                json!({"user_id":{}}),
+                "invalid user_id: expected a numeric or string ID",
+            ),
+            (
+                "get_user",
+                json!({"user_id":true}),
+                "invalid user_id: expected a numeric or string ID",
+            ),
+            (
+                "get_member",
+                json!({"guild_id":0,"user_id":"bad"}),
+                "invalid guild_id: must be a nonzero Discord snowflake",
+            ),
+            ("get_member", json!({"guild_id":7}), "missing user_id"),
+            (
+                "get_member",
+                json!({"guild_id":7,"user_id":"bad"}),
+                "invalid user_id: not a valid u64",
+            ),
+        ] {
+            assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), expected);
+        }
+        for (tool, args, expected) in [
+            (
+                "list_guilds",
+                json!({"guild_id":false,"ignored":[1,2]}),
+                json!({"content":[{"type":"text","text":"{\"guilds\":[]}"}]}),
+            ),
+            (
+                "list_channels",
+                json!({"guild_id":7,"ignored":true}),
+                json!({"content":[{"type":"text","text":"{\"channels\":[]}"}]}),
+            ),
+            (
+                "get_channel",
+                json!({"channel_id":"42"}),
+                json!({"content":[{"type":"text","text":"{\"id\":\"91\",\"kind\":\"guild\",\"name\":\"returned-channel\"}"}]}),
+            ),
+            (
+                "get_user",
+                json!({"user_id":"+80"}),
+                json!({"content":[{"type":"text","text":"{\"bot\":true,\"discriminator\":\"7\",\"id\":\"92\",\"name\":\"returned-user\"}"}]}),
+            ),
+            (
+                "get_member",
+                json!({"guild_id":"+7","user_id":80}),
+                json!({"content":[{"type":"text","text":"{\"joined_at\":null,\"nick\":null,\"roles\":[\"9\",\"2\"],\"user_id\":\"93\",\"username\":\"returned-member\"}"}]}),
+            ),
+            (
+                "list_roles",
+                json!({"guild_id":"7"}),
+                json!({"content":[{"type":"text","text":"{\"roles\":[]}"}]}),
+            ),
+            (
+                "list_emojis",
+                json!({"guild_id":7}),
+                json!({"content":[{"type":"text","text":"{\"emojis\":[]}"}]}),
+            ),
+            (
+                "get_user",
+                json!({"user_id":80}),
+                json!({"content":[{"type":"text","text":"{\"error\":\"Missing Permissions\"}"}],"isError":true}),
+            ),
+        ] {
+            assert_eq!(call_tool(&server, tool, args).await.unwrap(), expected);
+        }
+        assert_eq!(
+            requests.await.unwrap(),
+            [
+                "GET /api/v10/users/@me/guilds? HTTP/1.1",
+                "GET /api/v10/guilds/7/channels HTTP/1.1",
+                "GET /api/v10/channels/42 HTTP/1.1",
+                "GET /api/v10/users/80 HTTP/1.1",
+                "GET /api/v10/guilds/7/members/80 HTTP/1.1",
+                "GET /api/v10/guilds/7/roles HTTP/1.1",
+                "GET /api/v10/guilds/7/emojis HTTP/1.1",
+                "GET /api/v10/users/80 HTTP/1.1",
+            ]
+        );
+    }
     #[tokio::test]
     async fn search_contract_dispatch_guild_then_arguments_and_tool_errors() {
         let (_dir, server) = presence_test_server().await;
