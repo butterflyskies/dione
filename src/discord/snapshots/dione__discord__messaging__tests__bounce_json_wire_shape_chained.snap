@@ -1,5 +1,5 @@
 ---
-source: src/mcp/tools/messaging.rs
+source: src/discord/messaging.rs
 expression: bounce_json(&ticket)
 ---
 {

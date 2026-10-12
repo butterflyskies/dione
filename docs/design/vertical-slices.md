@@ -21,9 +21,23 @@ The design comparison selected two module functions over a stateless tool descri
 
 This slice is on `refactor/vertical-slices-teams-egress`, based on `refactor/vertical-slices-core`. One writer makes the code changes. Design exploration runs in parallel, followed by boundary tests and review before the final source freeze and release build.
 
+## Discord ownership slice
+
+The next unit moves `messaging.rs`, `bot_state.rs`, and `ids.rs` into `src/discord/` from MCP. Discord owns the complete messaging operations, presence commands, and external ID validation. This removes the production dependency from Discord gateway code to MCP. MCP still owns dispatch, argument parsing, schema registration, and response envelopes. Presence schema enum helpers remain with the Discord types.
+
+The data shapes stay `MessagingCtx`, `BotStateCtx`, `DiscordCommand`, `Snowflake`, and Serenity's distinct ID types. Internal callers use the canonical Discord paths. Public aliases preserve `mcp::tools::messaging`, `mcp::tools::bot_state`, and `mcp::ids` as the same definitions. The `contradictionary_flow` integration test retains the published messaging path as compatibility coverage. The Discord event test retains its `IntoNotification` import to check the wire format across the boundary.
+
+The design comparison chose the three-module move over messaging alone because presence commands and ID validation were the other production gateway dependencies on MCP. A wider move of every Discord tool would also relocate search, rendering, and management without removing another gateway dependency. Moving all tools would incorrectly assign process diagnostics and consent-journal operations to Discord. A typed service rewrite would change result contracts and lifecycle handling at the same time as ownership, so it is a later unit.
+
+This move preserves existing type debt. `discord/messaging.rs` and `discord/bot_state.rs` still return JSON `Value` results and string errors. Their context fields remain public. Presence wiring and activity type/name remain independently optional, and existing presence booleans remain unchanged. The slice does not establish full compliance with the stricter type policy or a fully harness-independent Discord API. A later typed result migration must represent Held, Delivered, and partial delivery explicitly while preserving coordination completion and evidence semantics.
+
+One writer makes the relocation and caller changes. Review can proceed independently after source freeze. Focused verification precedes the complete PR gate against the final commit. The expected costly step is the release build, so source changes and review findings must settle before that build starts.
+
+Verification must compare the two moved snapshot payloads byte for byte and inspect the diff with rename detection. The isolated global-mute regression captures child output and requires the summary `test result: ok. 1 passed; 0 failed;`. Exit success alone can conceal a selector that runs zero tests. A deliberate stale-selector run must fail before the restored selector passes. Focused checks cover messaging snapshots, presence, IDs, protocol schemas, dispatch parsing, and the integration test through the compatibility alias. Full exact-commit checks and independent six-lens review remain required before opening the PR.
+
 ## Later slices
 
-- Gather Discord ingress and egress under Discord ownership without moving its identity and permission rules into the shared core.
+- Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.
 - Split Claude Code and Codex delivery into harness adapters. Remove the process-wide harness choice after both adapters can use the shared route.
 - Reduce `main.rs`, MCP dispatch, and MCP schema registration to assembly and protocol translation.
 

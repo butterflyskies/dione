@@ -1,7 +1,7 @@
 //! Guild message search: wraps Discord's `GET /guilds/{guild_id}/messages/search`.
 
-use super::messaging::{MessagingCtx, message_json};
-use crate::{gate::OutboundGate, mcp::ids::Snowflake};
+use crate::discord::messaging::{MessagingCtx, message_json};
+use crate::{discord::ids::Snowflake, gate::OutboundGate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use serenity::model::id::{ChannelId, GuildId, UserId};

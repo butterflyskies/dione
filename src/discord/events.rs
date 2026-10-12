@@ -2,6 +2,8 @@ use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
     bell_rings::BellStatus,
     discord::{
+        bot_state::DiscordCommand,
+        messaging::create_dm_channel,
         verified_action::{
             LifecycleContext, LifecycleProvenance, VerifiedActionGate, VerifiedGateVerdict,
         },
@@ -13,7 +15,6 @@ use crate::{
         GateDecision, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
         ReplyParentResolution, classify_reply_parent_ignore_default,
     },
-    mcp::tools::{bot_state::DiscordCommand, messaging::create_dm_channel},
     queue::AccessRequest,
     timestamp::Timestamp,
 };
@@ -2382,7 +2383,7 @@ async fn notify_admin_dm(
     message_preview: &str,
 ) {
     // Create DM channel with admin.
-    let Some(admin_uid) = crate::mcp::ids::Snowflake::new(admin_id) else {
+    let Some(admin_uid) = crate::discord::ids::Snowflake::new(admin_id) else {
         tracing::warn!(admin_id, "skipping admin DM notification: admin_id is zero");
         return;
     };
@@ -2418,7 +2419,7 @@ async fn notify_admin_dm(
 /// Intentional bot self-reactions (e.g. contradictionary celebrate) never
 /// arrive through this path — they are emitted by the tool layer with
 /// `self_react: true` at the point where they are initiated. See
-/// `crate::mcp::tools::messaging`.
+/// `crate::discord::messaging`.
 fn gateway_reactor(user_id: Option<UserId>, bot_id: u64) -> Option<UserId> {
     user_id.filter(|id| id.get() != bot_id)
 }
@@ -4637,7 +4638,7 @@ mod tests {
     /// all reach the same sink, and the desired presence reflects the final one.
     #[tokio::test]
     async fn presence_queue_drain_last_write_wins() {
-        use crate::mcp::tools::bot_state::{ActivityType, DiscordCommand, OnlineStatus};
+        use crate::discord::bot_state::{ActivityType, DiscordCommand, OnlineStatus};
 
         let presence = SharedPresence::new();
         let (tx, rx) = tokio::sync::mpsc::channel::<DiscordCommand>(16);
@@ -4693,7 +4694,7 @@ mod tests {
     /// post-replacement dispatch leaks through A.
     #[tokio::test]
     async fn presence_reconnect_replays_to_new_sink_not_old() {
-        use crate::mcp::tools::bot_state::{ActivityType, DiscordCommand, OnlineStatus};
+        use crate::discord::bot_state::{ActivityType, DiscordCommand, OnlineStatus};
 
         let presence = SharedPresence::new();
         let (tx, rx) = tokio::sync::mpsc::channel::<DiscordCommand>(16);

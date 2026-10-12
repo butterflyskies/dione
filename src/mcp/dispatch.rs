@@ -6,25 +6,27 @@ use crate::{
         wait_duration,
     },
     config_store::{ConfigStore, DiscordId},
+    discord::{
+        bot_state::{get_presence, send_typing, set_presence},
+        ids::Snowflake,
+        messaging::{
+            ReplyToolOptions, download_attachment, edit_message_with_embed_control, fetch_messages,
+            fetch_new_since, fetch_pins, get_message, react as discord_react, release_held,
+            rephrase_held, reply_with_evidence_and_hook_overrides,
+            send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
+        },
+    },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        ids::Snowflake,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
-            bot_state::{get_presence, send_typing, set_presence},
             diagnostics::{get_version, set_stderr_level, set_trace_level},
             introspection::{
                 get_channel, get_member, get_user, list_channels, list_emojis, list_guilds,
                 list_roles,
             },
             management::{create_thread, delete_message, pin_message, unpin_message},
-            messaging::{
-                ReplyToolOptions, download_attachment, edit_message_with_embed_control,
-                fetch_messages, fetch_new_since, fetch_pins, get_message, react as discord_react,
-                release_held, rephrase_held, reply_with_evidence_and_hook_overrides,
-                send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
-            },
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
             render::{render_latex, render_latex_to_channel_with_hook_overrides},
             search::{SearchParams, search_messages},

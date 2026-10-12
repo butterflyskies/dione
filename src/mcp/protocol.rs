@@ -1,7 +1,7 @@
 //! MCP protocol responses: initialize handshake and tool list.
 
-use super::tools::bot_state::{ActivityType, OnlineStatus};
 use crate::codex::TransportMode;
+use crate::discord::bot_state::{ActivityType, OnlineStatus};
 use serde_json::{Value, json};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";

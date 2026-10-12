@@ -662,8 +662,8 @@ where
                 UserIdValue::String(value) => value.parse::<u64>().map_err(D::Error::custom)?,
                 UserIdValue::Integer(value) => value,
             };
-            crate::mcp::ids::Snowflake::new(raw)
-                .map(crate::mcp::ids::Snowflake::user)
+            crate::discord::ids::Snowflake::new(raw)
+                .map(crate::discord::ids::Snowflake::user)
                 .ok_or_else(|| D::Error::custom("Discord user ID must be nonzero"))
         })
         .transpose()

@@ -1,9 +1,9 @@
-//! Snowflake: a validated Discord ID for use at the MCP tool boundary.
+//! Validated Discord IDs for external input boundaries.
 
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use std::num::NonZeroU64;
 
-/// A Discord snowflake parsed from an MCP tool argument.
+/// A Discord snowflake parsed from external input.
 ///
 /// Rejects `0`, which would make serenity's `*Id::new` panic at construction
 /// (its wrappers hold a `NonZeroU64`).

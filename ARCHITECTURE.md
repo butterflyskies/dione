@@ -91,11 +91,12 @@ configured MCP providers in shadow or live mode.
 
 [protocol.rs](src/mcp/protocol.rs) defines MCP discovery and tool schemas.
 [dispatch.rs](src/mcp/dispatch.rs) loads a fresh configuration snapshot for a
-tool call and routes it to [tool handlers](src/mcp/tools).
+tool call and routes it to Discord operations and the remaining
+[tool handlers](src/mcp/tools).
 The current request loop awaits each handler before reading the next request.
 A slow handler can therefore delay later requests and cancellation handling.
 
-[Messaging handlers](src/mcp/tools/messaging.rs) perform destination access
+[Messaging handlers](src/discord/messaging.rs) perform destination access
 checks and use Serenity HTTP for Discord operations. File uploads pass the
 canonical-path guard in [gate.rs](src/gate.rs), which excludes the state
 directory except its attachment inbox. Fetch and download operations also
@@ -114,6 +115,12 @@ ordinary message admission. [oneshot.rs](src/oneshot.rs) implements the bounded
 one-shot send path with an explicit expected bot identity, described in the
 [one-shot guide](docs/oneshot-send.md).
 
+[bot_state.rs](src/discord/bot_state.rs) owns presence commands and typing
+operations. [ids.rs](src/discord/ids.rs) validates external Discord IDs.
+Production gateway code uses these Discord modules directly. MCP retains
+argument parsing, schemas, and response envelopes. The former MCP module
+paths remain public compatibility aliases.
+
 ## State and ownership
 
 [config.rs](src/config.rs) resolves `DIONE_STATE_DIR`, defaulting to
@@ -129,7 +136,7 @@ not imply that all writes have the same durability guarantee.
 | Guild mutes | [MuteStore](src/mute_store.rs) rebuilds state from `guild_mute_receipts.jsonl`. Receipt append precedes snapshot publication. |
 | Attention | [AttentionRuntime](src/attention/runtime.rs) uses `attention/records.json` through the [attention store](src/attention/store.rs), plus `attention-status.json` for health reporting. |
 | Consent outcomes | [JournalHandle](src/no_rly/journal.rs) serializes writes to `no_rly_journal.jsonl`. Pending consent handles are owned by [HoldQueue](src/no_rly/queue.rs). |
-| Attachments | [Messaging](src/mcp/tools/messaging.rs) downloads Discord attachments into the state directory's `inbox/`. |
+| Attachments | [Messaging](src/discord/messaging.rs) downloads Discord attachments into the state directory's `inbox/`. |
 | Transient Discord state | [SharedState](src/state.rs) holds entity caches, DM indexes, sent-message identities, and permission requests. The [ingress ledger](src/ingress_ledger.rs), delivery buffer, and rate limiter are also process-local. |
 | Archive data | The separate [GAIE archive](src/gaie/archive.rs) owns corpus NDJSON, checkpoints, attachment data, origin evidence, and archive locks. See the [archive guide](docs/gaie-archive.md). |
 
@@ -146,7 +153,7 @@ Publishing a new snapshot does not reconstruct those captured values.
 
 | Integration | Implementing code and purpose |
 |-------------|-------------------------------|
-| Discord Gateway and REST | [Serenity client](src/discord/client.rs), [events](src/discord/events.rs), and [tools](src/mcp/tools) receive events and execute authorized operations. |
+| Discord Gateway and REST | [Serenity client](src/discord/client.rs), [events](src/discord/events.rs), [messaging](src/discord/messaging.rs), [presence](src/discord/bot_state.rs), and the remaining [tools](src/mcp/tools) receive events and execute authorized operations. |
 | Codex app-server | [Delivery worker](src/codex/app_server.rs) addresses an exact local thread. |
 | PluralKit | [Identity resolver](src/pluralkit.rs) resolves supported proxy identity. |
 | Pronouns and nameplates | [Pronoun service](src/pronouns.rs) and [nameplate service](src/nameplates.rs) enrich display metadata when enabled. |

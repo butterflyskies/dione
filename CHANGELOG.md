@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.51.5]
+
+### Changed
+- Move Discord messaging, presence operations, and ID validation under Discord ownership. Preserve existing public MCP module paths as compatibility aliases.
+
+### Fixed
+- Require the isolated global-mute regression to execute one test so an outdated test selector cannot pass without coverage.
+
 ## [0.51.4]
 
 ### Changed

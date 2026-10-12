@@ -12,7 +12,7 @@ use super::{
 use crate::{
     config::{attention_effect_guard, load_config, subscribe_generation},
     discord::events::{MessageTargeting, NotificationEvent},
-    mcp::tools::messaging::{self, MessagingCtx},
+    discord::messaging::{self, MessagingCtx},
     no_rly::consent::ConsentGate,
 };
 use serde::{Deserialize, Serialize};

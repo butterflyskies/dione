@@ -1,3 +1,5 @@
+//! Discord presence commands, gateway state, and typing operations.
+
 use crate::{config::LoadedConfig, gate::OutboundGate, state::State};
 use serde_json::{Value, json};
 use serenity::model::id::ChannelId;

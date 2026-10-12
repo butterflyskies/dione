@@ -1,8 +1,8 @@
 use crate::{
     config::LoadedConfig,
+    discord::messaging::{TargetPolicy, verify_message_target},
     gate::OutboundGate,
     ingress_ledger::IngressLedger,
-    mcp::tools::messaging::{TargetPolicy, verify_message_target},
     state::State,
 };
 use serde_json::{Value, json};

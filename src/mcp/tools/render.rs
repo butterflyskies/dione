@@ -1,4 +1,4 @@
-use crate::mcp::tools::messaging::MessagingCtx;
+use crate::discord::messaging::MessagingCtx;
 use serde_json::{Value, json};
 use serenity::model::id::ChannelId;
 use typst::layout::PagedDocument;
@@ -123,12 +123,12 @@ pub async fn render_latex_to_channel_with_hook_overrides(
     use serenity::builder::CreateAttachment;
 
     if let Some(error) =
-        crate::mcp::tools::messaging::reject_captionless_hook_overrides(caption, no_rly_hooks)
+        crate::discord::messaging::reject_captionless_hook_overrides(caption, no_rly_hooks)
     {
         return error;
     }
 
-    if let Err(e) = crate::mcp::tools::messaging::check_outbound(ctx, channel_id).await {
+    if let Err(e) = crate::discord::messaging::check_outbound(ctx, channel_id).await {
         return e;
     }
 
@@ -138,13 +138,13 @@ pub async fn render_latex_to_channel_with_hook_overrides(
     };
 
     let attachment = CreateAttachment::bytes(png_bytes.as_slice(), "math.png");
-    crate::mcp::tools::messaging::send_attachment_with_hook_overrides(
+    crate::discord::messaging::send_attachment_with_hook_overrides(
         ctx,
         channel_id,
         attachment,
         caption,
         no_rly_hooks,
-        crate::mcp::tools::messaging::OutboundSurface::RenderLatexCaption,
+        crate::discord::messaging::OutboundSurface::RenderLatexCaption,
     )
     .await
 }
@@ -154,7 +154,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{Config, LoadedConfig},
-        mcp::tools::messaging::MessagingCtx,
+        discord::messaging::MessagingCtx,
         pre_send::HookName,
         state::new_state,
     };

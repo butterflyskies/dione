@@ -262,7 +262,7 @@ async fn main() -> Result<()> {
 
     // MCP → Discord gateway command channel (for presence updates, etc.).
     let (discord_cmd_tx, discord_cmd_rx) =
-        mpsc::channel::<dione::mcp::tools::bot_state::DiscordCommand>(16);
+        mpsc::channel::<dione::discord::bot_state::DiscordCommand>(16);
 
     // Build pronoun service if enabled in this construct's config.
     let pronoun_service = if config.raw.pronouns.enabled {

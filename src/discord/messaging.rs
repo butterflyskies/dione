@@ -1,3 +1,5 @@
+//! Discord messaging operations with access, verification, and consent checks.
+
 use crate::{
     config::{ChunkMode, DmPolicy, LoadedConfig},
     contradictionary::{
@@ -3096,15 +3098,21 @@ mod tests {
     async fn reply_and_react_respect_global_mute_on_old_canonical_targets() {
         const CHILD: &str = "DIONE_GLOBAL_MUTE_REGRESSION_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .arg("--exact")
-                .arg("mcp::tools::messaging::tests::reply_and_react_respect_global_mute_on_old_canonical_targets")
+                .arg("discord::messaging::tests::reply_and_react_respect_global_mute_on_old_canonical_targets")
                 .env(CHILD, "1")
-                .status()
+                .output()
                 .expect("run isolated mute regression");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                status.success(),
-                "isolated production-path mute regression failed"
+                output.status.success(),
+                "isolated production-path mute regression failed\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "isolated mute regression must run exactly one test\nstdout: {stdout}\nstderr: {stderr}"
             );
             return;
         }
