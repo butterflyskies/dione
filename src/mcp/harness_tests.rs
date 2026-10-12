@@ -1,0 +1,263 @@
+//! Exercises a third adapter through common MCP and notification routing.
+use super::*;
+use crate::{
+    attention::types::SourceKey,
+    harness::{HarnessDelivery, HarnessError},
+    mcp::harness_wire::HarnessProtocol,
+};
+use futures_util::future::BoxFuture;
+use serenity::model::id::{ChannelId, MessageId};
+use std::sync::Mutex as StdMutex;
+
+struct ThirdAdapter {
+    received: Arc<StdMutex<Vec<Value>>>,
+    changed: Arc<tokio::sync::Notify>,
+}
+impl HarnessDelivery for ThirdAdapter {
+    fn attention_policy(&self) -> AttentionPolicy {
+        AttentionPolicy::Direct
+    }
+    fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
+        Box::pin(async move {
+            self.received.lock().unwrap().push(value.clone());
+            self.changed.notify_one();
+            Ok(())
+        })
+    }
+    fn invalidate_attention(&self, source: SourceKey) -> BoxFuture<'_, Result<(), HarnessError>> {
+        Box::pin(async move {
+            self.received
+                .lock()
+                .unwrap()
+                .push(json!({"invalidate": [source.channel_id.get(), source.message_id.get()]}));
+            self.changed.notify_one();
+            Ok(())
+        })
+    }
+}
+impl HarnessProtocol for ThirdAdapter {
+    fn capabilities(&self) -> Value {
+        json!({"tools": {}, "experimental": {"third/inbound": {}}})
+    }
+    fn tools(&self) -> Vec<Value> {
+        vec![json!({"name": "third_echo", "inputSchema": {"type": "object"}})]
+    }
+    fn resident_control(&self) -> bool {
+        false
+    }
+    fn permission_relay(&self) -> bool {
+        false
+    }
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        args: &'a Value,
+    ) -> BoxFuture<'a, Option<Result<Value, HarnessError>>> {
+        Box::pin(
+            async move { (name == "third_echo").then(|| Ok(json!({"echo": args["message"]}))) },
+        )
+    }
+}
+#[tokio::test]
+async fn third_adapter_routes_notifications_invalidation_and_protocol() {
+    let received = Arc::new(StdMutex::new(Vec::new()));
+    let connection = HarnessConnection::from_adapter(
+        ThirdAdapter {
+            received: received.clone(),
+            changed: Arc::new(tokio::sync::Notify::new()),
+        },
+        ProtocolOutput::new(tokio::io::sink()),
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = DioneServer::new(
+        crate::state::new_state(),
+        Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
+        Arc::new(serenity::http::Http::new("fake")),
+        path.clone(),
+        mpsc::channel(1).0,
+        TraceLevelController::noop(),
+        connection.clone(),
+        Arc::new(ConsentGate::new(&path)),
+        Arc::new(crate::ingress_ledger::IngressLedger::new()),
+    )
+    .await;
+    let initialize = dispatch(
+        &server,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        initialize["capabilities"],
+        json!({"tools": {}, "experimental": {"third/inbound": {}}})
+    );
+    let discovery = dispatch(&server, "tools/list", json!({})).await.unwrap();
+    assert_eq!(
+        discovery["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "third_echo"),
+        Some(&json!({"name": "third_echo", "inputSchema": {"type": "object"}}))
+    );
+    assert_eq!(
+        dispatch(
+            &server,
+            "tools/call",
+            json!({"name": "third_echo", "arguments": {"message": "hello"}})
+        )
+        .await
+        .unwrap(),
+        json!({"content": [{"type": "text", "text": "{\"echo\":\"hello\"}"}]})
+    );
+    assert_eq!(
+        dispatch(&server, "tools/call", json!({"name": "unknown"}))
+            .await
+            .unwrap_err(),
+        "unknown tool: unknown"
+    );
+    assert_eq!(
+        dispatch(
+            &server,
+            "notifications/claude/channel/permission_request",
+            json!({})
+        )
+        .await
+        .unwrap_err(),
+        "method not found: notifications/claude/channel/permission_request"
+    );
+    assert_eq!(
+        run_resident_control(
+            Arc::new(server),
+            path.join("control.sock"),
+            CancellationToken::new()
+        )
+        .await
+        .unwrap_err()
+        .to_string(),
+        "resident control requires Codex mode"
+    );
+    for (request_id, granted) in [("first", true), ("second", false)] {
+        deliver_flushed(
+            &connection,
+            vec![NotificationEvent::PermissionResponse {
+                request_id: request_id.into(),
+                granted,
+            }],
+            None,
+            false,
+        )
+        .await
+        .into_result()
+        .unwrap();
+        if granted {
+            connection
+                .invalidate_attention(SourceKey {
+                    channel_id: ChannelId::new(10),
+                    message_id: MessageId::new(20),
+                })
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec![
+            json!({"jsonrpc": "2.0", "method": "notifications/claude/channel/permission", "params": {"request_id": "first", "behavior": "allow"}}),
+            json!({"invalidate": [10, 20]}),
+            json!({"jsonrpc": "2.0", "method": "notifications/claude/channel/permission", "params": {"request_id": "second", "behavior": "deny"}}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
+    let received = Arc::new(StdMutex::new(Vec::new()));
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let connection = HarnessConnection::from_adapter(
+        ThirdAdapter {
+            received: received.clone(),
+            changed: changed.clone(),
+        },
+        ProtocolOutput::new(tokio::io::sink()),
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = Arc::new(
+        DioneServer::new(
+            crate::state::new_state(),
+            Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
+            Arc::new(serenity::http::Http::new("fake")),
+            path.clone(),
+            mpsc::channel(1).0,
+            TraceLevelController::noop(),
+            connection,
+            Arc::new(ConsentGate::new(&path)),
+            Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        )
+        .await,
+    );
+    let (events, receiver) = mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(run_with_input(
+        server,
+        receiver,
+        cancel.clone(),
+        StdioExitPolicy::DetachUntilCancellation,
+        tokio::io::empty(),
+    ));
+    events
+        .send(NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(10),
+            message_id: MessageId::new(20),
+            user: "author".into(),
+            user_id: serenity::model::id::UserId::new(30),
+            new_content: "revised".into(),
+            timestamp: crate::timestamp::Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        })
+        .await
+        .unwrap();
+    events
+        .send(NotificationEvent::MessageDelete {
+            chat_id: ChannelId::new(10),
+            message_id: MessageId::new(20),
+            thread_parent_id: None,
+        })
+        .await
+        .unwrap();
+    drop(events);
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["params"]["meta"]["type"] == "message_delete")
+            {
+                break;
+            }
+            changed.notified().await;
+        }
+    })
+    .await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    completed.expect("notification loop delivered the delete");
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec![
+            json!({"invalidate": [10, 20]}),
+            json!({"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {"content": "revised", "meta": {"chat_id": "10", "message_id": "20", "user": "author", "user_id": "30", "type": "message_edit", "ts": "2026-01-01T00:00:00+00:00"}}}),
+            json!({"invalidate": [10, 20]}),
+            json!({"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {"content": "message deleted", "meta": {"chat_id": "10", "message_id": "20", "type": "message_delete"}}}),
+        ]
+    );
+}

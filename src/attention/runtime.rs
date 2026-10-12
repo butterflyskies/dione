@@ -11,8 +11,10 @@ use super::{
 };
 use crate::{
     config::{attention_effect_guard, load_config, subscribe_generation},
-    discord::events::{MessageTargeting, NotificationEvent},
-    discord::messaging::{self, MessagingCtx},
+    discord::{
+        events::{MessageTargeting, NotificationEvent},
+        messaging::{self, MessagingCtx},
+    },
     no_rly::consent::ConsentGate,
 };
 use serde::{Deserialize, Serialize};
@@ -972,13 +974,14 @@ impl AttentionRuntime {
     }
 }
 
-impl crate::codex::AttentionDeliveryGuard for AttentionRuntime {
+impl crate::attention::delivery::AttentionDeliveryGuard for AttentionRuntime {
     fn check(
         &self,
         notification: &serde_json::Value,
-    ) -> Result<(), crate::codex::AttentionGuardFailure> {
+    ) -> Result<(), crate::attention::delivery::AttentionGuardFailure> {
         use crate::{
-            codex::AttentionGuardFailure as Failure, ingress_ledger::SourceDeliveryFailure,
+            attention::delivery::AttentionGuardFailure as Failure,
+            ingress_ledger::SourceDeliveryFailure,
         };
         let id = notification
             .pointer("/params/meta/attention_record")
@@ -1054,7 +1057,7 @@ impl crate::codex::AttentionDeliveryGuard for AttentionRuntime {
     fn receipt<'a>(
         self: Arc<Self>,
         notification: &'a serde_json::Value,
-        outcome: crate::codex::AttentionDeliveryReceipt,
+        outcome: crate::attention::delivery::AttentionDeliveryReceipt,
     ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let id = notification
@@ -1063,8 +1066,10 @@ impl crate::codex::AttentionDeliveryGuard for AttentionRuntime {
                 .ok_or_else(|| "managed delivery lacks a decision record".to_owned())?
                 .into();
             let state = match outcome {
-                crate::codex::AttentionDeliveryReceipt::Accepted => DeliveryState::Dispatched,
-                crate::codex::AttentionDeliveryReceipt::Uncertain => {
+                crate::attention::delivery::AttentionDeliveryReceipt::Accepted => {
+                    DeliveryState::Dispatched
+                }
+                crate::attention::delivery::AttentionDeliveryReceipt::Uncertain => {
                     DeliveryState::ReceiptUncertain
                 }
             };
@@ -1579,7 +1584,7 @@ mod tests {
     #[test]
     fn delivery_guard_defers_while_a_durable_store_transaction_owns_the_mutex() {
         scenario(|| async {
-            use crate::codex::{AttentionDeliveryGuard, AttentionGuardFailure};
+            use crate::attention::delivery::{AttentionDeliveryGuard, AttentionGuardFailure};
 
             let fixture = NoticeFixture::new(AttentionMode::Log, NoticeMode::Off, 200).await;
             let held = fixture.runtime.store.lock().unwrap();

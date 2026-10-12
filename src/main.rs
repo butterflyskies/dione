@@ -2,8 +2,9 @@ use camino::Utf8PathBuf;
 use clap::Parser;
 use color_eyre::eyre::{Result, WrapErr};
 use dione::{
-    codex::{CodexDeliveryConfig, CodexEventQueue, TransportMode},
+    codex::{CodexDeliveryConfig, CodexEventQueue},
     discord::events::{Handler, NotificationEvent},
+    harness::{AttentionPolicy, HarnessConnection},
     mcp::server::{DioneServer, StdioExitPolicy},
     state::SharedState,
     teams::{AdmissionPolicy, ChannelPolicy},
@@ -25,6 +26,23 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, prelude::*, reload};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+enum HarnessSelection {
+    /// Emit Claude Code channel notifications on MCP stdout.
+    #[default]
+    ClaudeCode,
+    /// Persist events for explicit pull through MCP tools.
+    Codex,
+}
+impl HarnessSelection {
+    fn attention_policy(self) -> AttentionPolicy {
+        match self {
+            Self::ClaudeCode => AttentionPolicy::Direct,
+            Self::Codex => AttentionPolicy::SafeTurn,
+        }
+    }
+}
+
 /// Discord MCP channel server for Claude Code and Codex.
 #[derive(Parser)]
 #[command(version, about)]
@@ -42,8 +60,8 @@ struct Cli {
     log_file: Option<Utf8PathBuf>,
 
     /// Agent harness transport for inbound Discord events
-    #[arg(long, value_enum, default_value_t = TransportMode::ClaudeCode)]
-    mode: TransportMode,
+    #[arg(long, value_enum, default_value_t = HarnessSelection::ClaudeCode)]
+    mode: HarnessSelection,
 
     /// Codex app-server Unix socket (defaults to the managed daemon socket)
     #[arg(long)]
@@ -150,7 +168,7 @@ async fn main() -> Result<()> {
     dione::mute_store::init_global(mute_store);
 
     if let Some(path) = &cli.attention_command {
-        return run_attention_command(path, &state_dir, &config, cli.mode).await;
+        return run_attention_command(path, &state_dir, &config, cli.mode.attention_policy()).await;
     }
 
     // Spawn the background expiry reconciliation task.
@@ -186,7 +204,7 @@ async fn main() -> Result<()> {
     let (notif_tx, _notif_rx) = mpsc::channel::<serde_json::Value>(64);
 
     // One durable queue; its worker starts after the shared attention authority exists.
-    let codex_queue = if cli.mode == TransportMode::Codex {
+    let codex_queue = if cli.mode == HarnessSelection::Codex {
         Some(CodexEventQueue::load(&state_dir).wrap_err("failed to open Codex event queue")?)
     } else {
         None
@@ -314,6 +332,11 @@ async fn main() -> Result<()> {
 
     let http = discord_client.http.clone();
 
+    let (binding_tx, binding_rx) = watch::channel(None);
+    let harness = match &codex_queue {
+        Some(queue) => HarnessConnection::codex(queue.clone(), binding_tx.clone()),
+        None => HarnessConnection::claude(),
+    };
     // Build MCP server.
     let trace_controller = TraceLevelController::new(stderr_reload_handle, channel_reload_handle);
     let server = DioneServer::new(
@@ -323,18 +346,17 @@ async fn main() -> Result<()> {
         state_dir.clone(),
         notif_tx,
         trace_controller,
-        cli.mode,
+        harness,
         Arc::new(dione::no_rly::consent::ConsentGate::new(&state_dir)),
         ingress_ledger,
     )
     .await
     .with_presence(server_presence)
-    .with_codex_queue(codex_queue.clone())
     .with_event_tx(Some(event_tx.clone()));
 
     // The delivery worker shares the server's source/access and durable receipt authority.
     let delivery_cancel = CancellationToken::new();
-    let (codex_handle, codex_thread_binding) = if let Some(codex_queue) = &codex_queue {
+    let codex_handle = if let Some(codex_queue) = &codex_queue {
         let mut delivery_config = CodexDeliveryConfig::resolve(cli.codex_app_server_socket)
             .wrap_err("failed to configure Codex live delivery")?;
         delivery_config.preamble_mode = config.delivery.preamble_mode;
@@ -352,7 +374,7 @@ async fn main() -> Result<()> {
             .bind_live_thread(initial_thread.clone())
             .await
             .wrap_err("failed to persist initial Codex thread binding")?;
-        let (binding_tx, binding_rx) = watch::channel(initial_thread);
+        binding_tx.send_replace(initial_thread);
         let delivery_queue = codex_queue.clone();
         let worker_cancel = delivery_cancel.clone();
         let shutdown_on_worker_failure = cancel.clone();
@@ -369,15 +391,11 @@ async fn main() -> Result<()> {
                 shutdown_on_worker_failure.cancel();
             }
         });
-        (Some(handle), Some(binding_tx))
+        Some(handle)
     } else {
-        (None, None)
+        None
     };
-    let server = Arc::new(
-        server
-            .with_codex_thread_binding(codex_thread_binding)
-            .with_teams_reply(teams_reply),
-    );
+    let server = Arc::new(server.with_teams_reply(teams_reply));
 
     let teams_handle = if let (Some(bridge), Some(listen)) = (teams_bridge.clone(), teams_listen) {
         let ingress_cancel = cancel.clone();
@@ -547,7 +565,7 @@ async fn run_attention_command(
     path: &Utf8PathBuf,
     state_dir: &Utf8PathBuf,
     config: &dione::config::LoadedConfig,
-    mode: TransportMode,
+    policy: AttentionPolicy,
 ) -> Result<()> {
     use dione::attention::control::AttentionCommand;
     use tokio::io::AsyncReadExt;
@@ -590,7 +608,7 @@ async fn run_attention_command(
                 state_dir: state_dir.clone(),
                 ledger: Arc::new(dione::ingress_ledger::IngressLedger::new()),
             },
-            mode == TransportMode::Codex,
+            policy == AttentionPolicy::SafeTurn,
         )
         .await,
     );

@@ -39,11 +39,12 @@ pub(crate) mod rendering;
 pub mod state;
 pub(crate) mod status_lint;
 pub mod teams;
-pub use teams::delivery as teams_delivery;
-pub use teams::edge as teams_edge;
 pub(crate) use teams::reply_store as teams_reply_store;
-pub use teams::runtime as teams_runtime;
+pub use teams::{delivery as teams_delivery, edge as teams_edge, runtime as teams_runtime};
 pub mod timestamp;
 pub mod tracing_channel;
 pub mod util;
 pub mod vaelii;
+
+/// Agent harness integration.
+pub mod harness;

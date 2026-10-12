@@ -1,8 +1,11 @@
 use super::{CodexEventQueue, CodexQueueError, CodexThreadId, LeasedEvent};
+use crate::attention::delivery::{
+    AttentionDeliveryGuard, AttentionDeliveryReceipt, AttentionGuardFailure,
+};
 use camino::Utf8PathBuf;
-use futures_util::{SinkExt, StreamExt, future::BoxFuture};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{env, fmt::Debug, io, sync::Arc, time::Duration};
+use std::{env, io, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::net::UnixStream;
 use tokio_tungstenite::{
@@ -20,38 +23,6 @@ const EVENT_WAIT: Duration = Duration::from_secs(45);
 // a successfully accepted turn can still be acknowledged.
 const EVENT_LEASE: Duration = Duration::from_secs(5 * 60);
 const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
-
-/// Result known at the app-server request/response boundary. Accepted means
-/// Codex acknowledged the turn/start request, not that the recipient saw it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttentionDeliveryReceipt {
-    Accepted,
-    Uncertain,
-}
-
-/// Final dispatch denial: temporary evidence loss defers work; invalid evidence rejects it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum AttentionGuardFailure {
-    #[error("attention evidence is temporarily unavailable")]
-    Unavailable,
-    #[error("attention evidence was invalidated")]
-    Invalidated,
-}
-
-/// Final lifecycle fence and durable outcome observer for managed work.
-pub trait AttentionDeliveryGuard: Send + Sync + Debug {
-    /// Checks current authority immediately before dispatch; must not wait for blocking I/O.
-    fn check(&self, notification: &Value) -> Result<(), AttentionGuardFailure>;
-    /// Durably records a transport-boundary outcome before queue acknowledgement continues.
-    ///
-    /// The owned guard lets implementations move blocking persistence into an
-    /// awaited worker without borrowing the delivery task.
-    fn receipt<'a>(
-        self: Arc<Self>,
-        notification: &'a Value,
-        outcome: AttentionDeliveryReceipt,
-    ) -> BoxFuture<'a, Result<(), String>>;
-}
 
 #[derive(Debug, Clone)]
 pub struct CodexDeliveryConfig {
@@ -982,6 +953,7 @@ mod tests {
         },
         delivery::ProviderEventKey,
     };
+    use futures_util::future::BoxFuture;
     use std::sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},

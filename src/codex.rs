@@ -10,13 +10,9 @@ mod app_server;
 mod teams_delivery;
 
 use crate::{attention::types::RecordId, delivery::ProviderEventKey};
-pub use app_server::{
-    AttentionDeliveryGuard, AttentionDeliveryReceipt, AttentionGuardFailure, CodexDeliveryConfig,
-    CodexDeliveryError, run_delivery_worker,
-};
+pub use app_server::{CodexDeliveryConfig, CodexDeliveryError, run_delivery_worker};
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, TimeDelta, Utc};
-use clap::ValueEnum;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,16 +44,6 @@ const LIVE_CONSUMER_LABEL: &str = "dione-live-app-server";
 const MAX_ATTENTION_RECORD_ID_BYTES: usize = 512;
 const MIN_ATTENTION_DEFER: Duration = Duration::from_millis(100);
 const MAX_ATTENTION_DEFER: Duration = Duration::from_secs(30);
-
-/// Determines how inbound Discord events are delivered to an agent harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
-pub enum TransportMode {
-    /// Emit Claude Code channel notifications on MCP stdout.
-    #[default]
-    ClaudeCode,
-    /// Persist events for explicit pull through MCP tools.
-    Codex,
-}
 
 /// Opaque acknowledgement token for one active event lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2378,13 +2364,11 @@ mod tests {
             path.to_owned(),
             notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
-            TransportMode::Codex,
+            crate::harness::HarnessConnection::codex(queue.clone(), binding_tx),
             Arc::new(crate::no_rly::consent::ConsentGate::new(path)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         )
-        .await
-        .with_codex_queue(Some(queue.clone()))
-        .with_codex_thread_binding(Some(binding_tx));
+        .await;
         (server, binding_rx)
     }
 

@@ -18,7 +18,7 @@ and construct validation remain separate requirements.
   configuration persistence and uncertain-durability behavior.
 - [x] R3: Journal and diagnostics boundary audit — move only remaining business
   logic; close already-correct adapters by inspection.
-- [ ] R4: Harness-neutral routing — replace process-wide harness choice and
+- [x] R4: Harness-neutral routing — replace process-wide harness choice and
   remove Codex queue knowledge from shared wiring.
 - [ ] R5: Existing harness adapters — Claude Code and Codex delivery, session
   binding, startup, shutdown and reconnect behavior behind the shared boundary.
@@ -191,6 +191,25 @@ the caller census, preserved behavior, and verification limits.
 - Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.
 - Split Claude Code and Codex delivery into harness adapters. Remove the process-wide harness choice after both adapters can use the shared route.
 - Reduce `main.rs`, MCP dispatch, and MCP schema registration to assembly and protocol translation.
+
+### Harness-neutral routing
+
+`HarnessConnection` owns two internal facets supplied by one adapter instance.
+Its private fields prevent mismatched delivery and protocol capabilities.
+`DioneServer` receives the complete connection during construction and derives
+attention enforcement from its policy. Callers cannot replace the connection
+after attention initialization.
+
+Claude delivery and MCP responses share one output lock. Codex delivery owns
+the durable queue and mandatory binding publisher. Its seven MCP extensions
+own their schemas, parsing, and projection; shared dispatch applies the existing
+result envelope once. Attention delivery guards and receipts now belong to the
+attention module. Shared routing no longer selects a harness or operates a
+Codex queue directly.
+
+Version 0.60.0 removes `TransportMode` and the server's optional Codex builders
+without aliases. The CLI retains its existing mode names and default. Concrete
+worker lifecycle remains R5, and remaining startup/protocol assembly remains R6.
 
 ## Construct testing before main
 

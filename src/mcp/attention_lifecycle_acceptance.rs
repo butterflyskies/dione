@@ -266,7 +266,7 @@ fn unavailable_final_guard_retries_committed_fifo_without_replay_or_source_leaka
             &fixture.attention,
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();
@@ -295,7 +295,7 @@ fn unavailable_final_guard_retries_committed_fifo_without_replay_or_source_leaka
             &fixture.attention,
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();
@@ -308,10 +308,10 @@ fn unavailable_final_guard_retries_committed_fifo_without_replay_or_source_leaka
             ["43001", "43002", "43003"]
         );
         for event in &delivered {
-            crate::codex::AttentionDeliveryGuard::receipt(
+            crate::attention::delivery::AttentionDeliveryGuard::receipt(
                 fixture.attention.clone(),
                 event,
-                crate::codex::AttentionDeliveryReceipt::Accepted,
+                crate::attention::delivery::AttentionDeliveryReceipt::Accepted,
             )
             .await
             .unwrap();
@@ -348,7 +348,7 @@ fn unavailable_final_guard_retries_committed_fifo_without_replay_or_source_leaka
             &fixture.attention,
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();
@@ -471,7 +471,7 @@ fn duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt(
             &config,
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();
@@ -506,7 +506,7 @@ fn duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt(
             &crate::config::load_config(&fixture.path),
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();
@@ -601,7 +601,7 @@ fn restart_recovers_held_work_and_distinguishes_confirmed_from_uncertain_receipt
             &fixture.attention,
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();
@@ -645,15 +645,15 @@ fn restart_recovers_held_work_and_distinguishes_confirmed_from_uncertain_receipt
             confirmed_event.event["params"]["meta"]["attention_record"].as_str(),
             Some(confirmed.id.as_str())
         );
-        crate::codex::AttentionDeliveryGuard::check(
+        crate::attention::delivery::AttentionDeliveryGuard::check(
             fixture.attention.as_ref(),
             &confirmed_event.event,
         )
         .unwrap();
-        crate::codex::AttentionDeliveryGuard::receipt(
+        crate::attention::delivery::AttentionDeliveryGuard::receipt(
             fixture.attention.clone(),
             &confirmed_event.event,
-            crate::codex::AttentionDeliveryReceipt::Accepted,
+            crate::attention::delivery::AttentionDeliveryReceipt::Accepted,
         )
         .await
         .unwrap();
@@ -673,15 +673,15 @@ fn restart_recovers_held_work_and_distinguishes_confirmed_from_uncertain_receipt
             uncertain_event.event["params"]["meta"]["attention_record"].as_str(),
             Some(uncertain.id.as_str())
         );
-        crate::codex::AttentionDeliveryGuard::check(
+        crate::attention::delivery::AttentionDeliveryGuard::check(
             fixture.attention.as_ref(),
             &uncertain_event.event,
         )
         .unwrap();
-        crate::codex::AttentionDeliveryGuard::receipt(
+        crate::attention::delivery::AttentionDeliveryGuard::receipt(
             fixture.attention.clone(),
             &uncertain_event.event,
-            crate::codex::AttentionDeliveryReceipt::Uncertain,
+            crate::attention::delivery::AttentionDeliveryReceipt::Uncertain,
         )
         .await
         .unwrap();
@@ -734,7 +734,7 @@ fn restart_recovers_held_work_and_distinguishes_confirmed_from_uncertain_receipt
             &fixture.attention,
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();
@@ -1009,7 +1009,7 @@ async fn assert_identity_change_race(axis: IdentityAxis, base: u64) {
         &fixture.attention,
         &mut fixture.buffer,
         &fixture.bells,
-        &NotificationSink::Codex(fixture.queue.clone()),
+        &test_connection_for_queue(fixture.queue.clone()),
     )
     .await
     .unwrap();
@@ -1735,7 +1735,7 @@ fn deleted_deferred_source_is_absent_from_serialized_denial_and_sink_transcript(
             &crate::config::load_config(&fixture.path),
             &mut fixture.buffer,
             &fixture.bells,
-            &NotificationSink::Codex(fixture.queue.clone()),
+            &test_connection_for_queue(fixture.queue.clone()),
         )
         .await
         .unwrap();

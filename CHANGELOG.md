@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.60.0]
+
+### Changed
+
+- Route MCP notifications and harness tools through a complete harness connection.
+  Claude notifications share the response writer; Codex retains its durable queue.
+- Breaking Rust API change. `DioneServer::new` takes `HarnessConnection` instead
+  of `TransportMode`. The optional Codex builders and `TransportMode` are removed.
+  Attention delivery contracts now live in `attention::delivery`.
+
 ## [0.59.0]
 
 ### Changed

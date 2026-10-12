@@ -19,6 +19,7 @@ use crate::{
             SourceVersion, content_hash,
         },
     },
+    codex::CodexEventQueue,
     config::ConfigRuntime,
     discord::events::{MessageEvent, MessageTargeting},
 };
@@ -476,7 +477,7 @@ impl Fixture {
                 &config,
                 &mut self.buffer,
                 &self.bells,
-                &NotificationSink::Codex(self.queue.clone()),
+                &test_connection_for_queue(self.queue.clone()),
             )
             .await
             .unwrap();
@@ -494,7 +495,7 @@ impl Fixture {
             &self.attention,
             &mut self.buffer,
             &self.bells,
-            &NotificationSink::Codex(self.queue.clone()),
+            &test_connection_for_queue(self.queue.clone()),
         )
         .await
         .unwrap();
@@ -518,7 +519,7 @@ impl Fixture {
             self.path.clone(),
             tx,
             crate::tracing_channel::TraceLevelController::noop(),
-            crate::codex::TransportMode::Codex,
+            test_connection_for_queue(self.queue.clone()),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&self.path)),
             self.attention.resolver.ledger.clone(),
         )
@@ -555,7 +556,7 @@ impl Fixture {
             &self.attention,
             &mut self.buffer,
             &self.bells,
-            &NotificationSink::Codex(self.queue.clone()),
+            &test_connection_for_queue(self.queue.clone()),
         )
         .await
         .unwrap();
@@ -564,7 +565,7 @@ impl Fixture {
     async fn drain(&mut self) -> Vec<Value> {
         let config = crate::config::load_config(&self.path);
         let flushed = deliver_flushed(
-            &NotificationSink::Codex(self.queue.clone()),
+            &test_connection_for_queue(self.queue.clone()),
             self.buffer.flush_all(),
             config.tz,
             config.delivery.evidence_markers_enabled,

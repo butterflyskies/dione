@@ -15,7 +15,6 @@ pub use crate::tracing_channel::TraceLevelController;
 use crate::{
     bell_rings::{BellEvaluator, render_bells},
     coalesce::{CoalesceResult, coalesce},
-    codex::{CodexEventQueue, TransportMode},
     config::BellMode,
     delivery_buffer::{BufferResult, DeliveryBuffer},
     discord::{
@@ -27,6 +26,7 @@ use crate::{
         presence::PresenceCapability,
         typing::TypingCtx,
     },
+    harness::{AttentionPolicy, HarnessConnection, ProtocolOutput},
     mcp::{
         dispatch::call_tool,
         notifications::IntoNotification,
@@ -44,9 +44,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{Mutex, Semaphore, mpsc, watch},
+    sync::{Mutex, Semaphore, mpsc},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -62,9 +62,7 @@ pub struct DioneServer {
     pub notification_tx: mpsc::Sender<Value>,
     pub presence: PresenceCapability,
     pub trace_controller: TraceLevelController,
-    pub mode: TransportMode,
-    pub codex_queue: Option<CodexEventQueue>,
-    pub codex_thread_binding: Option<watch::Sender<Option<crate::codex::CodexThreadId>>>,
+    harness: HarnessConnection,
     pub no_rly: Arc<ConsentGate>,
     pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
@@ -76,8 +74,8 @@ pub struct DioneServer {
 
 impl DioneServer {
     /// Builds the core server and awaits attention state initialization.
-    /// Gateway and Codex transports attach optional channels through the
-    /// `with_*` builders.
+    /// The harness connection supplies delivery, protocol capabilities, and
+    /// the attention policy. Builders attach optional gateway and Teams services.
     #[expect(
         clippy::too_many_arguments,
         reason = "these are the always-required core dependencies; optional wiring goes through the with_* builders instead of widening this list"
@@ -89,7 +87,7 @@ impl DioneServer {
         state_dir: Utf8PathBuf,
         notification_tx: mpsc::Sender<Value>,
         trace_controller: TraceLevelController,
-        mode: TransportMode,
+        harness: HarnessConnection,
         no_rly: Arc<ConsentGate>,
         ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
     ) -> Self {
@@ -101,7 +99,7 @@ impl DioneServer {
                     state_dir: state_dir.clone(),
                     ledger: ingress_ledger.clone(),
                 },
-                mode == TransportMode::Codex,
+                harness.attention_policy() == AttentionPolicy::SafeTurn,
             )
             .await,
         );
@@ -113,9 +111,7 @@ impl DioneServer {
             notification_tx,
             presence: PresenceCapability::Unavailable,
             trace_controller,
-            mode,
-            codex_queue: None,
-            codex_thread_binding: None,
+            harness,
             no_rly,
             event_tx: None,
             ingress_ledger,
@@ -127,19 +123,6 @@ impl DioneServer {
     /// Selects the direct, queued, or unavailable presence connection.
     pub fn with_presence(mut self, presence: PresenceCapability) -> Self {
         self.presence = presence;
-        self
-    }
-
-    pub fn with_codex_queue(mut self, codex_queue: Option<CodexEventQueue>) -> Self {
-        self.codex_queue = codex_queue;
-        self
-    }
-
-    pub fn with_codex_thread_binding(
-        mut self,
-        binding: Option<watch::Sender<Option<crate::codex::CodexThreadId>>>,
-    ) -> Self {
-        self.codex_thread_binding = binding;
         self
     }
 
@@ -160,6 +143,10 @@ impl DioneServer {
 // ── Context factory methods ───────────────────────────────────────────────────
 
 impl DioneServer {
+    pub(crate) fn harness(&self) -> &HarnessConnection {
+        &self.harness
+    }
+
     pub(crate) fn messaging_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> MessagingCtx {
         let mut ctx = MessagingCtx::new(
             self.http.clone(),
@@ -232,8 +219,24 @@ pub async fn run(
     cancel: CancellationToken,
     stdio_exit_policy: StdioExitPolicy,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let stdin = BufReader::new(tokio::io::stdin());
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    run_with_input(
+        server,
+        event_rx,
+        cancel,
+        stdio_exit_policy,
+        BufReader::new(tokio::io::stdin()),
+    )
+    .await
+}
+
+async fn run_with_input(
+    server: Arc<DioneServer>,
+    event_rx: mpsc::Receiver<NotificationEvent>,
+    cancel: CancellationToken,
+    stdio_exit_policy: StdioExitPolicy,
+    stdin: impl tokio::io::AsyncBufRead + Unpin,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let stdout = server.harness.output().clone();
 
     // Both rate limiter and delivery buffer configs are live-reloadable
     // via the ArcSwap config cache. Rate limiter config is refreshed per
@@ -283,12 +286,9 @@ pub async fn run(
 
     // Notification forwarding task.
     // Exits on cancellation or when the event channel closes.
-    let notification_sink =
-        NotificationSink::new(server.mode, stdout.clone(), server.codex_queue.clone())
-            .map_err(std::io::Error::other)?;
+    let notification_sink = server.harness.clone();
     let cancel_notif = cancel.clone();
     let attention = server.attention.clone();
-    let attention_codex_queue = server.codex_queue.clone();
     let notice_no_rly = server.no_rly.clone();
     let notice_event_tx = server.event_tx.clone();
     let notif_task = tokio::spawn(async move {
@@ -503,8 +503,7 @@ pub async fn run(
                         let source = crate::attention::types::SourceKey { channel_id: *chat_id, message_id: *message_id };
                         let ready = admissions.invalidate(source);
                         if let Err(error) = attention.invalidate(source).await { attention.unknown(error); }
-                        if let Some(queue) = &attention_codex_queue
-                            && let Err(error) = queue.invalidate_attention(Some(*message_id), None).await {
+                        if let Err(error) = notification_sink.invalidate_attention(source).await {
                             attention.unknown(error.to_string());
                         }
                         if let Err(error) = forward_attention_results(
@@ -592,7 +591,7 @@ pub async fn run(
                             Ok(req) => {
                                 let resp = handle_request(&server, req).await;
                                 if let Some(resp_value) = resp {
-                                    write_line(&stdout, &resp_value).await;
+                                    stdout.write(&resp_value).await;
                                 }
                             }
                             Err(e) => {
@@ -602,7 +601,7 @@ pub async fn run(
                                     "id": null,
                                     "error": { "code": -32700, "message": "parse error" }
                                 });
-                                write_line(&stdout, &err_resp).await;
+                                stdout.write(&err_resp).await;
                             }
                         }
                     }
@@ -735,7 +734,7 @@ async fn serve_resident_connection(
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut reader, writer) = stream.into_split();
-    let writer = Arc::new(Mutex::new(writer));
+    let writer = ProtocolOutput::new(writer);
     let mut input = Vec::new();
     loop {
         // Only idle reads are cancellable. Once a request is accepted its
@@ -754,22 +753,19 @@ async fn serve_resident_connection(
         let request = match serde_json::from_str::<Value>(trimmed) {
             Ok(request) => request,
             Err(_) => {
-                write_line(
-                    &writer,
-                    &json!({
+                writer
+                    .write(&json!({
                         "jsonrpc": "2.0",
                         "id": null,
                         "error": { "code": -32700, "message": "parse error" }
-                    }),
-                )
-                .await;
+                    }))
+                    .await;
                 continue;
             }
         };
         if !resident_request_allowed(&request) {
             let id = request.get("id").cloned().unwrap_or(Value::Null);
-            write_line(
-                    &writer,
+            writer.write(
                     &json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -780,7 +776,7 @@ async fn serve_resident_connection(
             continue;
         }
         if let Some(response) = handle_request(&server, request).await {
-            write_line(&writer, &response).await;
+            writer.write(&response).await;
         }
     }
     Ok(())
@@ -794,7 +790,7 @@ pub async fn run_resident_control(
     socket_path: Utf8PathBuf,
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if server.mode != TransportMode::Codex {
+    if !server.harness.protocol().resident_control() {
         return Err("resident control requires Codex mode".into());
     }
     let parent = socket_path
@@ -893,7 +889,7 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
     match method {
         // ── MCP lifecycle ─────────────────────────────────────────────────────
         "initialize" => Ok(initialize_response(
-            server.mode,
+            &server.harness,
             params.get("protocolVersion").and_then(Value::as_str),
         )),
         "notifications/initialized" => Ok(json!({})),
@@ -902,7 +898,7 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
         "tools/list" => {
             let config = crate::config::load_config(&server.state_dir);
             Ok(tools_list_with_teams(
-                server.mode,
+                &server.harness,
                 config.delivery.evidence_markers_enabled,
                 server.teams_reply.is_some(),
             ))
@@ -920,7 +916,7 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
 
         // ── Permission relay (inbound from Claude Code) ──────────────────────
         "notifications/claude/channel/permission_request"
-            if server.mode == TransportMode::ClaudeCode =>
+            if server.harness.protocol().permission_relay() =>
         {
             let request_id = params
                 .get("request_id")
@@ -967,57 +963,6 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
     }
 }
 
-// ── I/O helpers ───────────────────────────────────────────────────────────────
-
-#[derive(Clone)]
-enum NotificationSink {
-    ClaudeCode(Arc<Mutex<tokio::io::Stdout>>),
-    Codex(CodexEventQueue),
-}
-
-impl NotificationSink {
-    fn new(
-        mode: TransportMode,
-        stdout: Arc<Mutex<tokio::io::Stdout>>,
-        codex_queue: Option<CodexEventQueue>,
-    ) -> Result<Self, &'static str> {
-        match mode {
-            // Claude Code must always retain the original MCP stdout path,
-            // even if a stray Codex sender is present in the server fixture.
-            TransportMode::ClaudeCode => Ok(Self::ClaudeCode(stdout)),
-            TransportMode::Codex => codex_queue
-                .map(Self::Codex)
-                .ok_or("Codex mode requires a durable event queue"),
-        }
-    }
-
-    async fn deliver(&self, value: &Value) -> Result<(), String> {
-        match self {
-            Self::ClaudeCode(stdout) => {
-                write_line(stdout, value).await;
-                Ok(())
-            }
-            Self::Codex(queue) => queue
-                .enqueue(value.clone())
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-        }
-    }
-}
-
-async fn write_line<W: tokio::io::AsyncWrite + Unpin>(stdout: &Arc<Mutex<W>>, value: &Value) {
-    let mut line = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-    line.push('\n');
-    let mut out = stdout.lock().await;
-    if let Err(e) = out.write_all(line.as_bytes()).await {
-        tracing::warn!(error = %e, "failed to write MCP response to stdout");
-    }
-    if let Err(e) = out.flush().await {
-        tracing::warn!(error = %e, "failed to flush stdout");
-    }
-}
-
 // ── Notification helpers ─────────────────────────────────────────────────────
 
 /// Deliver flushed events, coalescing multiple events into a single envelope.
@@ -1052,7 +997,7 @@ impl DeliverOutcome {
 }
 
 async fn deliver_flushed(
-    sink: &NotificationSink,
+    sink: &HarnessConnection,
     events: Vec<NotificationEvent>,
     tz: Option<chrono_tz::Tz>,
     evidence_markers_enabled: bool,
@@ -1078,7 +1023,11 @@ async fn deliver_flushed(
             // Clone to build the notification — the original stays in the
             // Vec so it can be returned on failure.
             let notification = events[index].clone().into_notification_with_evidence(true);
-            match sink.deliver(&notification).await {
+            match sink
+                .deliver(&notification)
+                .await
+                .map_err(|error| error.to_string())
+            {
                 Ok(()) => index += 1,
                 Err(error) => {
                     // Preserve the failed event AND the unattempted tail.
@@ -1101,7 +1050,11 @@ async fn deliver_flushed(
     match coalesce(events, tz) {
         Some(CoalesceResult::Single(event)) => {
             let notification = event.into_notification_with_evidence(evidence_markers_enabled);
-            if let Err(error) = sink.deliver(&notification).await {
+            if let Err(error) = sink
+                .deliver(&notification)
+                .await
+                .map_err(|error| error.to_string())
+            {
                 return DeliverOutcome {
                     error: Some(error),
                     undelivered: Vec::new(),
@@ -1113,7 +1066,11 @@ async fn deliver_flushed(
                 event_count,
                 "coalesced {event_count} events into single delivery"
             );
-            if let Err(error) = sink.deliver(&notification).await {
+            if let Err(error) = sink
+                .deliver(&notification)
+                .await
+                .map_err(|error| error.to_string())
+            {
                 return DeliverOutcome {
                     error: Some(error),
                     undelivered: Vec::new(),
@@ -1186,25 +1143,25 @@ pub mod test_helpers {
 
     /// Exposes `tools_list` for unit testing tool discovery.
     pub fn get_tools_list() -> Value {
-        crate::mcp::protocol::tools_list(TransportMode::ClaudeCode, false)
+        crate::mcp::protocol::tools_list(&HarnessConnection::claude(), false)
     }
 
     pub fn get_tools_list_with_evidence() -> Value {
-        crate::mcp::protocol::tools_list(TransportMode::ClaudeCode, true)
+        crate::mcp::protocol::tools_list(&HarnessConnection::claude(), true)
     }
 
-    pub fn get_codex_tools_list() -> Value {
-        crate::mcp::protocol::tools_list(TransportMode::Codex, false)
+    pub fn get_codex_tools_list(harness: &HarnessConnection) -> Value {
+        crate::mcp::protocol::tools_list(harness, false)
     }
 
     /// Exposes `initialize_response` for unit testing the handshake.
     pub fn get_initialize_response() -> Value {
-        crate::mcp::protocol::initialize_response(TransportMode::ClaudeCode, None)
+        crate::mcp::protocol::initialize_response(&HarnessConnection::claude(), None)
     }
 
     /// Exposes the Codex initialize response for protocol tests.
-    pub fn get_codex_initialize_response() -> Value {
-        crate::mcp::protocol::initialize_response(TransportMode::Codex, None)
+    pub fn get_codex_initialize_response(harness: &HarnessConnection) -> Value {
+        crate::mcp::protocol::initialize_response(harness, None)
     }
 
     /// Exposes `handle_request` for unit testing request dispatch.
@@ -1382,6 +1339,7 @@ mod tests {
             settled: settled.clone(),
         });
         let (notification_tx, _notification_rx) = mpsc::channel(1);
+        let (_queue_dir, harness) = test_codex_connection();
         let server = DioneServer::new(
             crate::state::new_state(),
             Arc::new(Mutex::new(crate::queue::AccessQueue::load(&state_dir))),
@@ -1389,7 +1347,7 @@ mod tests {
             state_dir.clone(),
             notification_tx,
             TraceLevelController::noop(),
-            TransportMode::Codex,
+            harness,
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         )
@@ -1469,7 +1427,7 @@ mod tests {
             state_dir.clone(),
             notification_tx,
             TraceLevelController::noop(),
-            TransportMode::ClaudeCode,
+            HarnessConnection::claude(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         )
@@ -1489,41 +1447,6 @@ mod tests {
             ..Default::default()
         });
         LoadedConfig::from_raw(raw)
-    }
-
-    #[test]
-    fn claude_code_mode_always_selects_mcp_stdout() {
-        let sink = NotificationSink::new(
-            TransportMode::ClaudeCode,
-            Arc::new(Mutex::new(tokio::io::stdout())),
-            None,
-        )
-        .unwrap();
-        assert!(matches!(sink, NotificationSink::ClaudeCode(_)));
-    }
-
-    #[test]
-    fn codex_mode_requires_durable_event_queue() {
-        let result = NotificationSink::new(
-            TransportMode::Codex,
-            Arc::new(Mutex::new(tokio::io::stdout())),
-            None,
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn codex_mode_selects_durable_event_queue() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = crate::codex::CodexEventQueue::load(&path).unwrap();
-        let sink = NotificationSink::new(
-            TransportMode::Codex,
-            Arc::new(Mutex::new(tokio::io::stdout())),
-            Some(queue),
-        )
-        .unwrap();
-        assert!(matches!(sink, NotificationSink::Codex(_)));
     }
 
     fn config_with_global_delay(delay_ms: u64) -> LoadedConfig {
@@ -1580,7 +1503,7 @@ mod tests {
     async fn evidence_burst_overflow_reaches_real_sink_losslessly_in_fifo_order() {
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = CodexEventQueue::load(&state_dir).unwrap();
+        let queue = crate::codex::CodexEventQueue::load(&state_dir).unwrap();
         let consumer = queue
             .register_consumer(
                 "evidence overflow test".to_owned(),
@@ -1591,7 +1514,7 @@ mod tests {
             .await
             .unwrap()
             .consumer_id;
-        let sink = NotificationSink::Codex(queue.clone());
+        let sink = test_connection_for_queue(queue.clone());
         let mut buffer = DeliveryBuffer::new();
 
         for index in 0..6 {
@@ -1650,7 +1573,7 @@ mod tests {
     async fn disabled_evidence_delivery_preserves_text_without_projection() {
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = CodexEventQueue::load(&state_dir).unwrap();
+        let queue = crate::codex::CodexEventQueue::load(&state_dir).unwrap();
         let consumer = queue
             .register_consumer(
                 "disabled evidence test".to_owned(),
@@ -1661,7 +1584,7 @@ mod tests {
             .await
             .unwrap()
             .consumer_id;
-        let sink = NotificationSink::Codex(queue.clone());
+        let sink = test_connection_for_queue(queue.clone());
         let event = evidence_message_event(0);
         let expected_content = match &event {
             NotificationEvent::Message(message) => message.content.clone(),
@@ -1851,16 +1774,16 @@ async fn forward_ordinary(
     cfg: &crate::config::LoadedConfig,
     buffer: &mut DeliveryBuffer,
     evaluator: &Arc<BellEvaluator>,
-    sink: &NotificationSink,
+    sink: &HarnessConnection,
 ) -> Result<(), String> {
     let event = prepare_bells(event, cfg, evaluator).await;
     let evidence = cfg.delivery.evidence_markers_enabled;
     let delay = extract_delay_ms(&event, cfg);
     match buffer.buffer_event_with_evidence(event, delay, evidence) {
-        BufferResult::Immediate(event) => {
-            sink.deliver(&(*event).into_notification_with_evidence(evidence))
-                .await
-        }
+        BufferResult::Immediate(event) => sink
+            .deliver(&(*event).into_notification_with_evidence(evidence))
+            .await
+            .map_err(|error| error.to_string()),
         BufferResult::FlushThenImmediate { preceding, event } => {
             let outcome = deliver_flushed(sink, preceding, cfg.tz, evidence).await;
             buffer.requeue(outcome.undelivered);
@@ -1870,6 +1793,7 @@ async fn forward_ordinary(
             }
             sink.deliver(&(*event).into_notification_with_evidence(evidence))
                 .await
+                .map_err(|error| error.to_string())
         }
         BufferResult::Buffered => Ok(()),
     }
@@ -1881,11 +1805,11 @@ async fn forward_attention_results(
     attention: &Arc<crate::attention::runtime::AttentionRuntime>,
     buffer: &mut DeliveryBuffer,
     evaluator: &Arc<BellEvaluator>,
-    sink: &NotificationSink,
+    sink: &HarnessConnection,
 ) -> Result<(), String> {
-    use crate::{
-        attention::types::{Admission, DeliveryState},
-        codex::AttentionGuardFailure,
+    use crate::attention::{
+        delivery::AttentionGuardFailure,
+        types::{Admission, DeliveryState},
     };
     let mut results = results.into_iter();
     while let Some(mut result) = results.next() {
@@ -1975,9 +1899,14 @@ async fn forward_attention_results(
                     serde_json::json!(result.record.id.as_str());
                 // A managed event must remain a source-bound envelope; coalescing
                 // it with an ordinary event would erase its lifecycle fence.
-                match crate::codex::AttentionDeliveryGuard::check(attention.as_ref(), &notification)
-                {
-                    Ok(()) => sink.deliver(&notification).await?,
+                match crate::attention::delivery::AttentionDeliveryGuard::check(
+                    attention.as_ref(),
+                    &notification,
+                ) {
+                    Ok(()) => sink
+                        .deliver(&notification)
+                        .await
+                        .map_err(|error| error.to_string())?,
                     Err(AttentionGuardFailure::Unavailable) => {
                         attention.unknown("pending source authority is unavailable");
                         let mut deferred = Vec::with_capacity(results.len() + 1);
@@ -2100,3 +2029,20 @@ fn begin_attention(
 #[cfg(test)]
 #[path = "attention_tests.rs"]
 mod attention_tests;
+
+#[cfg(test)]
+fn test_connection_for_queue(queue: crate::codex::CodexEventQueue) -> HarnessConnection {
+    let (binding, _receiver) = tokio::sync::watch::channel(None);
+    HarnessConnection::codex(queue, binding)
+}
+#[cfg(test)]
+pub(super) fn test_codex_connection() -> (tempfile::TempDir, HarnessConnection) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let harness = test_connection_for_queue(crate::codex::CodexEventQueue::load(&path).unwrap());
+    (dir, harness)
+}
+
+#[cfg(test)]
+#[path = "harness_tests.rs"]
+mod harness_tests;

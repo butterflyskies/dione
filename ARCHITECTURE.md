@@ -32,6 +32,15 @@ responses on stdin and stdout. Logs use stderr and an optional log file.
 [server.rs](src/mcp/server.rs) implements line-delimited JSON-RPC directly so
 responses and channel notifications can share stdout.
 
+[HarnessConnection](src/harness/connection.rs) couples delivery and MCP
+capabilities from one adapter instance. Shared routing uses that connection;
+the CLI selects the concrete adapter during construction. The
+[Claude adapter](src/harness/claude.rs) shares one serialized output with MCP
+responses. The [Codex adapter](src/harness/codex.rs) owns the queue-tool schemas,
+argument handling, queue delivery, and live binding publisher. Attention's
+[delivery contracts](src/attention/delivery.rs) belong to the neutral attention
+module and are consumed by the concrete worker.
+
 In Claude Code mode, accepted events become channel notifications on stdout.
 In Codex mode, the notification sink writes events to the local inbox.
 [app_server.rs](src/codex/app_server.rs) leases events and sends them to an

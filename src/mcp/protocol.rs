@@ -1,7 +1,9 @@
 //! MCP protocol responses: initialize handshake and tool list.
 
-use crate::codex::TransportMode;
-use crate::discord::presence::{ActivityType, OnlineStatus};
+use crate::{
+    discord::presence::{ActivityType, OnlineStatus},
+    harness::HarnessConnection,
+};
 use serde_json::{Value, json};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -14,22 +16,13 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
 
 /// Build the MCP `initialize` response.
 pub(crate) fn initialize_response(
-    mode: TransportMode,
+    harness: &HarnessConnection,
     requested_protocol_version: Option<&str>,
 ) -> Value {
     let protocol_version = requested_protocol_version
         .filter(|requested| SUPPORTED_PROTOCOL_VERSIONS.contains(requested))
         .unwrap_or(LATEST_PROTOCOL_VERSION);
-    let capabilities = match mode {
-        TransportMode::ClaudeCode => json!({
-            "tools": {},
-            "experimental": {
-                "claude/channel": {},
-                "claude/channel/permission": {},
-            }
-        }),
-        TransportMode::Codex => json!({ "tools": {} }),
-    };
+    let capabilities = harness.protocol().capabilities();
     json!({
         "protocolVersion": protocol_version,
         "capabilities": capabilities,
@@ -41,12 +34,12 @@ pub(crate) fn initialize_response(
 }
 
 /// Build the MCP `tools/list` response.
-pub(crate) fn tools_list(mode: TransportMode, evidence_markers_enabled: bool) -> Value {
-    tools_list_with_teams(mode, evidence_markers_enabled, false)
+pub(crate) fn tools_list(harness: &HarnessConnection, evidence_markers_enabled: bool) -> Value {
+    tools_list_with_teams(harness, evidence_markers_enabled, false)
 }
 
 pub(crate) fn tools_list_with_teams(
-    mode: TransportMode,
+    harness: &HarnessConnection,
     evidence_markers_enabled: bool,
     teams_enabled: bool,
 ) -> Value {
@@ -470,66 +463,8 @@ pub(crate) fn tools_list_with_teams(
             })),
         ]
     });
-    if mode == TransportMode::Codex
-        && let Some(tools) = response["tools"].as_array_mut()
-    {
-        tools.extend([
-            tool("bind_codex_thread", "Bind live inbound Discord delivery to this exact Codex thread. Call once at startup and after resuming, forking, or switching conversations. Future events move to the new binding; old backlog is not replayed.", json!({
-                "type": "object",
-                "required": ["thread_id"],
-                "properties": {
-                    "thread_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Exact current CODEX_THREAD_ID; Dione never guesses among loaded threads" }
-                }
-            })),
-            tool("register_event_consumer", "Register this Codex conversation as an event consumer. A consumer may become primary only when no live primary exists; use handoff_event_consumer to switch deliberately.", json!({
-                "type": "object",
-                "required": ["label"],
-                "properties": {
-                    "label": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Human-readable conversation label; this is not an authorization token" },
-                    "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 900 },
-                    "make_primary": { "type": "boolean", "default": false, "description": "Become the primary consumer only if no live primary exists" },
-                    "claim_unassigned": { "type": "boolean", "default": false, "description": "When becoming primary, route currently unassigned events here" }
-                }
-            })),
-            tool("handoff_event_consumer", "Explicitly transfer future inbound delivery from the active primary Codex conversation to another registered consumer.", json!({
-                "type": "object",
-                "required": ["from_consumer_id", "to_consumer_id"],
-                "properties": {
-                    "from_consumer_id": { "type": "string", "description": "Current primary consumer id" },
-                    "to_consumer_id": { "type": "string", "description": "Registered destination consumer id" },
-                    "move_pending": { "type": "boolean", "default": false, "description": "Also move pending events and invalidate their active leases; false routes only future events" }
-                }
-            })),
-            tool("claim_event_consumer", "Make a registered consumer primary after the previous primary has expired or released ownership. Fails while a live primary exists.", json!({
-                "type": "object",
-                "required": ["consumer_id"],
-                "properties": {
-                    "consumer_id": { "type": "string", "description": "Registered consumer becoming primary" },
-                    "claim_orphaned": { "type": "boolean", "default": false, "description": "Route unassigned events and events owned by expired consumers here, invalidating their leases" }
-                }
-            })),
-            tool("next_event", "Wait for and lease the next structured Discord event routed to this registered consumer. Call ack_event after handling it, then call next_event again.", json!({
-                "type": "object",
-                "required": ["consumer_id"],
-                "properties": {
-                    "consumer_id": { "type": "string", "description": "Opaque id returned by register_event_consumer" },
-                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 55, "default": 45 },
-                    "lease_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 120 }
-                }
-            })),
-            tool("ack_event", "Acknowledge a leased Discord event after it has been handled successfully.", json!({
-                "type": "object",
-                "required": ["consumer_id", "delivery_token"],
-                "properties": {
-                    "consumer_id": { "type": "string", "description": "Consumer that owns the lease" },
-                    "delivery_token": { "type": "string", "description": "Opaque token returned by next_event" }
-                }
-            })),
-            tool("event_queue_status", "Inspect the durable Codex event queue without leasing an event.", json!({
-                "type": "object",
-                "properties": {}
-            })),
-        ]);
+    if let Some(tools) = response["tools"].as_array_mut() {
+        tools.extend(harness.protocol().tools());
     }
     if !evidence_markers_enabled {
         for tool in response["tools"].as_array_mut().expect("tools is an array") {
@@ -581,7 +516,7 @@ mod tests {
     use super::*;
 
     fn fetch_messages_schema() -> Value {
-        let list = tools_list(TransportMode::ClaudeCode, false);
+        let list = tools_list(&HarnessConnection::claude(), false);
         list["tools"]
             .as_array()
             .unwrap()
@@ -593,9 +528,10 @@ mod tests {
 
     #[test]
     fn teams_reply_is_discoverable_only_with_a_live_authority() {
-        for mode in [TransportMode::ClaudeCode, TransportMode::Codex] {
+        let (_queue_dir, codex) = crate::mcp::server::test_codex_connection();
+        for harness in [HarnessConnection::claude(), codex] {
             for enabled in [false, true] {
-                let list = tools_list_with_teams(mode, false, enabled);
+                let list = tools_list_with_teams(&harness, false, enabled);
                 let advertised = list["tools"]
                     .as_array()
                     .expect("tools list")
@@ -605,7 +541,7 @@ mod tests {
             }
         }
         assert!(
-            !tools_list(TransportMode::ClaudeCode, false)["tools"]
+            !tools_list(&HarnessConnection::claude(), false)["tools"]
                 .as_array()
                 .expect("tools list")
                 .iter()
@@ -617,7 +553,7 @@ mod tests {
     /// advertised list must fail here, not in a reviewer's client.
     #[test]
     fn presence_tools_are_listed_with_their_schemas() {
-        let list = tools_list(TransportMode::ClaudeCode, false);
+        let list = tools_list(&HarnessConnection::claude(), false);
         let tools = list["tools"].as_array().unwrap();
         let set = tools
             .iter()
@@ -638,7 +574,8 @@ mod tests {
     #[test]
     fn claim_and_citation_handle_schemas_are_exposed_only_when_enabled() {
         for enabled in [false, true] {
-            let list = tools_list(TransportMode::Codex, enabled);
+            let (_queue_dir, harness) = crate::mcp::server::test_codex_connection();
+            let list = tools_list(&harness, enabled);
             for name in ["reply", "send_dm"] {
                 let tool = list["tools"]
                     .as_array()

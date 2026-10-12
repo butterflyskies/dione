@@ -1,10 +1,6 @@
 //! Tool dispatch: routes `tools/call` requests to the correct handler.
 
 use crate::{
-    codex::{
-        CodexThreadId, ConsumerId, DeliveryToken, consumer_ttl, lease_duration, timeout_response,
-        wait_duration,
-    },
     config_store::{ConfigStore, DiscordId},
     discord::{
         ids::Snowflake,
@@ -84,436 +80,570 @@ pub(crate) async fn call_tool(
 ) -> Result<Value, String> {
     let config = crate::config::load_config(&server.state_dir);
 
-    let result = match name {
-        // Durable Codex receive loop
-        "bind_codex_thread" => {
-            let binding = server
-                .codex_thread_binding
-                .as_ref()
-                .ok_or_else(|| "bind_codex_thread is only available in Codex mode".to_string())?;
-            let thread_id = CodexThreadId::parse(parse_str(&args, "thread_id")?)
-                .map_err(|error| error.to_string())?;
-            server
-                .codex_queue
-                .as_ref()
-                .ok_or_else(|| "Codex queue is unavailable".to_string())?
-                .bind_live_thread_and_publish(Some(thread_id.clone()), binding)
-                .await
-                .map_err(|error| error.to_string())?;
-            if binding.receiver_count() == 0 {
-                return Err("Codex live delivery worker is unavailable".to_string());
+    let result = if let Some(result) = server.harness().protocol().call(name, &args).await {
+        result.map_err(|error| error.to_string())?
+    } else {
+        match name {
+            // Messaging
+            "reply" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing content".to_string())?;
+                let reply_to =
+                    parse_optional_id(&args, "reply_to_message_id")?.map(Snowflake::message);
+                let suppress_ping = args
+                    .get("suppress_ping")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let no_rly_hooks = parse_hook_overrides(&args)?;
+                let sentex_handles =
+                    parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
+                messaging_wire::reply(
+                    reply_with_evidence_and_hook_overrides(
+                        &ctx,
+                        channel_id,
+                        content,
+                        reply_to,
+                        ReplyToolOptions {
+                            suppress_ping: ReplyPing::from_suppressed(suppress_ping),
+                            suppress_embeds: LinkPreviews::from_suppressed(
+                                parse_optional_bool(&args, "suppress_embeds")?.unwrap_or(false),
+                            ),
+                            no_rly_hooks: &no_rly_hooks,
+                            sentex_handles: &sentex_handles,
+                        },
+                    )
+                    .await,
+                )
             }
-            json!({ "bound": true, "thread_id": thread_id })
-        }
-        "next_event" => {
-            let queue = server
-                .codex_queue
-                .as_ref()
-                .ok_or_else(|| "next_event is only available in Codex mode".to_string())?;
-            let consumer_id = ConsumerId::parse(parse_str(&args, "consumer_id")?)
-                .map_err(|error| error.to_string())?;
-            let wait = wait_duration(args.get("wait_seconds").and_then(Value::as_u64));
-            let lease = lease_duration(args.get("lease_seconds").and_then(Value::as_u64));
-            match queue
-                .next_event(&consumer_id, wait, lease)
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                Some(event) => serde_json::to_value(event)
-                    .map_err(|error| format!("failed to serialize leased event: {error}"))?,
-                None => timeout_response(),
+            "teams_reply" => {
+                crate::teams::call_reply_tool(server.teams_reply.as_deref(), &args).await?
             }
-        }
-        "ack_event" => {
-            let queue = server
-                .codex_queue
-                .as_ref()
-                .ok_or_else(|| "ack_event is only available in Codex mode".to_string())?;
-            let consumer_id = ConsumerId::parse(parse_str(&args, "consumer_id")?)
-                .map_err(|error| error.to_string())?;
-            let raw_token = parse_str(&args, "delivery_token")?;
-            let token = DeliveryToken::parse(raw_token).map_err(|error| error.to_string())?;
-            queue
-                .acknowledge(&consumer_id, &token)
-                .await
-                .map_err(|error| error.to_string())?;
-            json!({ "acknowledged": true })
-        }
-        "event_queue_status" => {
-            let queue = server
-                .codex_queue
-                .as_ref()
-                .ok_or_else(|| "event_queue_status is only available in Codex mode".to_string())?;
-            serde_json::to_value(queue.status().await)
-                .map_err(|error| format!("failed to serialize queue status: {error}"))?
-        }
-        "register_event_consumer" => {
-            let queue = server.codex_queue.as_ref().ok_or_else(|| {
-                "register_event_consumer is only available in Codex mode".to_string()
-            })?;
-            let label = parse_str(&args, "label")?.trim();
-            if label.is_empty() || label.len() > 120 {
-                return Err("label must contain 1 to 120 characters".to_string());
+            "no_rly" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let handle = HoldHandle::new(parse_str(&args, "handle")?);
+                messaging_wire::release(&handle, release_held(&ctx, &handle).await)
             }
-            let ttl = consumer_ttl(args.get("ttl_seconds").and_then(Value::as_u64));
-            let make_primary = args
-                .get("make_primary")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let claim_unassigned = args
-                .get("claim_unassigned")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let registration = queue
-                .register_consumer(label.to_owned(), ttl, make_primary, claim_unassigned)
-                .await
-                .map_err(|error| error.to_string())?;
-            serde_json::to_value(registration)
-                .map_err(|error| format!("failed to serialize consumer registration: {error}"))?
-        }
-        "handoff_event_consumer" => {
-            let queue = server.codex_queue.as_ref().ok_or_else(|| {
-                "handoff_event_consumer is only available in Codex mode".to_string()
-            })?;
-            let from = ConsumerId::parse(parse_str(&args, "from_consumer_id")?)
-                .map_err(|error| error.to_string())?;
-            let to = ConsumerId::parse(parse_str(&args, "to_consumer_id")?)
-                .map_err(|error| error.to_string())?;
-            let move_pending = args
-                .get("move_pending")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let result = queue
-                .handoff(&from, &to, move_pending)
-                .await
-                .map_err(|error| error.to_string())?;
-            serde_json::to_value(result)
-                .map_err(|error| format!("failed to serialize consumer handoff: {error}"))?
-        }
-        "claim_event_consumer" => {
-            let queue = server.codex_queue.as_ref().ok_or_else(|| {
-                "claim_event_consumer is only available in Codex mode".to_string()
-            })?;
-            let consumer_id = ConsumerId::parse(parse_str(&args, "consumer_id")?)
-                .map_err(|error| error.to_string())?;
-            let claim_orphaned = args
-                .get("claim_orphaned")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let claimed_events = queue
-                .claim_primary(&consumer_id, claim_orphaned)
-                .await
-                .map_err(|error| error.to_string())?;
-            json!({
-                "primary_consumer_id": consumer_id,
-                "claimed_events": claimed_events
-            })
-        }
+            "rephrase" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let handle = HoldHandle::new(parse_str(&args, "handle")?);
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing content".to_string())?;
+                messaging_wire::rephrase(&handle, rephrase_held(&ctx, &handle, content).await)
+            }
+            "no_rly_stats" => {
+                let ctx = server.no_rly_ctx(config.clone());
+                // A present-but-wrong-type filter arg is a caller error, not a
+                // silent "no filter" — otherwise `since_days: "7"` returns all-time
+                // stats presented as if filtered.
+                let since_days = optional_u64(&args, "since_days")?;
+                let outcome = optional_str(&args, "outcome")?;
+                let pattern = optional_str(&args, "pattern")?;
+                no_rly_stats(&ctx, since_days, outcome, pattern).await
+            }
+            "no_rly_condense" => {
+                let ctx = server.no_rly_ctx(config.clone());
+                let older_than_days = args.get("older_than_days").and_then(Value::as_u64);
+                no_rly_condense(&ctx, older_than_days).await
+            }
+            "no_rly_vacuum" => {
+                let ctx = server.no_rly_ctx(config.clone());
+                let older_than_days = args.get("older_than_days").and_then(Value::as_u64);
+                no_rly_vacuum(&ctx, older_than_days).await
+            }
+            "react" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_id(&args, "message_id")?.message();
+                let emoji = args
+                    .get("emoji")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing emoji".to_string())?;
+                messaging_wire::unit(discord_react(&ctx, channel_id, message_id, emoji).await)
+            }
+            "edit_message" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_id(&args, "message_id")?.message();
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing content".to_string())?;
+                let no_rly_hooks = parse_hook_overrides(&args)?;
+                messaging_wire::message(
+                    edit_message_with_embed_control(
+                        &ctx,
+                        channel_id,
+                        message_id,
+                        content,
+                        &no_rly_hooks,
+                        parse_optional_bool(&args, "suppress_embeds")?,
+                    )
+                    .await,
+                )
+            }
+            "fetch_messages" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let before = parse_strict_optional_id(&args, "before")?.map(|s| s.message());
+                let after = parse_strict_optional_id(&args, "after")?.map(|s| s.message());
+                let limit = parse_limit(&args, 20);
+                query_wire::fetched(fetch_messages(&ctx, channel_id, before, after, limit).await)
+            }
+            "fetch_new_since" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let after_message_id = parse_id(&args, "after_message_id")?.message();
+                let limit = parse_limit(&args, 20);
+                query_wire::new_since(
+                    fetch_new_since(&ctx, channel_id, after_message_id, limit).await,
+                )
+            }
+            "fetch_pins" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                query_wire::pins(fetch_pins(&ctx, channel_id).await)
+            }
+            "download_attachment" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_id(&args, "message_id")?.message();
+                query_wire::downloaded(download_attachment(&ctx, channel_id, message_id).await)
+            }
+            "get_message" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_id(&args, "message_id")?.message();
+                query_wire::retrieved(get_message(&ctx, channel_id, message_id).await)
+            }
+            "search_messages" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let guild_id = parse_id(&args, "guild_id")?.guild();
+                match search_wire::parse_request(guild_id, args)? {
+                    Ok(request) => search_wire::result(search_messages(&ctx, request).await),
+                    Err(error) => search_wire::invalid_request(error),
+                }
+            }
 
-        // Messaging
-        "reply" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing content".to_string())?;
-            let reply_to = parse_optional_id(&args, "reply_to_message_id")?.map(Snowflake::message);
-            let suppress_ping = args
-                .get("suppress_ping")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let no_rly_hooks = parse_hook_overrides(&args)?;
-            let sentex_handles =
-                parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
-            messaging_wire::reply(
-                reply_with_evidence_and_hook_overrides(
-                    &ctx,
-                    channel_id,
-                    content,
-                    reply_to,
-                    ReplyToolOptions {
-                        suppress_ping: ReplyPing::from_suppressed(suppress_ping),
-                        suppress_embeds: LinkPreviews::from_suppressed(
+            "send_file" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let file_path = args
+                    .get("file_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing file_path".to_string())?;
+                let caption = args.get("caption").and_then(Value::as_str);
+                let no_rly_hooks = parse_hook_overrides(&args)?;
+                messaging_wire::message(
+                    send_file_with_hook_overrides(
+                        &ctx,
+                        channel_id,
+                        file_path,
+                        caption,
+                        &no_rly_hooks,
+                    )
+                    .await,
+                )
+            }
+
+            "send_dm" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let user_id = parse_id(&args, "user_id")?.user();
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing content".to_string())?;
+                let no_rly_hooks = parse_hook_overrides(&args)?;
+                let sentex_handles =
+                    parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
+                messaging_wire::dm(
+                    send_dm_with_evidence_and_hook_overrides(
+                        &ctx,
+                        user_id,
+                        content,
+                        &no_rly_hooks,
+                        &sentex_handles,
+                        LinkPreviews::from_suppressed(
                             parse_optional_bool(&args, "suppress_embeds")?.unwrap_or(false),
                         ),
-                        no_rly_hooks: &no_rly_hooks,
-                        sentex_handles: &sentex_handles,
-                    },
-                )
-                .await,
-            )
-        }
-        "teams_reply" => {
-            crate::teams::call_reply_tool(server.teams_reply.as_deref(), &args).await?
-        }
-        "no_rly" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let handle = HoldHandle::new(parse_str(&args, "handle")?);
-            messaging_wire::release(&handle, release_held(&ctx, &handle).await)
-        }
-        "rephrase" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let handle = HoldHandle::new(parse_str(&args, "handle")?);
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing content".to_string())?;
-            messaging_wire::rephrase(&handle, rephrase_held(&ctx, &handle, content).await)
-        }
-        "no_rly_stats" => {
-            let ctx = server.no_rly_ctx(config.clone());
-            // A present-but-wrong-type filter arg is a caller error, not a
-            // silent "no filter" — otherwise `since_days: "7"` returns all-time
-            // stats presented as if filtered.
-            let since_days = optional_u64(&args, "since_days")?;
-            let outcome = optional_str(&args, "outcome")?;
-            let pattern = optional_str(&args, "pattern")?;
-            no_rly_stats(&ctx, since_days, outcome, pattern).await
-        }
-        "no_rly_condense" => {
-            let ctx = server.no_rly_ctx(config.clone());
-            let older_than_days = args.get("older_than_days").and_then(Value::as_u64);
-            no_rly_condense(&ctx, older_than_days).await
-        }
-        "no_rly_vacuum" => {
-            let ctx = server.no_rly_ctx(config.clone());
-            let older_than_days = args.get("older_than_days").and_then(Value::as_u64);
-            no_rly_vacuum(&ctx, older_than_days).await
-        }
-        "react" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_id(&args, "message_id")?.message();
-            let emoji = args
-                .get("emoji")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing emoji".to_string())?;
-            messaging_wire::unit(discord_react(&ctx, channel_id, message_id, emoji).await)
-        }
-        "edit_message" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_id(&args, "message_id")?.message();
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing content".to_string())?;
-            let no_rly_hooks = parse_hook_overrides(&args)?;
-            messaging_wire::message(
-                edit_message_with_embed_control(
-                    &ctx,
-                    channel_id,
-                    message_id,
-                    content,
-                    &no_rly_hooks,
-                    parse_optional_bool(&args, "suppress_embeds")?,
-                )
-                .await,
-            )
-        }
-        "fetch_messages" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let before = parse_strict_optional_id(&args, "before")?.map(|s| s.message());
-            let after = parse_strict_optional_id(&args, "after")?.map(|s| s.message());
-            let limit = parse_limit(&args, 20);
-            query_wire::fetched(fetch_messages(&ctx, channel_id, before, after, limit).await)
-        }
-        "fetch_new_since" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let after_message_id = parse_id(&args, "after_message_id")?.message();
-            let limit = parse_limit(&args, 20);
-            query_wire::new_since(fetch_new_since(&ctx, channel_id, after_message_id, limit).await)
-        }
-        "fetch_pins" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            query_wire::pins(fetch_pins(&ctx, channel_id).await)
-        }
-        "download_attachment" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_id(&args, "message_id")?.message();
-            query_wire::downloaded(download_attachment(&ctx, channel_id, message_id).await)
-        }
-        "get_message" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_id(&args, "message_id")?.message();
-            query_wire::retrieved(get_message(&ctx, channel_id, message_id).await)
-        }
-        "search_messages" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let guild_id = parse_id(&args, "guild_id")?.guild();
-            match search_wire::parse_request(guild_id, args)? {
-                Ok(request) => search_wire::result(search_messages(&ctx, request).await),
-                Err(error) => search_wire::invalid_request(error),
-            }
-        }
-
-        "send_file" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let file_path = args
-                .get("file_path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing file_path".to_string())?;
-            let caption = args.get("caption").and_then(Value::as_str);
-            let no_rly_hooks = parse_hook_overrides(&args)?;
-            messaging_wire::message(
-                send_file_with_hook_overrides(&ctx, channel_id, file_path, caption, &no_rly_hooks)
+                    )
                     .await,
-            )
-        }
-
-        "send_dm" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let user_id = parse_id(&args, "user_id")?.user();
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing content".to_string())?;
-            let no_rly_hooks = parse_hook_overrides(&args)?;
-            let sentex_handles =
-                parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
-            messaging_wire::dm(
-                send_dm_with_evidence_and_hook_overrides(
-                    &ctx,
-                    user_id,
-                    content,
-                    &no_rly_hooks,
-                    &sentex_handles,
-                    LinkPreviews::from_suppressed(
-                        parse_optional_bool(&args, "suppress_embeds")?.unwrap_or(false),
-                    ),
                 )
-                .await,
-            )
-        }
+            }
 
-        "list_guilds" => {
-            let ctx = server.introspection_ctx(config.clone());
-            introspection_wire::guilds(introspection::list_guilds(&ctx).await)
-        }
-        "list_channels" => {
-            let ctx = server.introspection_ctx(config.clone());
-            let guild_id = parse_id(&args, "guild_id")?.guild();
-            introspection_wire::channels(introspection::list_channels(&ctx, guild_id).await)
-        }
-        "get_channel" => {
-            let ctx = server.introspection_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            introspection_wire::channel(introspection::get_channel(&ctx, channel_id).await)
-        }
-        "get_user" => {
-            let ctx = server.introspection_ctx(config.clone());
-            let user_id = parse_id(&args, "user_id")?.user();
-            introspection_wire::user(introspection::get_user(&ctx, user_id).await)
-        }
-        "get_member" => {
-            let ctx = server.introspection_ctx(config.clone());
-            let guild_id = parse_id(&args, "guild_id")?.guild();
-            let user_id = parse_id(&args, "user_id")?.user();
-            introspection_wire::member(introspection::get_member(&ctx, guild_id, user_id).await)
-        }
-        "list_roles" => {
-            let ctx = server.introspection_ctx(config.clone());
-            let guild_id = parse_id(&args, "guild_id")?.guild();
-            introspection_wire::roles(introspection::list_roles(&ctx, guild_id).await)
-        }
-        "list_emojis" => {
-            let ctx = server.introspection_ctx(config.clone());
-            let guild_id = parse_id(&args, "guild_id")?.guild();
-            introspection_wire::emojis(introspection::list_emojis(&ctx, guild_id).await)
-        }
+            "list_guilds" => {
+                let ctx = server.introspection_ctx(config.clone());
+                introspection_wire::guilds(introspection::list_guilds(&ctx).await)
+            }
+            "list_channels" => {
+                let ctx = server.introspection_ctx(config.clone());
+                let guild_id = parse_id(&args, "guild_id")?.guild();
+                introspection_wire::channels(introspection::list_channels(&ctx, guild_id).await)
+            }
+            "get_channel" => {
+                let ctx = server.introspection_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                introspection_wire::channel(introspection::get_channel(&ctx, channel_id).await)
+            }
+            "get_user" => {
+                let ctx = server.introspection_ctx(config.clone());
+                let user_id = parse_id(&args, "user_id")?.user();
+                introspection_wire::user(introspection::get_user(&ctx, user_id).await)
+            }
+            "get_member" => {
+                let ctx = server.introspection_ctx(config.clone());
+                let guild_id = parse_id(&args, "guild_id")?.guild();
+                let user_id = parse_id(&args, "user_id")?.user();
+                introspection_wire::member(introspection::get_member(&ctx, guild_id, user_id).await)
+            }
+            "list_roles" => {
+                let ctx = server.introspection_ctx(config.clone());
+                let guild_id = parse_id(&args, "guild_id")?.guild();
+                introspection_wire::roles(introspection::list_roles(&ctx, guild_id).await)
+            }
+            "list_emojis" => {
+                let ctx = server.introspection_ctx(config.clone());
+                let guild_id = parse_id(&args, "guild_id")?.guild();
+                introspection_wire::emojis(introspection::list_emojis(&ctx, guild_id).await)
+            }
 
-        // Management
-        "pin_message" => {
-            let ctx = server.management_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_id(&args, "message_id")?.message();
-            management_wire::mutation(
-                mutate_message(
-                    &ctx,
-                    MessageCommand {
-                        channel: channel_id,
-                        message: message_id,
-                        action: MessageAction::Pin,
-                    },
+            // Management
+            "pin_message" => {
+                let ctx = server.management_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_id(&args, "message_id")?.message();
+                management_wire::mutation(
+                    mutate_message(
+                        &ctx,
+                        MessageCommand {
+                            channel: channel_id,
+                            message: message_id,
+                            action: MessageAction::Pin,
+                        },
+                    )
+                    .await,
                 )
-                .await,
-            )
-        }
-        "unpin_message" => {
-            let ctx = server.management_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_id(&args, "message_id")?.message();
-            management_wire::mutation(
-                mutate_message(
-                    &ctx,
-                    MessageCommand {
-                        channel: channel_id,
-                        message: message_id,
-                        action: MessageAction::Unpin,
-                    },
+            }
+            "unpin_message" => {
+                let ctx = server.management_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_id(&args, "message_id")?.message();
+                management_wire::mutation(
+                    mutate_message(
+                        &ctx,
+                        MessageCommand {
+                            channel: channel_id,
+                            message: message_id,
+                            action: MessageAction::Unpin,
+                        },
+                    )
+                    .await,
                 )
-                .await,
-            )
-        }
-        "create_thread" => {
-            let ctx = server.management_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_optional_id(&args, "message_id")?.map(Snowflake::message);
-            let name = args
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing name".to_string())?;
-            management_wire::thread(create_thread(&ctx, channel_id, message_id, name).await)
-        }
-        "delete_message" => {
-            let ctx = server.management_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let message_id = parse_id(&args, "message_id")?.message();
-            management_wire::mutation(
-                mutate_message(
-                    &ctx,
-                    MessageCommand {
-                        channel: channel_id,
-                        message: message_id,
-                        action: MessageAction::Delete,
-                    },
+            }
+            "create_thread" => {
+                let ctx = server.management_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_optional_id(&args, "message_id")?.map(Snowflake::message);
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing name".to_string())?;
+                management_wire::thread(create_thread(&ctx, channel_id, message_id, name).await)
+            }
+            "delete_message" => {
+                let ctx = server.management_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let message_id = parse_id(&args, "message_id")?.message();
+                management_wire::mutation(
+                    mutate_message(
+                        &ctx,
+                        MessageCommand {
+                            channel: channel_id,
+                            message: message_id,
+                            action: MessageAction::Delete,
+                        },
+                    )
+                    .await,
                 )
-                .await,
-            )
-        }
+            }
 
-        // Access
-        "list_access_requests" => {
-            let ctx = server.access_ctx(config.clone());
-            access_wire::requests(ctx.list().await)
-        }
-        "approve_access" => {
-            check_admin_gate(&config)?;
-            let ctx = server.access_ctx(config.clone());
-            let user_id = parse_id(&args, "user_id")?.user();
-            access_wire::approval(ctx.approve(user_id).await)
-        }
-        "deny_access" => {
-            check_admin_gate(&config)?;
-            let ctx = server.access_ctx(config.clone());
-            let user_id = parse_id(&args, "user_id")?.user();
-            access_wire::denial(ctx.deny(user_id).await)
-        }
+            // Access
+            "list_access_requests" => {
+                let ctx = server.access_ctx(config.clone());
+                access_wire::requests(ctx.list().await)
+            }
+            "approve_access" => {
+                check_admin_gate(&config)?;
+                let ctx = server.access_ctx(config.clone());
+                let user_id = parse_id(&args, "user_id")?.user();
+                access_wire::approval(ctx.approve(user_id).await)
+            }
+            "deny_access" => {
+                check_admin_gate(&config)?;
+                let ctx = server.access_ctx(config.clone());
+                let user_id = parse_id(&args, "user_id")?.user();
+                access_wire::denial(ctx.deny(user_id).await)
+            }
 
-        // Config management — read-only (no ConfigStore mutation needed)
-        "list_config_channels" => {
-            let mut result = ConfigStore::list_channels(&server.state_dir);
-            // Annotate with active guild mutes so the caller sees muted guilds
-            // alongside the channel list (channels don't carry guild_id, so
-            // per-channel annotation isn't possible).
-            if let Some(store) = crate::mute_store::global() {
+            // Config management — read-only (no ConfigStore mutation needed)
+            "list_config_channels" => {
+                let mut result = ConfigStore::list_channels(&server.state_dir);
+                // Annotate with active guild mutes so the caller sees muted guilds
+                // alongside the channel list (channels don't carry guild_id, so
+                // per-channel annotation isn't possible).
+                if let Some(store) = crate::mute_store::global() {
+                    let now = store.now();
+                    let mutes: Vec<Value> = store
+                        .list_muted()
+                        .into_iter()
+                        .map(|m| {
+                            json!({
+                                "guild_id": m.guild_id.to_string(),
+                                "muted_until": m.muted_until.to_rfc3339(),
+                                "remaining_seconds": m.remaining_seconds(now),
+                                "cutoff_event_id": m.cutoff_event_id,
+                            })
+                        })
+                        .collect();
+                    if !mutes.is_empty() {
+                        result["guild_mutes"] = json!(mutes);
+                    }
+                }
+                result
+            }
+            "get_access_config" => ConfigStore::get_access(&server.state_dir),
+            "attention" => {
+                let command: crate::attention::control::AttentionCommand =
+                    serde_json::from_value(args.clone())
+                        .map_err(|error| format!("invalid attention command: {error}"))?;
+                crate::attention::control::execute(
+                    server.attention.clone(),
+                    command,
+                    !config.access.admin_only_mutations,
+                )
+                .await?
+            }
+
+            // Config management — mutations (serialized through ConfigRuntime, admin-gated)
+            "add_channel" => {
+                check_admin_gate(&config)?;
+                let id = parse_str(&args, "id")?.to_owned();
+                let response_id = id.clone();
+                DiscordId::parse(&id)?;
+                let require_mention = args.get("require_mention").and_then(Value::as_bool);
+                let allow_from = parse_string_array(&args, "allow_from").unwrap_or_default();
+                for af in &allow_from {
+                    DiscordId::parse(af)?;
+                }
+                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                    .mutate(move |editor| {
+                        editor.add_channel_entry(&id, require_mention.unwrap_or(true), allow_from)
+                    })
+                    .await
+                {
+                    Ok(outcome) => mutation_receipt_with(outcome, "id", response_id),
+                    Err(e) => json!({ "error": e.to_string() }),
+                }
+            }
+            "remove_channel" => {
+                check_admin_gate(&config)?;
+                let id = parse_str(&args, "id")?.to_owned();
+                let response_id = id.clone();
+                DiscordId::parse(&id)?;
+                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                    .mutate(move |editor| editor.remove_channel_entry(&id))
+                    .await
+                {
+                    Ok(outcome) => mutation_receipt_with(outcome, "id", response_id),
+                    Err(e) => json!({ "error": e.to_string() }),
+                }
+            }
+            "update_channel" => {
+                check_admin_gate(&config)?;
+                let id = parse_str(&args, "id")?.to_owned();
+                let response_id = id.clone();
+                DiscordId::parse(&id)?;
+                let require_mention = args.get("require_mention").and_then(Value::as_bool);
+                let allow_from = parse_string_array(&args, "allow_from");
+                if require_mention.is_none() && allow_from.is_none() {
+                    json!({ "error": "at least one of require_mention or allow_from must be provided" })
+                } else {
+                    if let Some(ref af) = allow_from {
+                        for entry in af {
+                            DiscordId::parse(entry)?;
+                        }
+                    }
+                    match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                        .mutate(move |editor| {
+                            editor.update_channel_entry(&id, require_mention, allow_from)
+                        })
+                        .await
+                    {
+                        Ok(outcome) => mutation_receipt_with(outcome, "id", response_id),
+                        Err(e) => json!({ "error": e.to_string() }),
+                    }
+                }
+            }
+            "update_dm_policy" => {
+                check_admin_gate(&config)?;
+                let policy = parse_str(&args, "policy")?.to_owned();
+                let response_policy = policy.clone();
+                if !matches!(policy.as_str(), "drop" | "queue" | "disabled") {
+                    json!({ "error": format!("invalid dm_policy: {policy}; must be one of: drop, queue, disabled") })
+                } else {
+                    match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                        .mutate(move |editor| {
+                            editor.set_dm_policy(&policy);
+                            Ok(())
+                        })
+                        .await
+                    {
+                        Ok(outcome) => mutation_receipt_with(outcome, "dm_policy", response_policy),
+                        Err(e) => json!({ "error": e.to_string() }),
+                    }
+                }
+            }
+            "add_allow_from" => {
+                check_admin_gate(&config)?;
+                let user_id = parse_str(&args, "user_id")?.to_owned();
+                let response_user_id = user_id.clone();
+                DiscordId::parse(&user_id)?;
+                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                    .mutate(move |editor| editor.add_to_allow_from(&user_id))
+                    .await
+                {
+                    Ok(outcome) => mutation_receipt_with(outcome, "user_id", response_user_id),
+                    Err(e) => json!({ "error": e.to_string() }),
+                }
+            }
+            "remove_allow_from" => {
+                check_admin_gate(&config)?;
+                let user_id = parse_str(&args, "user_id")?.to_owned();
+                let response_user_id = user_id.clone();
+                DiscordId::parse(&user_id)?;
+                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                    .mutate(move |editor| editor.remove_from_allow_from(&user_id))
+                    .await
+                {
+                    Ok(outcome) => mutation_receipt_with(outcome, "user_id", response_user_id),
+                    Err(e) => json!({ "error": e.to_string() }),
+                }
+            }
+
+            // Bot state
+            "send_typing" => {
+                let ctx = server.typing_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                presence_wire::typing(send_typing(&ctx, channel_id).await)
+            }
+            "get_presence" => presence_wire::get(server.presence.snapshot().await),
+            "set_presence" => match presence_wire::parse_request(&args) {
+                Ok(request) => presence_wire::set(server.presence.set(request).await),
+                Err(error) => json!({ "error": error.to_string() }),
+            },
+
+            // Rendering
+            "render_latex" => {
+                let latex = args
+                    .get("latex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing latex".to_string())?;
+                render_wire::file(rendering::render_file(latex))
+            }
+            "render_latex_to_channel" => {
+                let ctx = server.messaging_ctx(config.clone());
+                let channel_id = parse_id(&args, "channel_id")?.channel();
+                let latex = args
+                    .get("latex")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing latex".to_string())?;
+                let caption = args.get("caption").and_then(Value::as_str);
+                let no_rly_hooks = parse_hook_overrides(&args)?;
+                render_wire::channel(
+                    render_to_channel(&ctx, channel_id, latex, caption, &no_rly_hooks).await,
+                )
+            }
+
+            // Diagnostics
+            "reload_config" => {
+                check_admin_gate(&config)?;
+                // Async entry: serialized under the config writer, file I/O on
+                // the blocking pool — never blocks the async runtime.
+                let (_, error) = crate::config::ConfigRuntime::new(server.state_dir.clone())
+                    .reload()
+                    .await;
+                match error {
+                    Some(e) => json!({ "error": e }),
+                    None => json!({ "ok": true }),
+                }
+            }
+            "get_version" => get_version().await,
+
+            // Guild mute management (admin-gated)
+            "mute_server" => {
+                check_admin_gate(&config)?;
+                let guild_id_str = parse_str(&args, "guild_id")?;
+                DiscordId::parse(guild_id_str)?;
+                let guild_id: u64 = guild_id_str
+                    .parse()
+                    .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
+                let ttl_minutes = args
+                    .get("ttl_minutes")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing or invalid ttl_minutes".to_string())?;
+                if ttl_minutes == 0 {
+                    return Err("ttl_minutes must be at least 1".to_string());
+                }
+                if ttl_minutes > crate::mute_store::MAX_TTL_MINUTES {
+                    return Err(format!(
+                        "ttl_minutes ({ttl_minutes}) exceeds maximum ({})",
+                        crate::mute_store::MAX_TTL_MINUTES,
+                    ));
+                }
+                let reason = args.get("reason").and_then(Value::as_str).map(String::from);
+                let store = crate::mute_store::global()
+                    .ok_or_else(|| "mute store not initialized".to_string())?;
+                match store
+                    .mute_guild(guild_id, ttl_minutes, "admin".into(), reason)
+                    .await
+                {
+                    Ok(mute) => json!({
+                        "ok": true,
+                        "guild_id": guild_id.to_string(),
+                        "muted_until": mute.muted_until.to_rfc3339(),
+                        "remaining_seconds": mute.remaining_seconds(store.now()),
+                        "cutoff_event_id": mute.cutoff_event_id,
+                    }),
+                    Err(e) => json!({ "error": e }),
+                }
+            }
+            "unmute_server" => {
+                check_admin_gate(&config)?;
+                let guild_id_str = parse_str(&args, "guild_id")?;
+                DiscordId::parse(guild_id_str)?;
+                let guild_id: u64 = guild_id_str
+                    .parse()
+                    .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
+                let store = crate::mute_store::global()
+                    .ok_or_else(|| "mute store not initialized".to_string())?;
+                match store.unmute_guild(guild_id).await {
+                    Ok(mute) => json!({
+                        "ok": true,
+                        "guild_id": guild_id.to_string(),
+                        "was_muted_until": mute.muted_until.to_rfc3339(),
+                    }),
+                    Err(e) => json!({ "error": e }),
+                }
+            }
+            "list_muted_servers" => {
+                check_admin_gate(&config)?;
+                let store = crate::mute_store::global()
+                    .ok_or_else(|| "mute store not initialized".to_string())?;
                 let now = store.now();
                 let mutes: Vec<Value> = store
                     .list_muted()
@@ -522,281 +652,35 @@ pub(crate) async fn call_tool(
                         json!({
                             "guild_id": m.guild_id.to_string(),
                             "muted_until": m.muted_until.to_rfc3339(),
+                            "muted_at": m.muted_at.to_rfc3339(),
+                            "muted_by": m.muted_by,
+                            "reason": m.reason,
                             "remaining_seconds": m.remaining_seconds(now),
                             "cutoff_event_id": m.cutoff_event_id,
                         })
                     })
                     .collect();
-                if !mutes.is_empty() {
-                    result["guild_mutes"] = json!(mutes);
-                }
+                json!({ "muted_servers": mutes })
             }
-            result
-        }
-        "get_access_config" => ConfigStore::get_access(&server.state_dir),
-        "attention" => {
-            let command: crate::attention::control::AttentionCommand =
-                serde_json::from_value(args.clone())
-                    .map_err(|error| format!("invalid attention command: {error}"))?;
-            crate::attention::control::execute(
-                server.attention.clone(),
-                command,
-                !config.access.admin_only_mutations,
-            )
-            .await?
-        }
+            "set_trace_level" => {
+                let ctx = server.diagnostics_ctx();
+                let filter = args
+                    .get("filter")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing filter".to_string())?;
+                set_trace_level(&ctx, filter).await
+            }
+            "set_stderr_level" => {
+                let ctx = server.diagnostics_ctx();
+                let filter = args
+                    .get("filter")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing filter".to_string())?;
+                set_stderr_level(&ctx, filter).await
+            }
 
-        // Config management — mutations (serialized through ConfigRuntime, admin-gated)
-        "add_channel" => {
-            check_admin_gate(&config)?;
-            let id = parse_str(&args, "id")?.to_owned();
-            let response_id = id.clone();
-            DiscordId::parse(&id)?;
-            let require_mention = args.get("require_mention").and_then(Value::as_bool);
-            let allow_from = parse_string_array(&args, "allow_from").unwrap_or_default();
-            for af in &allow_from {
-                DiscordId::parse(af)?;
-            }
-            match crate::config::ConfigRuntime::new(server.state_dir.clone())
-                .mutate(move |editor| {
-                    editor.add_channel_entry(&id, require_mention.unwrap_or(true), allow_from)
-                })
-                .await
-            {
-                Ok(outcome) => mutation_receipt_with(outcome, "id", response_id),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
+            unknown => return Err(format!("unknown tool: {unknown}")),
         }
-        "remove_channel" => {
-            check_admin_gate(&config)?;
-            let id = parse_str(&args, "id")?.to_owned();
-            let response_id = id.clone();
-            DiscordId::parse(&id)?;
-            match crate::config::ConfigRuntime::new(server.state_dir.clone())
-                .mutate(move |editor| editor.remove_channel_entry(&id))
-                .await
-            {
-                Ok(outcome) => mutation_receipt_with(outcome, "id", response_id),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
-        }
-        "update_channel" => {
-            check_admin_gate(&config)?;
-            let id = parse_str(&args, "id")?.to_owned();
-            let response_id = id.clone();
-            DiscordId::parse(&id)?;
-            let require_mention = args.get("require_mention").and_then(Value::as_bool);
-            let allow_from = parse_string_array(&args, "allow_from");
-            if require_mention.is_none() && allow_from.is_none() {
-                json!({ "error": "at least one of require_mention or allow_from must be provided" })
-            } else {
-                if let Some(ref af) = allow_from {
-                    for entry in af {
-                        DiscordId::parse(entry)?;
-                    }
-                }
-                match crate::config::ConfigRuntime::new(server.state_dir.clone())
-                    .mutate(move |editor| {
-                        editor.update_channel_entry(&id, require_mention, allow_from)
-                    })
-                    .await
-                {
-                    Ok(outcome) => mutation_receipt_with(outcome, "id", response_id),
-                    Err(e) => json!({ "error": e.to_string() }),
-                }
-            }
-        }
-        "update_dm_policy" => {
-            check_admin_gate(&config)?;
-            let policy = parse_str(&args, "policy")?.to_owned();
-            let response_policy = policy.clone();
-            if !matches!(policy.as_str(), "drop" | "queue" | "disabled") {
-                json!({ "error": format!("invalid dm_policy: {policy}; must be one of: drop, queue, disabled") })
-            } else {
-                match crate::config::ConfigRuntime::new(server.state_dir.clone())
-                    .mutate(move |editor| {
-                        editor.set_dm_policy(&policy);
-                        Ok(())
-                    })
-                    .await
-                {
-                    Ok(outcome) => mutation_receipt_with(outcome, "dm_policy", response_policy),
-                    Err(e) => json!({ "error": e.to_string() }),
-                }
-            }
-        }
-        "add_allow_from" => {
-            check_admin_gate(&config)?;
-            let user_id = parse_str(&args, "user_id")?.to_owned();
-            let response_user_id = user_id.clone();
-            DiscordId::parse(&user_id)?;
-            match crate::config::ConfigRuntime::new(server.state_dir.clone())
-                .mutate(move |editor| editor.add_to_allow_from(&user_id))
-                .await
-            {
-                Ok(outcome) => mutation_receipt_with(outcome, "user_id", response_user_id),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
-        }
-        "remove_allow_from" => {
-            check_admin_gate(&config)?;
-            let user_id = parse_str(&args, "user_id")?.to_owned();
-            let response_user_id = user_id.clone();
-            DiscordId::parse(&user_id)?;
-            match crate::config::ConfigRuntime::new(server.state_dir.clone())
-                .mutate(move |editor| editor.remove_from_allow_from(&user_id))
-                .await
-            {
-                Ok(outcome) => mutation_receipt_with(outcome, "user_id", response_user_id),
-                Err(e) => json!({ "error": e.to_string() }),
-            }
-        }
-
-        // Bot state
-        "send_typing" => {
-            let ctx = server.typing_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            presence_wire::typing(send_typing(&ctx, channel_id).await)
-        }
-        "get_presence" => presence_wire::get(server.presence.snapshot().await),
-        "set_presence" => match presence_wire::parse_request(&args) {
-            Ok(request) => presence_wire::set(server.presence.set(request).await),
-            Err(error) => json!({ "error": error.to_string() }),
-        },
-
-        // Rendering
-        "render_latex" => {
-            let latex = args
-                .get("latex")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing latex".to_string())?;
-            render_wire::file(rendering::render_file(latex))
-        }
-        "render_latex_to_channel" => {
-            let ctx = server.messaging_ctx(config.clone());
-            let channel_id = parse_id(&args, "channel_id")?.channel();
-            let latex = args
-                .get("latex")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing latex".to_string())?;
-            let caption = args.get("caption").and_then(Value::as_str);
-            let no_rly_hooks = parse_hook_overrides(&args)?;
-            render_wire::channel(
-                render_to_channel(&ctx, channel_id, latex, caption, &no_rly_hooks).await,
-            )
-        }
-
-        // Diagnostics
-        "reload_config" => {
-            check_admin_gate(&config)?;
-            // Async entry: serialized under the config writer, file I/O on
-            // the blocking pool — never blocks the async runtime.
-            let (_, error) = crate::config::ConfigRuntime::new(server.state_dir.clone())
-                .reload()
-                .await;
-            match error {
-                Some(e) => json!({ "error": e }),
-                None => json!({ "ok": true }),
-            }
-        }
-        "get_version" => get_version().await,
-
-        // Guild mute management (admin-gated)
-        "mute_server" => {
-            check_admin_gate(&config)?;
-            let guild_id_str = parse_str(&args, "guild_id")?;
-            DiscordId::parse(guild_id_str)?;
-            let guild_id: u64 = guild_id_str
-                .parse()
-                .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
-            let ttl_minutes = args
-                .get("ttl_minutes")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "missing or invalid ttl_minutes".to_string())?;
-            if ttl_minutes == 0 {
-                return Err("ttl_minutes must be at least 1".to_string());
-            }
-            if ttl_minutes > crate::mute_store::MAX_TTL_MINUTES {
-                return Err(format!(
-                    "ttl_minutes ({ttl_minutes}) exceeds maximum ({})",
-                    crate::mute_store::MAX_TTL_MINUTES,
-                ));
-            }
-            let reason = args.get("reason").and_then(Value::as_str).map(String::from);
-            let store = crate::mute_store::global()
-                .ok_or_else(|| "mute store not initialized".to_string())?;
-            match store
-                .mute_guild(guild_id, ttl_minutes, "admin".into(), reason)
-                .await
-            {
-                Ok(mute) => json!({
-                    "ok": true,
-                    "guild_id": guild_id.to_string(),
-                    "muted_until": mute.muted_until.to_rfc3339(),
-                    "remaining_seconds": mute.remaining_seconds(store.now()),
-                    "cutoff_event_id": mute.cutoff_event_id,
-                }),
-                Err(e) => json!({ "error": e }),
-            }
-        }
-        "unmute_server" => {
-            check_admin_gate(&config)?;
-            let guild_id_str = parse_str(&args, "guild_id")?;
-            DiscordId::parse(guild_id_str)?;
-            let guild_id: u64 = guild_id_str
-                .parse()
-                .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
-            let store = crate::mute_store::global()
-                .ok_or_else(|| "mute store not initialized".to_string())?;
-            match store.unmute_guild(guild_id).await {
-                Ok(mute) => json!({
-                    "ok": true,
-                    "guild_id": guild_id.to_string(),
-                    "was_muted_until": mute.muted_until.to_rfc3339(),
-                }),
-                Err(e) => json!({ "error": e }),
-            }
-        }
-        "list_muted_servers" => {
-            check_admin_gate(&config)?;
-            let store = crate::mute_store::global()
-                .ok_or_else(|| "mute store not initialized".to_string())?;
-            let now = store.now();
-            let mutes: Vec<Value> = store
-                .list_muted()
-                .into_iter()
-                .map(|m| {
-                    json!({
-                        "guild_id": m.guild_id.to_string(),
-                        "muted_until": m.muted_until.to_rfc3339(),
-                        "muted_at": m.muted_at.to_rfc3339(),
-                        "muted_by": m.muted_by,
-                        "reason": m.reason,
-                        "remaining_seconds": m.remaining_seconds(now),
-                        "cutoff_event_id": m.cutoff_event_id,
-                    })
-                })
-                .collect();
-            json!({ "muted_servers": mutes })
-        }
-        "set_trace_level" => {
-            let ctx = server.diagnostics_ctx();
-            let filter = args
-                .get("filter")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing filter".to_string())?;
-            set_trace_level(&ctx, filter).await
-        }
-        "set_stderr_level" => {
-            let ctx = server.diagnostics_ctx();
-            let filter = args
-                .get("filter")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing filter".to_string())?;
-            set_stderr_level(&ctx, filter).await
-        }
-
-        unknown => return Err(format!("unknown tool: {unknown}")),
     };
 
     // Wrap result in MCP tool result format.
@@ -1450,7 +1334,7 @@ mod tests {
             state_dir.clone(),
             notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
-            crate::codex::TransportMode::ClaudeCode,
+            crate::harness::HarnessConnection::claude(),
             std::sync::Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             std::sync::Arc::new(crate::ingress_ledger::IngressLedger::new()),
         )
@@ -1686,7 +1570,7 @@ mod tests {
             state_dir.clone(),
             notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
-            crate::codex::TransportMode::ClaudeCode,
+            crate::harness::HarnessConnection::claude(),
             std::sync::Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             std::sync::Arc::new(crate::ingress_ledger::IngressLedger::new()),
         )
