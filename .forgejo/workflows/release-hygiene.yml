@@ -5,9 +5,9 @@ name: Release Hygiene
 # code beyond this fixed metadata check.
 on:
   push:
-    branches: [main]
+    branches: [main, refactor/vertical-slices]
   pull_request:
-    branches: [main]
+    branches: [main, refactor/vertical-slices]
 
 concurrency:
   group: release-hygiene-${{ forgejo.ref }}

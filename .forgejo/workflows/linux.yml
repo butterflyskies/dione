@@ -7,9 +7,9 @@ name: Forgejo Linux CI
 # eight checks and checks the version and changelog bump before tagging.
 on:
   push:
-    branches: [main]
+    branches: [main, refactor/vertical-slices]
   pull_request:
-    branches: [main]
+    branches: [main, refactor/vertical-slices]
 
 # Checkout credentials are discarded before repository code runs. Every
 # repository-mutating step remains outside the pull-request path.
