@@ -20,7 +20,7 @@ and construct validation remain separate requirements.
   logic; close already-correct adapters by inspection.
 - [x] R4: Harness-neutral routing — replace process-wide harness choice and
   remove Codex queue knowledge from shared wiring.
-- [ ] R5: Existing harness adapters — Claude Code and Codex delivery, session
+- [x] R5: Existing harness adapters — Claude Code and Codex delivery, session
   binding, startup, shutdown and reconnect behavior behind the shared boundary.
 - [ ] R6: Composition cleanup — startup assembly, MCP protocol registration and
   dispatch, and removal of obsolete compatibility aliases and migration paths.
@@ -254,3 +254,17 @@ mutation-disable switch before argument parsing and leaves listing ungated.
 Version 0.59.0 removes the public `mcp::tools::access` API without compatibility
 aliases. The literal historical queue fixture and behavior tests cover ordering,
 localization, retries, config failure, queue write failure, and MCP error placement.
+
+## Existing harness lifecycle
+
+`HarnessSession` prepares the concrete connection and consumes itself into
+`RunningHarnessSession` only after the shared attention authority exists.
+The Codex session owns the queue, matching binding publisher and receiver,
+configuration resolution, and existing reconnect worker. Claude sessions need
+no background delivery worker. Both use the same shared routing boundary.
+
+The running owner keeps the inbox lock until delivery shutdown completes.
+Process cancellation does not cancel delivery while accepted ingress and
+replies drain. Version 0.61.0 adds these session owners; queue formats, tool
+contracts, and the reconnect engine are unchanged. Startup assembly and the
+offline attention CLI policy selection remain R6 work.

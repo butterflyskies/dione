@@ -9,6 +9,7 @@ FILES = (
 )
 LITERALS = re.compile(r'r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|\'(?:\\.|[^\'\\])\'', re.S)
 FORBIDDEN = re.compile(r"\b(?:codex|TransportMode|NotificationSink|codex_queue|codex_thread_binding)\b")
+MAIN_FORBIDDEN = re.compile(r"\b(?:CodexEventQueue|CodexDeliveryConfig|run_delivery_worker|binding_tx|binding_rx|delivery_cancel|codex_handle)\b|\bwatch\s*::")
 TEST_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
@@ -49,9 +50,16 @@ def main() -> None:
     assert check('use crate::codex:: {CodexEventQueue};') == ['codex']
     errors = [(name, check((ROOT / name).read_text(encoding="utf-8"))) for name in FILES]
     failures = [f"{name}: {', '.join(found)}" for name, found in errors if found]
+    assert MAIN_FORBIDDEN.search(production('use dione::codex::CodexEventQueue;'))
+    assert MAIN_FORBIDDEN.search(production('let (tx, rx) = watch::channel(None);'))
+    assert not MAIN_FORBIDDEN.search(production('let thread: dione::codex::CodexThreadId;'))
+    main = MAIN_FORBIDDEN.findall(production((ROOT / "src/main.rs").read_text(encoding="utf-8")))
+    if main:
+        failures.append(f"src/main.rs: {', '.join(main)}")
     if failures:
         raise SystemExit("\n".join(failures))
     print(f"PASS: {len(FILES)} shared production boundaries have no concrete Codex routing dependency")
+    print("PASS: main has no concrete queue, binding channel, or delivery worker ownership names")
 
 
 if __name__ == "__main__":

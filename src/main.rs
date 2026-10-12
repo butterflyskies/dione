@@ -2,9 +2,8 @@ use camino::Utf8PathBuf;
 use clap::Parser;
 use color_eyre::eyre::{Result, WrapErr};
 use dione::{
-    codex::{CodexDeliveryConfig, CodexEventQueue},
     discord::events::{Handler, NotificationEvent},
-    harness::{AttentionPolicy, HarnessConnection},
+    harness::{AttentionPolicy, CodexSessionOptions, HarnessSession},
     mcp::server::{DioneServer, StdioExitPolicy},
     state::SharedState,
     teams::{AdmissionPolicy, ChannelPolicy},
@@ -20,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{RwLock, mpsc, watch},
+    sync::{RwLock, mpsc},
     time::interval,
 };
 use tokio_util::sync::CancellationToken;
@@ -203,11 +202,12 @@ async fn main() -> Result<()> {
     // MCP notification channel (for server-initiated writes, currently unused beyond event_rx).
     let (notif_tx, _notif_rx) = mpsc::channel::<serde_json::Value>(64);
 
-    // One durable queue; its worker starts after the shared attention authority exists.
-    let codex_queue = if cli.mode == HarnessSelection::Codex {
-        Some(CodexEventQueue::load(&state_dir).wrap_err("failed to open Codex event queue")?)
-    } else {
-        None
+    let session = match cli.mode {
+        HarnessSelection::ClaudeCode => HarnessSession::claude(),
+        HarnessSelection::Codex => HarnessSession::codex(
+            &state_dir,
+            CodexSessionOptions::new(cli.codex_app_server_socket, cli.codex_thread_id),
+        )?,
     };
 
     // Restore Teams reply authority before starting any ingress listener. The
@@ -217,9 +217,7 @@ async fn main() -> Result<()> {
         bridge: teams_bridge,
         listen: teams_listen,
     } = if let Ok(app_id) = env::var("TEAMS_APP_ID") {
-        let live_queue = codex_queue.clone().ok_or_else(|| {
-            color_eyre::eyre::eyre!("Teams resident ingress requires --mode codex")
-        })?;
+        let delivery = session.teams_delivery()?;
         let tenant_id = env::var("TEAMS_TENANT_ID")
             .wrap_err("TEAMS_TENANT_ID is required when TEAMS_APP_ID is set")?;
         let client_secret = secrecy::SecretString::from(
@@ -260,7 +258,7 @@ async fn main() -> Result<()> {
             },
         )?;
         let bridge = Arc::new(
-            TeamsResidentBridge::new_durable(edge, live_queue, &state_dir)
+            TeamsResidentBridge::new_durable(edge, delivery, &state_dir)
                 .await
                 .wrap_err("failed to restore Teams reply authority")?,
         );
@@ -332,11 +330,6 @@ async fn main() -> Result<()> {
 
     let http = discord_client.http.clone();
 
-    let (binding_tx, binding_rx) = watch::channel(None);
-    let harness = match &codex_queue {
-        Some(queue) => HarnessConnection::codex(queue.clone(), binding_tx.clone()),
-        None => HarnessConnection::claude(),
-    };
     // Build MCP server.
     let trace_controller = TraceLevelController::new(stderr_reload_handle, channel_reload_handle);
     let server = DioneServer::new(
@@ -346,7 +339,7 @@ async fn main() -> Result<()> {
         state_dir.clone(),
         notif_tx,
         trace_controller,
-        harness,
+        session.connection(),
         Arc::new(dione::no_rly::consent::ConsentGate::new(&state_dir)),
         ingress_ledger,
     )
@@ -354,47 +347,9 @@ async fn main() -> Result<()> {
     .with_presence(server_presence)
     .with_event_tx(Some(event_tx.clone()));
 
-    // The delivery worker shares the server's source/access and durable receipt authority.
-    let delivery_cancel = CancellationToken::new();
-    let codex_handle = if let Some(codex_queue) = &codex_queue {
-        let mut delivery_config = CodexDeliveryConfig::resolve(cli.codex_app_server_socket)
-            .wrap_err("failed to configure Codex live delivery")?;
-        delivery_config.preamble_mode = config.delivery.preamble_mode;
-        delivery_config.preamble_template = config.delivery.preamble_template.clone();
-        delivery_config.attention_guard = Some(server.attention.clone());
-        let initial_thread = match cli.codex_thread_id {
-            Some(thread_id) => Some(thread_id),
-            None => env::var("CODEX_THREAD_ID")
-                .ok()
-                .map(|value| value.parse())
-                .transpose()
-                .wrap_err("invalid CODEX_THREAD_ID")?,
-        };
-        codex_queue
-            .bind_live_thread(initial_thread.clone())
-            .await
-            .wrap_err("failed to persist initial Codex thread binding")?;
-        binding_tx.send_replace(initial_thread);
-        let delivery_queue = codex_queue.clone();
-        let worker_cancel = delivery_cancel.clone();
-        let shutdown_on_worker_failure = cancel.clone();
-        let handle = tokio::spawn(async move {
-            if let Err(error) = dione::codex::run_delivery_worker(
-                delivery_queue,
-                delivery_config,
-                binding_rx,
-                worker_cancel,
-            )
-            .await
-            {
-                tracing::error!(error = %error, "Codex live delivery worker exited");
-                shutdown_on_worker_failure.cancel();
-            }
-        });
-        Some(handle)
-    } else {
-        None
-    };
+    let running_session = session
+        .start(&config.delivery, server.attention.clone(), cancel.clone())
+        .await?;
     let server = Arc::new(server.with_teams_reply(teams_reply));
 
     let teams_handle = if let (Some(bridge), Some(listen)) = (teams_bridge.clone(), teams_listen) {
@@ -550,12 +505,7 @@ async fn main() -> Result<()> {
     if let Some(bridge) = teams_bridge {
         bridge.drain_replies().await;
     }
-    delivery_cancel.cancel();
-    if let Some(handle) = codex_handle {
-        handle
-            .await
-            .wrap_err("Codex delivery worker panicked during drain")?;
-    }
+    running_session.shutdown().await?;
 
     tracing::info!("dione stopped");
     Ok(())

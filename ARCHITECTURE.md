@@ -41,6 +41,13 @@ argument handling, queue delivery, and live binding publisher. Attention's
 [delivery contracts](src/attention/delivery.rs) belong to the neutral attention
 module and are consumed by the concrete worker.
 
+[HarnessSession](src/harness/session.rs) owns preparation and consumes itself
+into a running session after attention initialization. The
+[Codex session](src/harness/codex_session.rs) owns configuration resolution,
+initial binding, the queue, and the existing reconnect worker. Its delivery
+cancellation remains independent while process ingress and replies drain.
+Shutdown joins the worker before releasing the retained connection.
+
 In Claude Code mode, accepted events become channel notifications on stdout.
 In Codex mode, the notification sink writes events to the local inbox.
 [app_server.rs](src/codex/app_server.rs) leases events and sends them to an

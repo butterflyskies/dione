@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.61.0]
+
+### Changed
+
+- Own Codex queue preparation, binding, delivery startup, and shutdown in a concrete
+  harness session. Retain the inbox lock until delivery shutdown completes.
+- Keep live delivery running while accepted ingress and replies drain after process
+  cancellation. Claude and Codex retain their existing protocol behavior.
+
 ## [0.60.0]
 
 ### Changed
