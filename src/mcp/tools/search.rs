@@ -1,7 +1,13 @@
 //! Guild message search: wraps Discord's `GET /guilds/{guild_id}/messages/search`.
 
-use crate::discord::messaging::{MessagingCtx, message_json};
-use crate::{discord::ids::Snowflake, gate::OutboundGate};
+use crate::{
+    discord::{
+        ids::Snowflake,
+        messaging::{MessagingCtx, queries::MessageView},
+    },
+    gate::OutboundGate,
+    mcp::query_wire,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use serenity::model::id::{ChannelId, GuildId, UserId};
@@ -528,10 +534,9 @@ fn filter_results(
             continue;
         }
 
-        // Deserialize into serenity Message for format parity via message_json.
         match serde_json::from_value::<serenity::model::channel::Message>(inner.clone()) {
             Ok(msg) => {
-                let mut msg_val = message_json(config, &msg);
+                let mut msg_val = query_wire::message(&MessageView::from_discord(config, &msg));
                 // Add channel_id — search spans multiple channels.
                 if let Some(obj) = msg_val.as_object_mut() {
                     obj.insert(
@@ -996,6 +1001,37 @@ mod tests {
             "embeds": [],
             "pinned": false
         })
+    }
+
+    #[test]
+    fn query_contract_filter_results_preserves_complete_payloads_and_transport_order() {
+        let config = crate::config::LoadedConfig::from_raw(crate::config::Config::default());
+        let raw_messages = vec![
+            json!([
+                wire_search_message("30", "42"),
+                wire_search_message("31", "42")
+            ]),
+            json!([wire_search_message("20", "99")]),
+            json!([]),
+            json!({"channel_id":"42"}),
+            json!([{"channel_id":"42","id":"invalid"}]),
+            json!([wire_search_message("10", "42")]),
+        ];
+        let results = filter_results(
+            &config,
+            &HashSet::from([42]),
+            &BTreeMap::new(),
+            &raw_messages,
+        );
+        assert_eq!(
+            results,
+            vec![
+                json!({"id":"30","author":"test","author_id":"1","content":"test message",
+                   "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"42"}),
+                json!({"id":"10","author":"test","author_id":"1","content":"test message",
+                   "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"42"})
+            ]
+        );
     }
 
     // ── Enum Display ────────────────────────────────────────────────────────

@@ -214,9 +214,7 @@ pub(crate) fn rephrase(
         Err(cause) => error(cause),
     }
 }
-pub(crate) fn legacy(result: Result<Value, MessagingError>) -> Value {
-    result.unwrap_or_else(error)
-}
+
 pub(crate) fn message(result: Result<MessageId, MessagingError>) -> Value {
     match result {
         Ok(id) => json!({"ok": true, "message_id": id.to_string()}),

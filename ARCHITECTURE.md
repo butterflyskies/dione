@@ -105,6 +105,12 @@ access.
 
 Discord replies, DMs, and consent actions return typed outcomes. The
 [MCP messaging adapter](src/mcp/messaging_wire.rs) projects tool response fields.
+[Discord queries](src/discord/messaging/queries.rs) own authorized message reads,
+receipt attempts, and attachment downloads. Their private result fields preserve
+message ordering and derive page metadata. The [MCP query adapter](src/mcp/query_wire.rs)
+formats these results, including receipt failures that leave a message read successful.
+Search shares the typed message observation while retaining its transport order.
+
 [Consent delivery types](src/no_rly/delivery.rs) distinguish total failure from
 nonempty partial progress and retain retry state privately. Attention consumes
 the same typed outcomes and treats only complete delivery as success.
@@ -145,7 +151,7 @@ not imply that all writes have the same durability guarantee.
 | Guild mutes | [MuteStore](src/mute_store.rs) rebuilds state from `guild_mute_receipts.jsonl`. Receipt append precedes snapshot publication. |
 | Attention | [AttentionRuntime](src/attention/runtime.rs) uses `attention/records.json` through the [attention store](src/attention/store.rs), plus `attention-status.json` for health reporting. |
 | Consent outcomes | [JournalHandle](src/no_rly/journal.rs) serializes writes to `no_rly_journal.jsonl`. Pending consent handles are owned by [HoldQueue](src/no_rly/queue.rs). |
-| Attachments | [Messaging](src/discord/messaging.rs) downloads Discord attachments into the state directory's `inbox/`. |
+| Attachments | [Discord queries](src/discord/messaging/queries.rs) download Discord attachments into the state directory's `inbox/`. |
 | Transient Discord state | [SharedState](src/state.rs) holds entity caches, DM indexes, sent-message identities, and permission requests. The [ingress ledger](src/ingress_ledger.rs), delivery buffer, and rate limiter are also process-local. |
 | Archive data | The separate [GAIE archive](src/gaie/archive.rs) owns corpus NDJSON, checkpoints, attachment data, origin evidence, and archive locks. See the [archive guide](docs/gaie-archive.md). |
 

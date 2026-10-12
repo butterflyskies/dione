@@ -351,9 +351,9 @@ pub(crate) fn parse_offered_sentexes(content: &str, author_id: UserId) -> Vec<Of
         .collect()
 }
 
-fn offered_sentex_json(content: &str, author_id: UserId, role: SentexRole) -> Vec<Value> {
-    parse_offered_sentexes(content, author_id)
-        .into_iter()
+fn offered_sentex_json(offerings: &[OfferedSentex], role: SentexRole) -> Vec<Value> {
+    offerings
+        .iter()
         .filter(|sentex| sentex.locator.role() == role)
         .map(|sentex| {
             json!({
@@ -366,8 +366,13 @@ fn offered_sentex_json(content: &str, author_id: UserId, role: SentexRole) -> Ve
 
 /// Adds role-separated projections without changing legacy empty shapes.
 pub(crate) fn project_sentexes(target: &mut Value, content: &str, author_id: UserId) {
-    let claims = offered_sentex_json(content, author_id, SentexRole::Claim);
-    let citations = offered_sentex_json(content, author_id, SentexRole::Citation);
+    project_offered_sentexes(target, &parse_offered_sentexes(content, author_id));
+}
+
+/// Projects already parsed offerings without changing empty response shapes.
+pub(crate) fn project_offered_sentexes(target: &mut Value, offerings: &[OfferedSentex]) {
+    let claims = offered_sentex_json(offerings, SentexRole::Claim);
+    let citations = offered_sentex_json(offerings, SentexRole::Citation);
     if !claims.is_empty() {
         target["claim_locators"] = json!(claims);
     }

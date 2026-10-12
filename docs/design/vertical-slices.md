@@ -69,6 +69,18 @@ Behavior tests pin literal MCP results before and after the move, SDK conversion
 
 Remaining type debt includes legacy query success JSON, existing edit preview flags, and public contexts outside this slice. The optional queue consumer retains its existing detached task lifecycle; a future queue-only integration needs an explicit shutdown owner. Production uses no queue consumer. Harness separation and broader composition cleanup remain later work.
 
+## Typed Discord queries slice
+
+`discord::messaging::queries` owns the five message read and download operations, their models, and their tests. The owner keeps live authorization before cursor validation and network access. `MessageView` carries typed identities, the existing `Timestamp`, attachment byte units, independent reply references and authors, and parsed evidence offerings. It exposes no SDK message or success JSON.
+
+`FetchedMessages`, `NewMessages`, and `PinnedMessages` have private fields and expose messages in ascending ID order. Counts derive from their message slices. Optional cursor metadata distinguishes recent reads from paginated reads, and continuation hints retain the direct Rust API's zero-limit behavior. `RetrievedMessage` separates successful retrieval from an optional typed receipt success or failure. Downloads return `Vec<Utf8PathBuf>` containing only successful saves.
+
+MCP's `query_wire` module owns response envelopes, string identities, omitted collection media types, explicit single-message null media types, and receipt error text. Search uses the same observation and projection while retaining authorization before SDK decoding, malformed-record skipping, transport order, and its raw-count continuation expression. The old success JSON builders and `messaging_wire::legacy` are removed with their callers.
+
+The design selected complete query ownership over keeping I/O in the large messaging module. It adds no forwarding service or second context. Existing local HTTP fixtures remain in use; this slice adds no mock transport. Five literal characterization tests passed against the old implementation before migration. The search envelope's raw-count expression remains unchanged; the pure filter test exercises filtering and order, not the HTTP envelope.
+
+Version 0.54.0 acknowledges the public Rust import and result-type changes. Attachment URLs still preserve Discord's supplied text without new validation. The best-effort download helper retains boxed errors and string-generated size failures. Public context fields and edit preview flags remain outside this slice. These retained constraints do not establish repository-wide type compliance.
+
 ## Later slices
 
 - Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.

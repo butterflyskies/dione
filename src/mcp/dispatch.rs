@@ -9,9 +9,11 @@ use crate::{
     discord::{
         ids::Snowflake,
         messaging::{
-            LinkPreviews, ReplyPing, ReplyToolOptions, download_attachment,
-            edit_message_with_embed_control, fetch_messages, fetch_new_since, fetch_pins,
-            get_message, react as discord_react, release_held, rephrase_held,
+            LinkPreviews, ReplyPing, ReplyToolOptions, edit_message_with_embed_control,
+            queries::{
+                download_attachment, fetch_messages, fetch_new_since, fetch_pins, get_message,
+            },
+            react as discord_react, release_held, rephrase_held,
             reply_with_evidence_and_hook_overrides, send_dm_with_evidence_and_hook_overrides,
             send_file_with_hook_overrides,
         },
@@ -19,7 +21,7 @@ use crate::{
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        messaging_wire, presence_wire,
+        messaging_wire, presence_wire, query_wire,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
@@ -318,31 +320,31 @@ pub(crate) async fn call_tool(
             let before = parse_strict_optional_id(&args, "before")?.map(|s| s.message());
             let after = parse_strict_optional_id(&args, "after")?.map(|s| s.message());
             let limit = parse_limit(&args, 20);
-            messaging_wire::legacy(fetch_messages(&ctx, channel_id, before, after, limit).await)
+            query_wire::fetched(fetch_messages(&ctx, channel_id, before, after, limit).await)
         }
         "fetch_new_since" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let after_message_id = parse_id(&args, "after_message_id")?.message();
             let limit = parse_limit(&args, 20);
-            messaging_wire::legacy(fetch_new_since(&ctx, channel_id, after_message_id, limit).await)
+            query_wire::new_since(fetch_new_since(&ctx, channel_id, after_message_id, limit).await)
         }
         "fetch_pins" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
-            messaging_wire::legacy(fetch_pins(&ctx, channel_id).await)
+            query_wire::pins(fetch_pins(&ctx, channel_id).await)
         }
         "download_attachment" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let message_id = parse_id(&args, "message_id")?.message();
-            messaging_wire::legacy(download_attachment(&ctx, channel_id, message_id).await)
+            query_wire::downloaded(download_attachment(&ctx, channel_id, message_id).await)
         }
         "get_message" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let message_id = parse_id(&args, "message_id")?.message();
-            messaging_wire::legacy(get_message(&ctx, channel_id, message_id).await)
+            query_wire::retrieved(get_message(&ctx, channel_id, message_id).await)
         }
         "search_messages" => {
             let ctx = server.messaging_ctx(config.clone());

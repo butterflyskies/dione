@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.54.0]
+
+### Changed
+- Move Discord message reads and attachment downloads into `discord::messaging::queries`. Rust callers receive message observations, operation-specific page results, typed receipt failures, and successful attachment paths.
+- Replace the five public query success JSON contracts and their original import paths. Callers migrate to `queries::{fetch_messages, fetch_new_since, fetch_pins, get_message, download_attachment}` and read-only result accessors.
+- Keep MCP response fields, sorting, permission checks, receipt behavior, and best-effort downloads unchanged. The MCP query adapter owns JSON formatting, and search shares the typed message observation.
+
 ## [0.53.0]
 
 ### Changed
