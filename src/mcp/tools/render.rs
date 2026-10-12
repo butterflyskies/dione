@@ -125,11 +125,11 @@ pub async fn render_latex_to_channel_with_hook_overrides(
     if let Some(error) =
         crate::discord::messaging::reject_captionless_hook_overrides(caption, no_rly_hooks)
     {
-        return error;
+        return crate::mcp::messaging_wire::error(error);
     }
 
     if let Err(e) = crate::discord::messaging::check_outbound(ctx, channel_id).await {
-        return e;
+        return crate::mcp::messaging_wire::error(e);
     }
 
     let png_bytes = match render_latex_to_png(latex) {
@@ -138,15 +138,17 @@ pub async fn render_latex_to_channel_with_hook_overrides(
     };
 
     let attachment = CreateAttachment::bytes(png_bytes.as_slice(), "math.png");
-    crate::discord::messaging::send_attachment_with_hook_overrides(
-        ctx,
-        channel_id,
-        attachment,
-        caption,
-        no_rly_hooks,
-        crate::discord::messaging::OutboundSurface::RenderLatexCaption,
+    crate::mcp::messaging_wire::message(
+        crate::discord::messaging::send_attachment_with_hook_overrides(
+            ctx,
+            channel_id,
+            attachment,
+            caption,
+            no_rly_hooks,
+            crate::discord::messaging::OutboundSurface::RenderLatexCaption,
+        )
+        .await,
     )
-    .await
 }
 
 #[cfg(test)]

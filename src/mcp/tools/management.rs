@@ -1,6 +1,6 @@
 use crate::{
     config::LoadedConfig,
-    discord::messaging::{TargetPolicy, verify_message_target},
+    discord::messaging::{TargetOperation, TargetPolicy, verify_message_target},
     gate::OutboundGate,
     ingress_ledger::IngressLedger,
     state::State,
@@ -53,12 +53,12 @@ pub async fn pin_message(
         &ctx.config,
         message_id,
         channel_id,
-        "pin_message",
+        TargetOperation::PinMessage,
         TargetPolicy::IngressOrOwnSend(own_send),
     )
     .await
     {
-        return e;
+        return crate::mcp::messaging_wire::target_error(e);
     }
     match ctx.http.pin_message(channel_id, message_id, None).await {
         Ok(()) => json!({ "ok": true }),
@@ -83,12 +83,12 @@ pub async fn unpin_message(
         &ctx.config,
         message_id,
         channel_id,
-        "unpin_message",
+        TargetOperation::UnpinMessage,
         TargetPolicy::IngressOrOwnSend(own_send),
     )
     .await
     {
-        return e;
+        return crate::mcp::messaging_wire::target_error(e);
     }
     match ctx.http.unpin_message(channel_id, message_id, None).await {
         Ok(()) => json!({ "ok": true }),
@@ -115,12 +115,12 @@ pub async fn create_thread(
             &ctx.config,
             mid,
             channel_id,
-            "create_thread",
+            TargetOperation::CreateThread,
             TargetPolicy::IngressOrOwnSend(own_send),
         )
         .await
         {
-            return e;
+            return crate::mcp::messaging_wire::target_error(e);
         }
     }
 
@@ -174,12 +174,12 @@ pub async fn delete_message(
         &ctx.config,
         message_id,
         channel_id,
-        "delete_message",
+        TargetOperation::DeleteMessage,
         TargetPolicy::IngressOrOwnSend(own_send),
     )
     .await
     {
-        return e;
+        return crate::mcp::messaging_wire::target_error(e);
     }
     match ctx.http.delete_message(channel_id, message_id, None).await {
         Ok(()) => json!({ "ok": true }),

@@ -1,4 +1,5 @@
 pub mod dispatch;
+pub(crate) mod messaging_wire;
 pub mod notifications;
 pub mod protocol;
 pub mod server;

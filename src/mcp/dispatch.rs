@@ -10,14 +10,16 @@ use crate::{
         bot_state::{get_presence, send_typing, set_presence},
         ids::Snowflake,
         messaging::{
-            ReplyToolOptions, download_attachment, edit_message_with_embed_control, fetch_messages,
-            fetch_new_since, fetch_pins, get_message, react as discord_react, release_held,
-            rephrase_held, reply_with_evidence_and_hook_overrides,
-            send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
+            LinkPreviews, ReplyPing, ReplyToolOptions, download_attachment,
+            edit_message_with_embed_control, fetch_messages, fetch_new_since, fetch_pins,
+            get_message, react as discord_react, release_held, rephrase_held,
+            reply_with_evidence_and_hook_overrides, send_dm_with_evidence_and_hook_overrides,
+            send_file_with_hook_overrides,
         },
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
+        messaging_wire,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
@@ -32,6 +34,7 @@ use crate::{
             search::{SearchParams, search_messages},
         },
     },
+    no_rly::queue::HoldHandle,
     pre_send::HookName,
 };
 use serde_json::{Value, json};
@@ -223,37 +226,40 @@ pub(crate) async fn call_tool(
             let no_rly_hooks = parse_hook_overrides(&args)?;
             let sentex_handles =
                 parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
-            reply_with_evidence_and_hook_overrides(
-                &ctx,
-                channel_id,
-                content,
-                reply_to,
-                ReplyToolOptions {
-                    suppress_ping,
-                    suppress_embeds: parse_optional_bool(&args, "suppress_embeds")?
-                        .unwrap_or(false),
-                    no_rly_hooks: &no_rly_hooks,
-                    sentex_handles: &sentex_handles,
-                },
+            messaging_wire::reply(
+                reply_with_evidence_and_hook_overrides(
+                    &ctx,
+                    channel_id,
+                    content,
+                    reply_to,
+                    ReplyToolOptions {
+                        suppress_ping: ReplyPing::from_suppressed(suppress_ping),
+                        suppress_embeds: LinkPreviews::from_suppressed(
+                            parse_optional_bool(&args, "suppress_embeds")?.unwrap_or(false),
+                        ),
+                        no_rly_hooks: &no_rly_hooks,
+                        sentex_handles: &sentex_handles,
+                    },
+                )
+                .await,
             )
-            .await
         }
         "teams_reply" => {
             crate::teams::call_reply_tool(server.teams_reply.as_deref(), &args).await?
         }
         "no_rly" => {
             let ctx = server.messaging_ctx(config.clone());
-            let handle = parse_str(&args, "handle")?;
-            release_held(&ctx, handle).await
+            let handle = HoldHandle::new(parse_str(&args, "handle")?);
+            messaging_wire::release(&handle, release_held(&ctx, &handle).await)
         }
         "rephrase" => {
             let ctx = server.messaging_ctx(config.clone());
-            let handle = parse_str(&args, "handle")?;
+            let handle = HoldHandle::new(parse_str(&args, "handle")?);
             let content = args
                 .get("content")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing content".to_string())?;
-            rephrase_held(&ctx, handle, content).await
+            messaging_wire::rephrase(&handle, rephrase_held(&ctx, &handle, content).await)
         }
         "no_rly_stats" => {
             let ctx = server.no_rly_ctx(config.clone());
@@ -283,7 +289,7 @@ pub(crate) async fn call_tool(
                 .get("emoji")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing emoji".to_string())?;
-            discord_react(&ctx, channel_id, message_id, emoji).await
+            messaging_wire::unit(discord_react(&ctx, channel_id, message_id, emoji).await)
         }
         "edit_message" => {
             let ctx = server.messaging_ctx(config.clone());
@@ -294,15 +300,17 @@ pub(crate) async fn call_tool(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing content".to_string())?;
             let no_rly_hooks = parse_hook_overrides(&args)?;
-            edit_message_with_embed_control(
-                &ctx,
-                channel_id,
-                message_id,
-                content,
-                &no_rly_hooks,
-                parse_optional_bool(&args, "suppress_embeds")?,
+            messaging_wire::message(
+                edit_message_with_embed_control(
+                    &ctx,
+                    channel_id,
+                    message_id,
+                    content,
+                    &no_rly_hooks,
+                    parse_optional_bool(&args, "suppress_embeds")?,
+                )
+                .await,
             )
-            .await
         }
         "fetch_messages" => {
             let ctx = server.messaging_ctx(config.clone());
@@ -310,31 +318,31 @@ pub(crate) async fn call_tool(
             let before = parse_strict_optional_id(&args, "before")?.map(|s| s.message());
             let after = parse_strict_optional_id(&args, "after")?.map(|s| s.message());
             let limit = parse_limit(&args, 20);
-            fetch_messages(&ctx, channel_id, before, after, limit).await
+            messaging_wire::legacy(fetch_messages(&ctx, channel_id, before, after, limit).await)
         }
         "fetch_new_since" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let after_message_id = parse_id(&args, "after_message_id")?.message();
             let limit = parse_limit(&args, 20);
-            fetch_new_since(&ctx, channel_id, after_message_id, limit).await
+            messaging_wire::legacy(fetch_new_since(&ctx, channel_id, after_message_id, limit).await)
         }
         "fetch_pins" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
-            fetch_pins(&ctx, channel_id).await
+            messaging_wire::legacy(fetch_pins(&ctx, channel_id).await)
         }
         "download_attachment" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let message_id = parse_id(&args, "message_id")?.message();
-            download_attachment(&ctx, channel_id, message_id).await
+            messaging_wire::legacy(download_attachment(&ctx, channel_id, message_id).await)
         }
         "get_message" => {
             let ctx = server.messaging_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let message_id = parse_id(&args, "message_id")?.message();
-            get_message(&ctx, channel_id, message_id).await
+            messaging_wire::legacy(get_message(&ctx, channel_id, message_id).await)
         }
         "search_messages" => {
             let ctx = server.messaging_ctx(config.clone());
@@ -353,7 +361,10 @@ pub(crate) async fn call_tool(
                 .ok_or_else(|| "missing file_path".to_string())?;
             let caption = args.get("caption").and_then(Value::as_str);
             let no_rly_hooks = parse_hook_overrides(&args)?;
-            send_file_with_hook_overrides(&ctx, channel_id, file_path, caption, &no_rly_hooks).await
+            messaging_wire::message(
+                send_file_with_hook_overrides(&ctx, channel_id, file_path, caption, &no_rly_hooks)
+                    .await,
+            )
         }
 
         "send_dm" => {
@@ -366,15 +377,19 @@ pub(crate) async fn call_tool(
             let no_rly_hooks = parse_hook_overrides(&args)?;
             let sentex_handles =
                 parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
-            send_dm_with_evidence_and_hook_overrides(
-                &ctx,
-                user_id,
-                content,
-                &no_rly_hooks,
-                &sentex_handles,
-                parse_optional_bool(&args, "suppress_embeds")?.unwrap_or(false),
+            messaging_wire::dm(
+                send_dm_with_evidence_and_hook_overrides(
+                    &ctx,
+                    user_id,
+                    content,
+                    &no_rly_hooks,
+                    &sentex_handles,
+                    LinkPreviews::from_suppressed(
+                        parse_optional_bool(&args, "suppress_embeds")?.unwrap_or(false),
+                    ),
+                )
+                .await,
             )
-            .await
         }
 
         // Introspection

@@ -103,6 +103,12 @@ directory except its attachment inbox. Fetch and download operations also
 have their own access checks; an MCP connection is not unrestricted Discord
 access.
 
+Discord replies, DMs, and consent actions return typed outcomes. The
+[MCP messaging adapter](src/mcp/messaging_wire.rs) projects tool response fields.
+[Consent delivery types](src/no_rly/delivery.rs) distinguish total failure from
+nonempty partial progress and retain retry state privately. Attention consumes
+the same typed outcomes and treats only complete delivery as success.
+
 [pre_send.rs](src/pre_send.rs) installs the production hook pipeline in Observe
 mode. Observe records findings without changing or stopping output. Separately,
 the [no_rly consent gate](src/no_rly/consent.rs) can hold rejected message text

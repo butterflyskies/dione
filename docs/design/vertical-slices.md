@@ -35,6 +35,26 @@ One writer makes the relocation and caller changes. Review can proceed independe
 
 Verification must compare the two moved snapshot payloads byte for byte and inspect the diff with rename detection. The isolated global-mute regression captures child output and requires the summary `test result: ok. 1 passed; 0 failed;`. Exit success alone can conceal a selector that runs zero tests. A deliberate stale-selector run must fail before the restored selector passes. Focused checks cover messaging snapshots, presence, IDs, protocol schemas, dispatch parsing, and the integration test through the compatibility alias. Full exact-commit checks and independent six-lens review remain required before opening the PR.
 
+## Typed Discord messaging slice
+
+Discord returns operation-specific `Result` contracts for replies, DMs, release, and rephrase. `ReplyOutcome` distinguishes complete delivery, consent hold, and partial delivery. `DmOutcome` records the direct channel only for complete direct delivery. `Report` carries delivery-stage rewrites. MCP's `messaging_wire` module projects these values into the existing tool response fields. Attention accepts only complete delivery.
+
+The design comparison selected operation-specific results over a universal command or result enum. Shared preparation failures migrate in the same change, including their callers in rendering and management. Discord reads retain their existing successful JSON shapes and I/O ownership, but their top-level failures use `MessagingError`. Moving those reads back to MCP would reverse the preceding ownership change.
+
+Existing operation entry points remain useful conveniences over typed IDs and unrestricted text. They now take `ReplyPing`, `LinkPreviews`, and `HoldHandle` where those policies or identities apply. Separate request wrappers would repeat those arguments without enforcing another invariant. Rephrase checks whitespace and raw locators before rewriting or reserving a handle. A resolved channel value is required at the delivery boundary.
+
+Consent owns one delivery contract. `DeliverError::Partial` requires `PostedMessages`, a nonempty sequence of typed IDs, and a private retry remainder. `DeliverError::Total` cannot carry posted IDs. Public construction preserves these distinctions, and no receipt or failure derives serialization. `RejectedHandle::SendFailed` exposes this attempt's progress while successful retries return accumulated IDs. The consent gate alone updates retry text, diary records, reservations, expiry, and fence continuation.
+
+Settlement preserves the distinction between total and partial rephrase failures. After a total failure, the queue retains the replacement as written and the earlier entry's pending records. After a partial failure, it retains the sent-text remainder and its records. Initial partial delivery completes the coordination claim using the first published ID and writes only Auto diary records. Total initial failure releases the claim. Consent retries do not acquire coordination claims.
+
+MCP explicitly writes message ID arrays as numbers and individual message or channel fields as strings. Held and partial outcomes still project an error. Initial partial IDs stay outside the wire response. Retry failures reveal the live handle and expiry without retry text, diary records, or fence state. Rewrites appear at the same preparation or delivery stage as before.
+
+Version 0.52.0 acknowledges the public Rust API break. Callers of the public messaging aliases must handle typed results, migrate suppression flags to policy enums, and pass `HoldHandle` to consent operations. Implementations of `DeliverReply` return `MessageId` values and typed total or partial errors. Queue progress uses `MessageId` too. The MCP wire contract remains unchanged.
+
+Unchanged type debt remains in legacy query success JSON, presence operations, public context fields, optional presence wiring, and existing edit preview flags. The coordinator already erases transport causes into `ClaimOutcome::Unavailable.reason`; the named messaging variant preserves that reason without claiming recovery of its source. The download helper's logged, best-effort failures and nested Vaelii receipt payload retain their existing contracts. This slice does not establish repository-wide type compliance.
+
+Focused verification covers the existing consent, fences, expiry, coordination, mute, evidence, and integration regressions. New assertions cover typed delivery outcomes, empty reply input reaching the transport without new validation, literal MCP projections, and partial, total, partial, then successful retry accumulation. A deliberate removal of accumulated retry IDs must make the new retry test fail before the restored implementation passes. The full PR gate follows source freeze and independent review.
+
 ## Later slices
 
 - Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.

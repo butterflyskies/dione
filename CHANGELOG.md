@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.52.0]
+
+### Changed
+- Return typed Discord reply, DM, consent, and shared-helper failures. MCP projects the existing tool response fields. Held and partially delivered messages remain unsuccessful tool calls.
+- Use typed message IDs and nonempty partial progress in consent retries. Keep retry text, diary records, and fence state outside protocol projections.
+- Change the public Rust messaging signatures, delivery trait, consent errors, and queue progress types. Existing module aliases remain available, but callers must migrate to the new result and policy types.
+
 ## [0.51.5]
 
 ### Changed

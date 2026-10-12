@@ -265,12 +265,28 @@ impl AttentionRuntime {
                     ctx.event_tx = event_tx;
                     match tokio::time::timeout(
                         Duration::from_millis(config.raw.attention.request_timeout_ms.min(5_000)),
-                        messaging::reply(&ctx, channel, &text, None, true),
+                        messaging::reply(
+                            &ctx,
+                            channel,
+                            &text,
+                            None,
+                            crate::discord::messaging::ReplyPing::from_suppressed(true),
+                        ),
                     )
                     .await
                     {
-                        Ok(result) if result["ok"].as_bool() == Some(true) => Ok(()),
-                        _ => Err("attention notice delivery failed"),
+                        Ok(Ok(messaging::Report {
+                            outcome: messaging::ReplyOutcome::Delivered(_),
+                            ..
+                        })) => Ok(()),
+                        Ok(Ok(messaging::Report {
+                            outcome:
+                                messaging::ReplyOutcome::Held(_)
+                                | messaging::ReplyOutcome::PartiallyDelivered(_),
+                            ..
+                        }))
+                        | Ok(Err(_))
+                        | Err(_) => Err("attention notice delivery failed"),
                     }
                 }
                 Ok(None) => Err("attention notice route is not configured"),
@@ -1111,7 +1127,10 @@ mod tests {
     use parking_lot::Mutex as SyncMutex;
     use serde_json::{Value, json};
     use serenity::model::id::{ChannelId, MessageId, UserId};
-    use std::{collections::BTreeMap, future::Future};
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        future::Future,
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -1132,6 +1151,7 @@ mod tests {
         delivered_notices: Vec<String>,
         provider_malformed: bool,
         notice_status: u16,
+        notice_statuses: VecDeque<u16>,
     }
 
     struct NoticeNetwork {
@@ -1156,6 +1176,7 @@ mod tests {
                 delivered_notices: Vec::new(),
                 provider_malformed: false,
                 notice_status,
+                notice_statuses: VecDeque::new(),
             }));
             let shared = state.clone();
             let listener = tokio::spawn(async move {
@@ -1334,7 +1355,10 @@ mod tests {
                         }
                     }
                     ("POST", ["channels", _, "messages"]) => {
-                        let status = state.notice_status;
+                        let status = state
+                            .notice_statuses
+                            .pop_front()
+                            .unwrap_or(state.notice_status);
                         if (200..300).contains(&status) {
                             state
                                 .delivered_notices
@@ -1679,6 +1703,50 @@ mod tests {
             );
             assert!(health.degraded.is_none());
             assert!(health.last_notice_error.is_some());
+        });
+    }
+
+    #[test]
+    fn held_and_partial_notices_count_as_failures_but_delivered_notices_do_not() {
+        scenario(|| async {
+            for (extra_config, statuses, delivered, pending, failures) in [
+                ("", vec![], 1, 0, 0),
+                (
+                    "\n[contradictionary]\nenabled = true\n[[contradictionary.entries]]\npattern = \"degraded\"\naction = \"block\"\n",
+                    vec![],
+                    0,
+                    1,
+                    1,
+                ),
+                (
+                    "\n[delivery]\ntext_chunk_limit = 40\n",
+                    vec![200, 403],
+                    1,
+                    0,
+                    1,
+                ),
+            ] {
+                let fixture =
+                    NoticeFixture::new(AttentionMode::Log, NoticeMode::Failures, 200).await;
+                let config_path = fixture.path.join("config.toml");
+                let mut config = std::fs::read_to_string(&config_path).unwrap();
+                config.push_str(extra_config);
+                std::fs::write(&config_path, config).unwrap();
+                let (_, warning) = ConfigRuntime::new(fixture.path.clone()).reload().await;
+                assert!(warning.is_none(), "{warning:?}");
+                fixture.network.state.lock().notice_statuses = statuses.into();
+                fixture.runtime.failed("fixture provider outage".into());
+                fixture.publish_notice().await;
+                assert_eq!(fixture.network.delivered_notices().len(), delivered);
+                assert_eq!(fixture.no_rly.pending().await, pending);
+                let health = fixture.runtime.health();
+                assert_eq!(health.notice_failures, failures);
+                assert_eq!(
+                    health.last_notice_error.as_deref(),
+                    (failures != 0).then_some("attention notice delivery failed")
+                );
+                assert_eq!(fixture.network.provider_calls(), 0);
+            }
         });
     }
 
