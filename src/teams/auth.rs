@@ -28,11 +28,11 @@ const KEY_ID: &str = "fixture-rsa-1";
 const NOW: u64 = 1_800_000_000;
 const CLOCK_SKEW_SECONDS: u64 = 300;
 #[cfg(test)]
-const PRIVATE_KEY: &[u8] = include_bytes!("../tests/fixtures/teams/connector-private.pem");
+const PRIVATE_KEY: &[u8] = include_bytes!("../../tests/fixtures/teams/connector-private.pem");
 #[cfg(test)]
-const OPENID_DOCUMENT: &[u8] = include_bytes!("../tests/fixtures/teams/connector-openid.json");
+const OPENID_DOCUMENT: &[u8] = include_bytes!("../../tests/fixtures/teams/connector-openid.json");
 #[cfg(test)]
-const JWKS_DOCUMENT: &[u8] = include_bytes!("../tests/fixtures/teams/connector-jwks.json");
+const JWKS_DOCUMENT: &[u8] = include_bytes!("../../tests/fixtures/teams/connector-jwks.json");
 
 #[derive(Clone, Deserialize)]
 pub(crate) struct FrozenOpenId {

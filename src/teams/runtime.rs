@@ -1,8 +1,9 @@
 //! Teams ingress bridge into Dione's existing resident delivery machinery.
 
 use crate::{
-    codex::{CodexEventQueue, LiveEnqueueReceipt, ProviderEventKey},
+    delivery::ProviderEventKey,
     teams::AuthenticatedTeamsEnvelope,
+    teams_delivery::{TeamsDelivery, TeamsDeliveryReceipt, TeamsResidentEvent},
     teams_edge::{BotTokenProvider, LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
     teams_reply_store::{
         AsyncTeamsReplyStore, ReplyStoreError, SealedReplyAuthority, StoreReceipt, TeamsEventKey,
@@ -17,7 +18,6 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     future::Future,
@@ -42,7 +42,7 @@ struct PendingReply {
 /// Owns authenticated Teams ingress, resident notification, and single-use reply authority.
 pub struct TeamsResidentBridge<P> {
     edge: Arc<TeamsEdge<P>>,
-    queue: CodexEventQueue,
+    delivery: TeamsDelivery,
     pending: Arc<Mutex<HashMap<String, PendingReply>>>,
     pending_limit: usize,
     durable: Option<AsyncTeamsReplyStore>,
@@ -51,11 +51,11 @@ pub struct TeamsResidentBridge<P> {
 }
 
 impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
-    /// Construct an in-memory bridge for a resident queue.
-    pub fn new(edge: TeamsEdge<P>, queue: CodexEventQueue) -> Self {
+    /// Construct an in-memory bridge for resident delivery.
+    pub fn new(edge: TeamsEdge<P>, delivery: impl Into<TeamsDelivery>) -> Self {
         Self {
             edge: Arc::new(edge),
-            queue,
+            delivery: delivery.into(),
             pending: Arc::new(Mutex::new(HashMap::new())),
             pending_limit: DEFAULT_PENDING_LIMIT,
             durable: None,
@@ -67,11 +67,11 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
     /// Restore reply authority before accepting new resident notifications.
     pub async fn new_durable(
         edge: TeamsEdge<P>,
-        queue: CodexEventQueue,
+        delivery: impl Into<TeamsDelivery>,
         state_dir: &camino::Utf8Path,
     ) -> Result<Self, TeamsRuntimeError> {
         let store = AsyncTeamsReplyStore::load(state_dir, edge.admission_policy().clone()).await?;
-        let mut bridge = Self::new(edge, queue);
+        let mut bridge = Self::new(edge, delivery);
         bridge.durable = Some(store);
         Ok(bridge)
     }
@@ -88,7 +88,7 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
     }
 
     /// Authenticate a Teams Activity, retain its sealed reply authority, and
-    /// enqueue a transport-specific notification for the already-bound Codex resident.
+    /// deliver it to the resident.
     pub async fn admit(
         &self,
         authorization: &str,
@@ -127,13 +127,13 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                         }
                     }
                 };
-            let notification = resident_notification(&envelope, &handle);
-            return match self.queue.enqueue_live(notification, provider_key).await {
-                Ok(LiveEnqueueReceipt::Committed) => Ok(()),
-                Ok(LiveEnqueueReceipt::CommittedDurabilityUncertain(error)) => {
-                    Err(TeamsRuntimeError::Resident(error.to_string()))
+            let event = resident_event(&envelope, &handle, provider_key);
+            return match self.delivery.deliver(event).await {
+                Ok(TeamsDeliveryReceipt::Committed) => Ok(()),
+                Ok(TeamsDeliveryReceipt::CommittedDurabilityUncertain(error)) => {
+                    Err(TeamsRuntimeError::Resident(error))
                 }
-                Ok(LiveEnqueueReceipt::Duplicate) => {
+                Ok(TeamsDeliveryReceipt::Duplicate) => {
                     if created {
                         match store.discard(handle.clone(), now).await? {
                             StoreReceipt::Persisted(()) => {}
@@ -153,12 +153,12 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                             }
                         }
                     }
-                    Err(TeamsRuntimeError::Resident(error.to_string()))
+                    Err(TeamsRuntimeError::Resident(error))
                 }
             };
         }
         let handle = format!("teams-{}", Uuid::new_v4());
-        let notification = resident_notification(&envelope, &handle);
+        let event = resident_event(&envelope, &handle, provider_key);
         {
             let mut pending = self.pending_replies()?;
             pending.retain(|_, reply| reply.expires_at > Instant::now());
@@ -173,18 +173,18 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                 },
             );
         }
-        match self.queue.enqueue_live(notification, provider_key).await {
-            Ok(LiveEnqueueReceipt::Committed) => Ok(()),
-            Ok(LiveEnqueueReceipt::CommittedDurabilityUncertain(error)) => {
-                Err(TeamsRuntimeError::Resident(error.to_string()))
+        match self.delivery.deliver(event).await {
+            Ok(TeamsDeliveryReceipt::Committed) => Ok(()),
+            Ok(TeamsDeliveryReceipt::CommittedDurabilityUncertain(error)) => {
+                Err(TeamsRuntimeError::Resident(error))
             }
-            Ok(LiveEnqueueReceipt::Duplicate) => {
+            Ok(TeamsDeliveryReceipt::Duplicate) => {
                 self.pending_replies()?.remove(&handle);
                 Ok(())
             }
             Err(error) => {
                 self.pending_replies()?.remove(&handle);
-                Err(TeamsRuntimeError::Resident(error.to_string()))
+                Err(TeamsRuntimeError::Resident(error))
             }
         }
     }
@@ -323,25 +323,23 @@ pub(crate) async fn messages<P: BotTokenProvider + 'static>(
     }
 }
 
-fn resident_notification(envelope: &AuthenticatedTeamsEnvelope, reply_handle: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/claude/channel",
-        "params": {
-            "content": envelope.text,
-            "meta": {
-                "provider": "teams",
-                "message_id": envelope.reference.incoming_activity_id,
-                "conversation_id": envelope.reference.conversation_id,
-                "channel_id": envelope.reference.channel_id,
-                "user_id": envelope.reference.sender_id,
-                "bot_id": envelope.reference.bot_id,
-                "tenant_id": envelope.reference.dione_authorized_tenant_id,
-                "reply_handle": reply_handle,
-                "ts": Timestamp::now(),
-            }
-        }
-    })
+fn resident_event(
+    envelope: &AuthenticatedTeamsEnvelope,
+    reply_handle: &str,
+    provider_key: ProviderEventKey,
+) -> TeamsResidentEvent {
+    TeamsResidentEvent {
+        provider_key,
+        content: envelope.text.clone(),
+        message_id: envelope.reference.incoming_activity_id.clone(),
+        conversation_id: envelope.reference.conversation_id.clone(),
+        channel_id: envelope.reference.channel_id.clone(),
+        user_id: envelope.reference.sender_id.clone(),
+        bot_id: envelope.reference.bot_id.clone(),
+        tenant_id: envelope.reference.dione_authorized_tenant_id.clone(),
+        reply_handle: reply_handle.to_owned(),
+        timestamp: Timestamp::now(),
+    }
 }
 
 /// Consume opaque reply handles without exposing connector credentials to MCP callers.
@@ -397,6 +395,7 @@ impl From<ReplyStoreError> for TeamsRuntimeError {
 mod tests {
     use super::*;
     use crate::{
+        codex::CodexEventQueue,
         teams::{AdmissionPolicy, AuthenticatedConversationReference},
         teams_edge::{BotAccessToken, TeamsEdgeError},
     };

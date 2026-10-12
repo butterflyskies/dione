@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.51.3]
+
+### Changed
+- Group Teams ingress, authentication, reply authority, and delivery under one module. Teams admission now hands a harness-neutral event to the Codex adapter while preserving durable replay and reply semantics.
+
+### Fixed
+- Validate provider event IDs when restoring the Codex inbox, using the same rules as live admission. Reject invalid persisted IDs without rewriting the inbox.
+
 ## [0.51.2]
 
 ### Changed

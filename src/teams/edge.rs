@@ -352,8 +352,8 @@ mod tests {
     const APP_ID: &str = "00000000-1111-2222-3333-444444444444";
     const TENANT_ID: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     const NOW: u64 = 1_800_000_000;
-    const PRIVATE_KEY: &[u8] = include_bytes!("../tests/fixtures/teams/connector-private.pem");
-    const JWKS_DOCUMENT: &[u8] = include_bytes!("../tests/fixtures/teams/connector-jwks.json");
+    const PRIVATE_KEY: &[u8] = include_bytes!("../../tests/fixtures/teams/connector-private.pem");
+    const JWKS_DOCUMENT: &[u8] = include_bytes!("../../tests/fixtures/teams/connector-jwks.json");
 
     #[derive(Clone, Default)]
     struct FixtureState {

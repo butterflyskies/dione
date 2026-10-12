@@ -7,8 +7,9 @@
 //! lease. Expired leases become eligible for redelivery.
 
 mod app_server;
+mod teams_delivery;
 
-use crate::attention::types::RecordId;
+use crate::{attention::types::RecordId, delivery::ProviderEventKey};
 pub use app_server::{
     AttentionDeliveryGuard, AttentionDeliveryReceipt, AttentionGuardFailure, CodexDeliveryConfig,
     CodexDeliveryError, run_delivery_worker,
@@ -149,44 +150,6 @@ impl<'de> Deserialize<'de> for CodexThreadId {
 /// Discord snowflake cached for durable event deduplication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DiscordMessageId(MessageId);
-
-/// Identity from an authenticated Teams Activity, independent of reply handle
-/// and notification timestamp. The provider tag prevents cross-transport IDs
-/// from sharing a deduplication namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "provider", content = "id", rename_all = "snake_case")]
-pub(crate) enum ProviderEventKey {
-    Teams {
-        tenant_id: String,
-        bot_id: String,
-        conversation_id: String,
-        activity_id: String,
-    },
-}
-
-impl ProviderEventKey {
-    pub(crate) fn teams(
-        tenant_id: &str,
-        bot_id: &str,
-        conversation_id: &str,
-        activity_id: &str,
-    ) -> Result<Self, LiveQueueError> {
-        if [tenant_id, bot_id, conversation_id, activity_id]
-            .into_iter()
-            .any(|value| {
-                value.is_empty() || value.len() > 512 || value.chars().any(char::is_control)
-            })
-        {
-            return Err(LiveQueueError::InvalidProviderEventId);
-        }
-        Ok(Self::Teams {
-            tenant_id: tenant_id.to_owned(),
-            bot_id: bot_id.to_owned(),
-            conversation_id: conversation_id.to_owned(),
-            activity_id: activity_id.to_owned(),
-        })
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProcessedProviderEvent {
@@ -507,8 +470,6 @@ pub enum CodexQueueError {
 pub(crate) enum LiveQueueError {
     #[error(transparent)]
     Queue(#[from] CodexQueueError),
-    #[error("invalid provider event id")]
-    InvalidProviderEventId,
     #[error("no exact live resident route is ready")]
     ResidentUnavailable,
     #[error("teams replay-identity capacity is full")]
@@ -3524,18 +3485,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inbox_reload_rejects_invalid_provider_event_key_without_rewriting_state() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let queue = CodexEventQueue::load(&path).unwrap();
+        queue.register_live_consumer().await.unwrap();
+        queue
+            .bind_live_thread(Some(CodexThreadId::parse("thread-a").unwrap()))
+            .await
+            .unwrap();
+        queue
+            .enqueue_live(message("1", "original"), teams_key("activity-a"))
+            .await
+            .unwrap();
+        drop(queue);
+
+        let inbox_path = path.join(INBOX_FILE_NAME);
+        let mut disk: Value = serde_json::from_slice(&std::fs::read(&inbox_path).unwrap()).unwrap();
+        disk["entries"][0]["provider_event_key"]["id"]["tenant_id"] = json!("");
+        let bytes = serde_json::to_vec_pretty(&disk).unwrap();
+        std::fs::write(&inbox_path, &bytes).unwrap();
+        assert!(matches!(
+            CodexEventQueue::load(&path),
+            Err(CodexQueueError::InboxDecode { source, .. }) if source.to_string().contains("invalid provider event id")
+        ));
+        assert_eq!(std::fs::read(&inbox_path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
     async fn live_enqueue_replay_key_validates_identity_and_expires_after_ack_window() {
         assert!(matches!(
             ProviderEventKey::teams("", "bot", "conversation", "activity"),
-            Err(LiveQueueError::InvalidProviderEventId)
+            Err(crate::delivery::InvalidProviderEventId)
         ));
         assert!(matches!(
             ProviderEventKey::teams("tenant", "bot", "conversation", "x\n"),
-            Err(LiveQueueError::InvalidProviderEventId)
+            Err(crate::delivery::InvalidProviderEventId)
         ));
         assert!(matches!(
             ProviderEventKey::teams("tenant", "bot", "conversation", &"x".repeat(513)),
-            Err(LiveQueueError::InvalidProviderEventId)
+            Err(crate::delivery::InvalidProviderEventId)
         ));
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);

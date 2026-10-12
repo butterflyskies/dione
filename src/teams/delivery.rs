@@ -1,0 +1,47 @@
+//! Teams events and acceptance receipts at the resident delivery boundary.
+
+use crate::{delivery::ProviderEventKey, timestamp::Timestamp};
+use std::{future::Future, pin::Pin, sync::Arc};
+
+pub(crate) struct TeamsResidentEvent {
+    pub(crate) provider_key: ProviderEventKey,
+    pub(crate) content: String,
+    pub(crate) message_id: String,
+    pub(crate) conversation_id: String,
+    pub(crate) channel_id: String,
+    pub(crate) user_id: String,
+    pub(crate) bot_id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) reply_handle: String,
+    pub(crate) timestamp: Timestamp,
+}
+
+pub(crate) enum TeamsDeliveryReceipt {
+    Committed,
+    Duplicate,
+    CommittedDurabilityUncertain(String),
+}
+
+pub(crate) trait TeamsEventSink: Send + Sync {
+    fn deliver<'a>(
+        &'a self,
+        event: TeamsResidentEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<TeamsDeliveryReceipt, String>> + Send + 'a>>;
+}
+
+#[derive(Clone)]
+/// Cloneable resident delivery capability supplied when constructing a Teams bridge.
+pub struct TeamsDelivery(Arc<dyn TeamsEventSink>);
+
+impl TeamsDelivery {
+    pub(crate) fn new(sink: impl TeamsEventSink + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+
+    pub(crate) async fn deliver(
+        &self,
+        event: TeamsResidentEvent,
+    ) -> Result<TeamsDeliveryReceipt, String> {
+        self.0.deliver(event).await
+    }
+}

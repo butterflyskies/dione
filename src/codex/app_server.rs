@@ -976,9 +976,11 @@ async fn wait_to_retry_or_rebind(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codex::{
-        AttentionDelivery, AttentionScheduling, ConsumerId, DeliveryToken, PersistFailure,
-        ProviderEventKey,
+    use crate::{
+        codex::{
+            AttentionDelivery, AttentionScheduling, ConsumerId, DeliveryToken, PersistFailure,
+        },
+        delivery::ProviderEventKey,
     };
     use std::sync::{
         Arc, Mutex as StdMutex,
