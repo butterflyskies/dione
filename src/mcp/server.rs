@@ -19,9 +19,10 @@ use crate::{
     config::BellMode,
     delivery_buffer::{BufferResult, DeliveryBuffer},
     discord::{
-        bot_state::{BotStateCtx, DiscordCommand},
         events::{MessageEvent, NotificationEvent},
         messaging::MessagingCtx,
+        presence::PresenceCapability,
+        typing::TypingCtx,
     },
     mcp::{
         dispatch::call_tool,
@@ -59,8 +60,7 @@ pub struct DioneServer {
     pub http: Arc<serenity::http::Http>,
     pub state_dir: Utf8PathBuf,
     pub notification_tx: mpsc::Sender<Value>,
-    pub discord_cmd_tx: Option<mpsc::Sender<DiscordCommand>>,
-    pub presence: Option<crate::discord::events::SharedPresence>,
+    pub presence: PresenceCapability,
     pub trace_controller: TraceLevelController,
     pub mode: TransportMode,
     pub codex_queue: Option<CodexEventQueue>,
@@ -111,8 +111,7 @@ impl DioneServer {
             http,
             state_dir,
             notification_tx,
-            discord_cmd_tx: None,
-            presence: None,
+            presence: PresenceCapability::Unavailable,
             trace_controller,
             mode,
             codex_queue: None,
@@ -125,15 +124,8 @@ impl DioneServer {
         }
     }
 
-    pub fn with_discord_cmd_tx(mut self, tx: Option<mpsc::Sender<DiscordCommand>>) -> Self {
-        self.discord_cmd_tx = tx;
-        self
-    }
-
-    pub fn with_presence(
-        mut self,
-        presence: Option<crate::discord::events::SharedPresence>,
-    ) -> Self {
+    /// Selects the direct, queued, or unavailable presence connection.
+    pub fn with_presence(mut self, presence: PresenceCapability) -> Self {
         self.presence = presence;
         self
     }
@@ -215,10 +207,8 @@ impl DioneServer {
         }
     }
 
-    pub(crate) fn bot_state_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> BotStateCtx {
-        BotStateCtx::new(self.http.clone(), self.state.clone(), config)
-            .with_discord_cmd_tx(self.discord_cmd_tx.clone())
-            .with_presence(self.presence.clone())
+    pub(crate) fn typing_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> TypingCtx {
+        TypingCtx::new(self.http.clone(), self.state.clone(), config)
     }
 
     pub(crate) fn diagnostics_ctx(&self) -> DiagnosticsCtx<'_> {

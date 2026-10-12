@@ -1,6 +1,7 @@
 pub mod dispatch;
 pub(crate) mod messaging_wire;
 pub mod notifications;
+pub(crate) mod presence_wire;
 pub mod protocol;
 pub mod server;
 pub mod tools;

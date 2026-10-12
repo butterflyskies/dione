@@ -55,6 +55,20 @@ Unchanged type debt remains in legacy query success JSON, presence operations, p
 
 Focused verification covers the existing consent, fences, expiry, coordination, mute, evidence, and integration regressions. New assertions cover typed delivery outcomes, empty reply input reaching the transport without new validation, literal MCP projections, and partial, total, partial, then successful retry accumulation. A deliberate removal of accumulated retry IDs must make the new retry test fail before the restored implementation passes. The full PR gate follows source freeze and independent review.
 
+## Typed Discord presence and typing slice
+
+Presence requests, desired state, queue submission, and reconnect replay now share `discord/presence.rs`. `PresenceActivity` pairs a kind with its required unrestricted text. `PresenceCapability` distinguishes direct application, queued acceptance, and unavailability. The gateway and MCP receive handles from one assembly function. Production uses the direct capability without creating an unused queue; queue-only callers retain the existing receiver lifecycle and Accepted response.
+
+The design comparison selected a dedicated presence owner over keeping authority in gateway events or adding a service that forwards every operation. Request and activity fields are private with constructors and read-only accessors. MCP interprets permissive optional arguments and projects snapshots and typed results. Events alone converts domain requests to Serenity activities and statuses. `typing.rs` owns live channel authorization and typed transport failures through a private transport seam.
+
+Mutations retain the effects-then-state lock order. Sink callbacks run outside the state lock, and replacement sinks replay the original request without changing its decision timestamp. A direct acknowledgement means requested state is stored, not that Discord received it. A queued acknowledgement establishes only acceptance. Sink installation remains distinct from a live connection probe.
+
+Version 0.53.0 removes `discord::bot_state`, its MCP compatibility alias, the single-variant `DiscordCommand`, and the paired optional wiring builders. Rust callers migrate to `PresenceRequest`, `PresenceCapability`, and `TypingCtx`; snapshots expose read-only domain values. SDK-only offline and unknown stored states are no longer constructible. MCP's admitted status and activity tokens, coercion defaults, validation ordering, error placement, fields, and notes remain unchanged.
+
+Behavior tests pin literal MCP results before and after the move, SDK conversion including custom text, immediate requested-state reads, queue ordering and closure, replay timestamps, and later queued delivery to the replacement sink. Typing tests change live DM and thread authorization between calls and preserve the original failure cause. The parent verification pass runs a replay mutation and the full exact-commit gate after review.
+
+Remaining type debt includes legacy query success JSON, existing edit preview flags, and public contexts outside this slice. The optional queue consumer retains its existing detached task lifecycle; a future queue-only integration needs an explicit shutdown owner. Production uses no queue consumer. Harness separation and broader composition cleanup remain later work.
+
 ## Later slices
 
 - Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.

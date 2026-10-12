@@ -2,8 +2,11 @@ use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
     bell_rings::BellStatus,
     discord::{
-        bot_state::DiscordCommand,
         messaging::create_dm_channel,
+        presence::{
+            ActivityType as PresenceActivityType, OnlineStatus as PresenceStatus, PresenceRequest,
+            PresenceSink, SharedPresence, run_presence_commands,
+        },
         verified_action::{
             LifecycleContext, LifecycleProvenance, VerifiedActionGate, VerifiedGateVerdict,
         },
@@ -30,177 +33,30 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-// ── Presence sink trait ──────────────────────────────────────────────────────
+struct GatewayPresenceSink(ShardMessenger);
 
-/// Abstraction over the Discord shard messenger for presence updates.
-///
-/// The real implementation wraps [`ShardMessenger`]; tests substitute a mock
-/// that records calls without needing a live gateway connection.
-pub trait PresenceSink: Send + Sync {
-    /// Set the bot's presence (activity + online status) on the gateway.
-    fn set_presence(&self, activity: Option<ActivityData>, status: OnlineStatus);
-}
-
-impl PresenceSink for ShardMessenger {
-    fn set_presence(&self, activity: Option<ActivityData>, status: OnlineStatus) {
-        ShardMessenger::set_presence(self, activity, status);
+impl PresenceSink for GatewayPresenceSink {
+    fn set_presence(&self, request: &PresenceRequest) {
+        let (activity, status) = gateway_presence(request);
+        self.0.set_presence(activity, status);
     }
 }
 
-/// The last requested presence configuration, stored for replay on reconnect.
-#[derive(Clone, Debug)]
-pub struct DesiredPresence {
-    pub activity: Option<ActivityData>,
-    pub status: OnlineStatus,
-    /// When this presence was requested. Replay on reconnect re-sends the
-    /// same request, so the stamp survives it: it dates the *decision*, not
-    /// the latest gateway delivery.
-    pub set_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// A point-in-time read of the presence state: what was last requested, and
-/// whether a sink from the most recent gateway `ready()` is installed.
-///
-/// `sink_installed` is **not** a live connection probe: the sink is replaced
-/// on each `ready()` but never cleared on disconnect, so it reports "a shard
-/// messenger has been installed since this process last saw `ready()`" and
-/// nothing stronger.
-#[derive(Clone, Debug)]
-pub struct PresenceSnapshot {
-    pub desired: Option<DesiredPresence>,
-    pub sink_installed: bool,
-}
-
-/// The complete presence state behind one lock: the last requested presence
-/// and the live sink slot. Keeping both under a single lock means every
-/// observation is a coherent pair — a snapshot can never combine a desired
-/// state and a sink observation from two different moments.
-struct PresenceState {
-    sink: Option<Arc<dyn PresenceSink>>,
-    desired: Option<DesiredPresence>,
-}
-
-/// A replaceable presence sink that survives gateway reconnects.
-///
-/// Bundles the live sink slot with the desired-state store under one state
-/// lock, so every observation is a coherent pair. Effects (calls into the
-/// dynamic sink) run **outside** the state lock: a slow or reentrant sink
-/// can never stall state reads or deadlock against them. Ordering of
-/// effects is preserved explicitly by the dedicated `effects` mutex, which
-/// every mutating path holds end-to-end — writers are serialized in arrival
-/// order, and the sink observes exactly that order.
-///
-/// Lock order: `effects` → `state`, never the reverse. `snapshot()` takes
-/// only the state lock and is never blocked by an in-flight sink call.
-#[derive(Clone)]
-pub struct SharedPresence {
-    state: Arc<tokio::sync::RwLock<PresenceState>>,
-    effects: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl SharedPresence {
-    /// Creates empty slots — no sink installed, no desired presence.
-    pub fn new() -> Self {
-        Self {
-            state: Arc::new(tokio::sync::RwLock::new(PresenceState {
-                sink: None,
-                desired: None,
-            })),
-            effects: Arc::new(tokio::sync::Mutex::new(())),
-        }
-    }
-
-    /// True when `other` is a handle onto this exact state — the wiring
-    /// invariant `wire_shared_presence` establishes and tests pin.
-    pub fn is_same_authority(&self, other: &SharedPresence) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
-    }
-
-    /// Install a new sink and replay the stored desired presence.
-    ///
-    /// Called from `ready()` on each gateway reconnect. The whole
-    /// install-and-replay runs under the effects mutex, so no other
-    /// mutating path can interleave between the install and its replay; the
-    /// state lock itself is released before the sink callback runs.
-    pub async fn install(&self, new_sink: Arc<dyn PresenceSink>) {
-        let _effects = self.effects.lock().await;
-        let replay = {
-            let mut state = self.state.write().await;
-            let replay = state.desired.clone();
-            state.sink = Some(Arc::clone(&new_sink));
-            replay
-        };
-        if let Some(desired) = replay {
-            tracing::info!("replaying desired presence on reconnect");
-            new_sink.set_presence(desired.activity, desired.status);
-        }
-    }
-
-    /// Store desired presence and dispatch to the current sink.
-    ///
-    /// The desired state is authoritative the moment this returns: a
-    /// `snapshot()` immediately after always reflects it. If no sink is
-    /// available (reconnecting), the state is still stored and will be
-    /// replayed when the next sink installs. The effects mutex serializes
-    /// concurrent callers, so the sink observes requests in the order their
-    /// desired states were stored.
-    pub async fn set_presence(&self, activity: Option<ActivityData>, status: OnlineStatus) {
-        let _effects = self.effects.lock().await;
-        let sink = {
-            let mut state = self.state.write().await;
-            state.desired = Some(DesiredPresence {
-                activity: activity.clone(),
-                status,
-                set_at: chrono::Utc::now(),
-            });
-            state.sink.clone()
-        };
-        if let Some(sink) = sink {
-            sink.set_presence(activity, status);
-        } else {
-            tracing::warn!(
-                "presence command accepted but shard messenger unavailable \
-                 (reconnecting); will replay on next ready"
-            );
-        }
-    }
-
-    /// Read the stored desired presence (test-only).
-    #[cfg(test)]
-    pub(crate) async fn desired_for_test(&self) -> Option<DesiredPresence> {
-        self.state.read().await.desired.clone()
-    }
-
-    /// A coherent point-in-time read for `get_presence`: the last requested
-    /// presence and whether a sink is installed, observed under one lock.
-    /// `desired` with no sink means the request is stored and will replay on
-    /// the next `ready()`; a sink with no `desired` means nothing was ever
-    /// requested this process — Discord is showing the gateway default.
-    pub async fn snapshot(&self) -> PresenceSnapshot {
-        let state = self.state.read().await;
-        PresenceSnapshot {
-            desired: state.desired.clone(),
-            sink_installed: state.sink.is_some(),
-        }
-    }
-}
-
-impl Default for SharedPresence {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The production presence assembly: mints ONE authority and hands the
-/// gateway handler and the MCP server handles onto the same state. `main`
-/// must obtain both handles from this function — constructing two separate
-/// `SharedPresence` values would silently split reconnect replay from MCP
-/// read/write, which is exactly the divergence
-/// [`SharedPresence::is_same_authority`] and the assembly tests pin.
-pub fn wire_shared_presence() -> (SharedPresence, Option<SharedPresence>) {
-    let authority = SharedPresence::new();
-    let server_handle = Some(authority.clone());
-    (authority, server_handle)
+fn gateway_presence(request: &PresenceRequest) -> (Option<ActivityData>, OnlineStatus) {
+    let status = match request.status() {
+        PresenceStatus::Online => OnlineStatus::Online,
+        PresenceStatus::Idle => OnlineStatus::Idle,
+        PresenceStatus::Dnd => OnlineStatus::DoNotDisturb,
+        PresenceStatus::Invisible => OnlineStatus::Invisible,
+    };
+    let activity = request.activity().map(|activity| match activity.kind() {
+        PresenceActivityType::Playing => ActivityData::playing(activity.name()),
+        PresenceActivityType::Watching => ActivityData::watching(activity.name()),
+        PresenceActivityType::Listening => ActivityData::listening(activity.name()),
+        PresenceActivityType::Competing => ActivityData::competing(activity.name()),
+        PresenceActivityType::Custom => ActivityData::custom(activity.name()),
+    });
+    (activity, status)
 }
 
 /// A display name with pronouns already resolved and appended (e.g. "paceheart (she/her)").
@@ -343,7 +199,7 @@ pub struct Handler {
     pub bot_user_id: AtomicU64,
     /// Receiver for gateway-level commands from MCP tools (e.g. presence updates).
     /// Taken once during `ready()` to spawn the command processing task.
-    pub discord_cmd_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<DiscordCommand>>>,
+    pub discord_cmd_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<PresenceRequest>>>,
     /// Presence sink + desired-state store — updated on each `ready()` with the
     /// current shard messenger, replayed on reconnect.
     pub presence: SharedPresence,
@@ -497,14 +353,12 @@ impl EventHandler for Handler {
             "Discord gateway ready"
         );
 
-        // Install the new shard messenger and replay any stored presence.
-        self.presence.install(Arc::new(ctx.shard.clone())).await;
+        self.presence
+            .install(Arc::new(GatewayPresenceSink(ctx.shard.clone())))
+            .await;
 
-        // Take the command receiver (once) and spawn the command processor.
-        // On reconnect, the existing processor continues — it reads the
-        // shared sink, which was just updated above.
         if let Some(rx) = self.discord_cmd_rx.lock().await.take() {
-            tokio::spawn(run_discord_commands(self.presence.clone(), rx));
+            tokio::spawn(run_presence_commands(self.presence.clone(), rx));
         }
     }
 
@@ -1357,44 +1211,6 @@ impl EventHandler for Handler {
             tracing::warn!(error = %e, "failed to send permission response event");
         }
     }
-}
-
-// ── Discord command processing ───────────────────────────────────────────────
-
-/// Processes gateway-level commands sent from MCP tools.
-///
-/// Reads from the [`SharedPresence`] on each dispatch so that reconnects
-/// (which install a new shard messenger via `ready()`) take effect immediately
-/// without restarting the processor.
-async fn run_discord_commands(
-    presence: SharedPresence,
-    mut rx: tokio::sync::mpsc::Receiver<DiscordCommand>,
-) {
-    tracing::debug!("discord command processor started");
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            DiscordCommand::SetPresence {
-                online_status,
-                activity_type,
-                activity_name,
-            } => {
-                let status = online_status.to_serenity();
-                let activity = match (activity_type, activity_name.as_deref()) {
-                    (Some(kind), Some(name)) => Some(kind.to_activity(name)),
-                    _ => None,
-                };
-                tracing::info!(
-                    ?status,
-                    ?activity_type,
-                    activity_name = activity_name.as_deref(),
-                    "setting presence"
-                );
-
-                presence.set_presence(activity, status).await;
-            }
-        }
-    }
-    tracing::debug!("discord command processor stopped (channel closed)");
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -2835,37 +2651,6 @@ mod tests {
             admit(&open, &ledger4, 12, Some(11), false, 42, true),
             DirectGuildAdmission::Preflight(GuildPreflight::InheritedDrop),
             "the chain rooted in a bot drop stays dropped hopwise"
-        );
-    }
-
-    // ── Presence assembly (round-2 seam) ────────────────────────────────────
-
-    /// The production wiring mints one authority: both handles observe the
-    /// same state, and a write through the MCP-side handle is what the
-    /// gateway-side handle replays onto a freshly installed sink.
-    #[tokio::test]
-    async fn wired_presence_handles_share_one_authority() {
-        let (handler_handle, server_handle) = wire_shared_presence();
-        let server_handle = server_handle.expect("gateway transport wires the MCP handle");
-        assert!(handler_handle.is_same_authority(&server_handle));
-        assert!(
-            !handler_handle.is_same_authority(&SharedPresence::new()),
-            "a separately constructed store must not read as the same authority"
-        );
-
-        // Write through the MCP-side handle…
-        server_handle
-            .set_presence(None, OnlineStatus::DoNotDisturb)
-            .await;
-        // …and the gateway-side handle replays it onto a new sink.
-        let sink = Arc::new(MockPresenceSink::new());
-        handler_handle
-            .install(Arc::clone(&sink) as Arc<dyn PresenceSink>)
-            .await;
-        assert_eq!(sink.call_count(), 1, "install replays the MCP-side write");
-        assert_eq!(
-            handler_handle.snapshot().await.desired.map(|d| d.status),
-            Some(OnlineStatus::DoNotDisturb)
         );
     }
 
@@ -4608,143 +4393,57 @@ mod tests {
         assert_eq!(display_name(&msg), "B");
     }
 
-    // ── Presence sink mock & tests ──────────────────────────────────────────
-
-    /// Records every `set_presence` call for assertion in tests.
-    struct MockPresenceSink {
-        calls: std::sync::Mutex<Vec<(Option<String>, OnlineStatus)>>,
-    }
-
-    impl MockPresenceSink {
-        fn new() -> Self {
-            Self {
-                calls: std::sync::Mutex::new(Vec::new()),
+    #[test]
+    fn gateway_presence_converts_every_domain_variant() {
+        for (status, expected) in [
+            (PresenceStatus::Online, OnlineStatus::Online),
+            (PresenceStatus::Idle, OnlineStatus::Idle),
+            (PresenceStatus::Dnd, OnlineStatus::DoNotDisturb),
+            (PresenceStatus::Invisible, OnlineStatus::Invisible),
+        ] {
+            let (activity, actual) = gateway_presence(&PresenceRequest::new(status, None));
+            assert!(activity.is_none());
+            assert_eq!(actual, expected);
+        }
+        for (kind, expected) in [
+            (
+                PresenceActivityType::Playing,
+                serenity::model::gateway::ActivityType::Playing,
+            ),
+            (
+                PresenceActivityType::Watching,
+                serenity::model::gateway::ActivityType::Watching,
+            ),
+            (
+                PresenceActivityType::Listening,
+                serenity::model::gateway::ActivityType::Listening,
+            ),
+            (
+                PresenceActivityType::Competing,
+                serenity::model::gateway::ActivityType::Competing,
+            ),
+            (
+                PresenceActivityType::Custom,
+                serenity::model::gateway::ActivityType::Custom,
+            ),
+        ] {
+            let request = PresenceRequest::new(
+                PresenceStatus::Online,
+                Some(crate::discord::presence::PresenceActivity::new(
+                    kind,
+                    "human text".into(),
+                )),
+            );
+            let (activity, _) = gateway_presence(&request);
+            let activity = activity.unwrap();
+            assert_eq!(activity.kind, expected);
+            if kind == PresenceActivityType::Custom {
+                assert_eq!(activity.name, "~");
+                assert_eq!(activity.state.as_deref(), Some("human text"));
+            } else {
+                assert_eq!(activity.name, "human text");
+                assert_eq!(activity.state, None);
             }
         }
-
-        fn call_count(&self) -> usize {
-            self.calls.lock().unwrap().len()
-        }
-    }
-
-    impl PresenceSink for MockPresenceSink {
-        fn set_presence(&self, activity: Option<ActivityData>, status: OnlineStatus) {
-            let name = activity.map(|a| a.name.clone());
-            self.calls.lock().unwrap().push((name, status));
-        }
-    }
-
-    /// Queue drain + last-write-wins: multiple commands dispatched in sequence
-    /// all reach the same sink, and the desired presence reflects the final one.
-    #[tokio::test]
-    async fn presence_queue_drain_last_write_wins() {
-        use crate::discord::bot_state::{ActivityType, DiscordCommand, OnlineStatus};
-
-        let presence = SharedPresence::new();
-        let (tx, rx) = tokio::sync::mpsc::channel::<DiscordCommand>(16);
-
-        let sink = Arc::new(MockPresenceSink::new());
-        // Use install — the same path ready() takes.
-        presence.install(sink.clone()).await;
-
-        let handle = tokio::spawn(run_discord_commands(presence.clone(), rx));
-
-        // Send three commands in quick succession.
-        for (status, name) in [
-            (OnlineStatus::Online, "first"),
-            (OnlineStatus::Idle, "second"),
-            (OnlineStatus::Dnd, "third"),
-        ] {
-            tx.send(DiscordCommand::SetPresence {
-                online_status: status,
-                activity_type: Some(ActivityType::Playing),
-                activity_name: Some(name.to_string()),
-            })
-            .await
-            .unwrap();
-        }
-
-        // Close the channel and await the processor — deterministic drain,
-        // no sleeps.
-        drop(tx);
-        handle.await.unwrap();
-
-        assert_eq!(sink.call_count(), 3, "all three commands must dispatch");
-
-        // Desired presence reflects the last write.
-        let stored = presence
-            .desired_for_test()
-            .await
-            .expect("desired presence stored");
-        assert_eq!(
-            stored.status,
-            serenity::model::user::OnlineStatus::DoNotDisturb
-        );
-        assert_eq!(
-            stored.activity.as_ref().map(|a| a.name.as_str()),
-            Some("third")
-        );
-    }
-
-    /// Reconnect dispatch: Ready(A) -> command -> Ready(B) -> replay.
-    ///
-    /// Uses `SharedPresence::install` — the same code path `ready()` takes —
-    /// so deleting production replay logic would cause this test to fail.
-    /// Asserts that reconnect replay reaches B exactly once, and no
-    /// post-replacement dispatch leaks through A.
-    #[tokio::test]
-    async fn presence_reconnect_replays_to_new_sink_not_old() {
-        use crate::discord::bot_state::{ActivityType, DiscordCommand, OnlineStatus};
-
-        let presence = SharedPresence::new();
-        let (tx, rx) = tokio::sync::mpsc::channel::<DiscordCommand>(16);
-
-        // Install mock sink A (simulates first ready()).
-        let sink_a = Arc::new(MockPresenceSink::new());
-        presence.install(sink_a.clone()).await;
-
-        // Spawn the command processor (once, like the real ready()).
-        let handle = tokio::spawn(run_discord_commands(presence.clone(), rx));
-
-        // Send a SetPresence command through the channel.
-        tx.send(DiscordCommand::SetPresence {
-            online_status: OnlineStatus::Idle,
-            activity_type: Some(ActivityType::Playing),
-            activity_name: Some("testing".to_string()),
-        })
-        .await
-        .unwrap();
-
-        // Close the channel and drain — deterministic, no sleeps.
-        drop(tx);
-        handle.await.unwrap();
-
-        // Sink A received exactly one set_presence call.
-        assert_eq!(sink_a.call_count(), 1, "sink A must receive one dispatch");
-        {
-            let calls = sink_a.calls.lock().unwrap();
-            assert_eq!(calls[0].0.as_deref(), Some("testing"));
-            assert_eq!(calls[0].1, serenity::model::user::OnlineStatus::Idle);
-        }
-
-        // Simulate reconnect: install mock sink B
-        // (the same code path ready() takes — tests the real wiring).
-        let sink_b = Arc::new(MockPresenceSink::new());
-        presence.install(sink_b.clone()).await;
-
-        // Sink B received exactly one set_presence call (replay).
-        assert_eq!(sink_b.call_count(), 1, "sink B must receive replay");
-        {
-            let calls = sink_b.calls.lock().unwrap();
-            assert_eq!(calls[0].0.as_deref(), Some("testing"));
-            assert_eq!(calls[0].1, serenity::model::user::OnlineStatus::Idle);
-        }
-
-        // Sink A has no additional calls after replacement.
-        assert_eq!(
-            sink_a.call_count(),
-            1,
-            "sink A must not receive post-replacement dispatch"
-        );
     }
 }

@@ -7,7 +7,6 @@ use crate::{
     },
     config_store::{ConfigStore, DiscordId},
     discord::{
-        bot_state::{get_presence, send_typing, set_presence},
         ids::Snowflake,
         messaging::{
             LinkPreviews, ReplyPing, ReplyToolOptions, download_attachment,
@@ -16,10 +15,11 @@ use crate::{
             reply_with_evidence_and_hook_overrides, send_dm_with_evidence_and_hook_overrides,
             send_file_with_hook_overrides,
         },
+        typing::send_typing,
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        messaging_wire,
+        messaging_wire, presence_wire,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
@@ -624,24 +624,15 @@ pub(crate) async fn call_tool(
 
         // Bot state
         "send_typing" => {
-            let ctx = server.bot_state_ctx(config.clone());
+            let ctx = server.typing_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
-            send_typing(&ctx, channel_id).await
+            presence_wire::typing(send_typing(&ctx, channel_id).await)
         }
-        "get_presence" => {
-            let ctx = server.bot_state_ctx(config.clone());
-            get_presence(&ctx).await
-        }
-        "set_presence" => {
-            let ctx = server.bot_state_ctx(config.clone());
-            let online_status = args
-                .get("online_status")
-                .and_then(Value::as_str)
-                .unwrap_or("online");
-            let activity_type = args.get("activity_type").and_then(Value::as_str);
-            let activity_name = args.get("activity_name").and_then(Value::as_str);
-            set_presence(&ctx, online_status, activity_type, activity_name).await
-        }
+        "get_presence" => presence_wire::get(server.presence.snapshot().await),
+        "set_presence" => match presence_wire::parse_request(&args) {
+            Ok(request) => presence_wire::set(server.presence.set(request).await),
+            Err(error) => json!({ "error": error.to_string() }),
+        },
 
         // Rendering
         "render_latex" => {
@@ -969,23 +960,247 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    /// Boundary pin for the presence tools: the round trip crosses the real
-    /// dispatch match arms and the real `DioneServer → BotStateCtx`
-    /// composition, and the server presence comes from the same production
-    /// assembly (`wire_shared_presence`) that `main` uses — the
-    /// gateway-side handle must observe every MCP-side write, so splitting
-    /// the two consumers onto different stores fails here.
+    async fn presence_test_server() -> (tempfile::TempDir, DioneServer) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state_dir =
+            camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
+        let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
+        let server = DioneServer::new(
+            crate::state::new_state(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
+                &state_dir,
+            ))),
+            std::sync::Arc::new(serenity::http::Http::new("fake")),
+            state_dir.clone(),
+            notification_tx,
+            crate::tracing_channel::TraceLevelController::noop(),
+            crate::codex::TransportMode::ClaudeCode,
+            std::sync::Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
+            std::sync::Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        )
+        .await;
+        (dir, server)
+    }
+
+    fn assert_presence_tool_result(response: Value, expected: Value, is_error: bool) {
+        let expected = if is_error {
+            json!({
+                "content": [{"type": "text", "text": expected.to_string()}],
+                "isError": true
+            })
+        } else {
+            json!({"content": [{"type": "text", "text": expected.to_string()}]})
+        };
+        assert_eq!(response, expected);
+    }
+
+    #[tokio::test]
+    async fn presence_wire_defaults_and_activity_text() {
+        let (_dir, server) = presence_test_server().await;
+        let (_, presence) = crate::discord::presence::wire_shared_presence();
+        let server = server.with_presence(presence);
+        assert_presence_tool_result(
+            call_tool(&server, "get_presence", json!({})).await.unwrap(),
+            json!({
+                "set_this_process": false,
+                "sink_installed": false,
+                "note": "no presence has been requested since this process started; Discord is showing the gateway default. sink_installed reports whether a shard messenger has been installed since the last gateway ready — disconnects are not tracked"
+            }),
+            false,
+        );
+
+        for (args, status, kind, name) in [
+            (json!({}), "online", Value::Null, Value::Null),
+            (
+                json!({"online_status": null, "activity_type": null, "activity_name": null}),
+                "online",
+                Value::Null,
+                Value::Null,
+            ),
+            (
+                json!({"online_status": 17, "activity_type": false, "activity_name": []}),
+                "online",
+                Value::Null,
+                Value::Null,
+            ),
+            (
+                json!({"activity_name": "ignored"}),
+                "online",
+                Value::Null,
+                Value::Null,
+            ),
+            (
+                json!({"online_status": "idle", "activity_type": "playing", "activity_name": ""}),
+                "idle",
+                json!("playing"),
+                json!(""),
+            ),
+            (
+                json!({"online_status": "dnd", "activity_type": "custom", "activity_name": "human text"}),
+                "dnd",
+                json!("custom"),
+                json!("human text"),
+            ),
+            (
+                json!({"online_status": "invisible", "activity_type": "watching", "activity_name": "  "}),
+                "invisible",
+                json!("watching"),
+                json!("  "),
+            ),
+            (
+                json!({"activity_type": "listening", "activity_name": "music"}),
+                "online",
+                json!("listening"),
+                json!("music"),
+            ),
+            (
+                json!({"activity_type": "competing", "activity_name": "chess"}),
+                "online",
+                json!("competing"),
+                json!("chess"),
+            ),
+        ] {
+            let before = chrono::Utc::now();
+            assert_presence_tool_result(
+                call_tool(&server, "set_presence", args).await.unwrap(),
+                json!({"ok": true, "status": "applied"}),
+                false,
+            );
+            let after = chrono::Utc::now();
+            let mut response = call_tool(&server, "get_presence", json!({})).await.unwrap();
+            let mut payload: Value =
+                serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+            let timestamp =
+                chrono::DateTime::parse_from_rfc3339(payload["set_at"].as_str().unwrap())
+                    .unwrap()
+                    .with_timezone(&chrono::Utc);
+            assert!(timestamp >= before && timestamp <= after);
+            payload["set_at"] = json!("2026-10-10T00:00:00+00:00");
+            response["content"][0]["text"] = json!(payload.to_string());
+            assert_presence_tool_result(
+                response,
+                json!({
+                    "set_this_process": true,
+                    "online_status": status,
+                    "activity_type": kind,
+                    "activity_name": name,
+                    "set_at": "2026-10-10T00:00:00+00:00",
+                    "sink_installed": false,
+                    "source": "last requested presence (replayed on reconnect), not a Discord read-back; sink_installed is not a live connection probe"
+                }),
+                false,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_wire_validation_precedes_capability_and_preserves_state() {
+        let (_dir, unavailable) = presence_test_server().await;
+        let (_direct_dir, direct) = presence_test_server().await;
+        let (_, presence) = crate::discord::presence::wire_shared_presence();
+        let direct = direct.with_presence(presence);
+        call_tool(&direct, "set_presence", json!({"online_status": "idle"}))
+            .await
+            .unwrap();
+        let original = call_tool(&direct, "get_presence", json!({})).await.unwrap();
+        for server in [&unavailable, &direct] {
+            for (args, error) in [
+                (
+                    json!({"online_status": "bad", "activity_type": "bad"}),
+                    "invalid online_status: bad; must be one of: online, idle, dnd, invisible",
+                ),
+                (
+                    json!({"activity_type": "bad"}),
+                    "invalid activity_type: bad; must be one of: playing, watching, listening, competing, custom",
+                ),
+                (
+                    json!({"activity_type": "custom"}),
+                    "activity_name is required when activity_type is set",
+                ),
+                (
+                    json!({"activity_type": "custom", "activity_name": null}),
+                    "activity_name is required when activity_type is set",
+                ),
+                (
+                    json!({"activity_type": "custom", "activity_name": 7}),
+                    "activity_name is required when activity_type is set",
+                ),
+            ] {
+                assert_presence_tool_result(
+                    call_tool(server, "set_presence", args)
+                        .await
+                        .expect("validation is a tool error"),
+                    json!({"error": error}),
+                    true,
+                );
+            }
+        }
+        assert_eq!(
+            call_tool(&direct, "get_presence", json!({})).await.unwrap(),
+            original
+        );
+        assert_presence_tool_result(
+            call_tool(&unavailable, "set_presence", json!({}))
+                .await
+                .unwrap(),
+            json!({"error": "presence updates require the discord gateway command channel"}),
+            true,
+        );
+        assert_presence_tool_result(
+            call_tool(&unavailable, "get_presence", json!({}))
+                .await
+                .unwrap(),
+            json!({"error": "presence state is not wired on this transport"}),
+            true,
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_wire_queue_acceptance_and_closed_channel() {
+        let (_dir, server) = presence_test_server().await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let server = server.with_presence(crate::discord::presence::PresenceCapability::Queued(tx));
+        assert_presence_tool_result(
+            call_tool(&server, "set_presence", json!({"activity_type": "custom"}))
+                .await
+                .unwrap(),
+            json!({"error": "activity_name is required when activity_type is set"}),
+            true,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_presence_tool_result(
+            call_tool(&server, "set_presence", json!({})).await.unwrap(),
+            json!({"ok": true, "status": "accepted"}),
+            false,
+        );
+        assert_presence_tool_result(
+            call_tool(&server, "get_presence", json!({})).await.unwrap(),
+            json!({"error": "presence state is not wired on this transport"}),
+            true,
+        );
+        drop(rx);
+        assert_presence_tool_result(
+            call_tool(&server, "set_presence", json!({})).await.unwrap(),
+            json!({"error": "failed to send presence command: channel closed"}),
+            true,
+        );
+    }
+
     #[tokio::test]
     async fn presence_round_trip_crosses_dispatch_and_composition() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
         let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
-        let (gateway_handle, server_presence) = crate::discord::events::wire_shared_presence();
-        let server_handle = server_presence
-            .clone()
-            .expect("assembly wires the MCP handle");
-        assert!(gateway_handle.is_same_authority(&server_handle));
+        let (gateway_handle, server_presence) = crate::discord::presence::wire_shared_presence();
+        let crate::discord::presence::PresenceCapability::Direct(server_handle) = &server_presence
+        else {
+            panic!("assembly wires the direct MCP handle");
+        };
+        assert!(gateway_handle.is_same_authority(server_handle));
         let server = DioneServer::new(
             crate::state::new_state(),
             std::sync::Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -1037,12 +1252,10 @@ mod tests {
         assert_eq!(get["activity_name"], "boundary proof");
         assert_eq!(get["sink_installed"], false);
 
-        // The gateway-side handle observes the MCP-side write: one
-        // authority, not two stores that merely look alike.
         let observed = gateway_handle.snapshot().await;
         assert_eq!(
-            observed.desired.map(|d| d.status),
-            Some(serenity::model::user::OnlineStatus::DoNotDisturb)
+            observed.desired().map(|d| d.request().status()),
+            Some(crate::discord::presence::OnlineStatus::Dnd)
         );
     }
 

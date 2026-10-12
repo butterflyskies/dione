@@ -1,9 +1,10 @@
-pub mod bot_state;
 pub mod chunker;
 pub mod client;
 pub mod events;
 pub mod ids;
 pub mod messaging;
+pub mod presence;
+pub mod typing;
 pub(crate) mod verified_action;
 pub(crate) mod verified_action_runtime;
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.53.0]
+
+### Changed
+- Give Discord presence one typed request and shared authority for immediate updates, queued acceptance, and reconnect replay. MCP retains its existing response shapes and argument defaults.
+- Return typed typing failures while preserving live channel authorization and original transport causes.
+- Replace the public Rust `discord::bot_state` module and `mcp::tools::bot_state` alias with `discord::presence` and `discord::typing`. Callers use `PresenceCapability`, complete `PresenceRequest` values, and `TypingCtx`. The single-variant `DiscordCommand` and paired optional context builders are removed.
+- Move `SharedPresence`, snapshots, the sink trait, and assembly into `discord::presence`. Stored requests no longer accept SDK-only offline or unknown states. Gateway sinks translate the domain request into SDK values.
+
 ## [0.52.0]
 
 ### Changed

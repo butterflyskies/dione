@@ -260,10 +260,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    // MCP → Discord gateway command channel (for presence updates, etc.).
-    let (discord_cmd_tx, discord_cmd_rx) =
-        mpsc::channel::<dione::discord::bot_state::DiscordCommand>(16);
-
     // Build pronoun service if enabled in this construct's config.
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(dione::pronouns::PronounService::new(
@@ -297,18 +293,15 @@ async fn main() -> Result<()> {
     ));
 
     // Build Discord event handler.
-    // One presence authority: the gateway handler and the MCP server must
-    // share the exact same state, so both handles come from the production
-    // assembly seam (tested in events::tests + dispatch::tests).
-    let (shared_presence, server_presence) = dione::discord::events::wire_shared_presence();
+    let (shared_presence, server_presence) = dione::discord::presence::wire_shared_presence();
     let handler = Handler {
         state: state.clone(),
         queue: queue.clone(),
         tx: event_tx.clone(),
         state_dir: state_dir.clone(),
         bot_user_id: AtomicU64::new(0),
-        discord_cmd_rx: tokio::sync::Mutex::new(Some(discord_cmd_rx)),
-        presence: shared_presence.clone(),
+        discord_cmd_rx: tokio::sync::Mutex::new(None),
+        presence: shared_presence,
         pronoun_service,
         nameplate_service,
         ingress_ledger: ingress_ledger.clone(),
@@ -335,7 +328,6 @@ async fn main() -> Result<()> {
         ingress_ledger,
     )
     .await
-    .with_discord_cmd_tx(Some(discord_cmd_tx))
     .with_presence(server_presence)
     .with_codex_queue(codex_queue.clone())
     .with_event_tx(Some(event_tx.clone()));

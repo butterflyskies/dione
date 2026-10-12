@@ -121,11 +121,14 @@ ordinary message admission. [oneshot.rs](src/oneshot.rs) implements the bounded
 one-shot send path with an explicit expected bot identity, described in the
 [one-shot guide](docs/oneshot-send.md).
 
-[bot_state.rs](src/discord/bot_state.rs) owns presence commands and typing
-operations. [ids.rs](src/discord/ids.rs) validates external Discord IDs.
+[presence.rs](src/discord/presence.rs) owns typed requests, the shared presence
+authority, queue acceptance, and reconnect replay. [typing.rs](src/discord/typing.rs)
+authorizes and sends typing notifications. [ids.rs](src/discord/ids.rs) validates
+external Discord IDs.
 Production gateway code uses these Discord modules directly. MCP retains
-argument parsing, schemas, and response envelopes. The former MCP module
-paths remain public compatibility aliases.
+argument parsing, schemas, and response envelopes. Messaging and ID module paths
+retain public compatibility aliases. The former
+`mcp::tools::bot_state` alias was removed in 0.53.0.
 
 ## State and ownership
 
@@ -159,7 +162,7 @@ Publishing a new snapshot does not reconstruct those captured values.
 
 | Integration | Implementing code and purpose |
 |-------------|-------------------------------|
-| Discord Gateway and REST | [Serenity client](src/discord/client.rs), [events](src/discord/events.rs), [messaging](src/discord/messaging.rs), [presence](src/discord/bot_state.rs), and the remaining [tools](src/mcp/tools) receive events and execute authorized operations. |
+| Discord Gateway and REST | [Serenity client](src/discord/client.rs), [events](src/discord/events.rs), [messaging](src/discord/messaging.rs), [presence](src/discord/presence.rs), [typing](src/discord/typing.rs), and the remaining [tools](src/mcp/tools) receive events and execute authorized operations. |
 | Codex app-server | [Delivery worker](src/codex/app_server.rs) addresses an exact local thread. |
 | PluralKit | [Identity resolver](src/pluralkit.rs) resolves supported proxy identity. |
 | Pronouns and nameplates | [Pronoun service](src/pronouns.rs) and [nameplate service](src/nameplates.rs) enrich display metadata when enabled. |

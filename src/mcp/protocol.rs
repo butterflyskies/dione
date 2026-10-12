@@ -1,7 +1,7 @@
 //! MCP protocol responses: initialize handshake and tool list.
 
 use crate::codex::TransportMode;
-use crate::discord::bot_state::{ActivityType, OnlineStatus};
+use crate::discord::presence::{ActivityType, OnlineStatus};
 use serde_json::{Value, json};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -334,12 +334,12 @@ pub(crate) fn tools_list_with_teams(
                 "properties": {
                     "online_status": {
                         "type": "string",
-                        "enum": OnlineStatus::json_enum(),
+                        "enum": OnlineStatus::ALL.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "description": "Online status (default: online)"
                     },
                     "activity_type": {
                         "type": "string",
-                        "enum": ActivityType::json_enum(),
+                        "enum": ActivityType::ALL.iter().map(ToString::to_string).collect::<Vec<_>>(),
                         "description": "Activity type. If set, activity_name is required."
                     },
                     "activity_name": {
