@@ -546,14 +546,7 @@ pub(crate) fn tools_list_with_teams(
         }
     }
     if teams_enabled && let Some(tools) = response["tools"].as_array_mut() {
-        tools.push(tool("teams_reply", "Reply once to an authenticated Microsoft Teams Activity using the opaque single-use authority handle delivered with that event.", json!({
-                "type": "object",
-                "required": ["reply_handle", "content"],
-                "properties": {
-                    "reply_handle": { "type": "string", "description": "Opaque single-use reply authority from a Teams inbound event" },
-                    "content": { "type": "string", "description": "Reply text" }
-                }
-        })));
+        tools.push(crate::teams::reply_tool_definition());
     }
     response
 }
@@ -600,14 +593,16 @@ mod tests {
 
     #[test]
     fn teams_reply_is_discoverable_only_with_a_live_authority() {
-        for enabled in [false, true] {
-            let list = tools_list_with_teams(TransportMode::Codex, false, enabled);
-            let advertised = list["tools"]
-                .as_array()
-                .expect("tools list")
-                .iter()
-                .any(|tool| tool["name"] == "teams_reply");
-            assert_eq!(advertised, enabled);
+        for mode in [TransportMode::ClaudeCode, TransportMode::Codex] {
+            for enabled in [false, true] {
+                let list = tools_list_with_teams(mode, false, enabled);
+                let advertised = list["tools"]
+                    .as_array()
+                    .expect("tools list")
+                    .iter()
+                    .any(|tool| tool["name"] == "teams_reply");
+                assert_eq!(advertised, enabled);
+            }
         }
         assert!(
             !tools_list(TransportMode::ClaudeCode, false)["tools"]

@@ -104,6 +104,7 @@ async fn make_server_with_http(state_dir: &camino::Utf8PathBuf, http: Arc<Http>)
 #[derive(Default)]
 struct CapturingTeamsReply {
     calls: std::sync::Mutex<Vec<(String, String)>>,
+    reject_unknown_handle: bool,
 }
 
 impl TeamsReplyAuthority for CapturingTeamsReply {
@@ -118,6 +119,9 @@ impl TeamsReplyAuthority for CapturingTeamsReply {
                 .lock()
                 .expect("capture Teams reply")
                 .push((handle.to_owned(), text.to_owned()));
+            if self.reject_unknown_handle {
+                return Err(TeamsRuntimeError::UnknownReplyHandle);
+            }
             Ok(LiveReplyReceipt {
                 incoming_activity_id: "incoming".to_owned(),
                 outgoing_activity_id: "outgoing".to_owned(),
@@ -569,7 +573,9 @@ async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
                 "name": "teams_reply",
                 "arguments": {
                     "reply_handle": "teams-opaque",
-                    "content": "resident speech"
+                    "content": "resident speech",
+                    "service_url": "https://caller-supplied.invalid",
+                    "conversation_id": "caller-supplied"
                 }
             }
         }),
@@ -585,9 +591,104 @@ async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
         .as_str()
         .expect("receipt text");
     let receipt: serde_json::Value = serde_json::from_str(text).expect("receipt JSON");
-    assert_eq!(receipt["incoming_activity_id"], "incoming");
-    assert_eq!(receipt["outgoing_activity_id"], "outgoing");
-    assert_eq!(receipt["conversation_id"], "conversation");
+    assert_eq!(
+        receipt,
+        json!({
+            "incoming_activity_id": "incoming",
+            "outgoing_activity_id": "outgoing",
+            "conversation_id": "conversation",
+        })
+    );
+}
+
+#[tokio::test]
+async fn teams_reply_boundary_preserves_errors_and_borrowed_text() {
+    let (_dir, state_dir) = temp_state_dir();
+    let request = |arguments| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "teams_reply", "arguments": arguments }
+        })
+    };
+    let server = make_server(&state_dir).await;
+    let response = test_helpers::dispatch_request(&server, request(json!({})))
+        .await
+        .unwrap();
+    assert_eq!(
+        response["error"],
+        json!({
+            "code": -32000,
+            "message": "Teams reply authority is unavailable"
+        })
+    );
+
+    let authority = Arc::new(CapturingTeamsReply::default());
+    let server = server.with_teams_reply(Some(authority.clone()));
+    for (arguments, message) in [
+        (json!({}), "missing reply_handle"),
+        (
+            json!({"reply_handle": null, "content": 1}),
+            "missing reply_handle",
+        ),
+        (
+            json!({"reply_handle": 1, "content": "text"}),
+            "missing reply_handle",
+        ),
+        (json!({"reply_handle": "handle"}), "missing content"),
+        (
+            json!({"reply_handle": "handle", "content": null}),
+            "missing content",
+        ),
+        (
+            json!({"reply_handle": "handle", "content": 1}),
+            "missing content",
+        ),
+    ] {
+        let response = test_helpers::dispatch_request(&server, request(arguments))
+            .await
+            .unwrap();
+        assert_eq!(
+            response["error"],
+            json!({"code": -32000, "message": message})
+        );
+        assert!(response.get("result").is_none());
+    }
+    assert!(authority.calls.lock().unwrap().is_empty());
+
+    let response = test_helpers::dispatch_request(
+        &server,
+        request(json!({"reply_handle": "", "content": " \n"})),
+    )
+    .await
+    .unwrap();
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(
+        authority.calls.lock().unwrap().as_slice(),
+        &[(String::new(), " \n".to_owned())]
+    );
+
+    let failing = Arc::new(CapturingTeamsReply {
+        reject_unknown_handle: true,
+        ..Default::default()
+    });
+    let server = server.with_teams_reply(Some(failing.clone()));
+    let response = test_helpers::dispatch_request(
+        &server,
+        request(json!({"reply_handle": "expired", "content": "text"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        response["error"],
+        json!({
+            "code": -32000,
+            "message": "teams reply handle is unknown or already consumed"
+        })
+    );
+    assert!(response.get("result").is_none());
+    assert_eq!(failing.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

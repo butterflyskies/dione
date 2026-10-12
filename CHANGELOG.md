@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.51.4]
+
+### Changed
+- Move the Teams reply tool schema, argument parsing, and execution into the Teams module. MCP retains tool routing, authorization, and response wrapping.
+
 ## [0.51.3]
 
 ### Changed
