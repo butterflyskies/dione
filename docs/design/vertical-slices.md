@@ -22,7 +22,7 @@ and construct validation remain separate requirements.
   remove Codex queue knowledge from shared wiring.
 - [x] R5: Existing harness adapters — Claude Code and Codex delivery, session
   binding, startup, shutdown and reconnect behavior behind the shared boundary.
-- [ ] R6: Composition cleanup — startup assembly, MCP protocol registration and
+- [x] R6: Composition cleanup — startup assembly, MCP protocol registration and
   dispatch, and removal of obsolete compatibility aliases and migration paths.
 - [ ] R7: Oh My Pi support — notify the user first, inspect its source/docs
   outside Dione, then implement the adapter.
@@ -268,3 +268,17 @@ Process cancellation does not cancel delivery while accepted ingress and
 replies drain. Version 0.61.0 adds these session owners; queue formats, tool
 contracts, and the reconnect engine are unchanged. Startup assembly and the
 offline attention CLI policy selection remain R6 work.
+
+## Application composition
+
+`startup::run` owns process assembly and offline operator commands. `main` installs
+error reporting and calls that entry. `HarnessSelection` supplies adapter-owned
+attention policy without creating delivery resources. One private prepared Teams
+value supplies the listener, reply authority, and drain from the same bridge.
+
+Version 0.62.0 removes obsolete Teams and MCP import aliases. Local callers use
+the canonical module owners. Startup and shutdown ordering remains visible in one
+function. Moved panic sites become typed errors, and malformed secret values are
+excluded from returned diagnostics. The public startup entry initializes globals
+and must be called only once. The R6 checkbox records implemented scope; the PR
+records the final committed-head gate and review result.

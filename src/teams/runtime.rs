@@ -2,11 +2,14 @@
 
 use crate::{
     delivery::ProviderEventKey,
-    teams::AuthenticatedTeamsEnvelope,
-    teams_delivery::{TeamsDelivery, TeamsDeliveryReceipt, TeamsResidentEvent},
-    teams_edge::{BotTokenProvider, LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
-    teams_reply_store::{
-        AsyncTeamsReplyStore, ReplyStoreError, SealedReplyAuthority, StoreReceipt, TeamsEventKey,
+    teams::{
+        AuthenticatedTeamsEnvelope,
+        delivery::{TeamsDelivery, TeamsDeliveryReceipt, TeamsResidentEvent},
+        edge::{BotTokenProvider, LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
+        reply_store::{
+            AsyncTeamsReplyStore, ReplyStoreError, SealedReplyAuthority, StoreReceipt,
+            TeamsEventKey,
+        },
     },
     timestamp::Timestamp,
 };
@@ -26,8 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 const DEFAULT_PENDING_LIMIT: usize = 256;
@@ -396,8 +398,10 @@ mod tests {
     use super::*;
     use crate::{
         codex::CodexEventQueue,
-        teams::{AdmissionPolicy, AuthenticatedConversationReference},
-        teams_edge::{BotAccessToken, TeamsEdgeError},
+        teams::{
+            AdmissionPolicy, AuthenticatedConversationReference,
+            edge::{BotAccessToken, TeamsEdgeError},
+        },
     };
     use std::{
         collections::BTreeSet,

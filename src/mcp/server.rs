@@ -67,7 +67,7 @@ pub struct DioneServer {
     pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
     pub attention: Arc<crate::attention::runtime::AttentionRuntime>,
-    pub teams_reply: Option<Arc<dyn crate::teams_runtime::TeamsReplyAuthority>>,
+    pub teams_reply: Option<Arc<dyn crate::teams::runtime::TeamsReplyAuthority>>,
 }
 
 // ── Construction ──────────────────────────────────────────────────────────────
@@ -128,7 +128,7 @@ impl DioneServer {
 
     pub fn with_teams_reply(
         mut self,
-        authority: Option<Arc<dyn crate::teams_runtime::TeamsReplyAuthority>>,
+        authority: Option<Arc<dyn crate::teams::runtime::TeamsReplyAuthority>>,
     ) -> Self {
         self.teams_reply = authority;
         self
@@ -1283,7 +1283,7 @@ mod tests {
             settled: Arc<AtomicBool>,
         }
 
-        impl crate::teams_runtime::TeamsReplyAuthority for HeldReply {
+        impl crate::teams::runtime::TeamsReplyAuthority for HeldReply {
             fn reply<'a>(
                 &'a self,
                 _handle: &'a str,
@@ -1292,8 +1292,8 @@ mod tests {
                 Box<
                     dyn std::future::Future<
                             Output = Result<
-                                crate::teams_edge::LiveReplyReceipt,
-                                crate::teams_runtime::TeamsRuntimeError,
+                                crate::teams::edge::LiveReplyReceipt,
+                                crate::teams::runtime::TeamsRuntimeError,
                             >,
                         > + Send
                         + 'a,
@@ -1315,7 +1315,7 @@ mod tests {
                         .expect("single release");
                     release.await.expect("test releases settlement");
                     self.settled.store(true, Ordering::SeqCst);
-                    Ok(crate::teams_edge::LiveReplyReceipt {
+                    Ok(crate::teams::edge::LiveReplyReceipt {
                         incoming_activity_id: "inbound".to_owned(),
                         outgoing_activity_id: "outbound".to_owned(),
                         conversation_id: "conversation".to_owned(),

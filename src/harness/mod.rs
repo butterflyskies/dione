@@ -13,3 +13,6 @@ pub(crate) use output::ProtocolOutput;
 pub use session::{
     HarnessSession, HarnessSessionError, HarnessSessionErrorKind, RunningHarnessSession,
 };
+
+mod selection;
+pub(crate) use selection::HarnessSelection;

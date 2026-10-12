@@ -4,7 +4,9 @@ Dione is a Rust Discord bridge for Claude Code and Codex. The agent host owns
 generative inference and conversation state. Dione owns Discord access policy,
 event delivery, and the MCP tools that read or act on Discord.
 
-This map describes the implementation assembled by [main.rs](src/main.rs).
+This map describes the implementation assembled by [startup.rs](src/startup.rs).
+The executable [main.rs](src/main.rs) installs error reporting and calls the
+library's process startup entry.
 The former design on this page proposed direct Anthropic inference, SQLite,
 Qdrant, and local ONNX embeddings. Those are historical proposals, not the
 runtime or dependencies in [Cargo.toml](Cargo.toml).
@@ -206,7 +208,7 @@ separate ConfigRuntime values do not create independent configuration instances.
 At this implementation, startup captures pronoun and nameplate service
 settings, the access-request pruning expiry, and Codex preamble settings.
 Publishing a new snapshot does not reconstruct those captured values.
-[main.rs](src/main.rs) is the authority for those construction-time choices.
+[startup.rs](src/startup.rs) is the authority for those construction-time choices.
 
 ## External integrations and dependencies
 
@@ -233,18 +235,22 @@ describe the repository's code-change checks.
 
 ## Task ownership and shutdown limits
 
-[main.rs](src/main.rs) retains handles for Discord, MCP, the Codex delivery
-worker, and mute expiry. Config watching, trace forwarding, coordination
+[startup.rs](src/startup.rs) retains handles for Discord, MCP, Teams ingress,
+resident control, and mute expiry. The running harness session owns the Codex
+delivery worker. Config watching, trace forwarding, coordination
 forwarding, and access-request pruning also run as background tasks.
 The trace channel is bounded by [tracing_channel.rs](src/tracing_channel.rs).
 
-SIGINT, SIGTERM, or internal cancellation starts shutdown. Main cancels the
-shared token, aborts Discord and mute expiry, and waits up to two seconds for
-MCP and Codex. MCP separately gives its notification and consent sweep tasks
+SIGINT, SIGTERM, or internal cancellation starts shutdown. Startup cancels the
+shared token, aborts Discord and mute expiry, joins Teams ingress, resident
+control, and MCP, then drains accepted Teams replies. The harness session
+then cancels and joins delivery before releasing its retained connection.
+These outer joins have no deadline. MCP separately gives its notification and consent sweep tasks
 500 milliseconds each. The notification task attempts a final buffer flush;
 the consent sweeper resolves pending holds as expired.
 
-Both main and MCP currently ignore their timeout results. Several spawned task
-handles are not retained by main. The final `dione stopped` log is therefore
+Startup propagates join errors, while MCP ignores its task timeout results.
+Several spawned task handles are not retained by startup. The final
+`dione stopped` log is therefore
 not proof that every task drained, every buffered event reached a consumer,
 or every journal write reached disk.

@@ -1,7 +1,7 @@
 //! Teams event conversion for the Codex resident queue.
 
 use super::{CodexEventQueue, LiveEnqueueReceipt};
-use crate::teams_delivery::{
+use crate::teams::delivery::{
     TeamsDelivery, TeamsDeliveryReceipt, TeamsEventSink, TeamsResidentEvent,
 };
 use serde_json::json;

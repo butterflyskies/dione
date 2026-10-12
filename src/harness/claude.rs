@@ -6,6 +6,8 @@ use super::{
 use crate::{attention::types::SourceKey, mcp::harness_wire::HarnessProtocol};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+pub(super) const ATTENTION_POLICY: AttentionPolicy = AttentionPolicy::Direct;
+
 struct ClaudeAdapter {
     output: ProtocolOutput,
 }
@@ -25,7 +27,7 @@ impl HarnessConnection {
 }
 impl HarnessDelivery for ClaudeAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
-        AttentionPolicy::Direct
+        ATTENTION_POLICY
     }
     fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {

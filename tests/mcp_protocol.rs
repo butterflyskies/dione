@@ -12,8 +12,10 @@ use dione::{
     no_rly::consent::ConsentGate,
     queue::AccessQueue,
     state::new_state,
-    teams_edge::LiveReplyReceipt,
-    teams_runtime::{TeamsReplyAuthority, TeamsRuntimeError},
+    teams::{
+        edge::LiveReplyReceipt,
+        runtime::{TeamsReplyAuthority, TeamsRuntimeError},
+    },
     timestamp::Timestamp,
     tracing_channel::TraceLevelController,
 };

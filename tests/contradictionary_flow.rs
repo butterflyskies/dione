@@ -10,7 +10,7 @@ use camino::Utf8PathBuf;
 use dione::{
     config::{ChannelConfig, Config, LoadedConfig, reload_config},
     contradictionary::{Action, Contradictionary, DIARY_FILE_NAME, Entry, MatchMode},
-    mcp::tools::messaging::{
+    discord::messaging::{
         self, MessagingCtx, MessagingError, MessagingErrorKind, ReplyOutcome, Report,
     },
     no_rly::{

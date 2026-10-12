@@ -7,7 +7,7 @@ use crate::{
     attention::delivery::AttentionDeliveryGuard,
     codex::{CodexDeliveryConfig, CodexEventQueue, CodexThreadId, run_delivery_worker},
     config::DeliveryConfig,
-    teams_delivery::TeamsDelivery,
+    teams::delivery::TeamsDelivery,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use std::{env, sync::Arc};

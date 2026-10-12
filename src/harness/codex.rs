@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::watch;
 
+pub(super) const ATTENTION_POLICY: AttentionPolicy = AttentionPolicy::SafeTurn;
+
 struct CodexAdapter {
     queue: CodexEventQueue,
     binding: watch::Sender<Option<CodexThreadId>>,
@@ -28,7 +30,7 @@ impl HarnessConnection {
 }
 impl HarnessDelivery for CodexAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
-        AttentionPolicy::SafeTurn
+        ATTENTION_POLICY
     }
     fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {

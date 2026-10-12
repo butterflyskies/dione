@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     attention::delivery::{AttentionDeliveryReceipt, AttentionGuardFailure},
     delivery::ProviderEventKey,
-    teams_delivery::{TeamsDeliveryReceipt, TeamsResidentEvent},
+    teams::delivery::{TeamsDeliveryReceipt, TeamsResidentEvent},
     timestamp::Timestamp,
 };
 use camino::Utf8PathBuf;

@@ -6,9 +6,9 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use dione::{
-    teams::{AdmissionPolicy, ChannelPolicy},
-    teams_edge::{ClientSecretTokenProvider, TeamsEdge, TeamsEdgeError},
+use dione::teams::{
+    AdmissionPolicy, ChannelPolicy,
+    edge::{ClientSecretTokenProvider, TeamsEdge, TeamsEdgeError},
 };
 use reqwest::Client;
 use secrecy::SecretString;

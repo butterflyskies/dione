@@ -53,13 +53,14 @@ def main() -> None:
     assert MAIN_FORBIDDEN.search(production('use dione::codex::CodexEventQueue;'))
     assert MAIN_FORBIDDEN.search(production('let (tx, rx) = watch::channel(None);'))
     assert not MAIN_FORBIDDEN.search(production('let thread: dione::codex::CodexThreadId;'))
-    main = MAIN_FORBIDDEN.findall(production((ROOT / "src/main.rs").read_text(encoding="utf-8")))
-    if main:
-        failures.append(f"src/main.rs: {', '.join(main)}")
+    for name in ("src/main.rs", "src/startup.rs"):
+        found = MAIN_FORBIDDEN.findall(production((ROOT / name).read_text(encoding="utf-8")))
+        if found:
+            failures.append(f"{name}: {', '.join(found)}")
     if failures:
         raise SystemExit("\n".join(failures))
     print(f"PASS: {len(FILES)} shared production boundaries have no concrete Codex routing dependency")
-    print("PASS: main has no concrete queue, binding channel, or delivery worker ownership names")
+    print("PASS: main and startup have no concrete queue, binding channel, or delivery worker ownership names")
 
 
 if __name__ == "__main__":

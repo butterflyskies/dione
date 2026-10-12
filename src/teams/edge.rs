@@ -620,7 +620,7 @@ mod tests {
         let queue = crate::codex::CodexEventQueue::load(&queue_path).expect("load resident queue");
         let resident_thread =
             crate::codex::CodexThreadId::parse("thread-janus").expect("parse resident thread");
-        let bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+        let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge.clone(),
             queue.clone(),
             &queue_path,
@@ -634,7 +634,7 @@ mod tests {
             .expect_err("admission fails without a bound live resident");
         assert!(matches!(
             unavailable,
-            crate::teams_runtime::TeamsRuntimeError::Resident(message)
+            crate::teams::runtime::TeamsRuntimeError::Resident(message)
                 if message.contains("no exact live resident route")
         ));
         assert_eq!(queue.status().await.queued, 0);
@@ -649,7 +649,7 @@ mod tests {
             .expect_err("admission fails before the live consumer registers");
         assert!(matches!(
             unavailable,
-            crate::teams_runtime::TeamsRuntimeError::Resident(message)
+            crate::teams::runtime::TeamsRuntimeError::Resident(message)
                 if message.contains("no exact live resident route")
         ));
         assert_eq!(queue.status().await.queued, 0);
@@ -716,7 +716,7 @@ mod tests {
         // authority under the same current admission policy must preserve the
         // exact handle carried by that event.
         drop(bridge);
-        let bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+        let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge,
             queue.clone(),
             &queue_path,
@@ -774,7 +774,7 @@ mod tests {
             .expect_err("reply handle is single-use");
         assert!(matches!(
             replay,
-            crate::teams_runtime::TeamsRuntimeError::UnknownReplyHandle
+            crate::teams::runtime::TeamsRuntimeError::UnknownReplyHandle
         ));
 
         queue
@@ -815,11 +815,13 @@ mod tests {
             .expect_err("fixture Connector returns an error after recording POST");
         assert!(matches!(
             uncertain,
-            crate::teams_runtime::TeamsRuntimeError::ReplyOutcomeUncertain(TeamsEdgeError::Http(_))
+            crate::teams::runtime::TeamsRuntimeError::ReplyOutcomeUncertain(TeamsEdgeError::Http(
+                _
+            ))
         ));
         assert!(matches!(
             bridge.reply(second_handle, "must not resend").await,
-            Err(crate::teams_runtime::TeamsRuntimeError::UnknownReplyHandle)
+            Err(crate::teams::runtime::TeamsRuntimeError::UnknownReplyHandle)
         ));
         assert_eq!(fixture.replies.lock().expect("replies lock").len(), 2);
 
@@ -829,7 +831,7 @@ mod tests {
             .expect_err("tenant denial stops the edge");
         assert!(matches!(
             error,
-            crate::teams_runtime::TeamsRuntimeError::Edge(TeamsEdgeError::Probe(
+            crate::teams::runtime::TeamsRuntimeError::Edge(TeamsEdgeError::Probe(
                 ProbeError::TenantDenied
             ))
         ));
@@ -873,7 +875,7 @@ mod tests {
             .expect("write local pre-kind fixture");
         let legacy_queue =
             crate::codex::CodexEventQueue::load(&legacy_path).expect("reload pre-kind fixture");
-        let legacy_bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+        let legacy_bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge_for_legacy.clone(),
             legacy_queue.clone(),
             &legacy_path,
@@ -890,7 +892,7 @@ mod tests {
             .expect_err("ambiguous legacy label cannot be a resident route");
         assert!(matches!(
             denied,
-            crate::teams_runtime::TeamsRuntimeError::Resident(_)
+            crate::teams::runtime::TeamsRuntimeError::Resident(_)
         ));
         assert_eq!(legacy_queue.status().await.queued, 0);
         let mut headers = HeaderMap::new();
@@ -898,7 +900,7 @@ mod tests {
             "authorization",
             authorization.parse().expect("signed Authorization header"),
         );
-        let response = crate::teams_runtime::messages(
+        let response = crate::teams::runtime::messages(
             State(Arc::new(legacy_bridge.clone())),
             headers,
             Bytes::from(activity_with_id(TENANT_ID, "legacy/activity")),
@@ -944,7 +946,7 @@ mod tests {
             .register_live_consumer()
             .await
             .expect("register genuine live resident");
-        let recovered_bridge = crate::teams_runtime::TeamsResidentBridge::new_durable(
+        let recovered_bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge_for_legacy,
             recovered_queue.clone(),
             &legacy_path,
@@ -975,7 +977,7 @@ mod tests {
         );
 
         let poisoned =
-            crate::teams_runtime::TeamsResidentBridge::new(edge_for_poison, queue.clone());
+            crate::teams::runtime::TeamsResidentBridge::new(edge_for_poison, queue.clone());
         poisoned.poison_pending_for_test();
         let token_count = fixture.token_forms.lock().expect("token forms lock").len();
         let reply_error = poisoned
@@ -984,7 +986,7 @@ mod tests {
             .expect_err("poisoned registry must return a tool error");
         assert!(matches!(
             reply_error,
-            crate::teams_runtime::TeamsRuntimeError::ReplyAuthority(message)
+            crate::teams::runtime::TeamsRuntimeError::ReplyAuthority(message)
                 if message == "reply registry lock poisoned"
         ));
         assert_eq!(
@@ -998,7 +1000,7 @@ mod tests {
             "authorization",
             authorization.parse().expect("signed Authorization header"),
         );
-        let response = crate::teams_runtime::messages(
+        let response = crate::teams::runtime::messages(
             State(Arc::new(poisoned)),
             headers,
             Bytes::from(activity_with_id(TENANT_ID, "poisoned/activity")),

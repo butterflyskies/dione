@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.62.0]
+
+### Changed
+
+- Move process composition and offline commands into `startup::run`, with typed
+  startup errors. Invalid log filters, signal registration, tracing initialization,
+  and missing initialized mute state now report errors rather than panic.
+- Redact non-Unicode Teams client secrets from startup error chains while retaining
+  distinct missing-variable and non-Unicode error kinds.
+- Represent configured Teams startup as one complete bridge and listen address.
+  Harness adapters own the policy used by runtime and offline commands.
+- Breaking Rust imports: replace `teams_delivery`, `teams_edge`, and `teams_runtime`
+  with `teams::{delivery, edge, runtime}`. Replace `mcp::ids` and
+  `mcp::tools::messaging` with `discord::{ids, messaging}`. The internal
+  `teams_reply_store` alias is also removed in favor of `teams::reply_store`.
+
 ## [0.61.0]
 
 ### Changed

@@ -12,7 +12,4 @@ pub(crate) mod search_wire;
 pub mod server;
 pub mod tools;
 
-/// Compatibility alias for [`crate::discord::ids`].
-pub use crate::discord::ids;
-
 pub(crate) mod harness_wire;
