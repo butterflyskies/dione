@@ -19,6 +19,7 @@ use crate::{
     config::BellMode,
     delivery_buffer::{BufferResult, DeliveryBuffer},
     discord::{
+        access::AccessCtx,
         events::{MessageEvent, NotificationEvent},
         introspection::IntrospectionCtx,
         management::ManagementCtx,
@@ -30,7 +31,7 @@ use crate::{
         dispatch::call_tool,
         notifications::IntoNotification,
         protocol::{initialize_response, tools_list_with_teams},
-        tools::{access::AccessCtx, diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
+        tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
     no_rly::consent::ConsentGate,
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
@@ -38,7 +39,7 @@ use crate::{
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 use std::{
-    os::unix::{fs::FileTypeExt, fs::MetadataExt, fs::PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -199,11 +200,7 @@ impl DioneServer {
     }
 
     pub(crate) fn access_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> AccessCtx {
-        AccessCtx {
-            queue: self.queue.clone(),
-            config,
-            state_dir: self.state_dir.clone(),
-        }
+        AccessCtx::new(self.queue.clone(), config, self.state_dir.clone())
     }
 
     pub(crate) fn typing_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> TypingCtx {

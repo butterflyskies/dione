@@ -25,11 +25,10 @@ use crate::{
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        introspection_wire, management_wire, messaging_wire, presence_wire, query_wire,
-        render_wire, search_wire,
+        access_wire, introspection_wire, management_wire, messaging_wire, presence_wire,
+        query_wire, render_wire, search_wire,
         server::DioneServer,
         tools::{
-            access::{approve_access, deny_access, list_access_requests},
             diagnostics::{get_version, set_stderr_level, set_trace_level},
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
         },
@@ -493,19 +492,19 @@ pub(crate) async fn call_tool(
         // Access
         "list_access_requests" => {
             let ctx = server.access_ctx(config.clone());
-            list_access_requests(&ctx).await
+            access_wire::requests(ctx.list().await)
         }
         "approve_access" => {
             check_admin_gate(&config)?;
             let ctx = server.access_ctx(config.clone());
             let user_id = parse_id(&args, "user_id")?.user();
-            approve_access(&ctx, user_id).await
+            access_wire::approval(ctx.approve(user_id).await)
         }
         "deny_access" => {
             check_admin_gate(&config)?;
             let ctx = server.access_ctx(config.clone());
             let user_id = parse_id(&args, "user_id")?.user();
-            deny_access(&ctx, user_id).await
+            access_wire::denial(ctx.deny(user_id).await)
         }
 
         // Config management — read-only (no ConfigStore mutation needed)
@@ -985,6 +984,72 @@ fn parse_hook_overrides(args: &Value) -> Result<Vec<HookName>, String> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[tokio::test]
+    async fn access_contract_dispatch_gate_parser_and_tool_error_envelopes() {
+        let (_dir, server) = presence_test_server().await;
+        std::fs::write(
+            server.state_dir.join("config.toml"),
+            "[access]\nadmin_only_mutations = true\n",
+        )
+        .unwrap();
+        assert!(
+            crate::config::reload_config(&server.state_dir)
+                .await
+                .1
+                .is_none()
+        );
+        for tool in ["approve_access", "deny_access"] {
+            assert_eq!(
+                call_tool(&server, tool, json!({"user_id":"bad"}))
+                    .await
+                    .unwrap_err(),
+                "admin_only_mutations is enabled; config mutation tools are disabled"
+            );
+        }
+        assert_eq!(
+            call_tool(&server, "list_access_requests", json!({}))
+                .await
+                .unwrap(),
+            json!({"content":[{"type":"text","text":"{\"requests\":[]}"}]})
+        );
+        std::fs::write(
+            server.state_dir.join("config.toml"),
+            "[access]\nadmin_only_mutations = false\n",
+        )
+        .unwrap();
+        assert!(
+            crate::config::reload_config(&server.state_dir)
+                .await
+                .1
+                .is_none()
+        );
+        for tool in ["approve_access", "deny_access"] {
+            for (args, error) in [
+                (json!({}), "missing user_id"),
+                (
+                    json!({"user_id":0}),
+                    "invalid user_id: must be a nonzero Discord snowflake",
+                ),
+                (json!({"user_id":"bad"}), "invalid user_id: not a valid u64"),
+                (
+                    json!({"user_id":false}),
+                    "invalid user_id: expected a numeric or string ID",
+                ),
+            ] {
+                assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), error);
+            }
+            for args in [json!({"user_id":42}), json!({"user_id":"42"})] {
+                assert_eq!(
+                    call_tool(&server, tool, args).await.unwrap(),
+                    json!({
+                        "content":[{"type":"text","text":"{\"error\":\"no pending request for user 42\"}"}],
+                        "isError":true
+                    })
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn render_contract_dispatch_argument_order_and_error_envelopes() {

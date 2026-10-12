@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.59.0]
+
+### Changed
+- Move access-request listing, approval, and denial into the crate-private Discord access owner. MCP projects typed observations, receipts, and errors.
+- Remove the public Rust `mcp::tools::access` module, `AccessCtx`, and its three operations. The replacements are crate-private; external Rust consumer compatibility is not claimed.
+- Preserve MCP fields, permission-switch ordering, legacy stored IDs, uncertain config durability retries, and best-effort queue persistence.
+
 ## [0.58.0]
 
 ### Changed

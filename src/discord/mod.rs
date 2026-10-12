@@ -1,3 +1,4 @@
+pub(crate) mod access;
 pub mod chunker;
 pub mod client;
 pub mod events;

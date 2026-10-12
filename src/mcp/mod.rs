@@ -1,3 +1,4 @@
+pub(crate) mod access_wire;
 pub mod dispatch;
 pub(crate) mod introspection_wire;
 pub(crate) mod management_wire;

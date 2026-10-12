@@ -116,6 +116,14 @@ Its continuation hint measures raw Discord result groups before filtering.
 The [MCP search adapter](src/mcp/search_wire.rs) preserves argument parsing and
 response formatting, including the separate argument and tool-result errors.
 
+[Discord access requests](src/discord/access.rs) own complete listing, approval,
+and denial operations. Private receipts reuse configuration durability to describe
+approval outcomes. Unknown durability retains the pending request for retry.
+Queue persistence remains best effort, so durable configuration does not prove
+durable queue removal. The [MCP access adapter](src/mcp/access_wire.rs) formats
+responses. Dispatch preserves the existing mutation-disable switch before ID
+parsing and leaves listing ungated.
+
 [Discord management](src/discord/management.rs) owns authorized pin, unpin,
 delete, and thread creation. A complete message command selects a mutation;
 thread creation returns its own typed result and registers the requested parent

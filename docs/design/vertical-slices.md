@@ -14,7 +14,7 @@ and construct validation remain separate requirements.
 
 - [x] R1: Rendering — separate image production, retained files, Discord delivery,
   and MCP projection while preserving captions, hooks, authorization and output.
-- [ ] R2: Access requests — typed listing, approval and denial with existing
+- [x] R2: Access requests — typed listing, approval and denial with existing
   configuration persistence and uncertain-durability behavior.
 - [ ] R3: Journal and diagnostics boundary audit — move only remaining business
   logic; close already-correct adapters by inspection.
@@ -198,3 +198,24 @@ LaTeX compilation and retained PNG creation belong to `src/rendering.rs`. Only s
 `src/discord/rendering.rs` owns the complete authorized render-and-send operation. Captionless overrides and outbound permission are checked before compilation. The existing attachment helper handles caption hooks, redirects, transport, and successful sent-ID registration. Channel errors retain the requested channel and the full messaging error.
 
 `src/mcp/render_wire.rs` preserves the existing JSON fields, error capitalization, and structured hook feedback. Compiler and literal PNG fixture tests now live with the neutral owner; wire and loopback transport tests live with the projector. Version 0.58.0 removes the former public `mcp::tools::render` API without compatibility aliases. Compilation and file I/O remain synchronous, an inherited exception to the async I/O standard retained for this behavior-preserving change.
+
+## Access-request ownership
+
+`discord::access` owns complete listing, approval, and denial operations on a
+private context. Stored IDs have a separate observation type that preserves all
+historical values, including zero. Commands use validated `UserId` values.
+Private approval receipts reuse `ConfigDurability`; MCP derives warning presence
+and the request-retention flag from that outcome.
+
+Approval still snapshots the pending request before config mutation and releases
+the queue lock during the await. A rename can apply while a failed directory fsync leaves crash persistence uncertain. Unknown config durability keeps the retry
+request. Known config durability precedes attempted queue removal. Queue writes
+remain synchronous and best effort, and the operation does not add transactional
+or cancellation guarantees. The upstream config error remains boxed inside a
+typed access error until MCP projects its original message.
+
+`mcp::access_wire` owns JSON projection. Dispatch preserves the existing blanket
+mutation-disable switch before argument parsing and leaves listing ungated.
+Version 0.59.0 removes the public `mcp::tools::access` API without compatibility
+aliases. The literal historical queue fixture and behavior tests cover ordering,
+localization, retries, config failure, queue write failure, and MCP error placement.
