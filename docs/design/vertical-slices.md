@@ -16,7 +16,7 @@ and construct validation remain separate requirements.
   and MCP projection while preserving captions, hooks, authorization and output.
 - [x] R2: Access requests — typed listing, approval and denial with existing
   configuration persistence and uncertain-durability behavior.
-- [ ] R3: Journal and diagnostics boundary audit — move only remaining business
+- [x] R3: Journal and diagnostics boundary audit — move only remaining business
   logic; close already-correct adapters by inspection.
 - [ ] R4: Harness-neutral routing — replace process-wide harness choice and
   remove Codex queue knowledge from shared wiring.
@@ -171,6 +171,22 @@ consumer compatibility is not claimed. Harness adapters and construct testing
 remain later work.
 
 ## Later slices
+
+### Journal and diagnostics audit
+
+R3 closes by inspection. Journal filtering, aggregation, chain retention,
+condensation, and vacuum rules already belong to `no_rly::journal`.
+`JournalHandle` serializes maintenance with appends through its writer.
+`TraceLevelController` owns trace-filter validation and subscriber reloads.
+
+The MCP adapters parse arguments, apply configured defaults to omitted retention
+arguments, convert relative days to absolute cutoffs, and project results.
+Statistics add a separately observed pending count. Version reporting projects
+compile-time metadata. These operations need no additional owner or forwarding
+layer. See the [R3 audit](../../.audit/journal-diagnostics-verification.md) for
+the caller census, preserved behavior, and verification limits.
+
+### Remaining ownership work
 
 - Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.
 - Split Claude Code and Codex delivery into harness adapters. Remove the process-wide harness choice after both adapters can use the shared route.
