@@ -2,6 +2,35 @@
 
 This plan moves Dione toward independent chat-platform and agent-harness adapters. The first tranche changes ownership while preserving the Teams wire format, queue format, and delivery behavior for valid state.
 
+## Fixed remaining scope after PR #505
+
+The user fixed the remaining implementation scope to R1-R7. Splitting an item
+across PRs does not add scope. Explain any new required work and obtain the
+user's agreement before adding it. Optional improvements belong in the
+post-project backlog; a repository-wide standards audit follows this project.
+
+Checkboxes track implementation completion. PR verification, CI, official review,
+and construct validation remain separate requirements.
+
+- [x] R1: Rendering — separate image production, retained files, Discord delivery,
+  and MCP projection while preserving captions, hooks, authorization and output.
+- [ ] R2: Access requests — typed listing, approval and denial with existing
+  configuration persistence and uncertain-durability behavior.
+- [ ] R3: Journal and diagnostics boundary audit — move only remaining business
+  logic; close already-correct adapters by inspection.
+- [ ] R4: Harness-neutral routing — replace process-wide harness choice and
+  remove Codex queue knowledge from shared wiring.
+- [ ] R5: Existing harness adapters — Claude Code and Codex delivery, session
+  binding, startup, shutdown and reconnect behavior behind the shared boundary.
+- [ ] R6: Composition cleanup — startup assembly, MCP protocol registration and
+  dispatch, and removal of obsolete compatibility aliases and migration paths.
+- [ ] R7: Oh My Pi support — notify the user first, inspect its source/docs
+  outside Dione, then implement the adapter.
+
+After R1-R7: construct validation with Oh My Pi, required fixes and stack
+integration with CI/official review, then final merge-back review before main.
+Additional chat platforms and unrelated cleanup are outside this finish line.
+
 ## First tranche
 
 1. Move provider-qualified event identity out of the Codex queue module. Keep its validation and serialized form identical.
@@ -161,3 +190,11 @@ to the Dione repository. Use that investigation to decide the integration shape.
 
 Slack and other additional platforms remain outside this refactor. Build their
 adapters when a concrete use case supplies the requirements.
+
+## Rendering ownership
+
+LaTeX compilation and retained PNG creation belong to `src/rendering.rs`. Only successful encoding constructs a PNG value, and only successful tempfile persistence constructs a retained-file receipt. Their private fields prevent callers from fabricating either artifact. Native paths and concrete compiler, encoder, I/O, and persistence causes remain typed until MCP projects them.
+
+`src/discord/rendering.rs` owns the complete authorized render-and-send operation. Captionless overrides and outbound permission are checked before compilation. The existing attachment helper handles caption hooks, redirects, transport, and successful sent-ID registration. Channel errors retain the requested channel and the full messaging error.
+
+`src/mcp/render_wire.rs` preserves the existing JSON fields, error capitalization, and structured hook feedback. Compiler and literal PNG fixture tests now live with the neutral owner; wire and loopback transport tests live with the projector. Version 0.58.0 removes the former public `mcp::tools::render` API without compatibility aliases. Compilation and file I/O remain synchronous, an inherited exception to the async I/O standard retained for this behavior-preserving change.

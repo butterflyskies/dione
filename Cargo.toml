@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "dione"
-version = "0.57.0"
+version = "0.58.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -13,7 +13,11 @@ readme = "README.md"
 keywords = ["discord", "mcp", "claude-code", "codex", "bot"]
 categories = ["command-line-utilities"]
 
+[workspace.dependencies]
+png = "0.17.16"
+
 [dependencies]
+png.workspace = true
 arc-swap = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }

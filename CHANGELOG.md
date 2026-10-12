@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.58.0]
+
+### Changed
+- Move LaTeX compilation and retained PNG files into crate-private `rendering`, and authorized attachment delivery into `discord::rendering`. MCP projects typed outcomes and concrete error causes.
+- Remove the public Rust `mcp::tools::render` module and its `render_latex_to_png`, `render_latex`, `render_latex_to_channel`, and `render_latex_to_channel_with_hook_overrides` functions. The replacements are crate-private; external Rust consumer compatibility is not claimed.
+- Preserve MCP responses, rendering constants, authorization and caption hook ordering, temporary file retention, and synchronous execution.
+
 ## [0.57.0]
 
 ### Changed

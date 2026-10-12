@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "dione"
-version = "0.57.0"
+version = "0.58.0"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -948,6 +948,7 @@ dependencies = [
  "mitex",
  "notify",
  "parking_lot",
+ "png 0.17.16",
  "pretty_assertions",
  "proptest",
  "rcgen",

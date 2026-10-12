@@ -403,7 +403,7 @@ impl MessagingCtx {
     }
 
     #[cfg(test)]
-    fn with_pre_send_pipeline(mut self, pipeline: Arc<PreSendPipeline>) -> Self {
+    pub(crate) fn with_pre_send_pipeline(mut self, pipeline: Arc<PreSendPipeline>) -> Self {
         self.pre_send_pipeline = Some(pipeline);
         self
     }

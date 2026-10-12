@@ -20,22 +20,23 @@ use crate::{
             search::search_messages,
             send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
         },
+        rendering::render_to_channel,
         typing::send_typing,
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
         introspection_wire, management_wire, messaging_wire, presence_wire, query_wire,
-        search_wire,
+        render_wire, search_wire,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
             diagnostics::{get_version, set_stderr_level, set_trace_level},
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
-            render::{render_latex, render_latex_to_channel_with_hook_overrides},
         },
     },
     no_rly::queue::HoldHandle,
     pre_send::HookName,
+    rendering,
 };
 use serde_json::{Value, json};
 
@@ -670,7 +671,7 @@ pub(crate) async fn call_tool(
                 .get("latex")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing latex".to_string())?;
-            render_latex(latex).await
+            render_wire::file(rendering::render_file(latex))
         }
         "render_latex_to_channel" => {
             let ctx = server.messaging_ctx(config.clone());
@@ -681,14 +682,9 @@ pub(crate) async fn call_tool(
                 .ok_or_else(|| "missing latex".to_string())?;
             let caption = args.get("caption").and_then(Value::as_str);
             let no_rly_hooks = parse_hook_overrides(&args)?;
-            render_latex_to_channel_with_hook_overrides(
-                &ctx,
-                channel_id,
-                latex,
-                caption,
-                &no_rly_hooks,
+            render_wire::channel(
+                render_to_channel(&ctx, channel_id, latex, caption, &no_rly_hooks).await,
             )
-            .await
         }
 
         // Diagnostics
@@ -989,6 +985,113 @@ fn parse_hook_overrides(args: &Value) -> Result<Vec<HookName>, String> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[tokio::test]
+    async fn render_contract_dispatch_argument_order_and_error_envelopes() {
+        let (_dir, server) = presence_test_server().await;
+        for latex in [Value::Null, json!(false), json!(3), json!([]), json!({})] {
+            assert_eq!(
+                call_tool(&server, "render_latex", json!({"latex":latex}))
+                    .await
+                    .unwrap_err(),
+                "missing latex"
+            );
+        }
+        for (tool, args, expected) in [
+            ("render_latex", json!({}), "missing latex"),
+            (
+                "render_latex_to_channel",
+                json!({"no_rly_hooks":false}),
+                "missing channel_id",
+            ),
+            (
+                "render_latex_to_channel",
+                json!({"channel_id":0,"latex":false}),
+                "invalid channel_id: must be a nonzero Discord snowflake",
+            ),
+            (
+                "render_latex_to_channel",
+                json!({"channel_id":"bad","latex":"x"}),
+                "invalid channel_id: not a valid u64",
+            ),
+            (
+                "render_latex_to_channel",
+                json!({"channel_id":42,"no_rly_hooks":false}),
+                "missing latex",
+            ),
+            (
+                "render_latex_to_channel",
+                json!({"channel_id":42,"latex":"x","no_rly_hooks":false}),
+                "no_rly_hooks must be an array of hook-name strings",
+            ),
+            (
+                "render_latex_to_channel",
+                json!({"channel_id":42,"latex":"x","no_rly_hooks":[3]}),
+                "no_rly_hooks must contain only strings",
+            ),
+        ] {
+            assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), expected);
+        }
+        assert_presence_tool_result(
+            call_tool(
+                &server,
+                "render_latex",
+                json!({"latex":"\\iftypst","ignored":true}),
+            )
+            .await
+            .unwrap(),
+            json!({"error":"\\iftypst is not supported"}),
+            true,
+        );
+        for caption in [Value::Null, json!(false), json!(8), json!([]), json!({})] {
+            assert_presence_tool_result(
+                call_tool(
+                    &server,
+                    "render_latex_to_channel",
+                    json!({
+                        "channel_id":"+42",
+                        "latex":"\\iftypst",
+                        "caption":caption,
+                        "no_rly_hooks":["tier-1"]
+                    }),
+                )
+                .await
+                .unwrap(),
+                json!({"error":"no_rly_hooks cannot be used when no caption is sent"}),
+                true,
+            );
+        }
+        assert_presence_tool_result(
+            call_tool(
+                &server,
+                "render_latex_to_channel",
+                json!({"channel_id":42,"latex":"\\iftypst","caption":"","no_rly_hooks":["tier-1"]}),
+            )
+            .await
+            .unwrap(),
+            json!({"error":"channel 42 is not a permitted outbound target"}),
+            true,
+        );
+    }
+
+    #[tokio::test]
+    async fn render_contract_dispatch_file_success_envelope() {
+        let (_dir, server) = presence_test_server().await;
+        let response = call_tool(&server, "render_latex", json!({"latex":"x","ignored":true}))
+            .await
+            .unwrap();
+        let result: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        let path = result["path"].as_str().unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_presence_tool_result(
+            response,
+            json!({"ok":true,"path":path,"size_bytes":bytes.len()}),
+            false,
+        );
+    }
 
     #[tokio::test]
     async fn introspection_contract_dispatch_parsing_and_http_envelopes() {

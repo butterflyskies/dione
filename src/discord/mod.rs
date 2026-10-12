@@ -6,6 +6,7 @@ pub(crate) mod introspection;
 pub(crate) mod management;
 pub mod messaging;
 pub mod presence;
+pub(crate) mod rendering;
 pub mod typing;
 pub(crate) mod verified_action;
 pub(crate) mod verified_action_runtime;
