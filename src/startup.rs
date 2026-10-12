@@ -31,7 +31,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, prelude::*, reload};
 
-/// Discord MCP channel server for Claude Code and Codex.
+/// Discord MCP channel server for Claude Code, Codex, and Oh My Pi.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {

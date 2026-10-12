@@ -1,7 +1,7 @@
 # Dione
 
-A Rust MCP channel server that bridges Discord to Claude Code or
-[Codex](https://developers.openai.com/codex/).
+A Rust MCP channel server that bridges Discord to Claude Code,
+[Codex](https://developers.openai.com/codex/), or Oh My Pi.
 
 Dione connects to the Discord gateway, gates access, and exposes tools for
 an agent to interact with Discord — replying, reacting, fetching history,
@@ -94,9 +94,22 @@ directory. When live delivery starts, it becomes primary for future events but
 does not claim an arbitrary old backlog. Use the explicit consumer handoff and
 claim tools when replay is intentional.
 
+### Oh My Pi mode
+
+Run Dione with `--mode oh-my-pi` as an OMP MCP server named `dione`, then load
+the original [Dione extension](extensions/oh-my-pi/README.md). The integration
+targets an interactive OMP 18.10.0 main session. It exposes the ordinary Dione
+tools and submits external events with their metadata as follow-up messages.
+
+This mode has no durable event inbox, delivery acknowledgment, or replay.
+It does not support Teams ingress or Claude permission relay. Keep one active
+main session per Dione MCP connection. The extension guide includes setup,
+offline verification, and the exact delivery limits. Construct validation is
+still required before this refactor can be considered for `main`.
+
 ## What it does
 
-Dione is an MCP server (stdio transport) spawned by Claude Code or Codex. It:
+Dione is an MCP server (stdio transport) spawned by the selected harness. It:
 
 - Connects to Discord and listens for messages, reactions, and interactions
 - Gates access: only configured users/channels reach Claude

@@ -20,16 +20,19 @@ flowchart LR
     Gates --> Events[Bounded event channel]
     Events --> Delivery[Admission and buffered delivery]
     Delivery --> Claude[Claude Code channel notifications]
+    Delivery --> Omp[Oh My Pi custom MCP notifications]
+    Omp --> Extension[Original Dione extension]
+    Extension --> OmpMain[Active OMP main session]
     Delivery --> Inbox[Codex inbox on disk]
     Inbox --> Worker[Codex delivery worker]
     Worker --> Socket[App-server WebSocket over Unix socket]
     Socket --> Thread[Explicitly bound Codex thread]
-    Host[Claude Code or Codex MCP client] <--> MCP[Stdio JSON-RPC server]
+    Host[Harness MCP client] <--> MCP[Stdio JSON-RPC server]
     MCP --> Tools[Tool dispatch and outbound policy]
     Tools --> REST[Discord REST API]
 ```
 
-The default `dione` mode is `claude-code`. Both modes expose MCP requests and
+The default `dione` mode is `claude-code`. All modes expose MCP requests and
 responses on stdin and stdout. Logs use stderr and an optional log file.
 [server.rs](src/mcp/server.rs) implements line-delimited JSON-RPC directly so
 responses and channel notifications can share stdout.
@@ -42,6 +45,15 @@ responses. The [Codex adapter](src/harness/codex.rs) owns the queue-tool schemas
 argument handling, queue delivery, and live binding publisher. Attention's
 [delivery contracts](src/attention/delivery.rs) belong to the neutral attention
 module and are consumed by the concrete worker.
+
+The [Oh My Pi adapter](src/harness/oh_my_pi.rs) validates rendered events and
+projects versioned `notifications/dione/event` frames through the same output
+writer. Its [extension](extensions/oh-my-pi/dione.ts) validates the exact server,
+method, and payload, then submits the full event to the main agent. It uses the
+direct attention policy and exposes ordinary tools without a queue, resident
+control, or Claude permission capability. Teams ingress remains Codex-only.
+The writer and OMP submission API provide no delivery acknowledgment. This
+integration does not promise replay or total ordering.
 
 [HarnessSession](src/harness/session.rs) owns preparation and consumes itself
 into a running session after attention initialization. The

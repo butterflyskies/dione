@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.63.0]
+
+### Added
+
+- Add explicit `--mode oh-my-pi` with a dedicated connection and session.
+  Versioned Dione event notifications share MCP output with ordinary tools.
+  Direct delivery has no durable inbox, permission relay, or Teams ingress.
+
 ## [0.62.0]
 
 ### Changed

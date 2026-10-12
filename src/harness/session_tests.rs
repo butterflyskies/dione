@@ -283,3 +283,40 @@ pub(crate) async fn wait_for_worker(connection: &HarnessConnection) {
     .await
     .expect("worker registers its durable consumer");
 }
+
+#[tokio::test]
+async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
+    let dir = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+    let state = root.join("not-created");
+    let session = crate::harness::HarnessSelection::OhMyPi
+        .prepare(
+            &state,
+            CodexSessionOptions::new(Some(root.join("absent.sock")), None),
+        )
+        .unwrap();
+    assert_eq!(
+        session.connection().attention_policy(),
+        crate::harness::AttentionPolicy::Direct
+    );
+    let error = session.teams_delivery().err().unwrap();
+    assert!(matches!(
+        error.kind,
+        HarnessSessionErrorKind::TeamsUnavailable
+    ));
+    assert_eq!(
+        error.to_string(),
+        "Teams resident ingress requires --mode codex"
+    );
+    let process = CancellationToken::new();
+    let running = session
+        .start(&DeliveryConfig::default(), Arc::new(Guard), process.clone())
+        .await
+        .unwrap();
+    assert!(!process.is_cancelled());
+    running.shutdown().await.unwrap();
+    assert!(!state.exists());
+    let codex = HarnessSession::codex(&state, CodexSessionOptions::new(None, None)).unwrap();
+    assert!(codex.teams_delivery().is_ok());
+    assert!(state.exists());
+}

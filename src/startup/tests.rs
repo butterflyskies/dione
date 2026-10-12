@@ -3,6 +3,7 @@ use super::SecretEnvironmentError;
 use super::{StartupErrorKind, prepare_teams};
 use crate::harness::{AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession};
 use camino::Utf8PathBuf;
+use clap::Parser;
 use std::{collections::BTreeMap, env::VarError, ffi::OsString, net::SocketAddr};
 #[cfg(unix)]
 use std::{error::Error, os::unix::ffi::OsStringExt};
@@ -131,6 +132,7 @@ fn startup_selection_policy_matches_prepared_connections() {
     let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
     for (selection, expected) in [
         (HarnessSelection::ClaudeCode, AttentionPolicy::Direct),
+        (HarnessSelection::OhMyPi, AttentionPolicy::Direct),
         (HarnessSelection::Codex, AttentionPolicy::SafeTurn),
     ] {
         assert_eq!(selection.attention_policy(), expected);
@@ -187,4 +189,18 @@ async fn startup_teams_secret_errors_never_retain_secret_values() {
             Some(&expected)
         );
     }
+}
+
+#[test]
+fn oh_my_pi_cli_selection_preserves_existing_default() {
+    assert_eq!(
+        super::Cli::try_parse_from(["dione", "--mode", "oh-my-pi"])
+            .unwrap()
+            .mode,
+        HarnessSelection::OhMyPi
+    );
+    assert_eq!(
+        super::Cli::try_parse_from(["dione"]).unwrap().mode,
+        HarnessSelection::ClaudeCode
+    );
 }

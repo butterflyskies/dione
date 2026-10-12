@@ -3,11 +3,11 @@ members = ["."]
 
 [package]
 name = "dione"
-version = "0.62.0"
+version = "0.63.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
-description = "Discord MCP channel server for Claude Code and Codex"
+description = "Discord MCP channel server for Claude Code, Codex, and Oh My Pi"
 repository = "https://github.com/butterflyskies/dione"
 readme = "README.md"
 keywords = ["discord", "mcp", "claude-code", "codex", "bot"]

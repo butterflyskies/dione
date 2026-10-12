@@ -4,6 +4,7 @@ mod claude;
 mod codex;
 mod codex_session;
 mod connection;
+mod oh_my_pi;
 mod output;
 mod session;
 pub use codex_session::CodexSessionOptions;

@@ -8,12 +8,15 @@ pub(crate) enum HarnessSelection {
     ClaudeCode,
     /// Persist events for explicit pull through MCP tools.
     Codex,
+    /// Emit versioned Dione events for the Oh My Pi extension.
+    OhMyPi,
 }
 impl HarnessSelection {
     pub(crate) const fn attention_policy(self) -> AttentionPolicy {
         match self {
             Self::ClaudeCode => super::claude::ATTENTION_POLICY,
             Self::Codex => super::codex::ATTENTION_POLICY,
+            Self::OhMyPi => super::oh_my_pi::ATTENTION_POLICY,
         }
     }
     pub(crate) fn prepare(
@@ -24,6 +27,7 @@ impl HarnessSelection {
         match self {
             Self::ClaudeCode => Ok(HarnessSession::claude()),
             Self::Codex => HarnessSession::codex(state_dir, options),
+            Self::OhMyPi => Ok(HarnessSession::oh_my_pi()),
         }
     }
 }

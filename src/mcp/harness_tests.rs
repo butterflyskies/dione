@@ -261,3 +261,73 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
         ]
     );
 }
+
+#[tokio::test]
+async fn oh_my_pi_ordinary_mcp_tools_remain_available() {
+    let connection =
+        HarnessConnection::oh_my_pi_with_output(ProtocolOutput::new(tokio::io::sink()));
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+    let server = DioneServer::new(
+        crate::state::new_state(),
+        Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
+        Arc::new(serenity::http::Http::new("fake")),
+        path.clone(),
+        mpsc::channel(1).0,
+        TraceLevelController::noop(),
+        connection.clone(),
+        Arc::new(ConsentGate::new(&path)),
+        Arc::new(crate::ingress_ledger::IngressLedger::new()),
+    )
+    .await;
+    let initialized = dispatch(
+        &server,
+        "initialize",
+        json!({"protocolVersion":"2025-06-18"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initialized["capabilities"], json!({"tools":{}}));
+    assert!(!connection.protocol().resident_control());
+    assert!(!connection.protocol().permission_relay());
+    let discovery = dispatch(&server, "tools/list", json!({})).await.unwrap();
+    let names: Vec<_> = discovery["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"list_access_requests"));
+    assert!(!names.contains(&"event_queue_status"));
+    assert!(!names.contains(&"bind_codex_thread"));
+    assert_eq!(
+        dispatch(
+            &server,
+            "tools/call",
+            json!({"name":"list_access_requests","arguments":{}})
+        )
+        .await
+        .unwrap(),
+        json!({"content":[{"type":"text","text":"{\"requests\":[]}"}]})
+    );
+    assert_eq!(
+        dispatch(
+            &server,
+            "tools/call",
+            json!({"name":"event_queue_status","arguments":{}})
+        )
+        .await
+        .unwrap_err(),
+        "event_queue_status is only available in Codex mode"
+    );
+    assert_eq!(
+        dispatch(
+            &server,
+            "notifications/claude/channel/permission_request",
+            json!({})
+        )
+        .await
+        .unwrap_err(),
+        "method not found: notifications/claude/channel/permission_request"
+    );
+}

@@ -24,7 +24,7 @@ and construct validation remain separate requirements.
   binding, startup, shutdown and reconnect behavior behind the shared boundary.
 - [x] R6: Composition cleanup — startup assembly, MCP protocol registration and
   dispatch, and removal of obsolete compatibility aliases and migration paths.
-- [ ] R7: Oh My Pi support — notify the user first, inspect its source/docs
+- [x] R7: Oh My Pi support — notify the user first, inspect its source/docs
   outside Dione, then implement the adapter.
 
 After R1-R7: construct validation with Oh My Pi, required fixes and stack
@@ -282,3 +282,31 @@ function. Moved panic sites become typed errors, and malformed secret values are
 excluded from returned diagnostics. The public startup entry initializes globals
 and must be called only once. The R6 checkbox records implemented scope; the PR
 records the final committed-head gate and review result.
+
+## Oh My Pi support
+
+The user was notified before the upstream source and documentation inspection.
+Those references and the installed OMP package remain outside this repository.
+Version 0.63.0 adds an explicit adapter and an original extension tested against
+OMP 18.10.0. Ordinary MCP tools retain their existing authority. The extension
+accepts only the configured dione server and the versioned custom event method,
+validates the payload, and submits full metadata to the main agent.
+
+The adapter owns no background worker or durable inbox. Teams remains Codex-only.
+OMP delivery has no acknowledgment or replay guarantee. See the
+[operator guide](../../extensions/oh-my-pi/README.md) and
+[verification record](../../.audit/oh-my-pi-verification.md).
+The R7 checkbox records implemented scope. The PR records its final gate result;
+construct validation, required fixes, and stack review remain before main.
+
+## Dependency maintenance after the refactor
+
+The user requested eventual resolution of both retained package issues. These
+follow-ups are outside the fixed R1-R7 implementation list.
+
+- [ ] Remove `unsafe-libyaml` through both the nameplate YAML parser and Typst's
+  YAML dependency path, then remove its advisory exception.
+- [ ] Replace the yanked `yoke-derive` 0.8.3 through a compatible dependency update.
+
+See the [dependency maintenance record](../../.audit/oh-my-pi-verification.md#dependency-maintenance-after-the-fixed-refactor)
+for the known paths and required verification.

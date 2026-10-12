@@ -24,6 +24,7 @@ pub struct HarnessSession {
 
 enum PreparedLifecycle {
     Claude,
+    OhMyPi,
     Codex(CodexSession),
 }
 
@@ -36,6 +37,7 @@ pub struct RunningHarnessSession {
 
 enum RunningLifecycle {
     Claude,
+    OhMyPi,
     Codex(RunningCodexSession),
 }
 
@@ -45,6 +47,14 @@ impl HarnessSession {
         Self {
             connection: HarnessConnection::claude(),
             lifecycle: PreparedLifecycle::Claude,
+        }
+    }
+
+    /// Prepares Oh My Pi events on the shared MCP writer.
+    pub fn oh_my_pi() -> Self {
+        Self {
+            connection: HarnessConnection::oh_my_pi(),
+            lifecycle: PreparedLifecycle::OhMyPi,
         }
     }
 
@@ -68,7 +78,7 @@ impl HarnessSession {
     /// Returns the resident ingress capability backed by this session's inbox.
     pub fn teams_delivery(&self) -> Result<TeamsDelivery, HarnessSessionError> {
         match &self.lifecycle {
-            PreparedLifecycle::Claude => Err(HarnessSessionError {
+            PreparedLifecycle::Claude | PreparedLifecycle::OhMyPi => Err(HarnessSessionError {
                 kind: HarnessSessionErrorKind::TeamsUnavailable,
             }),
             PreparedLifecycle::Codex(session) => Ok(session.teams_delivery()),
@@ -84,6 +94,7 @@ impl HarnessSession {
     ) -> Result<RunningHarnessSession, HarnessSessionError> {
         let lifecycle = match self.lifecycle {
             PreparedLifecycle::Claude => RunningLifecycle::Claude,
+            PreparedLifecycle::OhMyPi => RunningLifecycle::OhMyPi,
             PreparedLifecycle::Codex(session) => {
                 RunningLifecycle::Codex(session.start(delivery, attention, process_shutdown).await?)
             }
@@ -99,7 +110,7 @@ impl RunningHarnessSession {
     /// Stops delivery after accepted ingress and replies have drained.
     pub async fn shutdown(self) -> Result<(), HarnessSessionError> {
         let result = match self.lifecycle {
-            RunningLifecycle::Claude => Ok(()),
+            RunningLifecycle::Claude | RunningLifecycle::OhMyPi => Ok(()),
             RunningLifecycle::Codex(session) => session.shutdown().await,
         };
         drop(self.connection);

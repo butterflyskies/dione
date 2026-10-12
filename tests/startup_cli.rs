@@ -108,7 +108,7 @@ fn rejected(output: Output, message: &str) {
 
 #[test]
 fn startup_cli_offline_status_preserves_harness_policy_without_opening_inbox() {
-    for (mode, supported) in [("claude-code", false), ("codex", true)] {
+    for (mode, supported) in [("claude-code", false), ("codex", true), ("oh-my-pi", false)] {
         let fixture = CliFixture::new();
         let status = successful_json(fixture.attention(mode, br#"{"operation":"status"}"#));
         assert_eq!(status["safe_delivery_supported"], json!(supported));
