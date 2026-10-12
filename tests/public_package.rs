@@ -780,8 +780,7 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
     let github_ci = include_str!("../.github/workflows/build.yml");
     let github_release = include_str!("../.github/workflows/release.yml");
 
-    let forgejo_triggers =
-        "on:\n  push:\n    branches: [main, refactor/vertical-slices]\n  pull_request:\n    branches: [main, refactor/vertical-slices]\n";
+    let forgejo_triggers = "on:\n  push:\n    branches: [main, refactor/vertical-slices]\n  pull_request:\n    branches: [main, refactor/vertical-slices]\n";
     assert!(workflow.contains(forgejo_triggers));
     assert!(!workflow.contains("\n  workflow_dispatch:"));
     assert_eq!(workflow.matches("toolchain: \"1.98.0\"").count(), 7);
