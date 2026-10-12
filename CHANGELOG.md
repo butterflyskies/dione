@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.56.0]
+
+### Changed
+- Move authorized Discord pin, unpin, delete, and thread creation into the crate-private `discord::management` owner. Message mutations use a complete typed command, and thread creation returns its own typed result.
+- Remove the public Rust `mcp::tools::management` module, `ManagementCtx`, and its four operation functions. The replacement is crate-private; external Rust consumer compatibility is not claimed.
+- Preserve MCP argument parsing, response fields, error placement, current authorization, and successful thread-parent registration. MCP formats typed management outcomes and errors.
+
 ## [0.55.0]
 
 ### Changed

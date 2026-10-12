@@ -2,6 +2,7 @@ pub mod chunker;
 pub mod client;
 pub mod events;
 pub mod ids;
+pub(crate) mod management;
 pub mod messaging;
 pub mod presence;
 pub mod typing;

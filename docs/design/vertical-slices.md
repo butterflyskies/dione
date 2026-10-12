@@ -93,10 +93,42 @@ The design selected a prepared request and one nested owner rather than a shared
 
 Version 0.55.0 removes the formerly public `mcp::tools::search` API. Its replacement is crate-private, and external Rust consumer compatibility is not claimed. The broad messaging context, fresh HTTP client per call, buffered bodies, existing timeout and cancellation behavior, raw error bodies, and lack of retries remain unchanged. Other Discord tools and harness composition remain later work. This slice does not establish repository-wide type compliance.
 
+## Typed Discord management slice
+
+Discord owns complete pin, unpin, delete, and thread creation operations in
+`discord::management`. `MessageCommand` pairs typed channel and message IDs with
+an exhaustive `MessageAction`. The shared mutation entry point returns unit
+success; thread creation returns `CreatedThread` with the returned ID and name.
+The narrow context retains only HTTP, state, configuration, and ingress ledger.
+
+Both entry points check current outbound permission before target verification.
+The owner reads authenticated own-send evidence and fixes management's target
+policy internally. Standalone thread creation still checks outbound permission.
+Successful thread creation registers the returned ID against the requested
+parent before returning. MCP owns JSON projection and preserves the existing
+argument order and permissive optional-message grammar.
+
+Version 0.56.0 removes the formerly public `mcp::tools::management` module and
+its context and four operation functions. The replacement is crate-private;
+external Rust compatibility is not claimed. Configuration snapshots, separate
+state reads, ledger expiry and unavailable-ledger policy, canary alerts, SDK
+HTTP behavior, and cancellation semantics remain unchanged. No retry or
+after-HTTP authorization check was added. The construct test with Oh My Pi
+remains required before considering a merge to `main`.
+
 ## Later slices
 
 - Convert the remaining Discord tool contracts into typed operations and protocol adapters without moving identity or permission rules into the shared core.
 - Split Claude Code and Codex delivery into harness adapters. Remove the process-wide harness choice after both adapters can use the shared route.
 - Reduce `main.rs`, MCP dispatch, and MCP schema registration to assembly and protocol translation.
 
-Do not add Slack or another harness to this refactor. Their adapters can be built against the boundaries after a concrete use case supplies their requirements.
+## Construct testing before main
+
+After the structural refactor reaches testing, add Oh My Pi as a supported
+harness and test Dione on a construct using it. This is a required validation
+step before considering a merge to `main`. Resolve issues found during that
+test and review the results before merging. The implementation estimate for
+the structural refactor excludes Oh My Pi support and testing fixes.
+
+Slack and other additional platforms remain outside this refactor. Build their
+adapters when a concrete use case supplies the requirements.

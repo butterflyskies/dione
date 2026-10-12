@@ -1,4 +1,5 @@
 pub mod dispatch;
+pub(crate) mod management_wire;
 pub(crate) mod messaging_wire;
 pub mod notifications;
 pub(crate) mod presence_wire;

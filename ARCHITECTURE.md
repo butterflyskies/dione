@@ -116,6 +116,13 @@ Its continuation hint measures raw Discord result groups before filtering.
 The [MCP search adapter](src/mcp/search_wire.rs) preserves argument parsing and
 response formatting, including the separate argument and tool-result errors.
 
+[Discord management](src/discord/management.rs) owns authorized pin, unpin,
+delete, and thread creation. A complete message command selects a mutation;
+thread creation returns its own typed result and registers the requested parent
+before returning. The narrow context contains HTTP, state, configuration, and
+the ingress ledger. The [MCP management adapter](src/mcp/management_wire.rs)
+formats outcomes and errors while dispatch retains argument parsing.
+
 [Consent delivery types](src/no_rly/delivery.rs) distinguish total failure from
 nonempty partial progress and retain retry state privately. Attention consumes
 the same typed outcomes and treats only complete delivery as success.

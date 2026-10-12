@@ -20,6 +20,7 @@ use crate::{
     delivery_buffer::{BufferResult, DeliveryBuffer},
     discord::{
         events::{MessageEvent, NotificationEvent},
+        management::ManagementCtx,
         messaging::MessagingCtx,
         presence::PresenceCapability,
         typing::TypingCtx,
@@ -30,7 +31,7 @@ use crate::{
         protocol::{initialize_response, tools_list_with_teams},
         tools::{
             access::AccessCtx, diagnostics::DiagnosticsCtx, introspection::IntrospectionCtx,
-            management::ManagementCtx, no_rly::NoRlyCtx,
+            no_rly::NoRlyCtx,
         },
     },
     no_rly::consent::ConsentGate,

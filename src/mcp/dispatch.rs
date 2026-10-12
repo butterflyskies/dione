@@ -8,6 +8,7 @@ use crate::{
     config_store::{ConfigStore, DiscordId},
     discord::{
         ids::Snowflake,
+        management::{MessageAction, MessageCommand, create_thread, mutate_message},
         messaging::{
             LinkPreviews, ReplyPing, ReplyToolOptions, edit_message_with_embed_control,
             queries::{
@@ -22,7 +23,7 @@ use crate::{
     },
     evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        messaging_wire, presence_wire, query_wire, search_wire,
+        management_wire, messaging_wire, presence_wire, query_wire, search_wire,
         server::DioneServer,
         tools::{
             access::{approve_access, deny_access, list_access_requests},
@@ -31,7 +32,6 @@ use crate::{
                 get_channel, get_member, get_user, list_channels, list_emojis, list_guilds,
                 list_roles,
             },
-            management::{create_thread, delete_message, pin_message, unpin_message},
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
             render::{render_latex, render_latex_to_channel_with_hook_overrides},
         },
@@ -437,13 +437,33 @@ pub(crate) async fn call_tool(
             let ctx = server.management_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let message_id = parse_id(&args, "message_id")?.message();
-            pin_message(&ctx, channel_id, message_id).await
+            management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel: channel_id,
+                        message: message_id,
+                        action: MessageAction::Pin,
+                    },
+                )
+                .await,
+            )
         }
         "unpin_message" => {
             let ctx = server.management_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let message_id = parse_id(&args, "message_id")?.message();
-            unpin_message(&ctx, channel_id, message_id).await
+            management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel: channel_id,
+                        message: message_id,
+                        action: MessageAction::Unpin,
+                    },
+                )
+                .await,
+            )
         }
         "create_thread" => {
             let ctx = server.management_ctx(config.clone());
@@ -453,13 +473,23 @@ pub(crate) async fn call_tool(
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing name".to_string())?;
-            create_thread(&ctx, channel_id, message_id, name).await
+            management_wire::thread(create_thread(&ctx, channel_id, message_id, name).await)
         }
         "delete_message" => {
             let ctx = server.management_ctx(config.clone());
             let channel_id = parse_id(&args, "channel_id")?.channel();
             let message_id = parse_id(&args, "message_id")?.message();
-            delete_message(&ctx, channel_id, message_id).await
+            management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel: channel_id,
+                        message: message_id,
+                        action: MessageAction::Delete,
+                    },
+                )
+                .await,
+            )
         }
 
         // Access
@@ -1025,6 +1055,94 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn management_contract_dispatch_parse_order_and_error_envelopes() {
+        let (_dir, server) = presence_test_server().await;
+        for tool in [
+            "pin_message",
+            "unpin_message",
+            "delete_message",
+            "create_thread",
+        ] {
+            for (args, expected) in [
+                (json!({}), "missing channel_id"),
+                (
+                    json!({"channel_id":0,"message_id":"bad"}),
+                    "invalid channel_id: must be a nonzero Discord snowflake",
+                ),
+                (
+                    json!({"channel_id":"bad","message_id":0}),
+                    "invalid channel_id: not a valid u64",
+                ),
+                (
+                    json!({"channel_id":42,"message_id":0}),
+                    "invalid message_id: must be a nonzero Discord snowflake",
+                ),
+                (
+                    json!({"channel_id":"42","message_id":"bad"}),
+                    "invalid message_id: not a valid u64",
+                ),
+            ] {
+                assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), expected);
+            }
+            assert_eq!(
+                call_tool(
+                    &server,
+                    tool,
+                    json!({"channel_id":42,"message_id":"9001","name":"","extra":true})
+                )
+                .await
+                .unwrap(),
+                json!({
+                    "content":[{"type":"text","text":"{\"error\":\"channel not in allowlist\"}"}], "isError":true
+                })
+            );
+        }
+        for tool in ["pin_message", "unpin_message", "delete_message"] {
+            assert_eq!(
+                call_tool(&server, tool, json!({"channel_id":42}))
+                    .await
+                    .unwrap_err(),
+                "missing message_id"
+            );
+        }
+        for message in [
+            Value::Null,
+            json!(""),
+            json!(false),
+            json!(-1),
+            json!(1.5),
+            json!([]),
+            json!({}),
+        ] {
+            let args = json!({"channel_id":"42","message_id":message});
+            assert_eq!(parse_optional_id(&args, "message_id").unwrap(), None);
+            assert_eq!(
+                call_tool(&server, "create_thread", args.clone())
+                    .await
+                    .unwrap_err(),
+                "missing name"
+            );
+            let mut args = args;
+            args["name"] = json!("");
+            assert_eq!(
+                call_tool(&server, "create_thread", args).await.unwrap(),
+                json!({
+                    "content":[{"type":"text","text":"{\"error\":\"channel not in allowlist\"}"}], "isError":true
+                })
+            );
+        }
+        for args in [
+            json!({"channel_id":42}),
+            json!({"channel_id":42,"name":7}),
+            json!({"channel_id":42,"message_id":9001}),
+        ] {
+            assert_eq!(
+                call_tool(&server, "create_thread", args).await.unwrap_err(),
+                "missing name"
+            );
+        }
+    }
     async fn presence_test_server() -> (tempfile::TempDir, DioneServer) {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
