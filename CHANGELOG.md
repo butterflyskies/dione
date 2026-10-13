@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.73.0]
+
+### Changed
+
+- Preserve typed pre-send pipeline and construct-validation failures while
+  retaining existing validation rules and public error messages.
+- Distinguish returned sink errors from panics without discarding their causes.
+- Breaking Rust API: expose exhaustive pipeline error kinds and validated
+  construct errors; remove non-exhaustive markers from pre-send contracts.
+- Document public pre-send contracts and enforce missing documentation locally.
+
 ## [0.65.0]
 
 ### Changed
