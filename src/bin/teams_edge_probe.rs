@@ -105,7 +105,9 @@ async fn messages(
             );
             StatusCode::ACCEPTED
         }
-        Err(TeamsEdgeError::Probe(_)) => StatusCode::UNAUTHORIZED,
+        Err(TeamsEdgeError {
+            kind: dione::teams::TeamsEdgeErrorKind::Probe(_),
+        }) => StatusCode::UNAUTHORIZED,
         Err(error) => {
             tracing::error!(%error, "Teams edge canary failed");
             StatusCode::BAD_GATEWAY

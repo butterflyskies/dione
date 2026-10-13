@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.71.0]
+
+### Changed
+
+- Preserve concrete causes in Teams authentication, reply authority, admission,
+  and runtime errors while keeping public error responses free of private data.
+- Breaking Rust API: expose exhaustive error kinds and distinguish authority
+  mutations with uncertain durability from failures before the current mutation.
+- Retain both admission and authority-cleanup failures without treating a prior
+  storage synchronization failure as a committed current activity.
+
 ## [0.68.0]
 
 ### Changed

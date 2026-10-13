@@ -80,7 +80,9 @@ impl TeamsReplyAuthority for ReplyAuthority {
             if handle.as_str() != "teams-00000000-0000-4000-8000-000000000001"
                 || self.consumed.swap(true, Ordering::SeqCst)
             {
-                return Err(TeamsRuntimeError::UnknownReplyHandle);
+                return Err(TeamsRuntimeError {
+                    kind: crate::teams::TeamsRuntimeErrorKind::UnknownReplyHandle,
+                });
             }
             assert_eq!(text, "hello");
             Ok(LiveReplyReceipt {
@@ -306,4 +308,50 @@ async fn fake_registration_uses_seat_and_resident_request_routes() {
     drop(write);
     drop(reader);
     task.await.expect("task joins").expect("connection closes");
+}
+
+struct CausalReplyAuthority;
+impl TeamsReplyAuthority for CausalReplyAuthority {
+    fn reply<'a>(
+        &'a self,
+        _handle: &'a ReplyHandle,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<LiveReplyReceipt, TeamsRuntimeError>> {
+        Box::pin(async move {
+            if text == "fail" {
+                return Err(crate::teams::ReplyStoreError { kind: crate::teams::ReplyStoreErrorKind::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-token message tenant actor https://service.example/private teams-00000000-0000-4000-8000-000000000099")) }.into());
+            }
+            Ok(LiveReplyReceipt {
+                incoming_activity_id: "in".parse().unwrap(),
+                outgoing_activity_id: "out".parse().unwrap(),
+                conversation_id: "room".parse().unwrap(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn teams_public_mcp_error_does_not_render_retained_internal_causes() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let server = server
+        .with_module_tools(crate::teams::mcp_tools(Some(Arc::new(CausalReplyAuthority))).unwrap())
+        .unwrap();
+    let failure = handle_request(
+        &server,
+        request(
+            "teams_reply",
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001", "content":"fail"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        failure["error"]["message"],
+        "tool call failed: execution failed: teams reply authority failed"
+    );
+    let success = handle_request(&server, request("teams_reply", json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001", "content":"allowed"}))).await.unwrap();
+    assert_eq!(
+        result_value(&success),
+        json!({"incoming_activity_id":"in", "outgoing_activity_id":"out", "conversation_id":"room"})
+    );
 }

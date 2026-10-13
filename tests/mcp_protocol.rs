@@ -141,7 +141,9 @@ impl TeamsReplyAuthority for CapturingTeamsReply {
                 .expect("capture Teams reply")
                 .push((handle.as_str().to_owned(), text.to_owned()));
             if self.reject_unknown_handle {
-                return Err(TeamsRuntimeError::UnknownReplyHandle);
+                return Err(TeamsRuntimeError {
+                    kind: dione::teams::TeamsRuntimeErrorKind::UnknownReplyHandle,
+                });
             }
             Ok(LiveReplyReceipt {
                 incoming_activity_id: "incoming".parse().unwrap(),

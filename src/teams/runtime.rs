@@ -4,11 +4,11 @@ use crate::{
     delivery::ProviderEventKey,
     teams::{
         AuthenticatedTeamsEnvelope, ReplyHandle,
-        delivery::{TeamsDelivery, TeamsDeliveryReceipt, TeamsResidentEvent},
+        delivery::{TeamsDelivery, TeamsDeliveryError, TeamsDeliveryReceipt, TeamsResidentEvent},
         edge::{BotTokenProvider, LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
         reply_store::{
-            AsyncTeamsReplyStore, ReplyStoreError, SealedReplyAuthority, StoreReceipt,
-            TeamsEventKey,
+            AsyncTeamsReplyStore, ReplyStoreError, ReplyStoreErrorKind, SealedReplyAuthority,
+            StoreReceipt, TeamsEventKey,
         },
     },
     timestamp::Timestamp,
@@ -78,6 +78,11 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
     }
 
     #[cfg(test)]
+    pub(super) fn authority_store_for_test(&self) -> AsyncTeamsReplyStore {
+        self.durable.as_ref().expect("durable test bridge").clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn poison_pending_for_test(&self) {
         let pending = self.pending.clone();
         let result = std::thread::spawn(move || {
@@ -123,7 +128,12 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                     match store.insert(handle.clone(), authority, now).await? {
                         StoreReceipt::Persisted(()) => (handle, true),
                         StoreReceipt::VisibleDurabilityUncertain((), error) => {
-                            return Err(ReplyStoreError::DurabilityUncertain(error).into());
+                            return Err(TeamsRuntimeError {
+                                kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
+                                    operation: ReplyAuthorityOperation::Mint,
+                                    source: error,
+                                },
+                            });
                         }
                     }
                 };
@@ -131,14 +141,21 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
             return match self.delivery.deliver(event).await {
                 Ok(TeamsDeliveryReceipt::Committed) => Ok(()),
                 Ok(TeamsDeliveryReceipt::CommittedDurabilityUncertain(error)) => {
-                    Err(TeamsRuntimeError::Resident(error))
+                    Err(TeamsRuntimeError {
+                        kind: TeamsRuntimeErrorKind::ResidentCommittedUncertain(error),
+                    })
                 }
                 Ok(TeamsDeliveryReceipt::Duplicate) => {
                     if created {
                         match store.discard(handle.clone(), now).await? {
                             StoreReceipt::Persisted(()) => {}
                             StoreReceipt::VisibleDurabilityUncertain((), error) => {
-                                return Err(ReplyStoreError::DurabilityUncertain(error).into());
+                                return Err(TeamsRuntimeError {
+                                    kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
+                                        operation: ReplyAuthorityOperation::Discard,
+                                        source: error,
+                                    },
+                                });
                             }
                         }
                     }
@@ -146,14 +163,31 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                 }
                 Err(error) => {
                     if created {
-                        match store.discard(handle.clone(), now).await? {
-                            StoreReceipt::Persisted(()) => {}
-                            StoreReceipt::VisibleDurabilityUncertain((), source) => {
-                                return Err(ReplyStoreError::DurabilityUncertain(source).into());
+                        let cleanup = match store.discard(handle.clone(), now).await {
+                            Ok(StoreReceipt::Persisted(())) => None,
+                            Ok(StoreReceipt::VisibleDurabilityUncertain((), source)) => {
+                                Some(AuthorityCleanupError {
+                                    kind: AuthorityCleanupErrorKind::CommittedDurabilityUncertain(
+                                        source,
+                                    ),
+                                })
                             }
+                            Err(source) => Some(AuthorityCleanupError {
+                                kind: AuthorityCleanupErrorKind::Rejected(source),
+                            }),
+                        };
+                        if let Some(cleanup) = cleanup {
+                            return Err(TeamsRuntimeError {
+                                kind: TeamsRuntimeErrorKind::AdmissionCleanup {
+                                    delivery: error,
+                                    cleanup,
+                                },
+                            });
                         }
                     }
-                    Err(TeamsRuntimeError::Resident(error))
+                    Err(TeamsRuntimeError {
+                        kind: TeamsRuntimeErrorKind::Resident(error),
+                    })
                 }
             };
         }
@@ -163,7 +197,9 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
             let mut pending = self.pending_replies()?;
             pending.retain(|_, reply| reply.expires_at > Instant::now());
             if pending.len() >= self.pending_limit {
-                return Err(TeamsRuntimeError::ReplyRegistryFull);
+                return Err(TeamsRuntimeError {
+                    kind: TeamsRuntimeErrorKind::ReplyRegistryFull,
+                });
             }
             pending.insert(
                 handle.clone(),
@@ -176,15 +212,28 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
         match self.delivery.deliver(event).await {
             Ok(TeamsDeliveryReceipt::Committed) => Ok(()),
             Ok(TeamsDeliveryReceipt::CommittedDurabilityUncertain(error)) => {
-                Err(TeamsRuntimeError::Resident(error))
+                Err(TeamsRuntimeError {
+                    kind: TeamsRuntimeErrorKind::ResidentCommittedUncertain(error),
+                })
             }
             Ok(TeamsDeliveryReceipt::Duplicate) => {
                 self.pending_replies()?.remove(&handle);
                 Ok(())
             }
             Err(error) => {
-                self.pending_replies()?.remove(&handle);
-                Err(TeamsRuntimeError::Resident(error))
+                match self.pending_replies() {
+                    Ok(mut pending) => {
+                        pending.remove(&handle);
+                    }
+                    Err(_) => {
+                        return Err(TeamsRuntimeError {
+                            kind: TeamsRuntimeErrorKind::AdmissionRegistryCleanup(error),
+                        });
+                    }
+                }
+                Err(TeamsRuntimeError {
+                    kind: TeamsRuntimeErrorKind::Resident(error),
+                })
             }
         }
     }
@@ -207,12 +256,19 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                     match store.take(handle, chrono::Utc::now()).await? {
                         StoreReceipt::Persisted(_) => {}
                         StoreReceipt::VisibleDurabilityUncertain(_, error) => {
-                            return Err(ReplyStoreError::DurabilityUncertain(error).into());
+                            return Err(TeamsRuntimeError {
+                                kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
+                                    operation: ReplyAuthorityOperation::Consume,
+                                    source: error,
+                                },
+                            });
                         }
                     }
                     edge.send_prepared_reply(prepared)
                         .await
-                        .map_err(TeamsRuntimeError::ReplyOutcomeUncertain)
+                        .map_err(|source| TeamsRuntimeError {
+                            kind: TeamsRuntimeErrorKind::ReplyOutcomeUncertain(source),
+                        })
                 }
                 .await;
                 if let Err(error) = &result {
@@ -220,16 +276,16 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                 }
                 result
             });
-            return task
-                .await
-                .map_err(|error| TeamsRuntimeError::ReplyTask(error.to_string()))?;
+            return settle_reply(task).await;
         }
         let envelope = {
             let mut replies = self.pending_replies()?;
             replies.retain(|_, reply| reply.expires_at > Instant::now());
             replies
                 .get(handle)
-                .ok_or(TeamsRuntimeError::UnknownReplyHandle)?
+                .ok_or(TeamsRuntimeError {
+                    kind: TeamsRuntimeErrorKind::UnknownReplyHandle,
+                })?
                 .envelope
                 .clone()
         };
@@ -237,31 +293,32 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
         {
             let mut replies = self.pending_replies()?;
             replies.retain(|_, reply| reply.expires_at > Instant::now());
-            replies
-                .remove(handle)
-                .ok_or(TeamsRuntimeError::UnknownReplyHandle)?;
+            replies.remove(handle).ok_or(TeamsRuntimeError {
+                kind: TeamsRuntimeErrorKind::UnknownReplyHandle,
+            })?;
         }
         let edge = self.edge.clone();
         let task = self.reply_tasks.spawn(async move {
-            let result = edge
-                .send_prepared_reply(prepared)
-                .await
-                .map_err(TeamsRuntimeError::ReplyOutcomeUncertain);
+            let result =
+                edge.send_prepared_reply(prepared)
+                    .await
+                    .map_err(|source| TeamsRuntimeError {
+                        kind: TeamsRuntimeErrorKind::ReplyOutcomeUncertain(source),
+                    });
             if let Err(error) = &result {
                 tracing::error!(%error, "Teams owned reply task failed");
             }
             result
         });
-        task.await
-            .map_err(|error| TeamsRuntimeError::ReplyTask(error.to_string()))?
+        settle_reply(task).await
     }
 
     fn pending_replies(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, HashMap<ReplyHandle, PendingReply>>, TeamsRuntimeError>
     {
-        self.pending.lock().map_err(|_| {
-            TeamsRuntimeError::ReplyAuthority("reply registry lock poisoned".to_owned())
+        self.pending.lock().map_err(|_| TeamsRuntimeError {
+            kind: TeamsRuntimeErrorKind::RegistryPoisoned,
         })
     }
 
@@ -271,6 +328,14 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
         self.reply_tasks.close();
         self.reply_tasks.wait().await;
     }
+}
+
+async fn settle_reply(
+    task: tokio::task::JoinHandle<Result<LiveReplyReceipt, TeamsRuntimeError>>,
+) -> Result<LiveReplyReceipt, TeamsRuntimeError> {
+    task.await.map_err(|source| TeamsRuntimeError {
+        kind: TeamsRuntimeErrorKind::ReplyTask(source),
+    })?
 }
 
 /// Serve authenticated Teams Activities until cancellation closes the listener.
@@ -316,7 +381,12 @@ pub(crate) async fn messages<P: BotTokenProvider + 'static>(
     };
     match bridge.admit(authorization, &body, now.as_secs()).await {
         Ok(()) => StatusCode::ACCEPTED,
-        Err(TeamsRuntimeError::Edge(TeamsEdgeError::Probe(_))) => StatusCode::UNAUTHORIZED,
+        Err(TeamsRuntimeError {
+            kind:
+                TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
+                    kind: crate::teams::TeamsEdgeErrorKind::Probe(_),
+                }),
+        }) => StatusCode::UNAUTHORIZED,
         Err(error) => {
             tracing::error!(%error, "Teams resident ingress failed");
             StatusCode::SERVICE_UNAVAILABLE
@@ -364,30 +434,142 @@ impl<P: BotTokenProvider + 'static> TeamsReplyAuthority for TeamsResidentBridge<
     }
 }
 
+/// The authority mutation whose visible result needs a durability barrier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplyAuthorityOperation {
+    /// Retaining authority for newly admitted work.
+    Mint,
+    /// Removing unused authority after duplicate admission.
+    Discard,
+    /// Removing single-use authority before an outbound send.
+    Consume,
+}
+
+/// A failed authority cleanup after resident admission was rejected.
+#[derive(Debug, Error)]
+#[error("{kind}")]
+pub struct AuthorityCleanupError {
+    /// Whether cleanup itself committed and its original cause.
+    #[source]
+    pub kind: AuthorityCleanupErrorKind,
+}
+
+/// Authority cleanup preserves the phase of its own failed mutation.
+#[derive(Debug, Error)]
+pub enum AuthorityCleanupErrorKind {
+    /// Cleanup did not commit; prior authority remains visible.
+    #[error("authority cleanup rejected before commit")]
+    Rejected(#[source] ReplyStoreError),
+    /// Cleanup removed authority but its directory sync failed.
+    #[error("authority cleanup committed with uncertain durability")]
+    CommittedDurabilityUncertain(#[source] std::io::Error),
+}
+
+/// A failed Teams admission or reply operation.
+#[derive(Debug, Error)]
+#[error("{kind}")]
+pub struct TeamsRuntimeError {
+    /// The semantic classification and retained original cause.
+    #[source]
+    pub kind: TeamsRuntimeErrorKind,
+}
+
+impl From<TeamsRuntimeErrorKind> for TeamsRuntimeError {
+    fn from(kind: TeamsRuntimeErrorKind) -> Self {
+        Self { kind }
+    }
+}
+impl From<TeamsEdgeError> for TeamsRuntimeError {
+    fn from(source: TeamsEdgeError) -> Self {
+        Self {
+            kind: source.into(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 /// Failure to authenticate, enqueue, or reply to a Teams Activity.
-pub enum TeamsRuntimeError {
+pub enum TeamsRuntimeErrorKind {
+    /// Authority changed visibly, but its crash durability remains uncertain.
+    #[error("reply authority {operation:?} committed with uncertain durability")]
+    AuthorityCommittedUncertain {
+        /// The authority mutation that committed.
+        operation: ReplyAuthorityOperation,
+        /// The failed directory sync after the visible mutation.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Delivery was rejected and cleanup could not lock the poisoned registry.
+    #[error("resident delivery rejected and registry cleanup lock poisoned")]
+    AdmissionRegistryCleanup(#[source] TeamsDeliveryError),
+    /// The durable authority registry reached capacity.
+    #[error("teams reply registry is full")]
+    StoreCapacity(#[source] ReplyStoreError),
+    /// The event committed but its directory sync failed.
+    #[error("resident delivery committed with uncertain durability")]
+    ResidentCommittedUncertain(#[source] TeamsDeliveryError),
+    /// Admission failed and its newly created authority could not be removed.
+    #[error("resident delivery rejected and authority cleanup failed")]
+    AdmissionCleanup {
+        /// The original precommit delivery rejection is the primary cause.
+        #[source]
+        delivery: TeamsDeliveryError,
+        /// The independent failure while removing unused authority.
+        cleanup: AuthorityCleanupError,
+    },
+    /// The in-memory authority registry was poisoned.
+    #[error("reply registry lock poisoned")]
+    RegistryPoisoned,
+    /// Platform authentication, preparation, or reply delivery failed.
     #[error(transparent)]
     Edge(#[from] TeamsEdgeError),
-    #[error("teams reply authority failed: {0}")]
-    ReplyAuthority(String),
-    #[error("teams reply task failed: {0}")]
-    ReplyTask(String),
+    /// Teams reply authority failed.
+    #[error("teams reply authority failed")]
+    ReplyAuthority(#[source] ReplyStoreError),
+    /// Teams reply task failed.
+    #[error("teams reply task failed")]
+    ReplyTask(#[source] tokio::task::JoinError),
+    /// Teams reply registry is full.
     #[error("teams reply registry is full")]
     ReplyRegistryFull,
+    /// Teams reply handle is unknown or already consumed.
     #[error("teams reply handle is unknown or already consumed")]
     UnknownReplyHandle,
-    #[error("teams reply outcome is uncertain after outbound send was attempted: {0}")]
-    ReplyOutcomeUncertain(TeamsEdgeError),
-    #[error("resident delivery failed: {0}")]
-    Resident(String),
+    /// Teams reply outcome is uncertain after outbound send was attempted.
+    #[error("teams reply outcome is uncertain after outbound send was attempted")]
+    ReplyOutcomeUncertain(#[source] TeamsEdgeError),
+    /// Resident delivery failed.
+    #[error("resident delivery failed")]
+    Resident(#[source] TeamsDeliveryError),
 }
 
 impl From<ReplyStoreError> for TeamsRuntimeError {
     fn from(error: ReplyStoreError) -> Self {
         match error {
-            ReplyStoreError::UnknownHandle => Self::UnknownReplyHandle,
-            other => Self::ReplyAuthority(other.to_string()),
+            ReplyStoreError {
+                kind: ReplyStoreErrorKind::UnknownHandle,
+            } => Self {
+                kind: TeamsRuntimeErrorKind::UnknownReplyHandle,
+            },
+            error @ ReplyStoreError {
+                kind: ReplyStoreErrorKind::Full,
+            } => Self {
+                kind: TeamsRuntimeErrorKind::StoreCapacity(error),
+            },
+            other @ ReplyStoreError {
+                kind:
+                    ReplyStoreErrorKind::ServiceUrl(_)
+                    | ReplyStoreErrorKind::OffloadClosed(_)
+                    | ReplyStoreErrorKind::Task(_)
+                    | ReplyStoreErrorKind::LockPoisoned
+                    | ReplyStoreErrorKind::Io(_)
+                    | ReplyStoreErrorKind::Json(_)
+                    | ReplyStoreErrorKind::Encode(_)
+                    | ReplyStoreErrorKind::DurabilityUncertain(_)
+                    | ReplyStoreErrorKind::InvalidRecord(_),
+            } => Self {
+                kind: TeamsRuntimeErrorKind::ReplyAuthority(other),
+            },
         }
     }
 }
@@ -412,20 +594,55 @@ mod tests {
     #[test]
     fn teams_error_display_fragments_start_lowercase() {
         assert_eq!(
-            TeamsRuntimeError::ReplyRegistryFull.to_string(),
+            TeamsRuntimeError {
+                kind: TeamsRuntimeErrorKind::ReplyRegistryFull
+            }
+            .to_string(),
             "teams reply registry is full"
         );
         assert_eq!(
-            ReplyStoreError::Full.to_string(),
+            ReplyStoreError {
+                kind: crate::teams::ReplyStoreErrorKind::Full
+            }
+            .to_string(),
             "teams reply registry is full"
         );
         assert_eq!(
-            TeamsEdgeError::MetadataTooLarge.to_string(),
+            TeamsEdgeError {
+                kind: crate::teams::TeamsEdgeErrorKind::MetadataTooLarge
+            }
+            .to_string(),
             "teams metadata response exceeds its size limit"
         );
         assert_eq!(
             crate::codex::LiveQueueError::ReplayCapacity.to_string(),
             "teams replay-identity capacity is full"
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_reply_task_preserves_panic_classification_without_public_payload() {
+        let failed: tokio::task::JoinHandle<Result<LiveReplyReceipt, TeamsRuntimeError>> =
+            tokio::spawn(async { panic!("private task panic sentinel") });
+        let error = settle_reply(failed).await.unwrap_err();
+        assert_eq!(error.to_string(), "teams reply task failed");
+        assert!(
+            matches!(error.kind, TeamsRuntimeErrorKind::ReplyTask(source) if source.is_panic())
+        );
+        let successful = tokio::spawn(async {
+            Ok(LiveReplyReceipt {
+                incoming_activity_id: "in".parse().unwrap(),
+                outgoing_activity_id: "out".parse().unwrap(),
+                conversation_id: "room".parse().unwrap(),
+            })
+        });
+        assert_eq!(
+            settle_reply(successful)
+                .await
+                .unwrap()
+                .outgoing_activity_id
+                .as_str(),
+            "out"
         );
     }
 
@@ -444,7 +661,9 @@ mod tests {
     impl BotTokenProvider for FailingTokenProvider {
         async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err(TeamsEdgeError::InvalidTokenEndpoint)
+            Err(TeamsEdgeError {
+                kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint,
+            })
         }
     }
 
@@ -460,7 +679,9 @@ mod tests {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             self.started.notify_one();
             self.release.notified().await;
-            Err(TeamsEdgeError::InvalidTokenEndpoint)
+            Err(TeamsEdgeError {
+                kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint,
+            })
         }
     }
 
@@ -533,9 +754,11 @@ mod tests {
                     "reply"
                 )
                 .await,
-            Err(TeamsRuntimeError::Edge(
-                TeamsEdgeError::InvalidTokenEndpoint
-            ))
+            Err(TeamsRuntimeError {
+                kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
+                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                })
+            })
         ));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
@@ -585,9 +808,11 @@ mod tests {
                     "reply"
                 )
                 .await,
-            Err(TeamsRuntimeError::Edge(
-                TeamsEdgeError::InvalidTokenEndpoint
-            ))
+            Err(TeamsRuntimeError {
+                kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
+                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                })
+            })
         ));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         let retry = bridge
@@ -600,7 +825,11 @@ mod tests {
         assert!(
             matches!(
                 &retry,
-                TeamsRuntimeError::Edge(TeamsEdgeError::InvalidTokenEndpoint)
+                TeamsRuntimeError {
+                    kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
+                        kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                    })
+                }
             ),
             "pre-send failure must retain handle, got {retry:?}"
         );
@@ -667,9 +896,11 @@ mod tests {
         assert!(matches!(receipt, StoreReceipt::Persisted(())));
         assert!(matches!(
             bridge.reply(&handle, "reply").await,
-            Err(TeamsRuntimeError::Edge(
-                TeamsEdgeError::InvalidTokenEndpoint
-            ))
+            Err(TeamsRuntimeError {
+                kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
+                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                })
+            })
         ));
         drop(bridge);
         let restored = TeamsResidentBridge::new_durable(edge, queue, &state_dir)
@@ -677,9 +908,11 @@ mod tests {
             .expect("restore handle after token failure");
         assert!(matches!(
             restored.reply(&handle, "reply").await,
-            Err(TeamsRuntimeError::Edge(
-                TeamsEdgeError::InvalidTokenEndpoint
-            ))
+            Err(TeamsRuntimeError {
+                kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
+                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                })
+            })
         ));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
