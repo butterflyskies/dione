@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::{
-    core::{MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId},
+    core::{
+        MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId,
+        delivery::{Delivery, DeliveryKind},
+    },
     harness::{HarnessDelivery, HarnessError},
     mcp::harness_wire::HarnessProtocol,
 };
@@ -23,7 +26,7 @@ impl HarnessDelivery for FailSecondSend {
         AttentionPolicy::Direct
     }
 
-    fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
+    fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
             let mut state = self.0.lock().unwrap();
             state.attempts += 1;
@@ -32,13 +35,13 @@ impl HarnessDelivery for FailSecondSend {
                     "injected second-send failure",
                 )));
             }
-            state.accepted.push(
-                value["params"]["meta"]["message_id"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap(),
-            );
+            let DeliveryKind::Ordinary { first, rest } = value.kind() else {
+                panic!("ordinary fixture");
+            };
+            assert!(rest.is_empty());
+            state.accepted.push(MessageId::new(
+                first.source().local().as_numeric().unwrap().get(),
+            ));
             Ok(())
         })
     }
@@ -112,6 +115,7 @@ async fn failed_fifo_send_retains_failed_event_and_unattempted_tail_for_retry() 
     ));
     let outcome = deliver_flushed(
         &sink,
+        buffer.module(),
         vec![
             evidence(MessageId::new(1)),
             evidence(MessageId::new(2)),
@@ -128,7 +132,8 @@ async fn failed_fifo_send_retains_failed_event_and_unattempted_tail_for_retry() 
     );
     assert_eq!(state.lock().unwrap().accepted, [MessageId::new(1)]);
     buffer.requeue(outcome.undelivered);
-    deliver_flushed(&sink, buffer.flush_all(), None, true)
+    let events = buffer.flush_all();
+    deliver_flushed(&sink, buffer.module(), events, None, true)
         .await
         .into_result()
         .unwrap();
@@ -137,4 +142,38 @@ async fn failed_fifo_send_retains_failed_event_and_unattempted_tail_for_retry() 
         [MessageId::new(1), MessageId::new(2), MessageId::new(3)]
     );
     assert!(buffer.flush_all().is_empty());
+}
+
+#[tokio::test]
+async fn mixed_control_and_evidence_flush_is_rejected_before_the_first_send() {
+    let (sink, state) = sink();
+    let module = ModuleInstanceId::new(
+        ProviderId::new("discord").unwrap(),
+        ModuleSlotId::new("primary").unwrap(),
+    );
+    let events = vec![
+        evidence(MessageId::new(1)),
+        NotificationEvent::PermissionResponse {
+            request_id: "request".into(),
+            granted: true,
+        },
+    ];
+    let outcome = deliver_flushed(&sink, &module, events, None, true).await;
+    assert!(outcome.error.is_some());
+    assert_eq!(outcome.undelivered.len(), 2);
+    assert_eq!(state.lock().unwrap().attempts, 0);
+    assert!(
+        matches!(&outcome.undelivered[1],NotificationEvent::PermissionResponse {request_id,granted:true} if request_id=="request")
+    );
+    deliver_flushed(
+        &sink,
+        &module,
+        vec![evidence(MessageId::new(1))],
+        None,
+        true,
+    )
+    .await
+    .into_result()
+    .unwrap();
+    assert_eq!(state.lock().unwrap().accepted, [MessageId::new(1)]);
 }

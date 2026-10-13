@@ -1,7 +1,5 @@
 pub mod attention;
-pub mod batch;
 pub mod bell_rings;
-pub mod coalesce;
 pub mod codex;
 pub mod config;
 pub(crate) mod config_candidate;

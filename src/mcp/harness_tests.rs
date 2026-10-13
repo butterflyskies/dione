@@ -1,7 +1,7 @@
 //! Exercises a third adapter through common MCP and notification routing.
 use super::*;
 use crate::{
-    core::MessageRef,
+    core::{MessageRef, delivery::Delivery},
     harness::{HarnessDelivery, HarnessError},
     mcp::harness_wire::HarnessProtocol,
 };
@@ -9,17 +9,38 @@ use futures_util::future::BoxFuture;
 use serenity::model::id::{ChannelId, MessageId};
 use std::sync::Mutex as StdMutex;
 
+enum Received {
+    Delivery(Delivery),
+    Invalidated(MessageRef),
+}
+impl Received {
+    fn snapshot(&self) -> Value {
+        match self {
+            Self::Delivery(value) => crate::codex::legacy_delivery::encode(
+                value,
+                &crate::codex::LegacyDiscordScope::new(crate::harness::test_support::module()),
+            )
+            .unwrap(),
+            Self::Invalidated(source) => {
+                json!({"invalidate":[source.conversation().local().as_numeric().unwrap().get(),source.local().as_numeric().unwrap().get()]})
+            }
+        }
+    }
+}
 struct ThirdAdapter {
-    received: Arc<StdMutex<Vec<Value>>>,
+    received: Arc<StdMutex<Vec<Received>>>,
     changed: Arc<tokio::sync::Notify>,
 }
 impl HarnessDelivery for ThirdAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         AttentionPolicy::Direct
     }
-    fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
+    fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
-            self.received.lock().unwrap().push(value.clone());
+            self.received
+                .lock()
+                .unwrap()
+                .push(Received::Delivery(value.clone()));
             self.changed.notify_one();
             Ok(())
         })
@@ -29,7 +50,7 @@ impl HarnessDelivery for ThirdAdapter {
             self.received
                 .lock()
                 .unwrap()
-                .push(json!({"invalidate": [source.conversation().local().as_numeric().unwrap().get(), source.local().as_numeric().unwrap().get()]}));
+                .push(Received::Invalidated(source));
             self.changed.notify_one();
             Ok(())
         })
@@ -149,6 +170,7 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
     for (request_id, granted) in [("first", true), ("second", false)] {
         deliver_flushed(
             &connection,
+            &authority_module,
             vec![NotificationEvent::PermissionResponse {
                 request_id: request_id.into(),
                 granted,
@@ -173,7 +195,12 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         }
     }
     assert_eq!(
-        *received.lock().unwrap(),
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Received::snapshot)
+            .collect::<Vec<_>>(),
         vec![
             json!({"jsonrpc": "2.0", "method": "notifications/claude/channel/permission", "params": {"request_id": "first", "behavior": "allow"}}),
             json!({"invalidate": [10, 20]}),
@@ -252,7 +279,7 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|entry| entry["params"]["meta"]["type"] == "message_delete")
+                .any(|entry| entry.snapshot()["params"]["meta"]["type"] == "message_delete")
             {
                 break;
             }
@@ -268,7 +295,12 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
         .unwrap();
     completed.expect("notification loop delivered the delete");
     assert_eq!(
-        *received.lock().unwrap(),
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Received::snapshot)
+            .collect::<Vec<_>>(),
         vec![
             json!({"invalidate": [10, 20]}),
             json!({"jsonrpc": "2.0", "method": "notifications/claude/channel", "params": {"content": "revised", "meta": {"chat_id": "10", "message_id": "20", "user": "author", "user_id": "30", "type": "message_edit", "ts": "2026-01-01T00:00:00+00:00"}}}),
@@ -352,4 +384,89 @@ async fn oh_my_pi_ordinary_mcp_tools_remain_available() {
         .unwrap_err(),
         "method not found: notifications/claude/channel/permission_request"
     );
+}
+
+#[tokio::test]
+async fn third_adapter_retains_opaque_scoped_records_and_unprojected_observations() {
+    let received = Arc::new(StdMutex::new(Vec::new()));
+    let connection = HarnessConnection::from_adapter(
+        ThirdAdapter {
+            received: received.clone(),
+            changed: Arc::new(tokio::sync::Notify::new()),
+        },
+        ProtocolOutput::new(tokio::io::sink()),
+    );
+    let make = |slot: &str, text: &str| {
+        let module = crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("fake").unwrap(),
+            crate::core::ModuleSlotId::new(slot).unwrap(),
+        );
+        crate::core::events::OrdinaryEvent::Message(Box::new(
+            crate::core::events::MessageCreated::new(
+                MessageRef::new(
+                    crate::core::ConversationRef::new(
+                        module.clone(),
+                        crate::core::ConversationId::opaque("10").unwrap(),
+                    ),
+                    crate::core::MessageId::opaque("20").unwrap(),
+                ),
+                crate::core::events::ObservedAuthor::new(
+                    crate::core::ActorRef::new(module, crate::core::ActorId::opaque("30").unwrap()),
+                    "same display".into(),
+                    crate::core::events::AuthorOrigin::VerifiedWebhook,
+                ),
+                text.into(),
+                crate::core::events::Targeting::ReplyToConstruct,
+                crate::timestamp::Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            )
+            .with_attachments(
+                vec![crate::core::events::ObservedAttachment::new(
+                    "empty.bin".into(),
+                    None,
+                    crate::core::events::ByteSize::new(0),
+                )],
+                true,
+            ),
+        ))
+    };
+    connection
+        .deliver(&Delivery::batch(
+            make("second", "first\n\n"),
+            vec![make("first", "")],
+            crate::harness::test_support::context(),
+        ))
+        .await
+        .unwrap();
+    let received = received.lock().unwrap();
+    let [Received::Delivery(delivery)] = received.as_slice() else {
+        panic!("one complete typed delivery");
+    };
+    let crate::core::delivery::DeliveryKind::Ordinary { first, rest } = delivery.kind() else {
+        panic!("ordinary records");
+    };
+    assert_eq!(rest.len(), 1);
+    assert_ne!(
+        first.source().conversation(),
+        rest[0].source().conversation()
+    );
+    for (event, expected_text) in [(first, "first\n\n"), (&rest[0], "")] {
+        let crate::core::events::OrdinaryEvent::Message(message) = event else {
+            panic!("created observation");
+        };
+        assert_eq!(message.source().local().as_opaque(), Some("20"));
+        assert!(message.source().local().as_numeric().is_none());
+        assert_eq!(message.author().actor().local().as_opaque(), Some("30"));
+        assert_eq!(
+            message.author().origin(),
+            crate::core::events::AuthorOrigin::VerifiedWebhook
+        );
+        assert_eq!(
+            message.targeting(),
+            crate::core::events::Targeting::ReplyToConstruct
+        );
+        assert_eq!(message.content().text(), expected_text);
+        assert!(message.is_voice());
+        assert_eq!(message.attachments()[0].size().get(), 0);
+        assert_eq!(message.attachments()[0].media_type(), None);
+    }
 }

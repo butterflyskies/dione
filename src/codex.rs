@@ -7,7 +7,7 @@
 //! lease. Expired leases become eligible for redelivery.
 
 mod app_server;
-mod legacy_delivery;
+pub(crate) mod legacy_delivery;
 use legacy_delivery::decode_attention;
 #[cfg(test)]
 pub(crate) use legacy_delivery::decode_attention as decode_legacy_attention_for_test;
@@ -1362,7 +1362,6 @@ impl CodexEventQueue {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn legacy_scope(&self) -> &LegacyDiscordScope {
         &self.legacy_scope
     }

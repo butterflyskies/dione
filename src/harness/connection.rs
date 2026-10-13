@@ -1,8 +1,10 @@
 //! A complete harness connection with coupled delivery and protocol facets.
 use super::ProtocolOutput;
-use crate::{core::MessageRef, mcp::harness_wire::HarnessProtocol};
+use crate::{
+    core::{MessageRef, delivery::Delivery},
+    mcp::harness_wire::HarnessProtocol,
+};
 use futures_util::future::BoxFuture;
-use serde_json::Value;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -44,7 +46,7 @@ impl HarnessConnection {
     pub(crate) fn output(&self) -> &ProtocolOutput {
         &self.output
     }
-    pub(crate) async fn deliver(&self, value: &Value) -> Result<(), HarnessError> {
+    pub(crate) async fn deliver(&self, value: &Delivery) -> Result<(), HarnessError> {
         self.delivery.deliver(value).await
     }
     pub(crate) async fn invalidate_attention(
@@ -56,7 +58,7 @@ impl HarnessConnection {
 }
 pub(crate) trait HarnessDelivery: Send + Sync {
     fn attention_policy(&self) -> AttentionPolicy;
-    fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>>;
+    fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>>;
     fn invalidate_attention(&self, source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>>;
 }
 #[derive(Debug, Error)]

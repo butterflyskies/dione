@@ -1,301 +1,473 @@
-//! Conversion from Discord [`NotificationEvent`]s to MCP JSON-RPC notifications.
-//!
-//! The `IntoNotification` trait defines how a single event becomes a
-//! full JSON-RPC notification. Each event is emitted as its own notification
-//! line — no batch wrapping.
+//! Compact host presentation of scoped delivery observations.
 
 use crate::{
-    coordination::CoordinationEvent,
-    discord::events::{MessageEvent, NotificationEvent},
-    evidence::project_sentexes,
+    attention::delivery::AttentionDirective,
+    core::{
+        ActorRef, ConversationRef, MessageRef,
+        delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
+        events::{
+            ControlEvent, CoordinationNotice, MessageCreated, ObservedText, OrdinaryEvent,
+            PermissionDecision,
+        },
+    },
+    evidence::locators::SentexRole,
+    timestamp::format_compact,
 };
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
 
-// ── Trait ────────────────────────────────────────────────────────────────────
-
-/// Convert a value into an MCP JSON-RPC notification.
-pub(crate) trait IntoNotification {
-    /// Full JSON-RPC 2.0 notification with `jsonrpc`, `method`, and `params`.
-    fn into_notification(self) -> Value
-    where
-        Self: Sized,
-    {
-        self.into_notification_with_evidence(true)
-    }
-
-    fn into_notification_with_evidence(self, evidence_markers_enabled: bool) -> Value;
+#[derive(Debug)]
+pub(crate) enum Presentation {
+    Channel(ChannelPresentation),
+    Permission {
+        request: String,
+        decision: PermissionDecision,
+    },
 }
-
-// ── Impl for NotificationEvent ──────────────────────────────────────────────
-
-impl IntoNotification for NotificationEvent {
-    fn into_notification_with_evidence(self, evidence_markers_enabled: bool) -> Value {
+#[derive(Debug, Serialize)]
+pub(crate) struct ChannelPresentation {
+    pub(crate) content: String,
+    pub(crate) meta: BTreeMap<&'static str, MetadataValue>,
+}
+#[derive(Debug)]
+pub(crate) enum MetadataValue {
+    Text(String),
+    Flag(bool),
+    Locators(Vec<LocatorProjection>),
+}
+#[derive(Debug, Serialize)]
+pub(crate) struct LocatorProjection {
+    locator: String,
+    author_id: String,
+}
+impl Serialize for MetadataValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            NotificationEvent::Message(MessageEvent {
-                chat_id,
-                message_id,
-                user,
-                user_id,
-                content,
-                timestamp,
-                attachments,
-                is_voice_message,
-                thread_parent_id,
-                reply_to_message_id,
-                reply_to_user_id,
-                reply_to_user,
-                reply_to_content_preview,
-                bells,
-                bells_status,
-                ..
-            }) => {
-                let mut meta = json!({
-                    "chat_id": chat_id.get().to_string(),
-                    "message_id": message_id.get().to_string(),
-                    "user": user,
-                    "user_id": user_id.get().to_string(),
-                    "ts": timestamp,
-                });
-                if is_voice_message {
-                    meta["is_voice_message"] = json!(true);
-                }
-                if let Some(parent_id) = thread_parent_id {
-                    meta["thread_parent_id"] = json!(parent_id.get().to_string());
-                }
-                if let Some(reply_id) = reply_to_message_id {
-                    meta["reply_to_message_id"] = json!(reply_id.get().to_string());
-                }
-                if let Some(reply_uid) = reply_to_user_id {
-                    meta["reply_to_user_id"] = json!(reply_uid.get().to_string());
-                }
-                if let Some(reply_user) = reply_to_user {
-                    meta["reply_to_user"] = json!(reply_user);
-                }
-                if let Some(preview) = reply_to_content_preview {
-                    meta["reply_to_content_preview"] = json!(preview);
-                }
-                if !attachments.is_empty() {
-                    meta["attachment_count"] = json!(attachments.len().to_string());
-                    let att_desc: Vec<String> = attachments
-                        .iter()
-                        .map(|a| {
-                            let ct = a.content_type.as_deref().unwrap_or("unknown");
-                            let kb = a.size / 1024;
-                            format!("{} ({ct}, {kb}KB)", a.name)
-                        })
-                        .collect();
-                    meta["attachments"] = json!(att_desc.join("; "));
-                }
-                if let Some(bells) = bells {
-                    meta["bells"] = json!(bells);
-                }
-                if let Some(status) = bells_status {
-                    meta["bells_status"] = json!(status.as_str());
-                }
-                if evidence_markers_enabled {
-                    project_sentexes(&mut meta, &content, user_id);
-                }
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel",
-                    "params": {
-                        "content": content,
-                        "meta": meta,
-                    }
+            Self::Text(value) => value.serialize(serializer),
+            Self::Flag(value) => value.serialize(serializer),
+            Self::Locators(value) => value.serialize(serializer),
+        }
+    }
+}
+impl ChannelPresentation {
+    fn new(content: String) -> Self {
+        Self {
+            content,
+            meta: BTreeMap::new(),
+        }
+    }
+    fn text(&mut self, key: &'static str, value: impl ToString) {
+        self.meta
+            .insert(key, MetadataValue::Text(value.to_string()));
+    }
+    fn flag(&mut self, key: &'static str, value: bool) {
+        if value {
+            self.meta.insert(key, MetadataValue::Flag(true));
+        }
+    }
+    fn source(&mut self, source: &MessageRef) {
+        self.text("chat_id", source.conversation().local());
+        self.text("message_id", source.local());
+    }
+    fn actor(&mut self, author: &ActorRef, name: &str) {
+        self.text("user_id", author.local());
+        self.text("user", name);
+    }
+    fn parent(&mut self, parent: Option<&ConversationRef>) {
+        if let Some(parent) = parent {
+            self.text("thread_parent_id", parent.local());
+        }
+    }
+    fn evidence(
+        &mut self,
+        content: &ObservedText,
+        author: &ActorRef,
+        visibility: EvidenceVisibility,
+    ) {
+        if matches!(visibility, EvidenceVisibility::Disabled) {
+            return;
+        }
+        for (key, role) in [
+            ("claim_locators", SentexRole::Claim),
+            ("citation_locators", SentexRole::Citation),
+        ] {
+            let locators: Vec<_> = content
+                .locators()
+                .iter()
+                .filter(|locator| locator.role() == role)
+                .map(|locator| LocatorProjection {
+                    locator: locator.as_str().to_owned(),
+                    author_id: author.local().to_string(),
                 })
-            }
-            NotificationEvent::Reaction {
-                chat_id,
-                message_id,
-                user,
-                user_id,
-                emoji,
-                self_react,
-            } => {
-                let mut meta = json!({
-                    "chat_id": chat_id.get().to_string(),
-                    "message_id": message_id.get().to_string(),
-                    "user": user,
-                    "user_id": user_id.get().to_string(),
-                    "type": "reaction",
-                    "emoji": emoji,
-                });
-                if self_react {
-                    meta["self_react"] = json!(true);
-                }
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel",
-                    "params": {
-                        "content": format!("reacted with {emoji}"),
-                        "meta": meta,
-                    }
-                })
-            }
-            NotificationEvent::PermissionResponse {
-                request_id,
-                granted,
-            } => {
-                let behavior = if granted { "allow" } else { "deny" };
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel/permission",
-                    "params": {
-                        "request_id": request_id,
-                        "behavior": behavior,
-                    }
-                })
-            }
-            NotificationEvent::Trace {
-                level,
-                target,
-                message,
-                fields,
-            } => {
-                let mut content = message;
-                if !fields.is_empty() {
-                    let kvs: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                    content = format!("{content} {{ {} }}", kvs.join(", "));
-                }
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel",
-                    "params": {
-                        "content": content,
-                        "meta": {
-                            "type": "trace",
-                            "level": level,
-                            "target": target,
-                        },
-                    }
-                })
-            }
-            NotificationEvent::MessageEdit {
-                chat_id,
-                message_id,
-                user,
-                user_id,
-                new_content,
-                timestamp,
-                thread_parent_id,
-                reply_to_message_id,
-            } => {
-                let mut meta = json!({
-                    "chat_id": chat_id.get().to_string(),
-                    "message_id": message_id.get().to_string(),
-                    "user": user,
-                    "user_id": user_id.get().to_string(),
-                    "type": "message_edit",
-                    "ts": timestamp,
-                });
-                if let Some(parent_id) = thread_parent_id {
-                    meta["thread_parent_id"] = json!(parent_id.get().to_string());
-                }
-                if let Some(reply_id) = reply_to_message_id {
-                    meta["reply_to_message_id"] = json!(reply_id.get().to_string());
-                }
-                if evidence_markers_enabled {
-                    project_sentexes(&mut meta, &new_content, user_id);
-                }
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel",
-                    "params": {
-                        "content": new_content,
-                        "meta": meta,
-                    }
-                })
-            }
-            NotificationEvent::MessageDelete {
-                chat_id,
-                message_id,
-                thread_parent_id,
-            } => {
-                let mut meta = json!({
-                    "chat_id": chat_id.get().to_string(),
-                    "message_id": message_id.get().to_string(),
-                    "type": "message_delete",
-                });
-                if let Some(parent_id) = thread_parent_id {
-                    meta["thread_parent_id"] = json!(parent_id.get().to_string());
-                }
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel",
-                    "params": {
-                        "content": "message deleted",
-                        "meta": meta,
-                    }
-                })
-            }
-            NotificationEvent::ConfigError { error } => {
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel",
-                    "params": {
-                        "content": format!("config.toml parse error — running on last valid config. Error: {error}"),
-                        "meta": {
-                            "type": "config_error",
-                        },
-                    }
-                })
-            }
-            NotificationEvent::Coordination(event) => {
-                let message_id = event.message_id().to_owned();
-                let channel_id = event.channel_id().to_owned();
-                let (kind, by, reply_id) = match &event {
-                    CoordinationEvent::Done {
-                        bot_id,
-                        reply_message_id,
-                        ..
-                    } => (
-                        "done",
-                        Some(bot_id.as_str()),
-                        Some(reply_message_id.as_str()),
-                    ),
-                    CoordinationEvent::Promoted { .. } => ("promoted", None, None),
-                };
-                let mut meta = json!({
-                    "type": "coordination",
-                    "event": kind,
-                    "chat_id": channel_id,
-                    "message_id": message_id,
-                });
-                if let Some(by) = by {
-                    meta["by"] = json!(by);
-                }
-                if let Some(reply_id) = reply_id {
-                    meta["reply_message_id"] = json!(reply_id);
-                }
-                // The ids live in `content` too: coalescing keeps only the
-                // content of non-channel events.
-                let content = match kind {
-                    "done" => format!(
-                        "claim-once: {} replied to message {message_id} in channel {channel_id} (reply {}); no reply needed",
-                        by.unwrap_or("another construct"),
-                        reply_id.unwrap_or("unknown"),
-                    ),
-                    _ => format!(
-                        "claim-once: you may now reply to message {message_id} in channel {channel_id}"
-                    ),
-                };
-                json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/claude/channel",
-                    "params": {
-                        "content": content,
-                        "meta": meta,
-                    }
-                })
+                .collect();
+            if !locators.is_empty() {
+                self.meta.insert(key, MetadataValue::Locators(locators));
             }
         }
     }
 }
 
+pub(crate) fn project(delivery: &Delivery) -> Presentation {
+    let context = delivery.presentation();
+    match delivery.kind() {
+        DeliveryKind::Control(event) => control(event),
+        DeliveryKind::Managed {
+            message,
+            directive,
+            record,
+        } => {
+            let mut result = message_projection(message, context.evidence());
+            result.text(
+                "attention_delivery",
+                match directive {
+                    AttentionDirective::Prompt => "prompt",
+                    AttentionDirective::NextTurn => "next_turn",
+                },
+            );
+            result.text("attention_record", record.as_str());
+            Presentation::Channel(result)
+        }
+        DeliveryKind::Ordinary { first, rest } if rest.is_empty() => {
+            Presentation::Channel(single(first, context.evidence()))
+        }
+        DeliveryKind::Ordinary { first, rest } => {
+            Presentation::Channel(batch(first, rest, context))
+        }
+    }
+}
+fn message_projection(
+    message: &MessageCreated,
+    evidence: EvidenceVisibility,
+) -> ChannelPresentation {
+    let mut result = ChannelPresentation::new(message.content().text().to_owned());
+    result.source(message.source());
+    result.actor(message.author().actor(), message.author().name());
+    result.text("ts", message.occurred_at());
+    result.flag("is_voice_message", message.is_voice());
+    result.parent(message.thread_parent());
+    let reply = message.reply();
+    if let Some(target) = reply.target() {
+        result.text("reply_to_message_id", target.local());
+    }
+    if let Some(author) = reply.author() {
+        result.text("reply_to_user_id", author.local());
+    }
+    if let Some(name) = reply.name() {
+        result.text("reply_to_user", name);
+    }
+    if let Some(preview) = reply.preview() {
+        result.text("reply_to_content_preview", preview);
+    }
+    if !message.attachments().is_empty() {
+        result.text("attachment_count", message.attachments().len());
+        result.text(
+            "attachments",
+            message
+                .attachments()
+                .iter()
+                .map(|attachment| {
+                    format!(
+                        "{} ({}, {}KB)",
+                        attachment.name(),
+                        attachment.media_type().unwrap_or("unknown"),
+                        attachment.size().get() / 1024
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    if let Some(text) = message.bells().text() {
+        result.text("bells", text);
+    }
+    if let Some(status) = message.bells().status() {
+        result.text("bells_status", status.as_str());
+    }
+    result.evidence(message.content(), message.author().actor(), evidence);
+    result
+}
+fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresentation {
+    match event {
+        OrdinaryEvent::Message(message) => message_projection(message, evidence),
+        OrdinaryEvent::MessageEdited(edit) => {
+            let mut result = ChannelPresentation::new(edit.content().text().to_owned());
+            result.source(edit.source());
+            result.actor(edit.author(), edit.author_name());
+            result.text("type", "message_edit");
+            result.text("ts", edit.occurred_at());
+            result.parent(edit.thread_parent());
+            if let Some(target) = edit.reply_target() {
+                result.text("reply_to_message_id", target.local());
+            }
+            result.evidence(edit.content(), edit.author(), evidence);
+            result
+        }
+        OrdinaryEvent::MessageDeleted {
+            source,
+            thread_parent,
+        } => {
+            let mut result = ChannelPresentation::new("message deleted".to_owned());
+            result.source(source);
+            result.text("type", "message_delete");
+            result.parent(thread_parent.as_ref());
+            result
+        }
+        OrdinaryEvent::ReactionAdded {
+            source,
+            author,
+            author_name,
+            emoji,
+            self_react,
+        } => {
+            let mut result = ChannelPresentation::new(format!("reacted with {emoji}"));
+            result.source(source);
+            result.actor(author, author_name);
+            result.text("type", "reaction");
+            result.text("emoji", emoji);
+            result.flag("self_react", *self_react);
+            result
+        }
+    }
+}
+fn control(event: &ControlEvent) -> Presentation {
+    let result = match event {
+        ControlEvent::Permission { request, decision } => {
+            return Presentation::Permission {
+                request: request.as_str().to_owned(),
+                decision: *decision,
+            };
+        }
+        ControlEvent::Trace {
+            level,
+            target,
+            message,
+            fields,
+        } => {
+            let content = if fields.is_empty() {
+                message.clone()
+            } else {
+                format!(
+                    "{message} {{ {} }}",
+                    fields
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let mut result = ChannelPresentation::new(content);
+            result.text("type", "trace");
+            result.text("level", level.as_str());
+            result.text("target", target);
+            result
+        }
+        ControlEvent::ConfigurationRejected { display_error } => {
+            let mut result = ChannelPresentation::new(format!(
+                "config.toml parse error — running on last valid config. Error: {display_error}"
+            ));
+            result.text("type", "config_error");
+            result
+        }
+        ControlEvent::Coordination(notice) => match notice.as_ref() {
+            CoordinationNotice::Done {
+                claimed,
+                responder,
+                reply,
+            } => {
+                let mut result = ChannelPresentation::new(format!(
+                    "claim-once: {} replied to message {} in channel {} (reply {}); no reply needed",
+                    responder.local(),
+                    claimed.local(),
+                    claimed.conversation().local(),
+                    reply.local()
+                ));
+                result.source(claimed);
+                result.text("type", "coordination");
+                result.text("event", "done");
+                result.text("by", responder.local());
+                result.text("reply_message_id", reply.local());
+                result
+            }
+            CoordinationNotice::Promoted { claimed } => {
+                let mut result = ChannelPresentation::new(format!(
+                    "claim-once: you may now reply to message {} in channel {}",
+                    claimed.local(),
+                    claimed.conversation().local()
+                ));
+                result.source(claimed);
+                result.text("type", "coordination");
+                result.text("event", "promoted");
+                result
+            }
+        },
+    };
+    Presentation::Channel(result)
+}
+
+fn batch(
+    first: &OrdinaryEvent,
+    rest: &[OrdinaryEvent],
+    context: PresentationContext,
+) -> ChannelPresentation {
+    let mut groups: BTreeMap<&ConversationRef, Vec<&OrdinaryEvent>> = BTreeMap::new();
+    for event in std::iter::once(first).chain(rest) {
+        groups
+            .entry(event.source().conversation())
+            .or_default()
+            .push(event);
+    }
+    let mut rendered = groups.into_iter().filter_map(|(conversation, events)| {
+        let (first, rest) = events.split_first()?;
+        Some(group(conversation, first, rest, context))
+    });
+    // Insertion of the required first event makes this branch unreachable through Delivery.
+    let Some(mut result) = rendered.next() else {
+        return single(first, context.evidence());
+    };
+    let mut multiple = false;
+    for next in rendered {
+        multiple = true;
+        result.content.push('\n');
+        result.content.push_str(&next.content);
+    }
+    if multiple {
+        result.text("format", "multi_channel");
+    }
+    result
+}
+fn group(
+    conversation: &ConversationRef,
+    first: &OrdinaryEvent,
+    rest: &[&OrdinaryEvent],
+    context: PresentationContext,
+) -> ChannelPresentation {
+    let events = std::iter::once(first).chain(rest.iter().copied());
+    let all_messages = events
+        .clone()
+        .all(|event| matches!(event, OrdinaryEvent::Message(_)));
+    let mut content = format!(
+        "[{} ch={}",
+        if all_messages { "batch" } else { "events" },
+        conversation.local()
+    );
+    if let Some(parent) = events.clone().find_map(OrdinaryEvent::thread_parent) {
+        content.push_str(&format!(" thread={}", parent.local()));
+    }
+    content.push_str(&format!(" n={}", rest.len() + 1));
+    if let Some(timezone) = context.timezone() {
+        content.push_str(&format!(" tz={timezone}"));
+    }
+    if all_messages {
+        content.push_str(&format!(
+            " latest={}",
+            rest.last().copied().unwrap_or(first).source().local()
+        ));
+    }
+    content.push_str("]\n");
+    let mut roster = BTreeSet::new();
+    for event in events.clone() {
+        match event {
+            OrdinaryEvent::Message(message) => {
+                roster.insert((message.author().actor(), message.author().name()));
+            }
+            OrdinaryEvent::MessageEdited(edit) => {
+                roster.insert((edit.author(), edit.author_name()));
+            }
+            OrdinaryEvent::ReactionAdded {
+                author,
+                author_name,
+                ..
+            } => {
+                roster.insert((author, author_name.as_str()));
+            }
+            OrdinaryEvent::MessageDeleted { .. } => {}
+        }
+    }
+    if !roster.is_empty() {
+        content.push_str("[users");
+        for (actor, name) in roster {
+            content.push_str(&format!(" {}={name}", actor.local()));
+        }
+        content.push_str("]\n");
+    }
+    content.push('\n');
+    for (index, event) in events.enumerate() {
+        if index > 0 {
+            content.push('\n');
+        }
+        match event {
+            OrdinaryEvent::Message(message) => {
+                let text = message.content().text().trim_end_matches('\n');
+                content.push_str(&format!(
+                    "{}|{}|{}|L={}",
+                    message.source().local(),
+                    format_compact(message.occurred_at(), context.timezone()),
+                    message.author().name(),
+                    text.lines().count()
+                ));
+                if let Some(reply) = message.reply().target() {
+                    content.push_str(&format!("|>{}", reply.local()));
+                }
+                if !message.attachments().is_empty() {
+                    content.push_str(&format!("|+{}", message.attachments().len()));
+                }
+                content.push('\n');
+                if !text.is_empty() {
+                    content.push_str(text);
+                    content.push('\n');
+                }
+            }
+            OrdinaryEvent::MessageEdited(edit) => {
+                let text = edit.content().text().trim_end_matches('\n');
+                content.push_str(&format!(
+                    "!edit|{}|{}|{}|L={}\n",
+                    edit.source().local(),
+                    format_compact(edit.occurred_at(), context.timezone()),
+                    edit.author_name(),
+                    text.lines().count()
+                ));
+                if !text.is_empty() {
+                    content.push_str(text);
+                    content.push('\n');
+                }
+            }
+            OrdinaryEvent::MessageDeleted { source, .. } => {
+                content.push_str(&format!("!delete|{}\n", source.local()))
+            }
+            OrdinaryEvent::ReactionAdded {
+                source,
+                author_name,
+                emoji,
+                ..
+            } => content.push_str(&format!(
+                "!react|{}|{author_name}|{emoji}\n",
+                source.local()
+            )),
+        }
+    }
+    let mut result = ChannelPresentation::new(content);
+    result.text("chat_id", conversation.local());
+    result.text("type", "batch");
+    result.text(
+        "format",
+        if all_messages {
+            "batch_v1"
+        } else {
+            "events_v1"
+        },
+    );
+    result
+}
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{bell_rings::BellStatus, timestamp::Timestamp};
+mod single_tests {
+    use crate::{
+        bell_rings::BellStatus,
+        discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
+        harness::test_support::FixtureNotification,
+        timestamp::Timestamp,
+    };
+    use serde_json::json;
     use serenity::model::id::{ChannelId, MessageId, UserId};
 
     #[test]
@@ -310,7 +482,7 @@ mod tests {
             thread_parent_id: Some(ChannelId::new(400)),
             reply_to_message_id: None,
         };
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["thread_parent_id"], "400");
         assert_eq!(meta["type"], "message_edit");
@@ -328,7 +500,7 @@ mod tests {
             thread_parent_id: None,
             reply_to_message_id: None,
         };
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("thread_parent_id").is_none());
     }
@@ -346,7 +518,7 @@ mod tests {
             reply_to_message_id: None,
         };
 
-        let added = edit("edited [🔍=v1:AAAAAAAAAAw]").into_notification();
+        let added = edit("edited [🔍=v1:AAAAAAAAAAw]").fixture_notification();
         assert_eq!(
             added["params"]["meta"]["citation_locators"],
             json!([{
@@ -356,7 +528,7 @@ mod tests {
         );
         assert!(added["params"]["meta"].get("claim_locators").is_none());
 
-        let removed = edit("edited").into_notification();
+        let removed = edit("edited").fixture_notification();
         assert!(removed["params"]["meta"].get("claim_locators").is_none());
         assert!(removed["params"]["meta"].get("citation_locators").is_none());
     }
@@ -374,7 +546,7 @@ mod tests {
             reply_to_message_id: None,
         };
 
-        let json = event.into_notification_with_evidence(false);
+        let json = event.fixture_notification_with_evidence(false);
         assert_eq!(json["params"]["content"], "edited [🔍=v1:AAAAAAAAAAw]");
         assert!(json["params"]["meta"].get("evidence").is_none());
         assert!(json["params"]["meta"].get("claim_locators").is_none());
@@ -388,7 +560,7 @@ mod tests {
             message_id: MessageId::new(200),
             thread_parent_id: Some(ChannelId::new(500)),
         };
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["thread_parent_id"], "500");
         assert_eq!(meta["type"], "message_delete");
@@ -401,7 +573,7 @@ mod tests {
             message_id: MessageId::new(200),
             thread_parent_id: None,
         };
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("thread_parent_id").is_none());
     }
@@ -427,7 +599,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("thread_parent_id").is_none());
     }
@@ -453,7 +625,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["thread_parent_id"], "600");
     }
@@ -481,7 +653,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["reply_to_message_id"], "999");
     }
@@ -507,7 +679,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("reply_to_message_id").is_none());
     }
@@ -533,7 +705,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["reply_to_user_id"], "888");
         assert_eq!(meta["reply_to_user"], "bob");
@@ -561,7 +733,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("reply_to_user_id").is_none());
         assert!(meta.get("reply_to_user").is_none());
@@ -589,7 +761,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["reply_to_message_id"], "999");
         assert!(meta.get("reply_to_user_id").is_none());
@@ -618,7 +790,7 @@ mod tests {
             bells: Some("3s lain/person-pace;2b lain/feedback-no-platitudes".into()),
             bells_status: Some(BellStatus::Ok),
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(
             meta["bells"],
@@ -648,7 +820,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("bells").is_none());
     }
@@ -674,7 +846,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["reply_to_user_id"], "888");
         assert_eq!(meta["reply_to_user"], "bob");
@@ -693,7 +865,7 @@ mod tests {
             thread_parent_id: None,
             reply_to_message_id: Some(MessageId::new(888)),
         };
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["reply_to_message_id"], "888");
     }
@@ -710,15 +882,13 @@ mod tests {
             thread_parent_id: None,
             reply_to_message_id: None,
         };
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("reply_to_message_id").is_none());
     }
 
     #[test]
     fn message_envelope_has_no_application_transport_tells() {
-        use crate::discord::events::MessageTargeting;
-
         let event = NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(100),
             message_id: MessageId::new(200),
@@ -738,7 +908,7 @@ mod tests {
             bells: None,
             bells_status: None,
         });
-        let notification = event.into_notification();
+        let notification = event.fixture_notification();
         let meta = &notification["params"]["meta"];
         assert_eq!(meta["user_id"], "4242");
         for forbidden in [
@@ -754,12 +924,12 @@ mod tests {
     #[test]
     fn coordination_done_event_serializes_with_metadata() {
         let event = NotificationEvent::Coordination(crate::coordination::CoordinationEvent::Done {
-            message_id: "7".to_owned(),
-            channel_id: "42".to_owned(),
-            bot_id: "111".to_owned(),
-            reply_message_id: "99".to_owned(),
+            message_id: "7".parse().unwrap(),
+            channel_id: "42".parse().unwrap(),
+            bot_id: "111".parse().unwrap(),
+            reply_message_id: "99".parse().unwrap(),
         });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         assert_eq!(json["method"], "notifications/claude/channel");
         let meta = &json["params"]["meta"];
         assert_eq!(meta["type"], "coordination");
@@ -774,10 +944,10 @@ mod tests {
     fn coordination_promoted_event_serializes_without_reply_fields() {
         let event =
             NotificationEvent::Coordination(crate::coordination::CoordinationEvent::Promoted {
-                message_id: "7".to_owned(),
-                channel_id: "42".to_owned(),
+                message_id: "7".parse().unwrap(),
+                channel_id: "42".parse().unwrap(),
             });
-        let json = event.into_notification();
+        let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["type"], "coordination");
         assert_eq!(meta["event"], "promoted");
@@ -787,3 +957,10 @@ mod tests {
         assert!(meta.get("reply_message_id").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "batch_tests.rs"]
+mod batch_tests;
+#[cfg(test)]
+#[path = "compact_tests.rs"]
+mod compact_tests;

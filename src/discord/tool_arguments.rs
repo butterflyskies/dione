@@ -1,7 +1,7 @@
 //! Shared Discord tool argument parsing at the MCP boundary.
 use crate::{
     discord::ids::Snowflake,
-    evidence::{SentexHandles, parse_tool_sentex_handles},
+    evidence::{SentexError, SentexHandles, parse_tool_sentex_handles},
     pre_send::{HookName, PipelineError},
 };
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ pub(crate) enum ArgumentErrorKind {
     #[error("claim_handles and citation_handles require evidence_markers_enabled")]
     EvidenceDisabled,
     #[error("{0}")]
-    Evidence(String),
+    Evidence(#[source] SentexError),
 }
 impl From<ArgumentErrorKind> for ArgumentError {
     fn from(kind: ArgumentErrorKind) -> Self {

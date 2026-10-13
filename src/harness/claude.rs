@@ -3,10 +3,38 @@ use super::{
     AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
     codex::{ToolArgumentError, recognizes},
 };
-use crate::{core::MessageRef, mcp::harness_wire::HarnessProtocol};
+use crate::{
+    core::{MessageRef, delivery::Delivery, events::PermissionDecision},
+    mcp::harness_wire::HarnessProtocol,
+};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 pub(super) const ATTENTION_POLICY: AttentionPolicy = AttentionPolicy::Direct;
+
+pub(crate) fn notification(delivery: &Delivery) -> Value {
+    match super::presentation::project(delivery) {
+        super::presentation::Presentation::Channel(channel) => {
+            let meta: serde_json::Map<String, Value> = channel
+                .meta
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = match value {
+                        super::presentation::MetadataValue::Text(value) => value,
+                        super::presentation::MetadataValue::Flag(value) => value.to_string(),
+                        super::presentation::MetadataValue::Locators(value) => {
+                            json!(value).to_string()
+                        }
+                    };
+                    (key.to_owned(), Value::String(value))
+                })
+                .collect();
+            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":channel.content,"meta":meta}})
+        }
+        super::presentation::Presentation::Permission { request, decision } => {
+            json!({"jsonrpc":"2.0","method":"notifications/claude/channel/permission","params":{"request_id":request,"behavior":match decision {PermissionDecision::Granted=>"allow",PermissionDecision::Denied=>"deny"}}})
+        }
+    }
+}
 
 struct ClaudeAdapter {
     output: ProtocolOutput,
@@ -29,9 +57,9 @@ impl HarnessDelivery for ClaudeAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
-    fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
+    fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
-            self.output.write(value).await;
+            self.output.write(&notification(value)).await;
             Ok(())
         })
     }
@@ -115,7 +143,7 @@ mod tests {
         }));
         assert!(
             connection
-                .deliver(&json!({"notification": "hello"}))
+                .deliver(&crate::harness::test_support::text("hello"))
                 .await
                 .is_ok()
         );
@@ -127,13 +155,13 @@ mod tests {
         let (writer, reader) = tokio::io::duplex(1024);
         let connection = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
         connection
-            .deliver(&json!({"notification": "hello"}))
+            .deliver(&crate::harness::test_support::text("hello"))
             .await
             .unwrap();
         let mut lines = BufReader::new(reader).lines();
         assert_eq!(
             lines.next_line().await.unwrap().unwrap(),
-            "{\"notification\":\"hello\"}"
+            r#"{"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"hello","meta":{"level":"INFO","target":"fixture","type":"trace"}}}"#
         );
     }
 
@@ -142,7 +170,7 @@ mod tests {
         let (writer, reader) = tokio::io::duplex(32);
         let connection = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
         let response = json!({"jsonrpc": "2.0", "id": 7, "result": {"message": "response"}});
-        let notification = json!({"jsonrpc": "2.0", "method": "notifications/channel", "params": {"message": "notification"}});
+        let notification = crate::harness::test_support::text("notification");
         let read = async {
             let mut lines = BufReader::new(reader).lines();
             let mut values = Vec::new();
@@ -164,6 +192,6 @@ mod tests {
         assert!(
             values.contains(&json!({"jsonrpc": "2.0", "id": 7, "result": {"message": "response"}}))
         );
-        assert!(values.contains(&json!({"jsonrpc": "2.0", "method": "notifications/channel", "params": {"message": "notification"}})));
+        assert!(values.contains(&json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"notification","meta":{"level":"INFO","target":"fixture","type":"trace"}}})));
     }
 }

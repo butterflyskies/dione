@@ -39,8 +39,8 @@ impl AttentionDeliveryGuard for Guard {
     }
 }
 
-fn event(content: &str) -> Value {
-    json!({"method":"notifications/claude/channel", "params":{"content":content}})
+fn event(content: &str) -> crate::core::delivery::Delivery {
+    crate::harness::test_support::text(content)
 }
 
 pub(crate) fn peer(
