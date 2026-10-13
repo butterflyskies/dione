@@ -1,11 +1,11 @@
 //! Durable Codex delivery and MCP extension.
 use super::{AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput};
 use crate::{
-    attention::types::SourceKey,
     codex::{
         CodexEventQueue, CodexThreadId, ConsumerId, DeliveryToken, consumer_ttl, lease_duration,
         timeout_response, wait_duration,
     },
+    core::MessageRef,
     mcp::{harness_wire::HarnessProtocol, protocol::tool},
 };
 use futures_util::future::BoxFuture;
@@ -41,10 +41,10 @@ impl HarnessDelivery for CodexAdapter {
                 .map_err(HarnessError::source)
         })
     }
-    fn invalidate_attention(&self, source: SourceKey) -> BoxFuture<'_, Result<(), HarnessError>> {
+    fn invalidate_attention(&self, source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async move {
             self.queue
-                .invalidate_attention(Some(source.message_id), None)
+                .invalidate_attention(crate::codex::AttentionInvalidation::Source(&source))
                 .await
                 .map(|_| ())
                 .map_err(HarnessError::source)

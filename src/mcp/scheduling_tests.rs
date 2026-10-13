@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::{
-    attention::types::SourceKey,
-    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
+    core::{MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId},
     harness::{HarnessDelivery, HarnessError},
     mcp::harness_wire::HarnessProtocol,
 };
@@ -44,7 +43,7 @@ impl HarnessDelivery for FailSecondSend {
         })
     }
 
-    fn invalidate_attention(&self, _source: SourceKey) -> BoxFuture<'_, Result<(), HarnessError>> {
+    fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
 }

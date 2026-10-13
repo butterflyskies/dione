@@ -62,6 +62,14 @@ enum LocalIdentity {
 }
 
 impl ConversationId {
+    /// Returns a numeric identity without interpreting opaque text.
+    pub fn as_numeric(&self) -> Option<NonZeroU64> {
+        match self.0 {
+            LocalIdentity::Numeric(value) => Some(value),
+            LocalIdentity::Opaque(_) => None,
+        }
+    }
+
     /// Preserves the numeric ordering of a nonzero provider identifier.
     pub fn numeric(value: NonZeroU64) -> Self {
         Self(LocalIdentity::Numeric(value))
@@ -87,6 +95,15 @@ pub struct ConversationRef {
 }
 
 impl ConversationRef {
+    /// Borrows the configured module.
+    pub fn module(&self) -> &ModuleInstanceId {
+        &self.module
+    }
+    /// Borrows the provider-local conversation.
+    pub fn local(&self) -> &ConversationId {
+        &self.local
+    }
+
     /// Qualifies a validated local identity with its module instance.
     pub fn new(module: ModuleInstanceId, local: ConversationId) -> Self {
         Self { module, local }
@@ -114,6 +131,12 @@ pub enum IdentityErrorKind {
     /// The opaque conversation identity is empty.
     #[error("conversation identity must not be empty")]
     EmptyConversation,
+    /// The opaque actor identity is empty.
+    #[error("actor identity must not be empty")]
+    EmptyActor,
+    /// The opaque message identity is empty.
+    #[error("message identity must not be empty")]
+    EmptyMessage,
 }
 
 #[cfg(test)]
@@ -141,5 +164,104 @@ mod tests {
             ConversationId::numeric(NonZeroU64::new(42).unwrap()),
             ConversationId::opaque("42").unwrap()
         );
+    }
+}
+
+/// A provider-local actor identity with distinct numeric and opaque forms.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ActorId(LocalIdentity);
+impl ActorId {
+    /// Preserves a nonzero provider identifier.
+    pub fn numeric(value: NonZeroU64) -> Self {
+        Self(LocalIdentity::Numeric(value))
+    }
+    /// Preserves opaque text without interpreting numeric-looking identifiers.
+    pub fn opaque(value: impl Into<String>) -> Result<Self, IdentityError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(IdentityError {
+                kind: IdentityErrorKind::EmptyActor,
+            });
+        }
+        Ok(Self(LocalIdentity::Opaque(value)))
+    }
+    /// Returns a numeric identity without interpreting opaque text.
+    pub fn as_numeric(&self) -> Option<NonZeroU64> {
+        match self.0 {
+            LocalIdentity::Numeric(value) => Some(value),
+            LocalIdentity::Opaque(_) => None,
+        }
+    }
+}
+
+/// A provider-local message identity with distinct numeric and opaque forms.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct MessageId(LocalIdentity);
+impl MessageId {
+    /// Preserves a nonzero provider identifier.
+    pub fn numeric(value: NonZeroU64) -> Self {
+        Self(LocalIdentity::Numeric(value))
+    }
+    /// Preserves opaque text without interpreting numeric-looking identifiers.
+    pub fn opaque(value: impl Into<String>) -> Result<Self, IdentityError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(IdentityError {
+                kind: IdentityErrorKind::EmptyMessage,
+            });
+        }
+        Ok(Self(LocalIdentity::Opaque(value)))
+    }
+    /// Returns a numeric identity without interpreting opaque text.
+    pub fn as_numeric(&self) -> Option<NonZeroU64> {
+        match self.0 {
+            LocalIdentity::Numeric(value) => Some(value),
+            LocalIdentity::Opaque(_) => None,
+        }
+    }
+}
+
+/// An actor qualified by its module.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ActorRef {
+    module: ModuleInstanceId,
+    local: ActorId,
+}
+impl ActorRef {
+    /// Qualifies a validated local identity.
+    pub fn new(module: ModuleInstanceId, local: ActorId) -> Self {
+        Self { module, local }
+    }
+    /// Borrows the complete scope.
+    pub fn module(&self) -> &ModuleInstanceId {
+        &self.module
+    }
+    /// Borrows the provider-local identity.
+    pub fn local(&self) -> &ActorId {
+        &self.local
+    }
+}
+
+/// A message qualified by its conversation.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct MessageRef {
+    conversation: ConversationRef,
+    local: MessageId,
+}
+impl MessageRef {
+    /// Qualifies a validated local identity.
+    pub fn new(conversation: ConversationRef, local: MessageId) -> Self {
+        Self {
+            conversation,
+            local,
+        }
+    }
+    /// Borrows the complete scope.
+    pub fn conversation(&self) -> &ConversationRef {
+        &self.conversation
+    }
+    /// Borrows the provider-local identity.
+    pub fn local(&self) -> &MessageId {
+        &self.local
     }
 }

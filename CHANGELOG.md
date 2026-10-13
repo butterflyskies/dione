@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.67.0]
+
+### Changed
+
+- Check attention delivery against typed, module-scoped source evidence and the
+  recorded scheduling directive. Invalidation now matches the complete module,
+  conversation, and message identity.
+- Validate attention record identities at construction and durable loading while
+  preserving valid strings exactly. Retain concrete initialization, worker, and
+  persistence causes when recording delivery receipts.
+- Reject malformed managed Codex notifications before enqueue or reload, including
+  missing source fields and explicit control methods. Valid historical payloads,
+  unknown metadata, and citation migration retain their representation.
+- Breaking Rust API: attention guards take typed descriptors and record identities;
+  queue, runtime, server, and session constructors require an explicit authority
+  scope. Replace optional invalidation selectors with `AttentionInvalidation` and
+  update the exhaustive queue error variants.
+
+### Fixed
+
+- Preserve managed work when an invalidation references the same local message ID
+  in another conversation or configured module instance.
+
 ## [0.64.0]
 
 ### Changed

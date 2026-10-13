@@ -17,8 +17,9 @@ fn codex_queue_error_can_be_matched_exhaustively() {
         | CodexQueueError::NotPrimaryConsumer
         | CodexQueueError::PrimaryConsumerExists
         | CodexQueueError::UnknownDeliveryToken
-        | CodexQueueError::MalformedAttentionMetadata { .. }
-        | CodexQueueError::AttentionSelectorRequired
+        | CodexQueueError::LegacyAttention { .. }
+        | CodexQueueError::InboxEncode { .. }
+        | CodexQueueError::InboxTrailing { .. }
         | CodexQueueError::NotAttentionManaged => "Codex queue error",
     };
     assert_eq!(description, "Codex queue error");

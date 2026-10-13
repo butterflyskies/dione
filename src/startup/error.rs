@@ -32,6 +32,9 @@ impl From<HarnessSessionError> for StartupError {
 /// Exhaustive startup and offline-command failures.
 #[derive(Debug, Error)]
 pub enum StartupErrorKind {
+    /// The configured module identity is invalid.
+    #[error(transparent)]
+    ModuleIdentity(crate::core::IdentityError),
     /// The fallback CLI log filter is invalid.
     #[error("invalid log filter")]
     LogFilter(#[source] ParseError),

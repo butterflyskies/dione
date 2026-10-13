@@ -11,12 +11,14 @@
 //! - Error    → `{"jsonrpc":"2.0","id":N,"error":{"code":-32000,"message":"..."}}`
 //! - Notification (no id) → `{"jsonrpc":"2.0","method":"...","params":{...}}`
 
+#[cfg(test)]
+use crate::core::{ModuleSlotId, ProviderId};
 pub use crate::tracing_channel::TraceLevelController;
 use crate::{
     bell_rings::{BellEvaluator, render_bells},
     coalesce::{CoalesceResult, coalesce},
     config::BellMode,
-    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
+    core::ModuleInstanceId,
     delivery_buffer::BufferResult,
     discord::{
         access::AccessCtx,
@@ -92,6 +94,7 @@ impl DioneServer {
         harness: HarnessConnection,
         no_rly: Arc<ConsentGate>,
         ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
+        authority_module: ModuleInstanceId,
     ) -> Self {
         let attention = Arc::new(
             crate::attention::runtime::AttentionRuntime::new(
@@ -102,6 +105,7 @@ impl DioneServer {
                     ledger: ingress_ledger.clone(),
                 },
                 harness.attention_policy() == AttentionPolicy::SafeTurn,
+                authority_module,
             )
             .await,
         );
@@ -245,10 +249,7 @@ async fn run_with_input(
     // event; existing bucket state is preserved across config changes.
     let config = crate::config::load_config(&server.state_dir);
     let mut rate_limiter = RateLimiter::new(config.rate_limit_runtime().clone());
-    let mut delivery_buffer = DeliveryBuffer::new(ModuleInstanceId::new(
-        ProviderId::new("discord")?,
-        ModuleSlotId::new("primary")?,
-    ));
+    let mut delivery_buffer = DeliveryBuffer::new(server.attention.authority_module().clone());
     let bell_evaluator = Arc::new(BellEvaluator::new());
 
     // Lazy-init: providers connect on first message, no pre-warming.
@@ -507,8 +508,12 @@ async fn run_with_input(
                         | NotificationEvent::MessageDelete { chat_id, message_id, .. } = &event {
                         let source = crate::attention::types::SourceKey { channel_id: *chat_id, message_id: *message_id };
                         let ready = admissions.invalidate(source);
-                        if let Err(error) = attention.invalidate(source).await { attention.unknown(error); }
-                        if let Err(error) = notification_sink.invalidate_attention(source).await {
+                        if let Err(error) = attention.invalidate(source).await { attention.unknown(error.to_string()); }
+                        let scoped_source = crate::core::MessageRef::new(
+                            crate::core::ConversationRef::new(attention.authority_module().clone(), crate::core::ConversationId::numeric(source.channel_id.into())),
+                            crate::core::MessageId::numeric(source.message_id.into()),
+                        );
+                        if let Err(error) = notification_sink.invalidate_attention(scoped_source).await {
                             attention.unknown(error.to_string());
                         }
                         if let Err(error) = forward_attention_results(
@@ -1359,6 +1364,10 @@ mod tests {
             harness,
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
         )
         .await
         .with_teams_reply(Some(authority));
@@ -1439,6 +1448,10 @@ mod tests {
             HarnessConnection::claude(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
         )
         .await;
 
@@ -1512,7 +1525,14 @@ mod tests {
     async fn evidence_burst_overflow_reaches_real_sink_losslessly_in_fifo_order() {
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = crate::codex::CodexEventQueue::load(&state_dir).unwrap();
+        let queue = crate::codex::CodexEventQueue::load(
+            &state_dir,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue
             .register_consumer(
                 "evidence overflow test".to_owned(),
@@ -1588,7 +1608,14 @@ mod tests {
     async fn disabled_evidence_delivery_preserves_text_without_projection() {
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = crate::codex::CodexEventQueue::load(&state_dir).unwrap();
+        let queue = crate::codex::CodexEventQueue::load(
+            &state_dir,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue
             .register_consumer(
                 "disabled evidence test".to_owned(),
@@ -1874,7 +1901,7 @@ async fn forward_attention_results(
                     .mark_delivery(result.record.id, DeliveryState::Invalidated)
                     .await
                 {
-                    attention.unknown(error);
+                    attention.unknown(error.to_string());
                 }
                 continue;
             }
@@ -1918,6 +1945,52 @@ async fn forward_attention_results(
                         unreachable!("zero-delay events are immediate")
                     }
                 };
+                let NotificationEvent::Message(managed_message) = &event else {
+                    return Err("managed attention delivery lost its source message".to_owned());
+                };
+                let module = attention.authority_module().clone();
+                let source = crate::core::MessageRef::new(
+                    crate::core::ConversationRef::new(
+                        module.clone(),
+                        crate::core::ConversationId::numeric(
+                            managed_message
+                                .chat_id
+                                .get()
+                                .try_into()
+                                .map_err(|_| "managed channel identity is zero")?,
+                        ),
+                    ),
+                    crate::core::MessageId::numeric(
+                        managed_message
+                            .message_id
+                            .get()
+                            .try_into()
+                            .map_err(|_| "managed message identity is zero")?,
+                    ),
+                );
+                let author = crate::core::ActorRef::new(
+                    module,
+                    crate::core::ActorId::numeric(
+                        managed_message
+                            .user_id
+                            .get()
+                            .try_into()
+                            .map_err(|_| "managed author identity is zero")?,
+                    ),
+                );
+                let directive = if result.record.actual == Admission::Prompt {
+                    crate::attention::delivery::AttentionDirective::Prompt
+                } else {
+                    crate::attention::delivery::AttentionDirective::NextTurn
+                };
+                let original_text = managed_message.content.clone();
+                let descriptor = crate::attention::delivery::AttentionDescriptor::new(
+                    &result.record.id,
+                    directive,
+                    &source,
+                    &author,
+                    &original_text,
+                );
                 let mut notification =
                     event.into_notification_with_evidence(cfg.delivery.evidence_markers_enabled);
                 notification["params"]["meta"]["attention_delivery"] =
@@ -1932,7 +2005,7 @@ async fn forward_attention_results(
                 // it with an ordinary event would erase its lifecycle fence.
                 match crate::attention::delivery::AttentionDeliveryGuard::check(
                     attention.as_ref(),
-                    &notification,
+                    &descriptor,
                 ) {
                     Ok(()) => sink
                         .deliver(&notification)
@@ -1951,7 +2024,7 @@ async fn forward_attention_results(
                             .mark_delivery(result.record.id, DeliveryState::Invalidated)
                             .await
                         {
-                            attention.unknown(error);
+                            attention.unknown(error.to_string());
                         }
                     }
                 }
@@ -1971,7 +2044,7 @@ async fn forward_attention_results(
                     .mark_delivery(result.record.id, DeliveryState::Observed)
                     .await
                 {
-                    attention.unknown(error);
+                    attention.unknown(error.to_string());
                 }
             }
         }
@@ -2070,7 +2143,16 @@ fn test_connection_for_queue(queue: crate::codex::CodexEventQueue) -> HarnessCon
 pub(super) fn test_codex_connection() -> (tempfile::TempDir, HarnessConnection) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-    let harness = test_connection_for_queue(crate::codex::CodexEventQueue::load(&path).unwrap());
+    let harness = test_connection_for_queue(
+        crate::codex::CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap(),
+    );
     (dir, harness)
 }
 

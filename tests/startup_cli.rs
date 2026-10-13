@@ -124,7 +124,14 @@ fn startup_cli_offline_status_preserves_harness_policy_without_opening_inbox() {
 #[test]
 fn startup_cli_offline_codex_ignores_occupied_inbox_and_app_server() {
     let fixture = CliFixture::new();
-    let queue = CodexEventQueue::load(&fixture.state).unwrap();
+    let queue = CodexEventQueue::load(
+        &fixture.state,
+        dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+            dione::core::ProviderId::new("discord").unwrap(),
+            dione::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap();
     let socket = fixture.root.path().join("app.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();

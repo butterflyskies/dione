@@ -470,7 +470,14 @@ mod tests {
         let queue_dir = TempDir::new().expect("create queue directory");
         let queue_path = camino::Utf8PathBuf::from_path_buf(queue_dir.path().to_owned())
             .expect("UTF-8 queue path");
-        let queue = CodexEventQueue::load(&queue_path).expect("load queue");
+        let queue = CodexEventQueue::load(
+            &queue_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("load queue");
         let attempts = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -534,7 +541,14 @@ mod tests {
         let queue_dir = TempDir::new().expect("create queue directory");
         let queue_path = camino::Utf8PathBuf::from_path_buf(queue_dir.path().to_owned())
             .expect("UTF-8 queue path");
-        let queue = CodexEventQueue::load(&queue_path).expect("load queue");
+        let queue = CodexEventQueue::load(
+            &queue_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("load queue");
         let attempts = Arc::new(AtomicUsize::new(0));
         let edge = TeamsEdge::new(
             reqwest::Client::new(),
@@ -593,7 +607,14 @@ mod tests {
         let temp = TempDir::new().expect("create queue directory");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(temp.path().to_owned()).expect("UTF-8 state path");
-        let queue = CodexEventQueue::load(&state_dir).expect("load queue");
+        let queue = CodexEventQueue::load(
+            &state_dir,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("load queue");
         let attempts = Arc::new(AtomicUsize::new(0));
         let mut policy = AdmissionPolicy {
             app_id: "app".to_owned(),
@@ -670,7 +691,14 @@ mod tests {
         let queue_dir = TempDir::new().expect("create queue directory");
         let queue_path = camino::Utf8PathBuf::from_path_buf(queue_dir.path().to_owned())
             .expect("UTF-8 queue path");
-        let queue = CodexEventQueue::load(&queue_path).expect("load queue");
+        let queue = CodexEventQueue::load(
+            &queue_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("load queue");
         let edge = TeamsEdge::new(
             reqwest::Client::new(),
             UnusedTokenProvider,
@@ -704,7 +732,14 @@ mod tests {
         let queue_dir = TempDir::new().expect("create queue directory");
         let queue_path = camino::Utf8PathBuf::from_path_buf(queue_dir.path().to_owned())
             .expect("UTF-8 queue path");
-        let queue = CodexEventQueue::load(&queue_path).expect("load queue");
+        let queue = CodexEventQueue::load(
+            &queue_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("load queue");
         let edge = TeamsEdge::new(
             reqwest::Client::new(),
             UnusedTokenProvider,

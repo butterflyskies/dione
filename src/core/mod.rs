@@ -3,6 +3,6 @@
 mod identity;
 
 pub use identity::{
-    ConversationId, ConversationRef, IdentityError, IdentityErrorKind, ModuleInstanceId,
-    ModuleSlotId, ProviderId,
+    ActorId, ActorRef, ConversationId, ConversationRef, IdentityError, IdentityErrorKind,
+    MessageId, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId,
 };

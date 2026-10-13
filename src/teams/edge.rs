@@ -617,7 +617,14 @@ mod tests {
         let queue_dir = TempDir::new().expect("create queue directory");
         let queue_path = camino::Utf8PathBuf::from_path_buf(queue_dir.path().to_owned())
             .expect("UTF-8 queue path");
-        let queue = crate::codex::CodexEventQueue::load(&queue_path).expect("load resident queue");
+        let queue = crate::codex::CodexEventQueue::load(
+            &queue_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("load resident queue");
         let resident_thread =
             crate::codex::CodexThreadId::parse("thread-janus").expect("parse resident thread");
         let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
@@ -847,8 +854,14 @@ mod tests {
         let legacy_dir = TempDir::new().expect("create legacy state directory");
         let legacy_path = camino::Utf8PathBuf::from_path_buf(legacy_dir.path().to_owned())
             .expect("UTF-8 legacy state path");
-        let legacy_queue =
-            crate::codex::CodexEventQueue::load(&legacy_path).expect("create legacy fixture inbox");
+        let legacy_queue = crate::codex::CodexEventQueue::load(
+            &legacy_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("create legacy fixture inbox");
         let legacy_thread = crate::codex::CodexThreadId::parse("legacy-thread").unwrap();
         legacy_queue
             .bind_live_thread(Some(legacy_thread.clone()))
@@ -873,8 +886,14 @@ mod tests {
         tokio::fs::write(&inbox_path, serde_json::to_vec_pretty(&disk).unwrap())
             .await
             .expect("write local pre-kind fixture");
-        let legacy_queue =
-            crate::codex::CodexEventQueue::load(&legacy_path).expect("reload pre-kind fixture");
+        let legacy_queue = crate::codex::CodexEventQueue::load(
+            &legacy_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("reload pre-kind fixture");
         let legacy_bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge_for_legacy.clone(),
             legacy_queue.clone(),
@@ -940,8 +959,14 @@ mod tests {
         tokio::fs::write(&inbox_path, serde_json::to_vec_pretty(&disk).unwrap())
             .await
             .expect("expire local fixture registration");
-        let recovered_queue = crate::codex::CodexEventQueue::load(&legacy_path)
-            .expect("reload expired legacy fixture");
+        let recovered_queue = crate::codex::CodexEventQueue::load(
+            &legacy_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .expect("reload expired legacy fixture");
         let resident = recovered_queue
             .register_live_consumer()
             .await
