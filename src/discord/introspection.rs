@@ -87,7 +87,7 @@ pub(crate) struct EmojiObservation {
     pub(crate) animated: bool,
 }
 
-/// The failed read and its required targets.
+/// A metadata read and its required targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntrospectionOperation {
     Guilds,

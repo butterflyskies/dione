@@ -29,7 +29,6 @@ use crate::{
     discord::{
         access::AccessCtx,
         events::{MessageEvent, NotificationEvent},
-        introspection::IntrospectionCtx,
         management::ManagementCtx,
         messaging::MessagingCtx,
         presence::PresenceCapability,
@@ -40,7 +39,7 @@ use crate::{
     mcp::{
         dispatch::call_tool,
         protocol::{initialize_response, tools_list},
-        tool_registry::{RegisteredTool, RegistrationError, ToolRegistry},
+        tool_registry::{RegisteredTool, RegistrationError, ToolNameError, ToolRegistry},
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
     no_rly::consent::ConsentGate,
@@ -53,12 +52,47 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{Mutex, Semaphore, mpsc},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+/// Failure to construct the server's immutable owner registrations.
+#[derive(Debug, Error)]
+#[error("{kind}")]
+pub struct ServerConstructionError {
+    /// The definition or registration failure with its original cause.
+    #[source]
+    pub kind: ServerConstructionErrorKind,
+}
+
+/// The stage that prevented the server from accepting requests.
+#[derive(Debug, Error)]
+pub enum ServerConstructionErrorKind {
+    /// An owner supplied an invalid tool name.
+    #[error("invalid module tool definition: {0}")]
+    Definition(#[source] ToolNameError),
+    /// Two callable tools would share a name.
+    #[error("invalid module tool registration: {0}")]
+    Registration(#[source] RegistrationError),
+}
+
+impl ServerConstructionError {
+    fn definition(source: ToolNameError) -> Self {
+        Self {
+            kind: ServerConstructionErrorKind::Definition(source),
+        }
+    }
+
+    fn registration(source: RegistrationError) -> Self {
+        Self {
+            kind: ServerConstructionErrorKind::Registration(source),
+        }
+    }
+}
 
 /// Runtime context for the MCP server.
 #[derive(Clone)]
@@ -70,7 +104,7 @@ pub struct DioneServer {
     harness: HarnessConnection,
     pub attention: Arc<crate::attention::runtime::AttentionRuntime>,
     pub(super) module_tools: ToolRegistry,
-    discord_reply: RegisteredTool,
+    discord_tools: Vec<RegisteredTool>,
     discord: Arc<crate::discord::reply_tool::ReplyServices>,
 }
 
@@ -118,7 +152,7 @@ impl DioneServer {
         ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
         authority_module: ModuleInstanceId,
         event_tx: Option<mpsc::Sender<NotificationEvent>>,
-    ) -> Result<Self, crate::mcp::ToolNameError> {
+    ) -> Result<Self, ServerConstructionError> {
         let attention = Arc::new(
             crate::attention::runtime::AttentionRuntime::new(
                 crate::attention::source::SourceResolver {
@@ -140,7 +174,14 @@ impl DioneServer {
             ingress_ledger,
             event_tx,
         ));
-        let discord_reply = crate::discord::reply_tool::registration(discord.clone())?;
+        let mut discord_tools = crate::discord::introspection_tools::registrations(discord.clone())
+            .map_err(ServerConstructionError::definition)?;
+        discord_tools.push(
+            crate::discord::reply_tool::registration(discord.clone())
+                .map_err(ServerConstructionError::definition)?,
+        );
+        let module_tools = ToolRegistry::new(&harness, discord_tools.clone())
+            .map_err(ServerConstructionError::registration)?;
         Ok(Self {
             queue,
             notification_tx,
@@ -148,8 +189,8 @@ impl DioneServer {
             trace_controller,
             harness,
             attention,
-            module_tools: ToolRegistry::single(discord_reply.clone()),
-            discord_reply,
+            module_tools,
+            discord_tools,
             discord,
         })
     }
@@ -160,13 +201,13 @@ impl DioneServer {
         self
     }
 
-    /// Replaces optional module tools while retaining the Discord reply registration.
+    /// Replaces optional module tools while retaining the Discord registrations.
     /// The resulting registrations remain immutable while serving requests.
     pub fn with_module_tools(
         mut self,
         mut tools: Vec<RegisteredTool>,
     ) -> Result<Self, RegistrationError> {
-        tools.push(self.discord_reply.clone());
+        tools.extend(self.discord_tools.iter().cloned());
         self.module_tools = ToolRegistry::new(&self.harness, tools)?;
         Ok(self)
     }
@@ -184,16 +225,6 @@ impl DioneServer {
     pub(crate) fn no_rly_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> NoRlyCtx {
         NoRlyCtx {
             gate: self.no_rly().clone(),
-            config,
-        }
-    }
-
-    pub(crate) fn introspection_ctx(
-        &self,
-        config: Arc<crate::config::LoadedConfig>,
-    ) -> IntrospectionCtx {
-        IntrospectionCtx {
-            http: self.http().clone(),
             config,
         }
     }
@@ -688,13 +719,6 @@ const RESIDENT_SOCIAL_TOOLS: &[&str] = &[
     "fetch_pins",
     "get_message",
     "search_messages",
-    "get_channel",
-    "get_user",
-    "get_member",
-    "list_channels",
-    "list_guilds",
-    "list_emojis",
-    "list_roles",
     "download_attachment",
     "react",
     "edit_message",
@@ -1161,6 +1185,10 @@ pub mod test_helpers {
             .as_array_mut()
             .expect("tools array")
             .push(crate::discord::reply_tool::definition(evidence));
+        response["tools"]
+            .as_array_mut()
+            .expect("tools array")
+            .extend(crate::discord::introspection_tools::definitions());
         response
     }
 
@@ -1241,13 +1269,6 @@ mod tests {
                 "fetch_pins",
                 "get_message",
                 "search_messages",
-                "get_channel",
-                "get_user",
-                "get_member",
-                "list_channels",
-                "list_guilds",
-                "list_emojis",
-                "list_roles",
                 "download_attachment",
                 "react",
                 "edit_message",

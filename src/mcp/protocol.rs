@@ -201,53 +201,6 @@ pub(crate) fn tools_list(harness: &HarnessConnection, evidence_markers_enabled: 
                     "citation_handles": sentex_handles_schema("Claims cited as support or context")
                 }
             })),
-            tool("list_guilds", "List guilds the bot is in", json!({
-                "type": "object",
-                "properties": {}
-            })),
-            tool("list_channels", "List channels in a guild", json!({
-                "type": "object",
-                "required": ["guild_id"],
-                "properties": {
-                    "guild_id": { "type": "string" }
-                }
-            })),
-            tool("get_channel", "Get channel details", json!({
-                "type": "object",
-                "required": ["channel_id"],
-                "properties": {
-                    "channel_id": { "type": "string" }
-                }
-            })),
-            tool("get_user", "Get user information", json!({
-                "type": "object",
-                "required": ["user_id"],
-                "properties": {
-                    "user_id": { "type": "string" }
-                }
-            })),
-            tool("get_member", "Get guild member information", json!({
-                "type": "object",
-                "required": ["guild_id", "user_id"],
-                "properties": {
-                    "guild_id": { "type": "string" },
-                    "user_id": { "type": "string" }
-                }
-            })),
-            tool("list_roles", "List roles in a guild", json!({
-                "type": "object",
-                "required": ["guild_id"],
-                "properties": {
-                    "guild_id": { "type": "string" }
-                }
-            })),
-            tool("list_emojis", "List custom emoji available in a guild (name, id, animated flag, and the string to use in reactions/messages)", json!({
-                "type": "object",
-                "required": ["guild_id"],
-                "properties": {
-                    "guild_id": { "type": "string" }
-                }
-            })),
             tool("pin_message", "Pin a message in a channel", json!({
                 "type": "object",
                 "required": ["channel_id", "message_id"],

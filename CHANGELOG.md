@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.74.0]
+
+### Changed
+
+- Register Discord metadata tools with their owner while preserving discovery,
+  request parsing, current configuration, and resident access behavior.
+- Validate all default Discord registrations for duplicate and reserved names,
+  including when optional module tools are attached.
+- Breaking Rust API: `DioneServer::new` returns `ServerConstructionError`, retaining
+  concrete definition and registration failures through startup.
+
 ## [0.73.0]
 
 ### Changed

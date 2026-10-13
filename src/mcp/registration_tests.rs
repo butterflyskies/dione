@@ -37,13 +37,19 @@ fn fake(name: &str, resident: bool) -> RegisteredTool {
     }
 }
 async fn server(harness: HarnessConnection) -> (tempfile::TempDir, DioneServer) {
+    server_with_http(harness, Arc::new(serenity::http::Http::new("fake"))).await
+}
+async fn server_with_http(
+    harness: HarnessConnection,
+    http: Arc<serenity::http::Http>,
+) -> (tempfile::TempDir, DioneServer) {
     let dir = tempfile::TempDir::new().expect("state directory");
     let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("UTF-8 path");
     let (tx, _rx) = mpsc::channel(1);
     let server = DioneServer::new(
         crate::state::new_state(),
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
-        Arc::new(serenity::http::Http::new("fake")),
+        http,
         path.clone(),
         tx,
         TraceLevelController::noop(),
@@ -398,4 +404,112 @@ async fn discord_reply_default_is_registered_resident_and_cannot_be_shadowed() {
     assert_eq!(response["error"]["message"], "missing channel_id");
     drop(reader);
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn discord_introspection_registration_preserves_discovery_and_resident_authority() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let server = server
+        .with_module_tools(vec![fake("extension", false)])
+        .unwrap();
+    let response = handle_request(&server, json!({"id":1,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let definitions = response["result"]["tools"].as_array().unwrap();
+    for (name, required) in [
+        ("list_guilds", json!(null)),
+        ("list_channels", json!(["guild_id"])),
+        ("get_channel", json!(["channel_id"])),
+        ("get_user", json!(["user_id"])),
+        ("get_member", json!(["guild_id", "user_id"])),
+        ("list_roles", json!(["guild_id"])),
+        ("list_emojis", json!(["guild_id"])),
+    ] {
+        let found: Vec<_> = definitions
+            .iter()
+            .filter(|definition| definition["name"] == name)
+            .collect();
+        assert_eq!(found.len(), 1, "{name} has exactly one definition");
+        assert_eq!(found[0]["inputSchema"]["type"], "object");
+        assert_eq!(found[0]["inputSchema"]["required"], required);
+        assert!(
+            server.module_tools.find(name).is_some(),
+            "{name} is registered"
+        );
+        assert!(resident_request_allowed(
+            &server.module_tools,
+            &request(name, json!({}))
+        ));
+        assert!(!resident_request_allowed(
+            &ToolRegistry::default(),
+            &request(name, json!({}))
+        ));
+        let error = server
+            .clone()
+            .with_module_tools(vec![fake(name, false)])
+            .err()
+            .unwrap();
+        assert_eq!(error.name.to_string(), name);
+        assert!(matches!(error.kind, RegistrationErrorKind::Duplicate));
+    }
+    assert!(server.module_tools.find("extension").is_some());
+    for name in ["send_dm", "get_presence", "approve_access"] {
+        assert!(!resident_request_allowed(
+            &server.module_tools,
+            &request(name, json!({}))
+        ));
+    }
+    assert!(!resident_request_allowed(
+        &server.module_tools,
+        &json!({"method":"tools/list"})
+    ));
+}
+
+#[tokio::test]
+async fn discord_introspection_resident_call_uses_registered_owner_without_discovery_access() {
+    let (ctx, requests) = crate::discord::introspection_wire::tests::fixture(vec![(
+        "200 OK",
+        json!({"id":"91","username":"observed","discriminator":"0","bot":false}),
+    )])
+    .await;
+    let (_dir, server) = server_with_http(HarnessConnection::claude(), ctx.http).await;
+    let (client, connection) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(serve_resident_connection(
+        Arc::new(server),
+        connection,
+        CancellationToken::new(),
+    ));
+    let mut reader = BufReader::new(client);
+    for (request, expected) in [
+        (
+            request("get_user", json!({"user_id":"bad"})),
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid user_id: not a valid u64"}}),
+        ),
+        (
+            request("get_user", json!({"user_id":"80"})),
+            json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"bot\":false,\"discriminator\":null,\"id\":\"91\",\"name\":\"observed\"}"}]}}),
+        ),
+    ] {
+        reader
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+    }
+    reader
+        .get_mut()
+        .write_all(b"{\"id\":2,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let denied: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(denied["error"]["code"], -32601);
+    assert!(denied.get("result").is_none());
+    drop(reader);
+    task.await.unwrap().unwrap();
+    assert_eq!(requests.await.unwrap(), ["GET /api/v10/users/80 HTTP/1.1"]);
 }

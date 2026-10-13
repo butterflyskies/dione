@@ -5512,7 +5512,10 @@ mod tests {
             crate::harness::HarnessConnection::claude(),
             Arc::new(ConsentGate::new(&path)),
             Arc::new(IngressLedger::new()),
-            crate::core::ModuleInstanceId::new(crate::core::ProviderId::new("discord").unwrap(), crate::core::ModuleSlotId::new("primary").unwrap()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
             None,
         )
         .await

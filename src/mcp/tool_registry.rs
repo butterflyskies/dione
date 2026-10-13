@@ -163,14 +163,6 @@ pub(crate) struct ToolRegistry {
     tools: Arc<BTreeMap<ToolName, RegisteredTool>>,
 }
 impl ToolRegistry {
-    pub(crate) fn single(registration: RegisteredTool) -> Self {
-        Self {
-            tools: Arc::new(BTreeMap::from([(
-                registration.definition.name.clone(),
-                registration,
-            )])),
-        }
-    }
     pub(crate) fn new(
         harness: &HarnessConnection,
         registrations: Vec<RegisteredTool>,

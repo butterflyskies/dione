@@ -4,6 +4,8 @@ pub mod client;
 pub mod events;
 pub mod ids;
 pub(crate) mod introspection;
+pub(crate) mod introspection_tools;
+pub(crate) mod introspection_wire;
 pub(crate) mod management;
 pub mod messaging;
 pub mod presence;
@@ -16,7 +18,7 @@ pub(crate) mod verified_action_runtime;
 pub(crate) use chunker::{FenceContext, chunk_preserving_fences_with_context};
 pub use chunker::{chunk, chunk_preserving_fences};
 
+pub(crate) mod delivery;
 pub(crate) mod messaging_wire;
 pub(crate) mod reply_tool;
 pub(crate) mod tool_arguments;
-pub(crate) mod delivery;

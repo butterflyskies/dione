@@ -165,9 +165,9 @@ pub(crate) async fn create_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::management_wire;
     use crate::{
         config::{ChannelConfig, Config, LoadedConfig},
+        mcp::management_wire,
         state::new_state,
     };
     use serde_json::{Value, json};

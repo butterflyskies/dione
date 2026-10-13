@@ -246,7 +246,7 @@ pub async fn run() -> Result<(), StartupError> {
         Some(event_tx.clone()),
     )
     .await
-    .map_err(StartupErrorKind::ModuleToolDefinition)?
+    .map_err(StartupErrorKind::McpServer)?
     .with_presence(server_presence);
 
     let running_session = session

@@ -2,7 +2,7 @@
 use crate::{
     config::StartupConfigError,
     harness::HarnessSessionError,
-    mcp::{RegistrationError, ToolNameError},
+    mcp::{RegistrationError, ToolNameError, server::ServerConstructionError},
     pre_send::PipelineError,
     teams::{edge::TeamsEdgeError, runtime::TeamsRuntimeError},
 };
@@ -42,6 +42,9 @@ pub enum StartupErrorKind {
     /// A module tool collided with another registered or built-in tool.
     #[error("failed to register module tools")]
     ModuleToolRegistration(#[source] RegistrationError),
+    /// The MCP server could not build its owner registrations.
+    #[error("failed to construct MCP server")]
+    McpServer(#[source] ServerConstructionError),
 
     /// The configured module identity is invalid.
     #[error(transparent)]

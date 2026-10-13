@@ -544,10 +544,10 @@ fn filter_results(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::search_wire;
     use crate::{
         config::{ChannelConfig, Config, LoadedConfig},
         ingress_ledger::IngressLedger,
+        mcp::search_wire,
         no_rly::consent::ConsentGate,
         state::new_state,
     };

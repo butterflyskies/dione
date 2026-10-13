@@ -218,21 +218,36 @@ mod tests {
 
     #[test]
     fn reply_evidence_errors_preserve_typed_parser_cause() {
-        let invalid = json!({"channel_id":"42", "content":"text", "claim_handles":["18446744073709551616"]});
+        let invalid =
+            json!({"channel_id":"42", "content":"text", "claim_handles":["18446744073709551616"]});
         let error = ReplyRequest::parse(&invalid, true).err().unwrap();
-        assert_eq!(error.to_string(), "claim_handles must contain canonical positive decimal u64 strings");
-        let parser_error = error.source().unwrap().source().unwrap()
-            .downcast_ref::<SentexError>().expect("original evidence parser cause");
+        assert_eq!(
+            error.to_string(),
+            "claim_handles must contain canonical positive decimal u64 strings"
+        );
+        let parser_error = error
+            .source()
+            .unwrap()
+            .source()
+            .unwrap()
+            .downcast_ref::<SentexError>()
+            .expect("original evidence parser cause");
         let mut cause = parser_error.source();
         let mut found_number = false;
         while let Some(source) = cause {
             found_number |= source.is::<std::num::ParseIntError>();
             cause = source.source();
         }
-        assert!(found_number, "out-of-range numeric cause must survive the reply boundary");
+        assert!(
+            found_number,
+            "out-of-range numeric cause must survive the reply boundary"
+        );
         let valid = json!({"channel_id":"42", "content":"text", "claim_handles":["18446744073709551615"], "citation_handles":["1"]});
         let request = ReplyRequest::parse(&valid, true).unwrap();
-        assert_eq!(crate::evidence::append_markers(request.content, &request.handles), "text [🔍=v2:claim:__________8] [🔍=v2:citation:AAAAAAAAAAE]");
+        assert_eq!(
+            crate::evidence::append_markers(request.content, &request.handles),
+            "text [🔍=v2:claim:__________8] [🔍=v2:citation:AAAAAAAAAAE]"
+        );
     }
 
     #[test]

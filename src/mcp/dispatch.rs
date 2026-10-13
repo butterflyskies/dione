@@ -3,7 +3,6 @@ use crate::{
     config_store::{ConfigStore, DiscordId},
     discord::{
         ids::Snowflake,
-        introspection,
         management::{MessageAction, MessageCommand, create_thread, mutate_message},
         messaging::{
             LinkPreviews, edit_message_with_embed_control,
@@ -23,8 +22,7 @@ use crate::{
         typing::send_typing,
     },
     mcp::{
-        access_wire, introspection_wire, management_wire, presence_wire, query_wire, render_wire,
-        search_wire,
+        access_wire, management_wire, presence_wire, query_wire, render_wire, search_wire,
         server::DioneServer,
         tools::{
             diagnostics::{get_version, set_stderr_level, set_trace_level},
@@ -240,42 +238,6 @@ pub(crate) async fn call_tool(
                     )
                     .await,
                 )
-            }
-
-            "list_guilds" => {
-                let ctx = server.introspection_ctx(config.clone());
-                introspection_wire::guilds(introspection::list_guilds(&ctx).await)
-            }
-            "list_channels" => {
-                let ctx = server.introspection_ctx(config.clone());
-                let guild_id = parse_id(&args, "guild_id")?.guild();
-                introspection_wire::channels(introspection::list_channels(&ctx, guild_id).await)
-            }
-            "get_channel" => {
-                let ctx = server.introspection_ctx(config.clone());
-                let channel_id = parse_id(&args, "channel_id")?.channel();
-                introspection_wire::channel(introspection::get_channel(&ctx, channel_id).await)
-            }
-            "get_user" => {
-                let ctx = server.introspection_ctx(config.clone());
-                let user_id = parse_id(&args, "user_id")?.user();
-                introspection_wire::user(introspection::get_user(&ctx, user_id).await)
-            }
-            "get_member" => {
-                let ctx = server.introspection_ctx(config.clone());
-                let guild_id = parse_id(&args, "guild_id")?.guild();
-                let user_id = parse_id(&args, "user_id")?.user();
-                introspection_wire::member(introspection::get_member(&ctx, guild_id, user_id).await)
-            }
-            "list_roles" => {
-                let ctx = server.introspection_ctx(config.clone());
-                let guild_id = parse_id(&args, "guild_id")?.guild();
-                introspection_wire::roles(introspection::list_roles(&ctx, guild_id).await)
-            }
-            "list_emojis" => {
-                let ctx = server.introspection_ctx(config.clone());
-                let guild_id = parse_id(&args, "guild_id")?.guild();
-                introspection_wire::emojis(introspection::list_emojis(&ctx, guild_id).await)
             }
 
             // Management
@@ -926,8 +888,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn introspection_contract_registered_member_uses_reloaded_configuration() {
+        let member = json!({
+            "user":{"id":"91","username":"returned"}, "nick":null,
+            "roles":[], "joined_at":"2026-07-10T12:30:00Z",
+            "deaf":false,"mute":false,"flags":0
+        });
+        let (ctx, requests) = crate::discord::introspection_wire::tests::fixture(vec![
+            ("200 OK", member.clone()),
+            ("200 OK", member),
+        ])
+        .await;
+        let (_dir, server) = presence_test_server_with_http(ctx.http).await;
+        for (timezone, expected) in [
+            ("America/Chicago", "2026-07-10T07:30:00-05:00"),
+            ("Asia/Tokyo", "2026-07-10T21:30:00+09:00"),
+        ] {
+            std::fs::write(
+                server.state_dir().join("config.toml"),
+                format!("timezone = \"{timezone}\"\n"),
+            )
+            .unwrap();
+            assert!(
+                crate::config::reload_config(server.state_dir())
+                    .await
+                    .1
+                    .is_none()
+            );
+            let response = call_tool(
+                &server,
+                "get_member",
+                json!({"guild_id":"7","user_id":"80"}),
+            )
+            .await
+            .unwrap();
+            let value: Value =
+                serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                value,
+                json!({"user_id":"91","username":"returned","nick":null,"roles":[],"joined_at":expected})
+            );
+        }
+        assert_eq!(
+            requests.await.unwrap(),
+            ["GET /api/v10/guilds/7/members/80 HTTP/1.1"; 2]
+        );
+    }
+
+    #[tokio::test]
     async fn introspection_contract_dispatch_parsing_and_http_envelopes() {
-        let (ctx, requests) = crate::mcp::introspection_wire::tests::fixture(vec![
+        let (ctx, requests) = crate::discord::introspection_wire::tests::fixture(vec![
             ("200 OK", json!([])),
             ("200 OK", json!([])),
             ("200 OK", json!({"id":"91","type":0,"name":"returned-channel"})),
