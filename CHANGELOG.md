@@ -94,6 +94,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   typed durations; Discord callers use its scoped scheduling adapter. Notification
   event variants are exhaustive.
 - Return an unrepresentable deadline with its retained payload instead of panicking.
+## [0.68.1]
+
+### Fixed
+
+- Preserve acknowledged message IDs in partial reply, DM, held-message release,
+  and rephrase results. Partial responses retain their existing error fields and
+  add `partially_delivered: true` with the ordered numeric `message_ids` from the
+  current attempt. Sending and retry behavior are unchanged.
 
 ## [0.63.0]
 
