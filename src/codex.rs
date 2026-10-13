@@ -3944,7 +3944,14 @@ mod tests {
         let path = temp_path(&dir);
         let bytes = include_bytes!("../tests/fixtures/teams/codex-inbox-scoped-identities.json");
         std::fs::write(path.join(INBOX_FILE_NAME), bytes).unwrap();
-        let inbox = DurableInbox::load(&path).unwrap();
+        let inbox = DurableInbox::load(
+            &path,
+            LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(&inbox.state).unwrap(),
             serde_json::from_slice::<Value>(bytes).unwrap()
