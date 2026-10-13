@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.66.0]
+
+### Changed
+
+- Carry validated Teams reply handles through MCP, resident delivery, reply
+  authority, and durable storage while preserving historical serialized spelling.
+- Breaking Rust API: reply authority and bridge calls require `ReplyHandle` instead
+  of raw strings. Reject malformed handles before authority lookup.
+
 ## [0.65.0]
 
 ### Changed

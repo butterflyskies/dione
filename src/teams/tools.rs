@@ -1,6 +1,6 @@
 //! Teams-owned MCP parsing and receipt projection for single-use reply authority.
 
-use super::runtime::TeamsReplyAuthority;
+use super::{ReplyHandle, runtime::TeamsReplyAuthority};
 use crate::mcp::tool_registry::{
     McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
     ToolNameError,
@@ -63,9 +63,13 @@ impl McpTool for TeamsReplyTool {
                 serde_path_to_error::deserialize(arguments).map_err(|error| ToolCallError {
                     kind: ToolCallErrorKind::Arguments(Box::new(error)),
                 })?;
+            let handle =
+                ReplyHandle::parse(request.reply_handle).map_err(|error| ToolCallError {
+                    kind: ToolCallErrorKind::Arguments(Box::new(error)),
+                })?;
             let receipt = self
                 .authority
-                .reply(request.reply_handle, request.content)
+                .reply(&handle, request.content)
                 .await
                 .map_err(|error| ToolCallError {
                     kind: ToolCallErrorKind::Execution(Box::new(error)),

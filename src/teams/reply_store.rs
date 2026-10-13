@@ -1,7 +1,7 @@
 //! Bounded, owner-only persistence for authenticated Teams reply authority.
 
 use crate::teams::{
-    AdmissionPolicy, AuthenticatedConversationReference, AuthenticatedTeamsEnvelope,
+    AdmissionPolicy, AuthenticatedConversationReference, AuthenticatedTeamsEnvelope, ReplyHandle,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, Utc};
@@ -143,7 +143,7 @@ impl SealedReplyAuthority {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReplyAuthorityState {
     schema_version: u32,
-    pending: BTreeMap<String, SealedReplyAuthority>,
+    pending: BTreeMap<ReplyHandle, SealedReplyAuthority>,
 }
 
 impl Default for ReplyAuthorityState {
@@ -224,13 +224,13 @@ impl AsyncTeamsReplyStore {
         &self,
         key: TeamsEventKey,
         now: DateTime<Utc>,
-    ) -> Result<Option<String>, ReplyStoreError> {
+    ) -> Result<Option<ReplyHandle>, ReplyStoreError> {
         self.run(move |store| store.find_handle(&key, now)).await
     }
 
     pub(crate) async fn insert(
         &self,
-        handle: String,
+        handle: ReplyHandle,
         authority: SealedReplyAuthority,
         now: DateTime<Utc>,
     ) -> Result<StoreReceipt<()>, ReplyStoreError> {
@@ -240,7 +240,7 @@ impl AsyncTeamsReplyStore {
 
     pub(crate) async fn get(
         &self,
-        handle: String,
+        handle: ReplyHandle,
         now: DateTime<Utc>,
     ) -> Result<SealedReplyAuthority, ReplyStoreError> {
         self.run(move |store| store.get(&handle, now)).await
@@ -248,7 +248,7 @@ impl AsyncTeamsReplyStore {
 
     pub(crate) async fn take(
         &self,
-        handle: String,
+        handle: ReplyHandle,
         now: DateTime<Utc>,
     ) -> Result<StoreReceipt<SealedReplyAuthority>, ReplyStoreError> {
         self.run(move |store| store.take(&handle, now)).await
@@ -256,7 +256,7 @@ impl AsyncTeamsReplyStore {
 
     pub(crate) async fn discard(
         &self,
-        handle: String,
+        handle: ReplyHandle,
         now: DateTime<Utc>,
     ) -> Result<StoreReceipt<()>, ReplyStoreError> {
         self.run(move |store| store.discard(&handle, now)).await
@@ -341,7 +341,7 @@ impl TeamsReplyStore {
         &mut self,
         event_key: &TeamsEventKey,
         now: DateTime<Utc>,
-    ) -> Result<Option<String>, ReplyStoreError> {
+    ) -> Result<Option<ReplyHandle>, ReplyStoreError> {
         self.sync_pending_directory()?;
         Ok(self
             .state
@@ -353,7 +353,7 @@ impl TeamsReplyStore {
 
     pub(crate) fn get(
         &mut self,
-        handle: &str,
+        handle: &ReplyHandle,
         now: DateTime<Utc>,
     ) -> Result<SealedReplyAuthority, ReplyStoreError> {
         self.sync_pending_directory()?;
@@ -367,7 +367,7 @@ impl TeamsReplyStore {
 
     pub(crate) fn insert(
         &mut self,
-        handle: String,
+        handle: ReplyHandle,
         authority: SealedReplyAuthority,
         now: DateTime<Utc>,
     ) -> Result<StoreReceipt<()>, ReplyStoreError> {
@@ -398,7 +398,7 @@ impl TeamsReplyStore {
 
     pub(crate) fn take(
         &mut self,
-        handle: &str,
+        handle: &ReplyHandle,
         now: DateTime<Utc>,
     ) -> Result<StoreReceipt<SealedReplyAuthority>, ReplyStoreError> {
         self.transaction(|state| {
@@ -414,7 +414,7 @@ impl TeamsReplyStore {
 
     pub(crate) fn discard(
         &mut self,
-        handle: &str,
+        handle: &ReplyHandle,
         now: DateTime<Utc>,
     ) -> Result<StoreReceipt<()>, ReplyStoreError> {
         self.transaction(|state| {
@@ -534,11 +534,6 @@ impl TeamsReplyStore {
             ));
         }
         for (handle, authority) in &self.state.pending {
-            let uuid = handle
-                .strip_prefix("teams-")
-                .ok_or(ReplyStoreError::InvalidRecord("invalid reply handle"))?;
-            Uuid::parse_str(uuid)
-                .map_err(|_| ReplyStoreError::InvalidRecord("invalid reply handle"))?;
             authority.validate(&self.policy)?;
             if serde_json::to_vec(&(handle, authority))?.len() > MAX_RECORD_BYTES {
                 return Err(ReplyStoreError::InvalidRecord(
@@ -633,8 +628,57 @@ mod tests {
         SealedReplyAuthority::seal(&envelope, "app", now + chrono::TimeDelta::minutes(15))
     }
 
-    fn handle() -> String {
-        format!("teams-{}", Uuid::new_v4())
+    fn handle() -> ReplyHandle {
+        ReplyHandle::generate()
+    }
+
+    #[test]
+    fn literal_v1_handles_restore_exact_spelling_and_consume_once() {
+        let temp = TempDir::new().unwrap();
+        let path = state_dir(&temp);
+        let fixture = include_bytes!("../../tests/fixtures/teams/reply-authorities-v1.json");
+        let file = path.join(FILE_NAME);
+        std::fs::write(&file, fixture).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let now = Utc::now();
+        let handle = ReplyHandle::parse("teams-ABCDEF0123456789ABCDEF0123456789").unwrap();
+        let mut store = TeamsReplyStore::load(&path, policy()).unwrap();
+        assert_eq!(
+            store.find_handle(&authority(now).event_key, now).unwrap(),
+            Some(handle.clone())
+        );
+        let encoded = serde_json::to_value(&store.state).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::from_slice::<serde_json::Value>(fixture).unwrap()
+        );
+        assert!(matches!(
+            store.take(&handle, now).unwrap(),
+            StoreReceipt::Persisted(_)
+        ));
+        let mut restored = TeamsReplyStore::load(&path, policy()).unwrap();
+        assert!(matches!(
+            restored.take(&handle, now),
+            Err(ReplyStoreError::UnknownHandle)
+        ));
+    }
+
+    #[test]
+    fn persisted_malformed_handle_is_rejected_before_authority_is_exposed() {
+        let temp = TempDir::new().unwrap();
+        let path = state_dir(&temp);
+        let fixture = include_str!("../../tests/fixtures/teams/reply-authorities-v1.json");
+        let file = path.join(FILE_NAME);
+        std::fs::write(
+            &file,
+            fixture.replace("teams-ABCDEF0123456789ABCDEF0123456789", "teams-invalid"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            TeamsReplyStore::load(&path, policy()),
+            Err(ReplyStoreError::Json(_))
+        ));
     }
 
     #[test]

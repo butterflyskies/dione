@@ -1146,6 +1146,7 @@ mod tests {
         delivery_buffer::{BufferResult, DeliveryBuffer},
         mcp::notifications::IntoNotification,
         rate_limiter::{OverflowPolicy, RateLimitConfig, ScopeConfig},
+        teams::ReplyHandle,
         timestamp::Timestamp,
     };
     use serenity::model::id::{ChannelId, MessageId, UserId};
@@ -1257,8 +1258,8 @@ mod tests {
         impl crate::teams::runtime::TeamsReplyAuthority for HeldReply {
             fn reply<'a>(
                 &'a self,
-                _handle: &'a str,
-                _text: &'a str,
+                handle: &'a ReplyHandle,
+                text: &'a str,
             ) -> std::pin::Pin<
                 Box<
                     dyn std::future::Future<
@@ -1271,6 +1272,11 @@ mod tests {
                 >,
             > {
                 Box::pin(async move {
+                    assert_eq!(
+                        handle.as_str(),
+                        "teams-00000000-0000-4000-8000-000000000001"
+                    );
+                    assert_eq!(text, "resident reply");
                     self.started
                         .lock()
                         .expect("started lock")
@@ -1351,7 +1357,7 @@ mod tests {
             "method": "tools/call",
             "params": {
                 "name": "teams_reply",
-                "arguments": { "reply_handle": "opaque", "content": "resident reply" }
+                "arguments": { "reply_handle": "teams-00000000-0000-4000-8000-000000000001", "content": "resident reply" }
             }
         });
         client

@@ -13,6 +13,7 @@ use dione::{
     queue::AccessQueue,
     state::new_state,
     teams::{
+        ReplyHandle,
         edge::LiveReplyReceipt,
         runtime::{TeamsReplyAuthority, TeamsRuntimeError},
     },
@@ -130,7 +131,7 @@ struct CapturingTeamsReply {
 impl TeamsReplyAuthority for CapturingTeamsReply {
     fn reply<'a>(
         &'a self,
-        handle: &'a str,
+        handle: &'a ReplyHandle,
         text: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<LiveReplyReceipt, TeamsRuntimeError>> + Send + 'a>>
     {
@@ -138,7 +139,7 @@ impl TeamsReplyAuthority for CapturingTeamsReply {
             self.calls
                 .lock()
                 .expect("capture Teams reply")
-                .push((handle.to_owned(), text.to_owned()));
+                .push((handle.as_str().to_owned(), text.to_owned()));
             if self.reject_unknown_handle {
                 return Err(TeamsRuntimeError::UnknownReplyHandle);
             }
@@ -734,7 +735,7 @@ async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
             "params": {
                 "name": "teams_reply",
                 "arguments": {
-                    "reply_handle": "teams-opaque",
+                    "reply_handle": "teams-00000000-0000-4000-8000-000000000003",
                     "content": "resident speech",
                     "service_url": "https://caller-supplied.invalid",
                     "conversation_id": "caller-supplied"
@@ -747,7 +748,10 @@ async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(
         authority.calls.lock().unwrap().as_slice(),
-        &[("teams-opaque".to_owned(), "resident speech".to_owned())]
+        &[(
+            "teams-00000000-0000-4000-8000-000000000003".to_owned(),
+            "resident speech".to_owned()
+        )]
     );
     let text = response["result"]["content"][0]["text"]
         .as_str()
@@ -820,10 +824,23 @@ async fn teams_reply_boundary_preserves_errors_and_borrowed_text() {
     )
     .await
     .unwrap();
+    assert_eq!(response["error"]["code"], -32000);
+    assert!(authority.calls.lock().unwrap().is_empty());
+    let response = test_helpers::dispatch_request(
+        &server,
+        request(
+            json!({"reply_handle": "teams-00000000-0000-4000-8000-000000000003", "content": " \n"}),
+        ),
+    )
+    .await
+    .unwrap();
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(
         authority.calls.lock().unwrap().as_slice(),
-        &[(String::new(), " \n".to_owned())]
+        &[(
+            "teams-00000000-0000-4000-8000-000000000003".to_owned(),
+            " \n".to_owned()
+        )]
     );
 
     let failing = Arc::new(CapturingTeamsReply {
@@ -837,7 +854,7 @@ async fn teams_reply_boundary_preserves_errors_and_borrowed_text() {
         .expect("disjoint module tools");
     let response = test_helpers::dispatch_request(
         &server,
-        request(json!({"reply_handle": "expired", "content": "text"})),
+        request(json!({"reply_handle": "teams-00000000-0000-4000-8000-000000000004", "content": "text"})),
     )
     .await
     .unwrap();

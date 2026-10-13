@@ -725,7 +725,10 @@ mod tests {
         .expect("restore leased Activity reply authority");
 
         let receipt = bridge
-            .reply(reply_handle, "resident reply")
+            .reply(
+                &crate::teams::ReplyHandle::parse(reply_handle).unwrap(),
+                "resident reply",
+            )
             .await
             .expect("resident speech uses sealed authority");
         assert_eq!(receipt.incoming_activity_id, "activity/id");
@@ -769,7 +772,10 @@ mod tests {
         }
 
         let replay = bridge
-            .reply(reply_handle, "must not send twice")
+            .reply(
+                &crate::teams::ReplyHandle::parse(reply_handle).unwrap(),
+                "must not send twice",
+            )
             .await
             .expect_err("reply handle is single-use");
         assert!(matches!(
@@ -810,7 +816,10 @@ mod tests {
             .as_str()
             .expect("second opaque reply handle");
         let uncertain = bridge
-            .reply(second_handle, "simulate uncertain outcome")
+            .reply(
+                &crate::teams::ReplyHandle::parse(second_handle).unwrap(),
+                "simulate uncertain outcome",
+            )
             .await
             .expect_err("fixture Connector returns an error after recording POST");
         assert!(matches!(
@@ -820,7 +829,12 @@ mod tests {
             ))
         ));
         assert!(matches!(
-            bridge.reply(second_handle, "must not resend").await,
+            bridge
+                .reply(
+                    &crate::teams::ReplyHandle::parse(second_handle).unwrap(),
+                    "must not resend"
+                )
+                .await,
             Err(crate::teams::runtime::TeamsRuntimeError::UnknownReplyHandle)
         ));
         assert_eq!(fixture.replies.lock().expect("replies lock").len(), 2);
@@ -981,7 +995,11 @@ mod tests {
         poisoned.poison_pending_for_test();
         let token_count = fixture.token_forms.lock().expect("token forms lock").len();
         let reply_error = poisoned
-            .reply("unknown-handle", "reply")
+            .reply(
+                &crate::teams::ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000099")
+                    .unwrap(),
+                "reply",
+            )
             .await
             .expect_err("poisoned registry must return a tool error");
         assert!(matches!(

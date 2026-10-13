@@ -6,6 +6,7 @@ use crate::{
         McpTool, RegisteredTool, RegistrationErrorKind, ToolCallError, ToolDefinition, ToolName,
     },
     teams::{
+        ReplyHandle,
         edge::LiveReplyReceipt,
         runtime::{TeamsReplyAuthority, TeamsRuntimeError},
     },
@@ -71,12 +72,14 @@ struct ReplyAuthority {
 impl TeamsReplyAuthority for ReplyAuthority {
     fn reply<'a>(
         &'a self,
-        handle: &'a str,
+        handle: &'a ReplyHandle,
         text: &'a str,
     ) -> BoxFuture<'a, Result<LiveReplyReceipt, TeamsRuntimeError>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if handle != "retained" || self.consumed.swap(true, Ordering::SeqCst) {
+            if handle.as_str() != "teams-00000000-0000-4000-8000-000000000001"
+                || self.consumed.swap(true, Ordering::SeqCst)
+            {
                 return Err(TeamsRuntimeError::UnknownReplyHandle);
             }
             assert_eq!(text, "hello");
@@ -154,9 +157,11 @@ async fn teams_discovery_and_authority_cross_the_request_route() {
                 .any(|tool| tool["name"] == "teams_reply")
         );
         for arguments in [
-            json!({"reply_handle":"retained"}),
+            json!({"reply_handle":"teams-invalid","content":"hello"}),
+            json!({"reply_handle":"","content":"hello"}),
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001"}),
             json!({"reply_handle":1,"content":"hello"}),
-            json!({"reply_handle":"retained","content":false}),
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":false}),
         ] {
             let response = handle_request(&server, request("teams_reply", arguments))
                 .await
@@ -173,7 +178,7 @@ async fn teams_discovery_and_authority_cross_the_request_route() {
             &server,
             request(
                 "teams_reply",
-                json!({"reply_handle":"unknown","content":"hello"}),
+                json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000002","content":"hello"}),
             ),
         )
         .await
@@ -181,7 +186,7 @@ async fn teams_discovery_and_authority_cross_the_request_route() {
         assert!(unknown.get("error").is_some());
         let allowed = request(
             "teams_reply",
-            json!({"reply_handle":"retained","content":"hello"}),
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":"hello"}),
         );
         assert!(resident_request_allowed(&server.module_tools, &allowed));
         let response = handle_request(&server, allowed.clone())
@@ -206,7 +211,7 @@ async fn teams_reply_rejects_non_object_arguments_before_consuming_authority() {
         .with_module_tools(crate::teams::mcp_tools(Some(authority.clone())).expect("definition"))
         .expect("registration");
     for arguments in [
-        json!(["retained", "hello"]),
+        json!(["teams-00000000-0000-4000-8000-000000000001", "hello"]),
         Value::Null,
         json!("private supplied text"),
         json!(42),
@@ -228,7 +233,7 @@ async fn teams_reply_rejects_non_object_arguments_before_consuming_authority() {
         &server,
         request(
             "teams_reply",
-            json!({"reply_handle":"retained","content":"hello"}),
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":"hello"}),
         ),
     )
     .await
@@ -278,7 +283,7 @@ async fn fake_registration_uses_seat_and_resident_request_routes() {
         (
             request(
                 "teams_reply",
-                json!({"reply_handle":"retained","content":"hello"}),
+                json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":"hello"}),
             ),
             Some(
                 json!({"incoming_activity_id":"incoming","outgoing_activity_id":"outgoing","conversation_id":"conversation"}),
