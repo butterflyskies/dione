@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.63.1]
+
+### Fixed
+
+- Encode Claude channel metadata as strings while preserving original message
+  content and permission notifications. Structured values use compact JSON text.
+  Codex inbox records and Oh My Pi notifications retain their existing types.
+
 ## [0.63.0]
 
 ### Added

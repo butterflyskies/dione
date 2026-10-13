@@ -6,6 +6,7 @@ use super::{
 use crate::{attention::types::SourceKey, mcp::harness_wire::HarnessProtocol};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 pub(super) const ATTENTION_POLICY: AttentionPolicy = AttentionPolicy::Direct;
 
 struct ClaudeAdapter {
@@ -31,7 +32,31 @@ impl HarnessDelivery for ClaudeAdapter {
     }
     fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
-            self.output.write(value).await;
+            if value["method"] == "notifications/claude/channel" {
+                let mut notification = value.clone();
+                if let Some(meta) = notification["params"].get_mut("meta")
+                    && let Some(fields) = meta.as_object()
+                {
+                    let strings: BTreeMap<&str, String> = fields
+                        .iter()
+                        .map(|(key, value)| {
+                            let text = match value {
+                                Value::String(text) => text.clone(),
+                                Value::Null
+                                | Value::Bool(_)
+                                | Value::Number(_)
+                                | Value::Array(_)
+                                | Value::Object(_) => value.to_string(),
+                            };
+                            (key.as_str(), text)
+                        })
+                        .collect();
+                    *meta = json!(strings);
+                }
+                self.output.write(&notification).await;
+            } else {
+                self.output.write(value).await;
+            }
             Ok(())
         })
     }
@@ -80,6 +105,109 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::io::{AsyncBufReadExt, AsyncWrite, BufReader};
+
+    #[tokio::test]
+    async fn channel_metadata_uses_strings_without_changing_content() {
+        let (writer, reader) = tokio::io::duplex(4096);
+        let connection = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/claude/channel",
+            "params": {
+                "content": "original text\n\"quoted\" <source> 🛰",
+                "meta": {
+                    "chat_id": "42",
+                    "is_voice_message": true,
+                    "self_react": false,
+                    "count": 2,
+                    "evidence": {"verified": true, "source": "https://example.test/a"},
+                    "citation_locators": ["alpha", "beta"],
+                    "optional": null
+                }
+            }
+        });
+        connection.deliver(&notification).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let delivered: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            delivered,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel",
+                "params": {
+                    "content": "original text\n\"quoted\" <source> 🛰",
+                    "meta": {
+                        "chat_id": "42",
+                        "is_voice_message": "true",
+                        "self_react": "false",
+                        "count": "2",
+                        "evidence": "{\"source\":\"https://example.test/a\",\"verified\":true}",
+                        "citation_locators": "[\"alpha\",\"beta\"]",
+                        "optional": "null"
+                    }
+                }
+            })
+        );
+        assert_eq!(notification["params"]["meta"]["is_voice_message"], true);
+        assert_eq!(notification["params"]["meta"]["evidence"]["verified"], true);
+    }
+
+    #[tokio::test]
+    async fn channel_permission_notifications_preserve_their_contract() {
+        let (writer, reader) = tokio::io::duplex(4096);
+        let connection = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let mut lines = BufReader::new(reader).lines();
+        for behavior in ["allow", "deny"] {
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel/permission",
+                "params": {"request_id": "request-7", "behavior": behavior}
+            });
+            connection.deliver(&notification).await.unwrap();
+            let delivered: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(delivered, notification);
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_metadata_remains_optional() {
+        let (writer, reader) = tokio::io::duplex(4096);
+        let connection = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let mut lines = BufReader::new(reader).lines();
+        for params in [
+            json!({"content": "without metadata"}),
+            json!({"content": "empty metadata", "meta": {}}),
+            json!({"content": "text metadata", "meta": {"user": "a \"quoted\" name"}}),
+        ] {
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel",
+                "params": params
+            });
+            connection.deliver(&notification).await.unwrap();
+            let delivered: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(delivered, notification);
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_projection_does_not_change_other_notification_methods() {
+        let (writer, reader) = tokio::io::duplex(4096);
+        let connection = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/claude/channel/extension",
+            "params": {"content": "extension", "meta": {"enabled": true}}
+        });
+        connection.deliver(&notification).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let delivered: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(delivered, notification);
+    }
 
     struct FailedWriter {
         flushes: Arc<AtomicUsize>,
