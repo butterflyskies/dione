@@ -1337,7 +1337,7 @@ fn test_notification_has_no_id_field() {
         bells: None,
         bells_status: None,
     });
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     assert!(
         notif.get("id").is_none(),
         "notifications must not have an id field"
@@ -1369,7 +1369,7 @@ fn test_notification_attachment_metadata_present() {
         bells: None,
         bells_status: None,
     });
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     let meta = &notif["params"]["meta"];
     assert_eq!(meta["attachment_count"], "1");
     assert!(meta["attachments"].as_str().unwrap().contains("photo.png"));
@@ -1396,7 +1396,7 @@ fn test_notification_voice_flag_in_meta() {
         bells: None,
         bells_status: None,
     });
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     assert_eq!(notif["params"]["meta"]["is_voice_message"], true);
 }
 
@@ -1406,7 +1406,7 @@ fn test_permission_deny_uses_deny_behavior() {
         request_id: "req-xyz".to_string(),
         granted: false,
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     assert_eq!(notif["params"]["behavior"], "deny");
     assert_eq!(notif["method"], "notifications/claude/channel/permission");
 }
@@ -1434,7 +1434,7 @@ fn test_notification_message_snapshot() {
         bells: None,
         bells_status: None,
     });
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1448,7 +1448,7 @@ fn test_notification_reaction_snapshot() {
         emoji: "🎉".to_string(),
         self_react: false,
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1465,7 +1465,7 @@ fn test_notification_self_react_snapshot() {
         emoji: "✨".to_string(),
         self_react: true,
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1475,7 +1475,7 @@ fn test_notification_permission_response_snapshot() {
         request_id: "snap-req-42".to_string(),
         granted: true,
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1491,7 +1491,7 @@ fn test_notification_message_edit_snapshot() {
         thread_parent_id: None,
         reply_to_message_id: None,
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1507,7 +1507,7 @@ fn test_notification_message_edit_reply_snapshot() {
         thread_parent_id: None,
         reply_to_message_id: Some(MessageId::new(8888)),
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1518,7 +1518,7 @@ fn test_notification_message_delete_snapshot() {
         message_id: MessageId::new(2003),
         thread_parent_id: None,
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1545,7 +1545,7 @@ fn test_notification_message_in_thread_snapshot() {
         bells: None,
         bells_status: None,
     });
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1572,7 +1572,7 @@ fn test_notification_message_reply_snapshot() {
         bells: None,
         bells_status: None,
     });
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1597,7 +1597,7 @@ fn test_notification_message_reply_in_thread_snapshot() {
         bells: None,
         bells_status: None,
     });
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 
@@ -1606,7 +1606,7 @@ fn test_notification_message_reply_in_thread_snapshot() {
 #[test]
 fn test_trace_notification_format() {
     let event = NotificationEvent::Trace {
-        level: "DEBUG".to_string(),
+        level: tracing::Level::DEBUG,
         target: "dione::discord::events".to_string(),
         message: "reaction_add fired".to_string(),
         fields: vec![
@@ -1614,7 +1614,7 @@ fn test_trace_notification_format() {
             ("cached".to_string(), "None".to_string()),
         ],
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     assert_eq!(notif["method"], "notifications/claude/channel");
     assert_eq!(notif["params"]["meta"]["type"], "trace");
     assert_eq!(notif["params"]["meta"]["level"], "DEBUG");
@@ -1628,12 +1628,12 @@ fn test_trace_notification_format() {
 #[test]
 fn test_trace_notification_no_fields() {
     let event = NotificationEvent::Trace {
-        level: "INFO".to_string(),
+        level: tracing::Level::INFO,
         target: "dione".to_string(),
         message: "dione starting".to_string(),
         fields: vec![],
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     assert_eq!(notif["params"]["content"], "dione starting");
     assert_eq!(notif["params"]["meta"]["type"], "trace");
 }
@@ -1641,12 +1641,12 @@ fn test_trace_notification_no_fields() {
 #[test]
 fn test_trace_notification_snapshot() {
     let event = NotificationEvent::Trace {
-        level: "WARN".to_string(),
+        level: tracing::Level::WARN,
         target: "dione::mcp".to_string(),
         message: "something happened".to_string(),
         fields: vec![("key".to_string(), "value".to_string())],
     };
-    let notif = test_helpers::make_notification(event);
+    let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
 }
 

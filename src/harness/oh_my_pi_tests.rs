@@ -1,41 +1,25 @@
 use super::*;
 use crate::{
     discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
-    mcp::notifications::IntoNotification,
+    harness::test_support,
     timestamp::Timestamp,
 };
 use serenity::model::id::{ChannelId, MessageId, UserId};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[test]
-fn validates_envelope_and_preserves_nested_metadata() {
-    let valid = json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"hello","meta":{"evidence":[{"locator":{"message_id":"20"},"valid":true}],"optional":null}}});
-    assert_eq!(
-        ChannelEvent::parse(&valid).unwrap().notification(),
-        json!({"jsonrpc":"2.0","method":"notifications/dione/event","params":{"version":1,"content":"hello","meta":{"evidence":[{"locator":{"message_id":"20"},"valid":true}],"optional":null}}})
-    );
-    for invalid in [
-        Value::Null,
-        json!({"jsonrpc":"1.0","method":"notifications/claude/channel","params":{"content":"hello","meta":{}}}),
-        json!({"jsonrpc":"2.0","id":null,"method":"notifications/claude/channel","params":{"content":"hello","meta":{}}}),
-        json!({"jsonrpc":"2.0","method":"other","params":{"content":"hello","meta":{}}}),
-        json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":1,"meta":{}}}),
-        json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"hello","meta":[]}}),
-        json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"hello"}}),
-    ] {
-        assert!(ChannelEvent::parse(&invalid).is_err(), "{invalid}");
-    }
-    let permission = NotificationEvent::PermissionResponse {
+fn typed_permission_is_rejected_without_parsing_a_foreign_envelope() {
+    let permission = test_support::delivery(NotificationEvent::PermissionResponse {
         request_id: "request".into(),
         granted: true,
-    }
-    .into_notification();
+    });
     assert!(matches!(
-        ChannelEvent::parse(&permission),
+        notification(&permission),
         Err(ProjectionError {
             kind: ProjectionErrorKind::Permission
         })
     ));
+    assert!(notification(&test_support::text("allowed")).is_ok());
 }
 
 #[test]
@@ -83,18 +67,18 @@ fn projects_real_rendered_message_reaction_config_and_trace() {
         ),
         (
             NotificationEvent::Trace {
-                level: "info".into(),
+                level: tracing::Level::INFO,
                 target: "test".into(),
                 message: "ready".into(),
                 fields: vec![],
             },
-            json!({"version":1,"content":"ready","meta":{"type":"trace","level":"info","target":"test"}}),
+            json!({"version":1,"content":"ready","meta":{"type":"trace","level":"INFO","target":"test"}}),
         ),
     ];
     for (event, expected) in cases {
-        let rendered = event.into_notification();
+        let rendered = test_support::delivery(event);
         assert_eq!(
-            ChannelEvent::parse(&rendered).unwrap().notification(),
+            notification(&rendered).unwrap(),
             json!({"jsonrpc":"2.0","method":"notifications/dione/event","params":expected})
         );
     }
@@ -104,14 +88,13 @@ fn projects_real_rendered_message_reaction_config_and_trace() {
 async fn concurrent_response_and_event_are_complete_lines_and_rejection_writes_nothing() {
     let (writer, reader) = tokio::io::duplex(32);
     let connection = HarnessConnection::oh_my_pi_with_output(ProtocolOutput::new(writer));
-    let permission = NotificationEvent::PermissionResponse {
+    let permission = test_support::delivery(NotificationEvent::PermissionResponse {
         request_id: "no".into(),
         granted: true,
-    }
-    .into_notification();
+    });
     assert!(connection.deliver(&permission).await.is_err());
     let response = json!({"jsonrpc":"2.0","id":7,"result":{"content":[]}});
-    let event = json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"hello","meta":{"reply_to_message_id":"19"}}});
+    let event = test_support::text("hello");
     let read = async {
         let mut lines = BufReader::new(reader).lines();
         let mut values = Vec::new();
@@ -129,7 +112,7 @@ async fn concurrent_response_and_event_are_complete_lines_and_rejection_writes_n
     );
     delivered.unwrap();
     assert!(values.contains(&json!({"jsonrpc":"2.0","id":7,"result":{"content":[]}})));
-    assert!(values.contains(&json!({"jsonrpc":"2.0","method":"notifications/dione/event","params":{"version":1,"content":"hello","meta":{"reply_to_message_id":"19"}}})));
+    assert!(values.contains(&json!({"jsonrpc":"2.0","method":"notifications/dione/event","params":{"version":1,"content":"hello","meta":{"type":"trace","level":"INFO","target":"fixture"}}})));
 }
 
 #[test]
@@ -139,13 +122,16 @@ fn projects_real_coalesced_metadata() {
         message_id: MessageId::new(id),
         thread_parent_id: None,
     });
-    let Some(crate::coalesce::CoalesceResult::Coalesced(rendered)) =
-        crate::coalesce::coalesce(events.into(), None)
-    else {
-        panic!("two deletes must coalesce");
-    };
+    let [first, second] = events;
+    let rendered = crate::discord::delivery::batch(
+        &test_support::module(),
+        first,
+        vec![second],
+        test_support::context(),
+    )
+    .unwrap();
     assert_eq!(
-        ChannelEvent::parse(&rendered).unwrap().notification(),
+        notification(&rendered).unwrap(),
         json!({
             "jsonrpc":"2.0","method":"notifications/dione/event",
             "params":{"version":1,"content":"[events ch=10 n=2]\n\n!delete|20\n\n!delete|21\n","meta":{"chat_id":"10","type":"batch","format":"events_v1"}}
@@ -155,7 +141,7 @@ fn projects_real_coalesced_metadata() {
 
 #[test]
 fn projects_real_evidence_metadata() {
-    let rendered = NotificationEvent::MessageEdit {
+    let rendered = test_support::delivery(NotificationEvent::MessageEdit {
         chat_id: ChannelId::new(10),
         message_id: MessageId::new(20),
         user: "author".into(),
@@ -164,10 +150,9 @@ fn projects_real_evidence_metadata() {
         timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
         thread_parent_id: None,
         reply_to_message_id: None,
-    }
-    .into_notification();
+    });
     assert_eq!(
-        ChannelEvent::parse(&rendered).unwrap().notification(),
+        notification(&rendered).unwrap(),
         json!({
             "jsonrpc":"2.0","method":"notifications/dione/event",
             "params":{"version":1,"content":"claim [🔍=v2:claim:AAAAAAAAAAw]","meta":{

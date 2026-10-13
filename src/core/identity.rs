@@ -1,6 +1,6 @@
 //! Identities for configured module instances and their conversations.
 
-use std::num::NonZeroU64;
+use std::{fmt, num::NonZeroU64};
 use thiserror::Error;
 
 /// The provider namespace used by configured module instances.
@@ -62,6 +62,14 @@ enum LocalIdentity {
 }
 
 impl ConversationId {
+    /// Returns opaque text without interpreting numeric-looking values.
+    pub fn as_opaque(&self) -> Option<&str> {
+        match &self.0 {
+            LocalIdentity::Numeric(_) => None,
+            LocalIdentity::Opaque(value) => Some(value),
+        }
+    }
+
     /// Returns a numeric identity without interpreting opaque text.
     pub fn as_numeric(&self) -> Option<NonZeroU64> {
         match self.0 {
@@ -171,6 +179,14 @@ mod tests {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ActorId(LocalIdentity);
 impl ActorId {
+    /// Returns opaque text without interpreting numeric-looking values.
+    pub fn as_opaque(&self) -> Option<&str> {
+        match &self.0 {
+            LocalIdentity::Numeric(_) => None,
+            LocalIdentity::Opaque(value) => Some(value),
+        }
+    }
+
     /// Preserves a nonzero provider identifier.
     pub fn numeric(value: NonZeroU64) -> Self {
         Self(LocalIdentity::Numeric(value))
@@ -198,6 +214,14 @@ impl ActorId {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MessageId(LocalIdentity);
 impl MessageId {
+    /// Returns opaque text without interpreting numeric-looking values.
+    pub fn as_opaque(&self) -> Option<&str> {
+        match &self.0 {
+            LocalIdentity::Numeric(_) => None,
+            LocalIdentity::Opaque(value) => Some(value),
+        }
+    }
+
     /// Preserves a nonzero provider identifier.
     pub fn numeric(value: NonZeroU64) -> Self {
         Self(LocalIdentity::Numeric(value))
@@ -263,5 +287,32 @@ impl MessageRef {
     /// Borrows the provider-local identity.
     pub fn local(&self) -> &MessageId {
         &self.local
+    }
+}
+
+impl fmt::Display for ConversationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            LocalIdentity::Numeric(value) => value.fmt(formatter),
+            LocalIdentity::Opaque(value) => value.fmt(formatter),
+        }
+    }
+}
+
+impl fmt::Display for ActorId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            LocalIdentity::Numeric(value) => value.fmt(formatter),
+            LocalIdentity::Opaque(value) => value.fmt(formatter),
+        }
+    }
+}
+
+impl fmt::Display for MessageId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            LocalIdentity::Numeric(value) => value.fmt(formatter),
+            LocalIdentity::Opaque(value) => value.fmt(formatter),
+        }
     }
 }

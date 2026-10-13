@@ -15,10 +15,16 @@
 use crate::core::{ModuleSlotId, ProviderId};
 pub use crate::tracing_channel::TraceLevelController;
 use crate::{
+    attention::{
+        delivery::AttentionGuardFailure,
+        types::{Admission, DeliveryState},
+    },
     bell_rings::{BellEvaluator, render_bells},
-    coalesce::{CoalesceResult, coalesce},
     config::BellMode,
-    core::ModuleInstanceId,
+    core::{
+        ModuleInstanceId,
+        delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
+    },
     delivery_buffer::BufferResult,
     discord::{
         access::AccessCtx,
@@ -30,10 +36,9 @@ use crate::{
         scheduling::DeliveryBuffer,
         typing::TypingCtx,
     },
-    harness::{AttentionPolicy, HarnessConnection, ProtocolOutput},
+    harness::{AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput},
     mcp::{
         dispatch::call_tool,
-        notifications::IntoNotification,
         protocol::{initialize_response, tools_list_with_teams},
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
@@ -441,6 +446,7 @@ async fn run_with_input(
                     let flushed = delivery_buffer.flush_ready(now);
                     let outcome = deliver_flushed(
                         &notification_sink,
+                        delivery_buffer.module(),
                         flushed,
                         tz,
                         evidence_markers_enabled,
@@ -564,8 +570,14 @@ async fn run_with_input(
 
         // Channel closed — flush any remaining buffered events.
         let remaining = delivery_buffer.flush_all();
-        let outcome =
-            deliver_flushed(&notification_sink, remaining, tz, evidence_markers_enabled).await;
+        let outcome = deliver_flushed(
+            &notification_sink,
+            delivery_buffer.module(),
+            remaining,
+            tz,
+            evidence_markers_enabled,
+        )
+        .await;
         if !outcome.undelivered.is_empty() {
             tracing::error!(
                 dropped = outcome.undelivered.len(),
@@ -983,7 +995,7 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
 /// Outcome of attempting to deliver a batch of flushed events.
 struct DeliverOutcome {
     /// First error encountered, if any.
-    error: Option<String>,
+    error: Option<HarnessError>,
     /// Evidence events that could not be delivered due to a mid-FIFO sink
     /// error. The caller should re-buffer these to prevent silent drops.
     undelivered: Vec<NotificationEvent>,
@@ -998,7 +1010,7 @@ impl DeliverOutcome {
     }
 
     #[cfg(test)]
-    fn into_result(self) -> Result<(), String> {
+    fn into_result(self) -> Result<(), HarnessError> {
         match self.error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1006,92 +1018,62 @@ impl DeliverOutcome {
     }
 }
 
+fn presentation(tz: Option<chrono_tz::Tz>, evidence: bool) -> PresentationContext {
+    PresentationContext::new(
+        tz,
+        if evidence {
+            EvidenceVisibility::Enabled
+        } else {
+            EvidenceVisibility::Disabled
+        },
+    )
+}
+
 async fn deliver_flushed(
     sink: &HarnessConnection,
+    module: &ModuleInstanceId,
     events: Vec<NotificationEvent>,
     tz: Option<chrono_tz::Tz>,
     evidence_markers_enabled: bool,
 ) -> DeliverOutcome {
-    if events.is_empty() {
+    let mut iterator = events.iter().cloned();
+    let Some(first) = iterator.next() else {
         return DeliverOutcome::ok();
-    }
-
-    let event_count = events.len();
-
-    // The legacy coalesced format is intentionally compact and cannot carry
-    // author-bound structured evidence per event. If any delayed event bears
-    // evidence, preserve the entire FIFO as individual notifications at the
-    // normal flush deadline rather than silently erasing provenance.
-    if evidence_markers_enabled && events.iter().any(NotificationEvent::has_offered_evidence) {
-        tracing::debug!(
-            event_count,
-            "delivering evidence-bearing flush as individual FIFO notifications"
-        );
+    };
+    let context = presentation(tz, evidence_markers_enabled);
+    let delivery = match crate::discord::delivery::batch(module, first, iterator.collect(), context)
+    {
+        Ok(delivery) => delivery,
+        Err(error) => {
+            return DeliverOutcome {
+                error: Some(HarnessError::source(error)),
+                undelivered: events,
+            };
+        }
+    };
+    if evidence_markers_enabled
+        && events.iter().any(NotificationEvent::has_offered_evidence)
+        && let DeliveryKind::Ordinary { first, rest } = delivery.kind()
+    {
         let mut events = events;
-        let mut index = 0;
-        while index < events.len() {
-            // Clone to build the notification — the original stays in the
-            // Vec so it can be returned on failure.
-            let notification = events[index].clone().into_notification_with_evidence(true);
-            match sink
-                .deliver(&notification)
-                .await
-                .map_err(|error| error.to_string())
-            {
-                Ok(()) => index += 1,
-                Err(error) => {
-                    // Preserve the failed event AND the unattempted tail.
-                    let undelivered = events.split_off(index);
-                    tracing::warn!(
-                        remaining = undelivered.len(),
-                        "mid-FIFO sink error; preserving {} undelivered evidence events for requeue",
-                        undelivered.len()
-                    );
-                    return DeliverOutcome {
-                        error: Some(error),
-                        undelivered,
-                    };
-                }
+        for (index, event) in std::iter::once(first).chain(rest).enumerate() {
+            let single = Delivery::single(event.clone(), context);
+            if let Err(error) = sink.deliver(&single).await {
+                return DeliverOutcome {
+                    error: Some(error),
+                    undelivered: events.split_off(index),
+                };
             }
         }
         return DeliverOutcome::ok();
     }
-
-    match coalesce(events, tz) {
-        Some(CoalesceResult::Single(event)) => {
-            let notification = event.into_notification_with_evidence(evidence_markers_enabled);
-            if let Err(error) = sink
-                .deliver(&notification)
-                .await
-                .map_err(|error| error.to_string())
-            {
-                return DeliverOutcome {
-                    error: Some(error),
-                    undelivered: Vec::new(),
-                };
-            }
-        }
-        Some(CoalesceResult::Coalesced(notification)) => {
-            tracing::debug!(
-                event_count,
-                "coalesced {event_count} events into single delivery"
-            );
-            if let Err(error) = sink
-                .deliver(&notification)
-                .await
-                .map_err(|error| error.to_string())
-            {
-                return DeliverOutcome {
-                    error: Some(error),
-                    undelivered: Vec::new(),
-                };
-            }
-        }
-        None => {
-            // Empty — nothing to deliver.
-        }
+    match sink.deliver(&delivery).await {
+        Ok(()) => DeliverOutcome::ok(),
+        Err(error) => DeliverOutcome {
+            error: Some(error),
+            undelivered: Vec::new(),
+        },
     }
-    DeliverOutcome::ok()
 }
 
 struct MessageRateLimitKey {
@@ -1148,10 +1130,44 @@ fn extract_delay(event: &NotificationEvent, config: &crate::config::LoadedConfig
 pub mod test_helpers {
     use super::*;
 
-    /// Exposes `IntoNotification::into_notification` for unit testing notification format.
-    pub fn make_notification(event: NotificationEvent) -> Value {
-        use crate::mcp::notifications::IntoNotification;
-        event.into_notification()
+    /// Projects a test event through the current typed delivery and legacy codec.
+    pub fn make_notification(
+        event: NotificationEvent,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let module = crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord")?,
+            crate::core::ModuleSlotId::new("fixture")?,
+        );
+        let delivery = crate::discord::delivery::single(&module, event, presentation(None, true))?;
+        Ok(crate::codex::legacy_delivery::encode(
+            &delivery,
+            &crate::codex::LegacyDiscordScope::new(module),
+        )?)
+    }
+
+    /// Projects a nonempty batch through the current typed delivery and legacy codec.
+    pub fn make_batch(
+        events: Vec<NotificationEvent>,
+        tz: Option<chrono_tz::Tz>,
+    ) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut events = events.into_iter();
+        let Some(first) = events.next() else {
+            return Ok(None);
+        };
+        let module = crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord")?,
+            crate::core::ModuleSlotId::new("fixture")?,
+        );
+        let delivery = crate::discord::delivery::batch(
+            &module,
+            first,
+            events.collect(),
+            presentation(tz, true),
+        )?;
+        Ok(Some(crate::codex::legacy_delivery::encode(
+            &delivery,
+            &crate::codex::LegacyDiscordScope::new(module),
+        )?))
     }
 
     /// Exposes `tools_list` for unit testing tool discovery.
@@ -1190,7 +1206,7 @@ mod tests {
         config::{ChannelConfig, Config, LoadedConfig},
         delivery_buffer::BufferResult,
         discord::scheduling::DeliveryBuffer,
-        mcp::notifications::IntoNotification,
+        harness::test_support::FixtureNotification,
         rate_limiter::{OverflowPolicy, RateLimitConfig, ScopeConfig},
         timestamp::Timestamp,
     };
@@ -1552,7 +1568,16 @@ mod tests {
         for index in 0..6 {
             match buffer.buffer_event(evidence_message_event(index), Duration::from_millis(500)) {
                 BufferResult::Immediate(event) => {
-                    sink.deliver(&event.into_notification()).await.unwrap();
+                    sink.deliver(
+                        &crate::discord::delivery::single(
+                            buffer.module(),
+                            *event,
+                            presentation(None, true),
+                        )
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
                 }
                 BufferResult::Buffered => {
                     assert!(index >= 4, "only budget overflow may be delayed");
@@ -1569,7 +1594,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(500)).await;
         let overflow = buffer.flush_ready(tokio::time::Instant::now());
         assert_eq!(overflow.len(), 2);
-        let outcome = deliver_flushed(&sink, overflow, None, true).await;
+        let outcome = deliver_flushed(&sink, buffer.module(), overflow, None, true).await;
         assert!(outcome.undelivered.is_empty());
         outcome.into_result().unwrap();
 
@@ -1633,10 +1658,16 @@ mod tests {
             _ => unreachable!(),
         };
 
-        deliver_flushed(&sink, vec![event], None, false)
-            .await
-            .into_result()
-            .unwrap();
+        deliver_flushed(
+            &sink,
+            queue.legacy_scope().module(),
+            vec![event],
+            None,
+            false,
+        )
+        .await
+        .into_result()
+        .unwrap();
         let leased = queue
             .next_event(&consumer, Duration::ZERO, Duration::from_secs(60))
             .await
@@ -1768,16 +1799,13 @@ mod tests {
 
     #[test]
     fn immediate_buffer_result_dereferences_to_notification() {
-        // server.rs consumes a Immediate(Box<event>) as (*event).into_notification().
-        // Verify the dereference-then-consume pattern produces a well-formed notification
-        // with the correct channel ID.
         let mut buf = DeliveryBuffer::new(ModuleInstanceId::new(
             ProviderId::new("discord").unwrap(),
             ModuleSlotId::new("primary").unwrap(),
         ));
         let result = buf.buffer_event(message_event(42), Duration::from_millis(0));
         let notification = match result {
-            BufferResult::Immediate(event) => (*event).into_notification(),
+            BufferResult::Immediate(event) => (*event).fixture_notification(),
             BufferResult::FlushThenImmediate { .. } => {
                 panic!("delay=0 cannot require a preceding flush")
             }
@@ -1827,30 +1855,49 @@ async fn forward_ordinary(
     buffer: &mut DeliveryBuffer,
     evaluator: &Arc<BellEvaluator>,
     sink: &HarnessConnection,
-) -> Result<(), String> {
+) -> Result<(), HarnessError> {
     let event = prepare_bells(event, cfg, evaluator).await;
     let evidence = cfg.delivery.evidence_markers_enabled;
     let delay = extract_delay(&event, cfg);
     match buffer.buffer_event_with_evidence(event, delay, evidence) {
-        BufferResult::Immediate(event) => sink
-            .deliver(&(*event).into_notification_with_evidence(evidence))
-            .await
-            .map_err(|error| error.to_string()),
+        BufferResult::Immediate(event) => {
+            let delivery = match crate::discord::delivery::single(
+                buffer.module(),
+                (*event).clone(),
+                presentation(cfg.tz, evidence),
+            ) {
+                Ok(delivery) => delivery,
+                Err(error) => {
+                    buffer.requeue(vec![*event]);
+                    return Err(HarnessError::source(error));
+                }
+            };
+            sink.deliver(&delivery).await
+        }
         BufferResult::FlushThenImmediate { preceding, event } => {
-            let outcome = deliver_flushed(sink, preceding, cfg.tz, evidence).await;
+            let outcome = deliver_flushed(sink, buffer.module(), preceding, cfg.tz, evidence).await;
             buffer.requeue(outcome.undelivered);
             if let Some(error) = outcome.error {
                 buffer.requeue(vec![*event]);
                 return Err(error);
             }
-            sink.deliver(&(*event).into_notification_with_evidence(evidence))
-                .await
-                .map_err(|error| error.to_string())
+            let delivery = match crate::discord::delivery::single(
+                buffer.module(),
+                (*event).clone(),
+                presentation(cfg.tz, evidence),
+            ) {
+                Ok(delivery) => delivery,
+                Err(error) => {
+                    buffer.requeue(vec![*event]);
+                    return Err(HarnessError::source(error));
+                }
+            };
+            sink.deliver(&delivery).await
         }
         BufferResult::Buffered => Ok(()),
         BufferResult::Rejected { event, error } => {
             buffer.requeue(vec![*event]);
-            Err(error.to_string())
+            Err(HarnessError::source(error))
         }
     }
 }
@@ -1862,11 +1909,7 @@ async fn forward_attention_results(
     buffer: &mut DeliveryBuffer,
     evaluator: &Arc<BellEvaluator>,
     sink: &HarnessConnection,
-) -> Result<(), String> {
-    use crate::attention::{
-        delivery::AttentionGuardFailure,
-        types::{Admission, DeliveryState},
-    };
+) -> Result<(), HarnessError> {
     let mut results = results.into_iter();
     while let Some(mut result) = results.next() {
         let cfg = crate::config::load_config(&attention.resolver.state_dir);
@@ -1930,6 +1973,7 @@ async fn forward_attention_results(
                     BufferResult::FlushThenImmediate { preceding, event } => {
                         let outcome = deliver_flushed(
                             sink,
+                            buffer.module(),
                             preceding,
                             cfg.tz,
                             cfg.delivery.evidence_markers_enabled,
@@ -1945,72 +1989,37 @@ async fn forward_attention_results(
                         unreachable!("zero-delay events are immediate")
                     }
                 };
-                let NotificationEvent::Message(managed_message) = &event else {
-                    return Err("managed attention delivery lost its source message".to_owned());
+                let NotificationEvent::Message(managed_message) = event else {
+                    return Err(HarnessError::source(std::io::Error::other(
+                        "managed attention delivery lost its source message",
+                    )));
                 };
-                let module = attention.authority_module().clone();
-                let source = crate::core::MessageRef::new(
-                    crate::core::ConversationRef::new(
-                        module.clone(),
-                        crate::core::ConversationId::numeric(
-                            managed_message
-                                .chat_id
-                                .get()
-                                .try_into()
-                                .map_err(|_| "managed channel identity is zero")?,
-                        ),
-                    ),
-                    crate::core::MessageId::numeric(
-                        managed_message
-                            .message_id
-                            .get()
-                            .try_into()
-                            .map_err(|_| "managed message identity is zero")?,
-                    ),
-                );
-                let author = crate::core::ActorRef::new(
-                    module,
-                    crate::core::ActorId::numeric(
-                        managed_message
-                            .user_id
-                            .get()
-                            .try_into()
-                            .map_err(|_| "managed author identity is zero")?,
-                    ),
-                );
                 let directive = if result.record.actual == Admission::Prompt {
                     crate::attention::delivery::AttentionDirective::Prompt
                 } else {
                     crate::attention::delivery::AttentionDirective::NextTurn
                 };
-                let original_text = managed_message.content.clone();
-                let descriptor = crate::attention::delivery::AttentionDescriptor::new(
-                    &result.record.id,
+                let notification = Delivery::managed(
+                    crate::discord::delivery::message(
+                        attention.authority_module(),
+                        managed_message,
+                    ),
                     directive,
-                    &source,
-                    &author,
-                    &original_text,
+                    result.record.id.clone(),
+                    presentation(cfg.tz, cfg.delivery.evidence_markers_enabled),
                 );
-                let mut notification =
-                    event.into_notification_with_evidence(cfg.delivery.evidence_markers_enabled);
-                notification["params"]["meta"]["attention_delivery"] =
-                    serde_json::json!(if result.record.actual == Admission::Prompt {
-                        "prompt"
-                    } else {
-                        "next_turn"
-                    });
-                notification["params"]["meta"]["attention_record"] =
-                    serde_json::json!(result.record.id.as_str());
+                let Some(descriptor) = notification.attention() else {
+                    return Err(HarnessError::source(std::io::Error::other(
+                        "managed attention descriptor is unavailable",
+                    )));
+                };
                 // A managed event must remain a source-bound envelope; coalescing
                 // it with an ordinary event would erase its lifecycle fence.
                 match crate::attention::delivery::AttentionDeliveryGuard::check(
                     attention.as_ref(),
                     &descriptor,
                 ) {
-                    Ok(()) => sink
-                        .deliver(&notification)
-                        .await
-                        .map_err(|error| error.to_string())?,
+                    Ok(()) => sink.deliver(&notification).await?,
                     Err(AttentionGuardFailure::Unavailable) => {
                         attention.unknown("pending source authority is unavailable");
                         let mut deferred = Vec::with_capacity(results.len() + 1);
@@ -2056,7 +2065,6 @@ async fn attention_transition(
     admissions: &mut crate::attention::admission::AdmissionController,
     attention: &Arc<crate::attention::runtime::AttentionRuntime>,
 ) -> Vec<crate::attention::admission::AdmissionResult> {
-    use crate::attention::types::DeliveryState;
     let _publication = crate::config::attention_effect_guard().await;
     admissions.cancel_work();
     let incarnation = admissions.incarnation().to_owned();

@@ -17,3 +17,11 @@ pub use session::{
 
 mod selection;
 pub(crate) use selection::HarnessSelection;
+
+pub(crate) mod presentation;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+mod typed_delivery_tests;

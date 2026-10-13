@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.70.0]
+
+### Changed
+
+- Carry typed, scoped message observations through live delivery and every
+  harness adapter, with distinct nonempty ordinary batches, managed deliveries,
+  and operational controls.
+- Move host text presentation out of common event contracts and preserve
+  historical durable payloads through a private Codex compatibility encoder.
+- Preserve ordered evidence locators and concrete parser causes independently
+  of Discord SDK author binding.
+- Validate coordinator message, channel, and user identifiers before publication
+  so malformed pushes cannot terminate subsequent live notification delivery.
+- Breaking Rust API: migrate delivery interfaces, coordinator event identities,
+  and evidence parser errors to typed contracts; remove the old batch and
+  coalescing interfaces with their callers.
+
 ## [0.67.0]
 
 ### Changed

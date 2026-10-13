@@ -701,7 +701,7 @@ fn parse_enabled_sentex_handles(
     args: &Value,
     evidence_markers_enabled: bool,
 ) -> Result<SentexHandles, String> {
-    let handles = parse_tool_sentex_handles(args)?;
+    let handles = parse_tool_sentex_handles(args).map_err(|error| error.to_string())?;
     if evidence_markers_enabled {
         return Ok(handles);
     }

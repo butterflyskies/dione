@@ -6,7 +6,10 @@ use crate::{
         types::{RecordId, RecordIdError},
     },
     core::{
-        ActorId, ActorRef, ConversationId, ConversationRef, MessageId, MessageRef, ModuleInstanceId,
+        ActorId, ActorRef, ConversationId, ConversationRef, MessageId, MessageRef,
+        ModuleInstanceId,
+        delivery::DeliveryKind,
+        events::{ControlEvent, CoordinationNotice, OrdinaryEvent},
     },
 };
 use serde_json::Value;
@@ -115,4 +118,126 @@ pub(crate) fn decode_attention(
         author,
         original_text,
     )))
+}
+
+pub(crate) fn encode(
+    delivery: &crate::core::delivery::Delivery,
+    scope: &LegacyDiscordScope,
+) -> Result<Value, LegacyDeliveryError> {
+    validate_delivery(delivery, scope)?;
+    Ok(match crate::harness::presentation::project(delivery) {
+        crate::harness::presentation::Presentation::Channel(channel) => {
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":channel.content,"meta":channel.meta}})
+        }
+        crate::harness::presentation::Presentation::Permission { request, decision } => {
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/claude/channel/permission","params":{"request_id":request,"behavior":match decision {crate::core::events::PermissionDecision::Granted=>"allow",crate::core::events::PermissionDecision::Denied=>"deny"}}})
+        }
+    })
+}
+
+fn validate_delivery(
+    delivery: &crate::core::delivery::Delivery,
+    scope: &LegacyDiscordScope,
+) -> Result<(), LegacyDeliveryError> {
+    match delivery.kind() {
+        DeliveryKind::Ordinary { first, rest } => {
+            for event in std::iter::once(first).chain(rest) {
+                validate_event(event, scope)?;
+            }
+        }
+        DeliveryKind::Managed { message, .. } => validate_message(message, scope)?,
+        DeliveryKind::Control(ControlEvent::Coordination(notice)) => match notice.as_ref() {
+            CoordinationNotice::Done {
+                claimed,
+                responder,
+                reply,
+            } => {
+                validate_source(claimed, scope)?;
+                validate_actor(responder, scope)?;
+                validate_source(reply, scope)?;
+                if claimed.conversation() != reply.conversation() {
+                    return Err(field("coordination reply conversation"));
+                }
+            }
+            CoordinationNotice::Promoted { claimed } => validate_source(claimed, scope)?,
+        },
+        DeliveryKind::Control(
+            ControlEvent::Permission { .. }
+            | ControlEvent::Trace { .. }
+            | ControlEvent::ConfigurationRejected { .. },
+        ) => {}
+    }
+    Ok(())
+}
+fn validate_conversation(
+    conversation: &ConversationRef,
+    scope: &LegacyDiscordScope,
+) -> Result<(), LegacyDeliveryError> {
+    if conversation.module() != scope.module() || conversation.local().as_numeric().is_none() {
+        Err(field("legacy conversation scope"))
+    } else {
+        Ok(())
+    }
+}
+fn validate_source(
+    source: &MessageRef,
+    scope: &LegacyDiscordScope,
+) -> Result<(), LegacyDeliveryError> {
+    validate_conversation(source.conversation(), scope)?;
+    if source.local().as_numeric().is_none() {
+        Err(field("legacy message identity"))
+    } else {
+        Ok(())
+    }
+}
+fn validate_actor(actor: &ActorRef, scope: &LegacyDiscordScope) -> Result<(), LegacyDeliveryError> {
+    if actor.module() != scope.module() || actor.local().as_numeric().is_none() {
+        Err(field("legacy actor scope"))
+    } else {
+        Ok(())
+    }
+}
+fn validate_message(
+    message: &crate::core::events::MessageCreated,
+    scope: &LegacyDiscordScope,
+) -> Result<(), LegacyDeliveryError> {
+    validate_source(message.source(), scope)?;
+    validate_actor(message.author().actor(), scope)?;
+    if let Some(parent) = message.thread_parent() {
+        validate_conversation(parent, scope)?;
+    }
+    if let Some(target) = message.reply().target() {
+        validate_source(target, scope)?;
+        if target.conversation() != message.source().conversation() {
+            return Err(field("reply conversation"));
+        }
+    }
+    if let Some(author) = message.reply().author() {
+        validate_actor(author, scope)?;
+    }
+    Ok(())
+}
+fn validate_event(
+    event: &crate::core::events::OrdinaryEvent,
+    scope: &LegacyDiscordScope,
+) -> Result<(), LegacyDeliveryError> {
+    validate_source(event.source(), scope)?;
+    if let Some(parent) = event.thread_parent() {
+        validate_conversation(parent, scope)?;
+    }
+    match event {
+        OrdinaryEvent::Message(message) => validate_message(message, scope)?,
+        OrdinaryEvent::MessageEdited(edit) => {
+            validate_actor(edit.author(), scope)?;
+            if let Some(target) = edit.reply_target() {
+                validate_source(target, scope)?;
+                if target.conversation() != event.source().conversation() {
+                    return Err(field("reply conversation"));
+                }
+            }
+        }
+        OrdinaryEvent::ReactionAdded { author, .. } => validate_actor(author, scope)?,
+        OrdinaryEvent::MessageDeleted { .. } => {}
+    }
+    Ok(())
 }

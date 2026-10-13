@@ -583,9 +583,11 @@ impl Fixture {
 
     async fn drain(&mut self) -> Vec<Value> {
         let config = crate::config::load_config(&self.path);
+        let pending = self.buffer.flush_all();
         let flushed = deliver_flushed(
             &test_connection_for_queue(self.queue.clone()),
-            self.buffer.flush_all(),
+            self.buffer.module(),
+            pending,
             config.tz,
             config.delivery.evidence_markers_enabled,
         )
