@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "dione"
-version = "0.63.0"
+version = "0.65.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -15,9 +15,11 @@ categories = ["command-line-utilities"]
 
 [workspace.dependencies]
 png = "0.17.16"
+serde_path_to_error = "0.1"
 
 [dependencies]
 png.workspace = true
+serde_path_to_error.workspace = true
 arc-swap = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }

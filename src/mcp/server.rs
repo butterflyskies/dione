@@ -30,7 +30,8 @@ use crate::{
     mcp::{
         dispatch::call_tool,
         notifications::IntoNotification,
-        protocol::{initialize_response, tools_list_with_teams},
+        protocol::{initialize_response, tools_list},
+        tool_registry::{RegisteredTool, RegistrationError, ToolRegistry},
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
     no_rly::consent::ConsentGate,
@@ -50,8 +51,6 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-// ── Server struct ─────────────────────────────────────────────────────────────
-
 /// Runtime context for the MCP server.
 #[derive(Clone)]
 pub struct DioneServer {
@@ -67,15 +66,13 @@ pub struct DioneServer {
     pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
     pub attention: Arc<crate::attention::runtime::AttentionRuntime>,
-    pub teams_reply: Option<Arc<dyn crate::teams::runtime::TeamsReplyAuthority>>,
+    pub(super) module_tools: ToolRegistry,
 }
-
-// ── Construction ──────────────────────────────────────────────────────────────
 
 impl DioneServer {
     /// Builds the core server and awaits attention state initialization.
     /// The harness connection supplies delivery, protocol capabilities, and
-    /// the attention policy. Builders attach optional gateway and Teams services.
+    /// the attention policy. Builders attach optional gateway and module services.
     #[expect(
         clippy::too_many_arguments,
         reason = "these are the always-required core dependencies; optional wiring goes through the with_* builders instead of widening this list"
@@ -116,7 +113,7 @@ impl DioneServer {
             event_tx: None,
             ingress_ledger,
             attention,
-            teams_reply: None,
+            module_tools: ToolRegistry::default(),
         }
     }
 
@@ -126,12 +123,14 @@ impl DioneServer {
         self
     }
 
-    pub fn with_teams_reply(
+    /// Replaces the module tools after rejecting duplicate or reserved names.
+    /// The resulting registrations remain immutable while serving requests.
+    pub fn with_module_tools(
         mut self,
-        authority: Option<Arc<dyn crate::teams::runtime::TeamsReplyAuthority>>,
-    ) -> Self {
-        self.teams_reply = authority;
-        self
+        tools: Vec<RegisteredTool>,
+    ) -> Result<Self, RegistrationError> {
+        self.module_tools = ToolRegistry::new(&self.harness, tools)?;
+        Ok(self)
     }
 
     pub fn with_event_tx(mut self, event_tx: Option<mpsc::Sender<NotificationEvent>>) -> Self {
@@ -139,8 +138,6 @@ impl DioneServer {
         self
     }
 }
-
-// ── Context factory methods ───────────────────────────────────────────────────
 
 impl DioneServer {
     pub(crate) fn harness(&self) -> &HarnessConnection {
@@ -206,8 +203,6 @@ pub enum StdioExitPolicy {
     ShutdownProcess,
     DetachUntilCancellation,
 }
-
-// ── Entry point ───────────────────────────────────────────────────────────────
 
 /// Runs the MCP server: reads JSON-RPC from stdin, writes to stdout.
 ///
@@ -667,7 +662,6 @@ const RESIDENT_SOCIAL_TOOLS: &[&str] = &[
     "list_roles",
     "download_attachment",
     "reply",
-    "teams_reply",
     "react",
     "edit_message",
     "delete_message",
@@ -682,14 +676,16 @@ const RESIDENT_MAX_FRAME_BYTES: usize = 1024 * 1024;
 const RESIDENT_MAX_CONNECTIONS: usize = 4;
 const RESIDENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn resident_request_allowed(request: &Value) -> bool {
+fn resident_request_allowed(registry: &ToolRegistry, request: &Value) -> bool {
     match request.get("method").and_then(Value::as_str).unwrap_or("") {
         "initialize" | "notifications/initialized" => true,
         "tools/call" => request
             .pointer("/params/name")
             .and_then(Value::as_str)
             .is_some_and(|name| {
-                RESIDENT_QUEUE_TOOLS.contains(&name) || RESIDENT_SOCIAL_TOOLS.contains(&name)
+                RESIDENT_QUEUE_TOOLS.contains(&name)
+                    || RESIDENT_SOCIAL_TOOLS.contains(&name)
+                    || registry.resident_allowed(name)
             }),
         _ => false,
     }
@@ -763,7 +759,7 @@ async fn serve_resident_connection(
                 continue;
             }
         };
-        if !resident_request_allowed(&request) {
+        if !resident_request_allowed(&server.module_tools, &request) {
             let id = request.get("id").cloned().unwrap_or(Value::Null);
             writer.write(
                     &json!({
@@ -782,9 +778,10 @@ async fn serve_resident_connection(
     Ok(())
 }
 
-/// Serve the minimum resident queue/publication API on an operator-owned Unix
-/// socket. The socket has no Discord ingress stream and intentionally omits
-/// configuration, access-control, diagnostics, and arbitrary messaging tools.
+/// Serves the resident control API on an operator-owned Unix socket.
+///
+/// Permits the fixed queue and social tool allowlists and explicitly
+/// resident-enabled module registrations. Rejects other methods and tools.
 pub async fn run_resident_control(
     server: Arc<DioneServer>,
     socket_path: Utf8PathBuf,
@@ -858,23 +855,14 @@ pub async fn run_resident_control(
     Ok(())
 }
 
-// ── Request dispatch ──────────────────────────────────────────────────────────
-
 async fn handle_request(server: &DioneServer, req: Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!({}));
 
-    // Notifications (no id) from client — process but don't respond.
-    let is_notification = id.is_none();
-
     let result = dispatch(server, method, params).await;
 
-    if is_notification {
-        return None;
-    }
-
-    let id = id.unwrap();
+    let id = id?;
     Some(match result {
         Ok(v) => json!({ "jsonrpc": "2.0", "id": id, "result": v }),
         Err(msg) => json!({
@@ -887,24 +875,18 @@ async fn handle_request(server: &DioneServer, req: Value) -> Option<Value> {
 
 async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<Value, String> {
     match method {
-        // ── MCP lifecycle ─────────────────────────────────────────────────────
         "initialize" => Ok(initialize_response(
             &server.harness,
             params.get("protocolVersion").and_then(Value::as_str),
         )),
         "notifications/initialized" => Ok(json!({})),
-
-        // ── Tool discovery ────────────────────────────────────────────────────
         "tools/list" => {
             let config = crate::config::load_config(&server.state_dir);
-            Ok(tools_list_with_teams(
-                &server.harness,
-                config.delivery.evidence_markers_enabled,
-                server.teams_reply.is_some(),
-            ))
+            let mut response =
+                tools_list(&server.harness, config.delivery.evidence_markers_enabled);
+            server.module_tools.append_definitions(&mut response);
+            Ok(response)
         }
-
-        // ── Tool invocation ───────────────────────────────────────────────────
         "tools/call" => {
             let tool_name = params
                 .get("name")
@@ -913,8 +895,6 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             call_tool(server, tool_name, arguments).await
         }
-
-        // ── Permission relay (inbound from Claude Code) ──────────────────────
         "notifications/claude/channel/permission_request"
             if server.harness.protocol().permission_relay() =>
         {
@@ -963,13 +943,6 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
     }
 }
 
-// ── Notification helpers ─────────────────────────────────────────────────────
-
-/// Deliver flushed events, coalescing multiple events into a single envelope.
-///
-/// Single events pass through as individual notifications. Multiple events
-/// are coalesced into a single batched notification so the LLM receives one
-/// prompt injection per batch window instead of N.
 /// Outcome of attempting to deliver a batch of flushed events.
 struct DeliverOutcome {
     /// First error encountered, if any.
@@ -1126,12 +1099,7 @@ fn extract_delay_ms(event: &NotificationEvent, config: &crate::config::LoadedCon
     }
 }
 
-// ── Test helpers ─────────────────────────────────────────────────────────────
-
 /// Test helpers that expose internal functions through the crate's public API.
-///
-/// Always compiled (zero-cost: only re-exports existing functions for
-/// testability).
 pub mod test_helpers {
     use super::*;
 
@@ -1190,14 +1158,18 @@ mod tests {
                 "method": "tools/call",
                 "params": { "name": name, "arguments": {} }
             });
-            assert!(resident_request_allowed(&allowed), "{name} must be allowed");
+            assert!(
+                resident_request_allowed(&ToolRegistry::default(), &allowed),
+                "{name} must be allowed"
+            );
         }
         let denied = json!({
             "method": "tools/call",
             "params": { "name": "reload_config", "arguments": {} }
         });
-        assert!(!resident_request_allowed(&denied));
+        assert!(!resident_request_allowed(&ToolRegistry::default(), &denied));
         assert!(!resident_request_allowed(
+            &ToolRegistry::default(),
             &json!({ "method": "tools/list" })
         ));
     }
@@ -1221,7 +1193,6 @@ mod tests {
                 "list_roles",
                 "download_attachment",
                 "reply",
-                "teams_reply",
                 "react",
                 "edit_message",
                 "delete_message",
@@ -1352,7 +1323,8 @@ mod tests {
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         )
         .await
-        .with_teams_reply(Some(authority));
+        .with_module_tools(crate::teams::mcp_tools(Some(authority)).expect("valid Teams tool"))
+        .expect("disjoint tool registrations");
         let cancel = CancellationToken::new();
         let mut listener = tokio::spawn(run_resident_control(
             Arc::new(server),
@@ -2046,3 +2018,7 @@ pub(super) fn test_codex_connection() -> (tempfile::TempDir, HarnessConnection) 
 #[cfg(test)]
 #[path = "harness_tests.rs"]
 mod harness_tests;
+
+#[cfg(test)]
+#[path = "registration_tests.rs"]
+mod registration_tests;

@@ -12,4 +12,4 @@ pub(crate) use auth::{
     AuthenticatedConversationReference, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest,
     authenticate_activity, correlated_reply, parse_connector_metadata,
 };
-pub(crate) use tools::{call_reply_tool, reply_tool_definition};
+pub use tools::mcp_tools;

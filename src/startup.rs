@@ -246,7 +246,13 @@ pub async fn run() -> Result<(), StartupError> {
         let authority: Arc<dyn TeamsReplyAuthority> = prepared.bridge.clone();
         authority
     });
-    let server = Arc::new(server.with_teams_reply(teams_reply));
+    let tools =
+        crate::teams::mcp_tools(teams_reply).map_err(StartupErrorKind::ModuleToolDefinition)?;
+    let server = Arc::new(
+        server
+            .with_module_tools(tools)
+            .map_err(StartupErrorKind::ModuleToolRegistration)?,
+    );
 
     let teams_handle = if let Some(prepared) = &teams {
         let bridge = prepared.bridge.clone();

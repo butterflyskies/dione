@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.65.0]
+
+### Changed
+
+- Register Teams MCP tools through an immutable module-owned registry with validated
+  names, startup collision checks, and explicit resident access.
+- Breaking Rust API: replace `DioneServer::with_teams_reply` with fallible
+  `with_module_tools(teams::mcp_tools(...))` composition and concrete startup errors.
+- Reject non-object Teams reply arguments before consuming reply authority.
+
 ## [0.63.0]
 
 ### Added

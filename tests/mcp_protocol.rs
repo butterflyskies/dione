@@ -33,8 +33,6 @@ use tokio::{
     task::JoinHandle,
 };
 
-// ── Test fixture ──────────────────────────────────────────────────────────────
-
 fn temp_state_dir() -> (TempDir, camino::Utf8PathBuf) {
     let dir = TempDir::new().unwrap();
     let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
@@ -253,8 +251,6 @@ async fn permission_http(
         .build();
     (Arc::new(http), requests, server)
 }
-
-// ── Initialize handshake ──────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn harness_contract_initialize_capabilities() {
@@ -520,8 +516,6 @@ async fn test_initialize_unknown_protocol_falls_back_to_latest_supported() {
     assert_eq!(resp["result"]["protocolVersion"], "2025-11-25");
 }
 
-// ── tools/list ────────────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn test_tools_list_contains_expected_tools() {
     let list = test_helpers::get_tools_list();
@@ -676,8 +670,6 @@ async fn test_tools_list_dispatch() {
     );
 }
 
-// ── Invalid method ─────────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn test_unknown_method_returns_error() {
     let (_dir, state_dir) = temp_state_dir();
@@ -704,8 +696,6 @@ async fn test_unknown_method_returns_error() {
     );
 }
 
-// ── Client notification (no id) ───────────────────────────────────────────────
-
 #[tokio::test]
 async fn test_client_notification_no_response() {
     let (_dir, state_dir) = temp_state_dir();
@@ -725,15 +715,16 @@ async fn test_client_notification_no_response() {
     );
 }
 
-// ── tools/call — gate rejection path ─────────────────────────────────────────
-
 #[tokio::test]
 async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
     let (_dir, state_dir) = temp_state_dir();
     let authority = Arc::new(CapturingTeamsReply::default());
     let server = make_server(&state_dir)
         .await
-        .with_teams_reply(Some(authority.clone()));
+        .with_module_tools(
+            dione::teams::mcp_tools(Some(authority.clone())).expect("valid Teams definition"),
+        )
+        .expect("disjoint module tools");
     let response = test_helpers::dispatch_request(
         &server,
         json!({
@@ -791,38 +782,33 @@ async fn teams_reply_boundary_preserves_errors_and_borrowed_text() {
         response["error"],
         json!({
             "code": -32000,
-            "message": "Teams reply authority is unavailable"
+            "message": "unknown tool: teams_reply"
         })
     );
 
     let authority = Arc::new(CapturingTeamsReply::default());
-    let server = server.with_teams_reply(Some(authority.clone()));
-    for (arguments, message) in [
-        (json!({}), "missing reply_handle"),
-        (
-            json!({"reply_handle": null, "content": 1}),
-            "missing reply_handle",
-        ),
-        (
-            json!({"reply_handle": 1, "content": "text"}),
-            "missing reply_handle",
-        ),
-        (json!({"reply_handle": "handle"}), "missing content"),
-        (
-            json!({"reply_handle": "handle", "content": null}),
-            "missing content",
-        ),
-        (
-            json!({"reply_handle": "handle", "content": 1}),
-            "missing content",
-        ),
+    let server = server
+        .with_module_tools(
+            dione::teams::mcp_tools(Some(authority.clone())).expect("valid Teams definition"),
+        )
+        .expect("disjoint module tools");
+    for arguments in [
+        json!({}),
+        json!({"reply_handle": null, "content": 1}),
+        json!({"reply_handle": 1, "content": "text"}),
+        json!({"reply_handle": "handle"}),
+        json!({"reply_handle": "handle", "content": null}),
+        json!({"reply_handle": "handle", "content": 1}),
     ] {
         let response = test_helpers::dispatch_request(&server, request(arguments))
             .await
             .unwrap();
-        assert_eq!(
-            response["error"],
-            json!({"code": -32000, "message": message})
+        assert_eq!(response["error"]["code"], -32000);
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .expect("error message")
+                .starts_with("tool call failed: invalid arguments:")
         );
         assert!(response.get("result").is_none());
     }
@@ -844,7 +830,11 @@ async fn teams_reply_boundary_preserves_errors_and_borrowed_text() {
         reject_unknown_handle: true,
         ..Default::default()
     });
-    let server = server.with_teams_reply(Some(failing.clone()));
+    let server = server
+        .with_module_tools(
+            dione::teams::mcp_tools(Some(failing.clone())).expect("valid Teams definition"),
+        )
+        .expect("disjoint module tools");
     let response = test_helpers::dispatch_request(
         &server,
         request(json!({"reply_handle": "expired", "content": "text"})),
@@ -855,7 +845,7 @@ async fn teams_reply_boundary_preserves_errors_and_borrowed_text() {
         response["error"],
         json!({
             "code": -32000,
-            "message": "teams reply handle is unknown or already consumed"
+            "message": "tool call failed: execution failed: teams reply handle is unknown or already consumed"
         })
     );
     assert!(response.get("result").is_none());
@@ -1216,8 +1206,6 @@ async fn test_tools_call_missing_tool_name_returns_error() {
     );
 }
 
-// ── list_access_requests tool — empty queue ───────────────────────────────────
-
 #[tokio::test]
 async fn test_tools_call_list_access_requests_empty() {
     let (_dir, state_dir) = temp_state_dir();
@@ -1293,8 +1281,6 @@ async fn test_bind_codex_thread_updates_live_binding() {
         "binding the current thread again must not notify the delivery worker"
     );
 }
-
-// ── Notification format tests ─────────────────────────────────────────────────
 
 // Semantic property tests — wire format is pinned by snapshots below.
 
@@ -1392,8 +1378,6 @@ fn test_permission_deny_uses_deny_behavior() {
     assert_eq!(notif["params"]["behavior"], "deny");
     assert_eq!(notif["method"], "notifications/claude/channel/permission");
 }
-
-// ── Snapshot tests ────────────────────────────────────────────────────────────
 
 #[test]
 fn test_notification_message_snapshot() {
@@ -1504,8 +1488,6 @@ fn test_notification_message_delete_snapshot() {
     insta::assert_json_snapshot!(notif);
 }
 
-// ── Snapshot: message with thread_parent_id present ─────────────────────────
-
 #[test]
 fn test_notification_message_in_thread_snapshot() {
     let event = NotificationEvent::Message(MessageEvent {
@@ -1530,8 +1512,6 @@ fn test_notification_message_in_thread_snapshot() {
     let notif = test_helpers::make_notification(event);
     insta::assert_json_snapshot!(notif);
 }
-
-// ── Snapshot: message with reply_to_message_id present ────────────────────────
 
 #[test]
 fn test_notification_message_reply_snapshot() {
@@ -1583,8 +1563,6 @@ fn test_notification_message_reply_in_thread_snapshot() {
     insta::assert_json_snapshot!(notif);
 }
 
-// ── Trace notification tests ─────────────────────────────────────────────────
-
 #[test]
 fn test_trace_notification_format() {
     let event = NotificationEvent::Trace {
@@ -1631,8 +1609,6 @@ fn test_trace_notification_snapshot() {
     let notif = test_helpers::make_notification(event);
     insta::assert_json_snapshot!(notif);
 }
-
-// ── Diagnostics tool tests ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_get_version_returns_current_version() {
@@ -1715,8 +1691,6 @@ async fn test_set_trace_level_missing_filter_param() {
     assert!(resp["error"].is_object());
 }
 
-// ── Permission request handler tests ─────────────────────────────────────────
-
 #[tokio::test]
 async fn test_permission_request_ignores_missing_ids_but_relays_valid_id() {
     let (_dir, state_dir) = temp_state_dir();
@@ -1788,8 +1762,6 @@ async fn test_permission_request_ignores_missing_ids_but_relays_valid_id() {
         "perm:deny:perm-123"
     );
 }
-
-// ── no_rly tool dispatch tests ───────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_no_rly_unknown_handle_errors() {
@@ -1915,8 +1887,6 @@ async fn test_no_rly_condense_and_vacuum_empty_journal() {
     assert_eq!(parsed["dropped_summaries"], 0);
     assert_eq!(parsed["kept"], 0);
 }
-
-// ── suppress_ping tests ─────────────────────────────────────────────────────
 
 #[test]
 fn test_reply_tool_schema_includes_suppress_ping() {
@@ -2234,8 +2204,6 @@ async fn test_reply_suppress_ping_false_passes_gate_with_configured_channel() {
     insta::assert_json_snapshot!(resp["result"]);
 }
 
-// ── no_rly v2: bounce dispatch + fail-closed + filter typing ───────────────────
-
 /// A blocking config with channel 42 permitted and "straightforward" as a
 /// block-tier tell.
 const BLOCKING_CONFIG: &str = r#"
@@ -2350,8 +2318,6 @@ async fn test_no_rly_stats_rejects_wrong_type_filter() {
         "the error must name the offending argument, got: {msg}"
     );
 }
-
-// ── missing-access boundary tests ────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_fetch_messages_preserves_discord_missing_access_after_gate() {
