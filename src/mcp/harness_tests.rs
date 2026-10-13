@@ -80,8 +80,10 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        None,
     )
-    .await;
+    .await
+    .expect("Discord reply registration");
     let initialize = dispatch(
         &server,
         "initialize",
@@ -196,8 +198,10 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
             connection,
             Arc::new(ConsentGate::new(&path)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            None,
         )
-        .await,
+        .await
+        .expect("Discord reply registration"),
     );
     let (events, receiver) = mpsc::channel(4);
     let cancel = CancellationToken::new();
@@ -278,8 +282,10 @@ async fn oh_my_pi_ordinary_mcp_tools_remain_available() {
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        None,
     )
-    .await;
+    .await
+    .expect("Discord reply registration");
     let initialized = dispatch(
         &server,
         "initialize",

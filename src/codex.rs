@@ -2367,8 +2367,10 @@ mod tests {
             crate::harness::HarnessConnection::codex(queue.clone(), binding_tx),
             Arc::new(crate::no_rly::consent::ConsentGate::new(path)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            None,
         )
-        .await;
+        .await
+        .expect("Discord reply registration");
         (server, binding_rx)
     }
 

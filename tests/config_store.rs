@@ -50,8 +50,10 @@ async fn make_server(state_dir: &Utf8PathBuf) -> DioneServer {
         HarnessConnection::claude(),
         Arc::new(ConsentGate::new(state_dir)),
         Arc::new(dione::ingress_ledger::IngressLedger::new()),
+        None,
     )
     .await
+    .expect("Discord reply registration")
 }
 
 fn config_projection(config: &LoadedConfig) -> Value {

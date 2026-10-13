@@ -117,8 +117,10 @@ async fn make_server_with_connection(
         harness,
         Arc::new(ConsentGate::new(state_dir)),
         Arc::new(dione::ingress_ledger::IngressLedger::new()),
+        None,
     )
     .await
+    .expect("Discord reply registration")
 }
 
 #[derive(Default)]

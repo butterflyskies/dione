@@ -522,8 +522,10 @@ impl Fixture {
             test_connection_for_queue(self.queue.clone()),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&self.path)),
             self.attention.resolver.ledger.clone(),
+            None,
         )
-        .await;
+        .await
+        .expect("Discord reply registration");
         server.attention = self.attention.clone();
         super::test_helpers::dispatch_request(
             &server,

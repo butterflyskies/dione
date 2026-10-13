@@ -234,10 +234,11 @@ pub async fn run() -> Result<(), StartupError> {
         session.connection(),
         Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
         ingress_ledger,
+        Some(event_tx.clone()),
     )
     .await
-    .with_presence(server_presence)
-    .with_event_tx(Some(event_tx.clone()));
+    .map_err(StartupErrorKind::ModuleToolDefinition)?
+    .with_presence(server_presence);
 
     let running_session = session
         .start(&config.delivery, server.attention.clone(), cancel.clone())

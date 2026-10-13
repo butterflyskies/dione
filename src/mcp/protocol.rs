@@ -1,7 +1,10 @@
 //! MCP protocol responses: initialize handshake and tool list.
 
 use crate::{
-    discord::presence::{ActivityType, OnlineStatus},
+    discord::{
+        presence::{ActivityType, OnlineStatus},
+        tool_arguments::sentex_handles_schema,
+    },
     harness::HarnessConnection,
 };
 use serde_json::{Value, json};
@@ -38,20 +41,6 @@ pub(crate) fn tools_list(harness: &HarnessConnection, evidence_markers_enabled: 
     let mut response = json!({
         "tools": [
             tool("attention", "Recipient-local attention controls: status/configure, authorized source review/retrieval and feedback, offline replay/fitting, held-out evaluation and explicit digest promotion/rollback. Configure replaces settings from status. No command is accepted from Discord message text; this authenticated seat supplies recipient identity.", crate::attention::control::schema()),
-            tool("reply", "Send a reply to a Discord channel or DM. A contradictionary block-tier match does not send: the message is held under a single-use handle and the error names the matched pattern(s) plus the handle. Act on it with no_rly (send verbatim), rephrase (replacement, re-checked), or ignore it to let it expire. An auto-tier match is rewritten to its replacement and sent; the result lists each rewrite under auto_rewrites (`auto: <match> → <replace>`).", json!({
-                "type": "object",
-                "required": ["channel_id", "content"],
-                "properties": {
-                    "suppress_embeds": { "type": "boolean", "description": "Suppress Discord link previews (default: false)" },
-                    "channel_id": { "type": "string", "description": "Discord channel ID" },
-                    "content": { "type": "string", "description": "Message content" },
-                    "reply_to_message_id": { "type": "string", "description": "Optional message ID to reply to" },
-                    "suppress_ping": { "type": "boolean", "description": "When true, the reply will not ping the user being replied to (default: false)" },
-                    "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass for this send. Every bypass is audited. This does not bypass the contradictionary; use the no_rly(handle) tool for that." },
-                    "claim_handles": sentex_handles_schema("Claims asserted by this message"),
-                    "citation_handles": sentex_handles_schema("Claims cited as support or context")
-                }
-            })),
             tool("no_rly", "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry. Ordering: the message lands when released, not at its original position in the conversation.", json!({
                 "type": "object",
                 "required": ["handle"],
@@ -460,7 +449,7 @@ pub(crate) fn tools_list(harness: &HarnessConnection, evidence_markers_enabled: 
     }
     if !evidence_markers_enabled && let Some(tools) = response["tools"].as_array_mut() {
         for tool in tools {
-            if matches!(tool["name"].as_str(), Some("reply" | "send_dm"))
+            if matches!(tool["name"].as_str(), Some("send_dm"))
                 && let Some(properties) = tool["inputSchema"]["properties"].as_object_mut()
             {
                 properties.remove("claim_handles");
@@ -476,23 +465,6 @@ pub(crate) fn tool(name: &str, description: &str, input_schema: Value) -> Value 
         "name": name,
         "description": description,
         "inputSchema": input_schema,
-    })
-}
-
-fn sentex_handles_schema(role_description: &str) -> Value {
-    json!({
-        "type": "array",
-        "maxItems": crate::evidence::MAX_SENTEX_REFS,
-        "items": {
-            "type": "string",
-            "pattern": "^[1-9][0-9]*$",
-            "maxLength": 20
-        },
-        "description": format!(
-            "{role_description}. Canonical positive decimal u64 strings naming opaque Vaelii sentex handles; JSON numbers are rejected to avoid precision loss. Dione transports the role and handle in terminal [🔍=v2:<role>:<token>] locators after pre-send hooks. At most {} claim and citation handles combined and {} aggregate marker bytes. A locator is author-offered metadata, not verification or truth.",
-            crate::evidence::MAX_SENTEX_REFS,
-            crate::evidence::MAX_SENTEX_MARKER_BYTES,
-        )
     })
 }
 
@@ -538,7 +510,7 @@ mod tests {
         for enabled in [false, true] {
             let (_queue_dir, harness) = crate::mcp::server::test_codex_connection();
             let list = tools_list(&harness, enabled);
-            for name in ["reply", "send_dm"] {
+            for name in ["send_dm"] {
                 let tool = list["tools"]
                     .as_array()
                     .unwrap()
