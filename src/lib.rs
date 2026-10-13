@@ -9,6 +9,7 @@ pub mod config_store;
 pub mod config_watcher;
 pub mod contradictionary;
 pub mod coordination;
+pub mod core;
 pub(crate) mod delivery;
 pub mod delivery_buffer;
 pub mod discord;

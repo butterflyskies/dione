@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.64.0]
+
+### Changed
+
+- Scope scheduling queues and immediate-delivery budgets by provider, configured
+  module instance, and conversation. Discord owns notification classification.
+- Breaking Rust API: the generic delivery buffer accepts adapter-owned events and
+  typed durations; Discord callers use its scoped scheduling adapter. Notification
+  event variants are exhaustive.
+- Return an unrepresentable deadline with its retained payload instead of panicking.
+
 ## [0.63.0]
 
 ### Added

@@ -16,7 +16,8 @@ use crate::{
     bell_rings::{BellEvaluator, render_bells},
     coalesce::{CoalesceResult, coalesce},
     config::BellMode,
-    delivery_buffer::{BufferResult, DeliveryBuffer},
+    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
+    delivery_buffer::BufferResult,
     discord::{
         access::AccessCtx,
         events::{MessageEvent, NotificationEvent},
@@ -24,6 +25,7 @@ use crate::{
         management::ManagementCtx,
         messaging::MessagingCtx,
         presence::PresenceCapability,
+        scheduling::DeliveryBuffer,
         typing::TypingCtx,
     },
     harness::{AttentionPolicy, HarnessConnection, ProtocolOutput},
@@ -243,7 +245,10 @@ async fn run_with_input(
     // event; existing bucket state is preserved across config changes.
     let config = crate::config::load_config(&server.state_dir);
     let mut rate_limiter = RateLimiter::new(config.rate_limit_runtime().clone());
-    let mut delivery_buffer = DeliveryBuffer::new();
+    let mut delivery_buffer = DeliveryBuffer::new(ModuleInstanceId::new(
+        ProviderId::new("discord")?,
+        ModuleSlotId::new("primary")?,
+    ));
     let bell_evaluator = Arc::new(BellEvaluator::new());
 
     // Lazy-init: providers connect on first message, no pre-warming.
@@ -489,7 +494,7 @@ async fn run_with_input(
                                 tracing::info!(
                                     user_id = key.user_id,
                                     chat_id = key.chat_id,
-                                    retry_after_ms = retry_after.as_millis() as u64,
+                                    retry_after_ms = %retry_after.as_millis(),
                                     "rate limiter: message denied, dropping"
                                 );
                                 continue;
@@ -1108,21 +1113,24 @@ fn message_rate_limit_key(event: &NotificationEvent) -> Option<MessageRateLimitK
     })
 }
 
-/// Extract the delivery delay (ms) for an event based on its channel ID.
+/// Extracts the configured duration at the Discord configuration boundary.
 ///
 /// Returns the configured delay for channel events (Message, MessageEdit,
-/// MessageDelete, Reaction). Non-channel events always return 0.
-fn extract_delay_ms(event: &NotificationEvent, config: &crate::config::LoadedConfig) -> u64 {
+/// MessageDelete, Reaction). Control events have no delay.
+fn extract_delay(event: &NotificationEvent, config: &crate::config::LoadedConfig) -> Duration {
     let channel_id = match event {
         NotificationEvent::Message(msg) => Some(msg.chat_id.get()),
         NotificationEvent::MessageEdit { chat_id, .. }
         | NotificationEvent::MessageDelete { chat_id, .. }
         | NotificationEvent::Reaction { chat_id, .. } => Some(chat_id.get()),
-        _ => None,
+        NotificationEvent::PermissionResponse { .. }
+        | NotificationEvent::Trace { .. }
+        | NotificationEvent::ConfigError { .. }
+        | NotificationEvent::Coordination(_) => None,
     };
     match channel_id {
-        Some(id) => config.delivery_delay_ms(id),
-        None => 0,
+        Some(id) => Duration::from_millis(config.delivery_delay_ms(id)),
+        None => Duration::ZERO,
     }
 }
 
@@ -1175,7 +1183,8 @@ mod tests {
     use super::*;
     use crate::{
         config::{ChannelConfig, Config, LoadedConfig},
-        delivery_buffer::{BufferResult, DeliveryBuffer},
+        delivery_buffer::BufferResult,
+        discord::scheduling::DeliveryBuffer,
         mcp::notifications::IntoNotification,
         rate_limiter::{OverflowPolicy, RateLimitConfig, ScopeConfig},
         timestamp::Timestamp,
@@ -1477,7 +1486,7 @@ mod tests {
         })
     }
 
-    fn evidence_message_event(index: u64) -> NotificationEvent {
+    pub(super) fn evidence_message_event(index: u64) -> NotificationEvent {
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(42),
             message_id: MessageId::new(100 + index),
@@ -1515,15 +1524,21 @@ mod tests {
             .unwrap()
             .consumer_id;
         let sink = test_connection_for_queue(queue.clone());
-        let mut buffer = DeliveryBuffer::new();
+        let mut buffer = DeliveryBuffer::new(ModuleInstanceId::new(
+            ProviderId::new("discord").unwrap(),
+            ModuleSlotId::new("primary").unwrap(),
+        ));
 
         for index in 0..6 {
-            match buffer.buffer_event(evidence_message_event(index), 500) {
+            match buffer.buffer_event(evidence_message_event(index), Duration::from_millis(500)) {
                 BufferResult::Immediate(event) => {
                     sink.deliver(&event.into_notification()).await.unwrap();
                 }
                 BufferResult::Buffered => {
                     assert!(index >= 4, "only budget overflow may be delayed");
+                }
+                BufferResult::Rejected { error, .. } => {
+                    panic!("valid fixture delay rejected: {error}")
                 }
                 BufferResult::FlushThenImmediate { .. } => {
                     panic!("one uninterrupted burst has no buffered predecessor recovery")
@@ -1617,7 +1632,10 @@ mod tests {
     #[test]
     fn extract_delay_message_uses_channel_config() {
         let config = config_with_channel_delay(42, 500);
-        assert_eq!(extract_delay_ms(&message_event(42), &config), 500);
+        assert_eq!(
+            extract_delay(&message_event(42), &config),
+            Duration::from_millis(500)
+        );
     }
 
     #[test]
@@ -1673,7 +1691,7 @@ mod tests {
             emoji: "👍".into(),
             self_react: false,
         };
-        assert_eq!(extract_delay_ms(&event, &config), 200);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(200));
     }
 
     #[test]
@@ -1689,7 +1707,7 @@ mod tests {
             thread_parent_id: None,
             reply_to_message_id: None,
         };
-        assert_eq!(extract_delay_ms(&event, &config), 300);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(300));
     }
 
     #[test]
@@ -1700,7 +1718,7 @@ mod tests {
             message_id: MessageId::new(1),
             thread_parent_id: None,
         };
-        assert_eq!(extract_delay_ms(&event, &config), 100);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(100));
     }
 
     #[test]
@@ -1709,13 +1727,16 @@ mod tests {
         let event = NotificationEvent::ConfigError {
             error: "oops".into(),
         };
-        assert_eq!(extract_delay_ms(&event, &config), 0);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(0));
     }
 
     #[test]
     fn extract_delay_unconfigured_channel_falls_back_to_global() {
         let config = config_with_global_delay(750);
-        assert_eq!(extract_delay_ms(&message_event(9999), &config), 750);
+        assert_eq!(
+            extract_delay(&message_event(9999), &config),
+            Duration::from_millis(750)
+        );
     }
 
     #[test]
@@ -1723,14 +1744,18 @@ mod tests {
         // server.rs consumes a Immediate(Box<event>) as (*event).into_notification().
         // Verify the dereference-then-consume pattern produces a well-formed notification
         // with the correct channel ID.
-        let mut buf = DeliveryBuffer::new();
-        let result = buf.buffer_event(message_event(42), 0);
+        let mut buf = DeliveryBuffer::new(ModuleInstanceId::new(
+            ProviderId::new("discord").unwrap(),
+            ModuleSlotId::new("primary").unwrap(),
+        ));
+        let result = buf.buffer_event(message_event(42), Duration::from_millis(0));
         let notification = match result {
             BufferResult::Immediate(event) => (*event).into_notification(),
             BufferResult::FlushThenImmediate { .. } => {
                 panic!("delay=0 cannot require a preceding flush")
             }
             BufferResult::Buffered => panic!("expected Immediate for delay=0"),
+            BufferResult::Rejected { error, .. } => panic!("zero delay rejected: {error}"),
         };
         assert_eq!(notification["jsonrpc"], "2.0");
         assert_eq!(notification["method"], "notifications/claude/channel");
@@ -1778,7 +1803,7 @@ async fn forward_ordinary(
 ) -> Result<(), String> {
     let event = prepare_bells(event, cfg, evaluator).await;
     let evidence = cfg.delivery.evidence_markers_enabled;
-    let delay = extract_delay_ms(&event, cfg);
+    let delay = extract_delay(&event, cfg);
     match buffer.buffer_event_with_evidence(event, delay, evidence) {
         BufferResult::Immediate(event) => sink
             .deliver(&(*event).into_notification_with_evidence(evidence))
@@ -1796,6 +1821,10 @@ async fn forward_ordinary(
                 .map_err(|error| error.to_string())
         }
         BufferResult::Buffered => Ok(()),
+        BufferResult::Rejected { event, error } => {
+            buffer.requeue(vec![*event]);
+            Err(error.to_string())
+        }
     }
 }
 
@@ -1867,7 +1896,7 @@ async fn forward_attention_results(
                 // ordinary work. Direct sink delivery would overtake its buffer.
                 let event = match buffer.buffer_event_with_evidence(
                     event,
-                    0,
+                    Duration::from_millis(0),
                     cfg.delivery.evidence_markers_enabled,
                 ) {
                     BufferResult::Immediate(event) => *event,
@@ -1885,7 +1914,9 @@ async fn forward_attention_results(
                         }
                         *event
                     }
-                    BufferResult::Buffered => unreachable!("zero-delay events are immediate"),
+                    BufferResult::Buffered | BufferResult::Rejected { .. } => {
+                        unreachable!("zero-delay events are immediate")
+                    }
                 };
                 let mut notification =
                     event.into_notification_with_evidence(cfg.delivery.evidence_markers_enabled);
@@ -2046,3 +2077,7 @@ pub(super) fn test_codex_connection() -> (tempfile::TempDir, HarnessConnection) 
 #[cfg(test)]
 #[path = "harness_tests.rs"]
 mod harness_tests;
+
+#[cfg(test)]
+#[path = "scheduling_tests.rs"]
+mod scheduling_tests;

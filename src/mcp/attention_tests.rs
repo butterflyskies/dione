@@ -21,6 +21,7 @@ use crate::{
     },
     codex::CodexEventQueue,
     config::ConfigRuntime,
+    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     discord::events::{MessageEvent, MessageTargeting},
 };
 use parking_lot::Mutex as SyncMutex;
@@ -402,7 +403,10 @@ impl Fixture {
             admissions: AdmissionController::default(),
             queue,
             consumer,
-            buffer: DeliveryBuffer::new(),
+            buffer: DeliveryBuffer::new(ModuleInstanceId::new(
+                ProviderId::new("discord").unwrap(),
+                ModuleSlotId::new("primary").unwrap(),
+            )),
             bells: Arc::new(BellEvaluator::new()),
         }
     }
