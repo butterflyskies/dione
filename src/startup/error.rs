@@ -33,6 +33,9 @@ impl From<HarnessSessionError> for StartupError {
 /// Exhaustive startup and offline-command failures.
 #[derive(Debug, Error)]
 pub enum StartupErrorKind {
+    /// A configured Teams identity violates its wire constraints.
+    #[error("invalid Teams configuration identity")]
+    TeamsIdentity(#[source] crate::teams::IdentityError),
     /// A module supplied an invalid MCP tool definition.
     #[error("invalid module tool definition")]
     ModuleToolDefinition(#[source] ToolNameError),

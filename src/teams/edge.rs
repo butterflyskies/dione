@@ -1,5 +1,6 @@
 //! Minimal live Microsoft Bot Connector edge used by the Teams canary.
 
+use super::{ActivityId, ApplicationId, ConversationId, TenantId};
 use crate::teams::{
     AdmissionPolicy, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest, ProbeError,
     authenticate_activity, correlated_reply, parse_connector_metadata,
@@ -33,7 +34,7 @@ pub trait BotTokenProvider: Send + Sync {
 pub struct ClientSecretTokenProvider {
     client: Client,
     endpoint: Url,
-    client_id: String,
+    client_id: ApplicationId,
     client_secret: SecretString,
 }
 
@@ -41,15 +42,15 @@ impl ClientSecretTokenProvider {
     /// Build a token provider for the specified Microsoft tenant.
     pub fn new(
         client: Client,
-        tenant_id: &str,
-        client_id: String,
+        tenant_id: &TenantId,
+        client_id: ApplicationId,
         client_secret: SecretString,
     ) -> Result<Self, TeamsEdgeError> {
         let mut endpoint = Url::parse("https://login.microsoftonline.com/")?;
         endpoint
             .path_segments_mut()
             .map_err(|_| TeamsEdgeError::InvalidTokenEndpoint)?
-            .extend([tenant_id, "oauth2", "v2.0", "token"]);
+            .extend([tenant_id.as_str(), "oauth2", "v2.0", "token"]);
         Ok(Self {
             client,
             endpoint,
@@ -62,7 +63,7 @@ impl ClientSecretTokenProvider {
     fn with_endpoint(
         client: Client,
         endpoint: Url,
-        client_id: String,
+        client_id: ApplicationId,
         client_secret: SecretString,
     ) -> Self {
         Self {
@@ -94,7 +95,7 @@ impl BotTokenProvider for ClientSecretTokenProvider {
             .post(self.endpoint.clone())
             .form(&TokenForm {
                 grant_type: "client_credentials",
-                client_id: &self.client_id,
+                client_id: self.client_id.as_str(),
                 client_secret: self.client_secret.expose_secret(),
                 scope: SCOPE,
             })
@@ -286,21 +287,21 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
 pub(crate) struct PreparedReply {
     request: CorrelatedReplyRequest,
     token: BotAccessToken,
-    incoming_activity_id: String,
-    conversation_id: String,
+    incoming_activity_id: ActivityId,
+    conversation_id: ConversationId,
 }
 
 #[derive(Deserialize)]
 struct ConnectorReceipt {
-    id: String,
+    id: ActivityId,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 /// Connector identifiers returned after an outbound reply is accepted.
 pub struct LiveReplyReceipt {
-    pub incoming_activity_id: String,
-    pub outgoing_activity_id: String,
-    pub conversation_id: String,
+    pub incoming_activity_id: ActivityId,
+    pub outgoing_activity_id: ActivityId,
+    pub conversation_id: ConversationId,
 }
 
 #[derive(Debug, Error)]
@@ -393,7 +394,7 @@ mod tests {
         let provider = ClientSecretTokenProvider::with_endpoint(
             Client::new(),
             endpoint,
-            "app-id".to_owned(),
+            "app-id".parse().unwrap(),
             SecretString::from("short-lived-secret".to_owned()),
         );
 
@@ -469,7 +470,7 @@ mod tests {
                 client,
                 Url::parse("https://login.botframework.com/unused-token")
                     .expect("fixture token URL"),
-                APP_ID.to_owned(),
+                APP_ID.parse().unwrap(),
                 SecretString::from("unused-fixture-secret".to_owned()),
             ),
             fixture_policy(),
@@ -539,7 +540,7 @@ mod tests {
                 client,
                 Url::parse("https://login.botframework.com/unused-token")
                     .expect("fixture token URL"),
-                APP_ID.to_owned(),
+                APP_ID.parse().unwrap(),
                 SecretString::from("unused-fixture-secret".to_owned()),
             ),
             fixture_policy(),
@@ -601,7 +602,7 @@ mod tests {
         let provider = ClientSecretTokenProvider::with_endpoint(
             client.clone(),
             Url::parse("https://connector.test/tenant/oauth2/v2.0/token").expect("token URL"),
-            APP_ID.to_owned(),
+            APP_ID.parse().unwrap(),
             SecretString::from("short-lived-secret".to_owned()),
         );
         let edge = TeamsEdge::with_openid_url(
@@ -731,9 +732,12 @@ mod tests {
             )
             .await
             .expect("resident speech uses sealed authority");
-        assert_eq!(receipt.incoming_activity_id, "activity/id");
-        assert_eq!(receipt.outgoing_activity_id, "outgoing-activity-id");
-        assert_eq!(receipt.conversation_id, "conversation/id");
+        assert_eq!(receipt.incoming_activity_id.as_str(), "activity/id");
+        assert_eq!(
+            receipt.outgoing_activity_id.as_str(),
+            "outgoing-activity-id"
+        );
+        assert_eq!(receipt.conversation_id.as_str(), "conversation/id");
 
         {
             let forms = fixture.token_forms.lock().expect("token forms lock");
@@ -1027,13 +1031,74 @@ mod tests {
         .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(queue.status().await.queued, queued_before);
+
+        queue
+            .acknowledge_live(&consumer, &second.delivery_token)
+            .await
+            .unwrap();
+        bridge
+            .admit(
+                &authorization,
+                &activity_with_id(TENANT_ID, "invalid-receipt/activity"),
+                NOW,
+            )
+            .await
+            .unwrap();
+        let invalid_receipt_event = queue
+            .next_live_event(
+                &consumer,
+                &resident_thread,
+                Duration::ZERO,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let invalid_receipt_handle = crate::teams::ReplyHandle::parse(
+            invalid_receipt_event.event["params"]["meta"]["reply_handle"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let malformed_receipt = bridge
+            .reply(&invalid_receipt_handle, "simulate malformed receipt")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(malformed_receipt, crate::teams::runtime::TeamsRuntimeError::ReplyOutcomeUncertain(TeamsEdgeError::Http(error)) if error.is_decode())
+        );
+        assert_eq!(fixture.replies.lock().unwrap().len(), 3);
+        assert_eq!(
+            fixture.replies.lock().unwrap()[2].body["text"],
+            "simulate malformed receipt"
+        );
+        assert_eq!(fixture.token_forms.lock().unwrap().len(), 3);
+        assert!(matches!(
+            bridge
+                .reply(&invalid_receipt_handle, "must not retry malformed receipt")
+                .await,
+            Err(crate::teams::runtime::TeamsRuntimeError::UnknownReplyHandle)
+        ));
+        assert_eq!(fixture.replies.lock().unwrap().len(), 3);
+        assert_eq!(fixture.token_forms.lock().unwrap().len(), 3);
+        let stored: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(queue_path.join("teams-reply-authorities.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            stored["pending"]
+                .get(invalid_receipt_handle.as_str())
+                .is_none()
+        );
         server.abort();
     }
 
     fn fixture_policy() -> AdmissionPolicy {
         AdmissionPolicy {
-            app_id: APP_ID.to_owned(),
-            tenant_id: TENANT_ID.to_owned(),
+            app_id: APP_ID.parse().unwrap(),
+            tenant_id: TENANT_ID.parse().unwrap(),
             allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
             channels: BTreeMap::from([(
                 "msteams".to_owned(),
@@ -1115,6 +1180,7 @@ mod tests {
     ) -> (StatusCode, Json<serde_json::Value>) {
         let body: serde_json::Value = serde_json::from_slice(&body).expect("reply body JSON");
         let uncertain = body["text"] == "simulate uncertain outcome";
+        let malformed_receipt = body["text"] == "simulate malformed receipt";
         state
             .replies
             .lock()
@@ -1133,6 +1199,8 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"error": "fixture accepted request"})),
             )
+        } else if malformed_receipt {
+            (StatusCode::OK, Json(json!({"id": ""})))
         } else {
             (StatusCode::OK, Json(json!({"id": "outgoing-activity-id"})))
         }

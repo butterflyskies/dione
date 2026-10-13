@@ -1,5 +1,6 @@
 //! Bounded, owner-only persistence for authenticated Teams reply authority.
 
+use super::{ActivityId, ActorId, ApplicationId, BotId, ConversationId, TenantId};
 use crate::teams::{
     AdmissionPolicy, AuthenticatedConversationReference, AuthenticatedTeamsEnvelope, ReplyHandle,
 };
@@ -25,10 +26,10 @@ const MAX_STORE_BYTES: usize = MAX_PENDING * MAX_RECORD_BYTES * 2;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TeamsEventKey {
-    pub(crate) tenant_id: String,
-    pub(crate) bot_id: String,
-    pub(crate) conversation_id: String,
-    pub(crate) activity_id: String,
+    pub(crate) tenant_id: TenantId,
+    pub(crate) bot_id: BotId,
+    pub(crate) conversation_id: ConversationId,
+    pub(crate) activity_id: ActivityId,
 }
 
 impl TeamsEventKey {
@@ -41,21 +42,6 @@ impl TeamsEventKey {
             activity_id: reference.incoming_activity_id.clone(),
         }
     }
-
-    fn validate(&self) -> Result<(), ReplyStoreError> {
-        if [
-            &self.tenant_id,
-            &self.bot_id,
-            &self.conversation_id,
-            &self.activity_id,
-        ]
-        .into_iter()
-        .any(|value| value.is_empty() || value.len() > 512 || value.chars().any(char::is_control))
-        {
-            return Err(ReplyStoreError::InvalidRecord("invalid Teams event key"));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,15 +49,15 @@ pub(crate) struct SealedReplyAuthority {
     pub(crate) event_key: TeamsEventKey,
     pub(crate) service_url: String,
     pub(crate) channel_id: String,
-    pub(crate) sender_id: String,
-    pub(crate) app_id: String,
+    pub(crate) sender_id: ActorId,
+    pub(crate) app_id: ApplicationId,
     pub(crate) expires_at: DateTime<Utc>,
 }
 
 impl SealedReplyAuthority {
     pub(crate) fn seal(
         envelope: &AuthenticatedTeamsEnvelope,
-        app_id: &str,
+        app_id: &ApplicationId,
         expires_at: DateTime<Utc>,
     ) -> Self {
         Self {
@@ -107,13 +93,9 @@ impl SealedReplyAuthority {
     }
 
     fn validate(&self, policy: &AdmissionPolicy) -> Result<(), ReplyStoreError> {
-        self.event_key.validate()?;
         if self.app_id != policy.app_id
             || self.event_key.tenant_id != policy.tenant_id
             || !policy.channels.contains_key(&self.channel_id)
-            || self.sender_id.is_empty()
-            || self.sender_id.len() > 512
-            || self.sender_id.chars().any(char::is_control)
         {
             return Err(ReplyStoreError::InvalidRecord(
                 "Teams reply authority is outside current admission policy",
@@ -600,8 +582,8 @@ mod tests {
 
     fn policy() -> AdmissionPolicy {
         AdmissionPolicy {
-            app_id: "app".to_owned(),
-            tenant_id: "tenant".to_owned(),
+            app_id: "app".parse().unwrap(),
+            tenant_id: "tenant".parse().unwrap(),
             allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
             channels: BTreeMap::from([(
                 "msteams".to_owned(),
@@ -617,15 +599,19 @@ mod tests {
             reference: AuthenticatedConversationReference {
                 service_url: "https://connector.test/".parse().unwrap(),
                 channel_id: "msteams".to_owned(),
-                conversation_id: "conversation".to_owned(),
-                incoming_activity_id: "activity".to_owned(),
-                bot_id: "bot".to_owned(),
-                sender_id: "sender".to_owned(),
-                dione_authorized_tenant_id: "tenant".to_owned(),
+                conversation_id: "conversation".parse().unwrap(),
+                incoming_activity_id: "activity".parse().unwrap(),
+                bot_id: "bot".parse().unwrap(),
+                sender_id: "sender".parse().unwrap(),
+                dione_authorized_tenant_id: "tenant".parse().unwrap(),
             },
             text: "never persisted".to_owned(),
         };
-        SealedReplyAuthority::seal(&envelope, "app", now + chrono::TimeDelta::minutes(15))
+        SealedReplyAuthority::seal(
+            &envelope,
+            &"app".parse().unwrap(),
+            now + chrono::TimeDelta::minutes(15),
+        )
     }
 
     fn handle() -> ReplyHandle {
@@ -682,6 +668,40 @@ mod tests {
     }
 
     #[test]
+    fn literal_v1_identity_fields_reject_malformed_values_without_rewriting_store() {
+        let fixture = include_str!("../../tests/fixtures/teams/reply-authorities-v1.json");
+        let prefix = "/pending/teams-ABCDEF0123456789ABCDEF0123456789";
+        for field in [
+            "event_key/tenant_id",
+            "event_key/bot_id",
+            "event_key/conversation_id",
+            "event_key/activity_id",
+            "sender_id",
+            "app_id",
+        ] {
+            for invalid in [String::new(), "bad\n".to_owned(), "x".repeat(513)] {
+                let temp = TempDir::new().unwrap();
+                let path = state_dir(&temp);
+                let file = path.join(FILE_NAME);
+                let mut value: serde_json::Value = serde_json::from_str(fixture).unwrap();
+                *value.pointer_mut(&format!("{prefix}/{field}")).unwrap() =
+                    serde_json::json!(invalid);
+                let bytes = serde_json::to_vec(&value).unwrap();
+                std::fs::write(&file, &bytes).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+                assert!(
+                    matches!(
+                        TeamsReplyStore::load(&path, policy()),
+                        Err(ReplyStoreError::Json(_))
+                    ),
+                    "{field}"
+                );
+                assert_eq!(std::fs::read(file).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
     fn sealed_authority_survives_restart_and_consumption_does_not() {
         let temp = TempDir::new().expect("create state directory");
         let dir = state_dir(&temp);
@@ -713,7 +733,7 @@ mod tests {
             let mut store = TeamsReplyStore::load(&dir, policy()).expect("reload authority");
             let restored = store.get(&handle, now).expect("same handle available");
             let envelope = restored.open(&policy()).expect("open under current policy");
-            assert_eq!(envelope.reference.incoming_activity_id, "activity");
+            assert_eq!(envelope.reference.incoming_activity_id.as_str(), "activity");
             assert!(matches!(
                 store.take(&handle, now),
                 Ok(StoreReceipt::Persisted(_))
@@ -780,7 +800,7 @@ mod tests {
         drop(store);
 
         let mut other_app = policy();
-        other_app.app_id = "other-app".to_owned();
+        other_app.app_id = "other-app".parse().unwrap();
         assert!(matches!(
             TeamsReplyStore::load(&dir, other_app),
             Err(ReplyStoreError::InvalidRecord(_))

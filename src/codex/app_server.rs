@@ -1030,8 +1030,7 @@ mod tests {
         let receipt = queue
             .enqueue_live(
                 json!({ "params": { "content": "new live event", "meta": { "message_id": "4103" } } }),
-                ProviderEventKey::teams("tenant", "bot", "conversation", "activity-4103")
-                    .unwrap(),
+                ProviderEventKey::teams("tenant".parse().unwrap(), "bot".parse().unwrap(), "conversation".parse().unwrap(), "activity-4103".parse().unwrap()),
             )
             .await
             .unwrap();

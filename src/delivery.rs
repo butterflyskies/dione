@@ -1,58 +1,33 @@
 //! Provider-qualified event identities shared by platforms and resident delivery.
 
-use serde::{Deserialize, Deserializer, Serialize};
-use thiserror::Error;
+use crate::teams::{ActivityId, BotId, ConversationId, TenantId};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "provider", content = "id", rename_all = "snake_case")]
 pub(crate) enum ProviderEventKey {
     Teams {
-        #[serde(deserialize_with = "deserialize_provider_id")]
-        tenant_id: String,
-        #[serde(deserialize_with = "deserialize_provider_id")]
-        bot_id: String,
-        #[serde(deserialize_with = "deserialize_provider_id")]
-        conversation_id: String,
-        #[serde(deserialize_with = "deserialize_provider_id")]
-        activity_id: String,
+        tenant_id: TenantId,
+        bot_id: BotId,
+        conversation_id: ConversationId,
+        activity_id: ActivityId,
     },
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
-#[error("invalid provider event id")]
-pub(crate) struct InvalidProviderEventId;
-
 impl ProviderEventKey {
     pub(crate) fn teams(
-        tenant_id: &str,
-        bot_id: &str,
-        conversation_id: &str,
-        activity_id: &str,
-    ) -> Result<Self, InvalidProviderEventId> {
-        for value in [tenant_id, bot_id, conversation_id, activity_id] {
-            validate_provider_id(value)?;
+        tenant_id: TenantId,
+        bot_id: BotId,
+        conversation_id: ConversationId,
+        activity_id: ActivityId,
+    ) -> Self {
+        Self::Teams {
+            tenant_id,
+            bot_id,
+            conversation_id,
+            activity_id,
         }
-        Ok(Self::Teams {
-            tenant_id: tenant_id.to_owned(),
-            bot_id: bot_id.to_owned(),
-            conversation_id: conversation_id.to_owned(),
-            activity_id: activity_id.to_owned(),
-        })
     }
-}
-
-fn validate_provider_id(value: &str) -> Result<(), InvalidProviderEventId> {
-    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
-        Err(InvalidProviderEventId)
-    } else {
-        Ok(())
-    }
-}
-
-fn deserialize_provider_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    validate_provider_id(&value).map_err(serde::de::Error::custom)?;
-    Ok(value)
 }
 
 #[cfg(test)]
@@ -71,7 +46,7 @@ mod tests {
                 value["id"][field] = json!(invalid);
                 let error = serde_json::from_value::<ProviderEventKey>(value).unwrap_err();
                 assert!(
-                    error.to_string().contains("invalid provider event id"),
+                    error.to_string().contains("invalid Teams"),
                     "{field}: {error}"
                 );
             }
@@ -85,7 +60,12 @@ mod tests {
             "provider": "teams",
             "id": { "tenant_id": longest, "bot_id": longest, "conversation_id": longest, "activity_id": longest }
         });
-        let key = ProviderEventKey::teams(&longest, &longest, &longest, &longest).unwrap();
+        let key = ProviderEventKey::teams(
+            longest.parse().unwrap(),
+            longest.parse().unwrap(),
+            longest.parse().unwrap(),
+            longest.parse().unwrap(),
+        );
         assert_eq!(serde_json::to_value(&key).unwrap(), expected);
         let mut extended = expected;
         extended["id"]["future_field"] = json!(true);

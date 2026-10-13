@@ -1,18 +1,18 @@
 //! Teams events and acceptance receipts at the resident delivery boundary.
 
-use super::ReplyHandle;
+use super::{ActivityId, ActorId, BotId, ConversationId, ReplyHandle, TenantId};
 use crate::{delivery::ProviderEventKey, timestamp::Timestamp};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 pub(crate) struct TeamsResidentEvent {
     pub(crate) provider_key: ProviderEventKey,
     pub(crate) content: String,
-    pub(crate) message_id: String,
-    pub(crate) conversation_id: String,
+    pub(crate) message_id: ActivityId,
+    pub(crate) conversation_id: ConversationId,
     pub(crate) channel_id: String,
-    pub(crate) user_id: String,
-    pub(crate) bot_id: String,
-    pub(crate) tenant_id: String,
+    pub(crate) user_id: ActorId,
+    pub(crate) bot_id: BotId,
+    pub(crate) tenant_id: TenantId,
     pub(crate) reply_handle: ReplyHandle,
     pub(crate) timestamp: Timestamp,
 }

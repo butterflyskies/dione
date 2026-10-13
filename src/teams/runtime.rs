@@ -103,12 +103,11 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
         let _admission = self.admission.lock().await;
         let key = TeamsEventKey::from_envelope(&envelope);
         let provider_key = ProviderEventKey::teams(
-            &key.tenant_id,
-            &key.bot_id,
-            &key.conversation_id,
-            &key.activity_id,
-        )
-        .map_err(|error| TeamsRuntimeError::Resident(error.to_string()))?;
+            key.tenant_id.clone(),
+            key.bot_id.clone(),
+            key.conversation_id.clone(),
+            key.activity_id.clone(),
+        );
         if let Some(store) = &self.durable {
             let now = chrono::Utc::now();
             let (handle, created) =
@@ -482,8 +481,8 @@ mod tests {
                 release: release.clone(),
             },
             AdmissionPolicy {
-                app_id: "app".to_owned(),
-                tenant_id: "tenant".to_owned(),
+                app_id: "app".parse().unwrap(),
+                tenant_id: "tenant".parse().unwrap(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: Default::default(),
             },
@@ -497,11 +496,11 @@ mod tests {
                     reference: AuthenticatedConversationReference {
                         service_url: "https://connector.test/".parse().unwrap(),
                         channel_id: "msteams".to_owned(),
-                        conversation_id: "conversation".to_owned(),
-                        incoming_activity_id: "activity".to_owned(),
-                        bot_id: "bot".to_owned(),
-                        sender_id: "sender".to_owned(),
-                        dione_authorized_tenant_id: "tenant".to_owned(),
+                        conversation_id: "conversation".parse().unwrap(),
+                        incoming_activity_id: "activity".parse().unwrap(),
+                        bot_id: "bot".parse().unwrap(),
+                        sender_id: "sender".parse().unwrap(),
+                        dione_authorized_tenant_id: "tenant".parse().unwrap(),
                     },
                     text: "hello".to_owned(),
                 },
@@ -552,8 +551,8 @@ mod tests {
             reqwest::Client::new(),
             FailingTokenProvider(attempts.clone()),
             AdmissionPolicy {
-                app_id: "app".to_owned(),
-                tenant_id: "tenant".to_owned(),
+                app_id: "app".parse().unwrap(),
+                tenant_id: "tenant".parse().unwrap(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: Default::default(),
             },
@@ -567,11 +566,11 @@ mod tests {
                     reference: AuthenticatedConversationReference {
                         service_url: "https://connector.test/".parse().unwrap(),
                         channel_id: "msteams".to_owned(),
-                        conversation_id: "conversation".to_owned(),
-                        incoming_activity_id: "activity".to_owned(),
-                        bot_id: "bot".to_owned(),
-                        sender_id: "sender".to_owned(),
-                        dione_authorized_tenant_id: "tenant".to_owned(),
+                        conversation_id: "conversation".parse().unwrap(),
+                        incoming_activity_id: "activity".parse().unwrap(),
+                        bot_id: "bot".parse().unwrap(),
+                        sender_id: "sender".parse().unwrap(),
+                        dione_authorized_tenant_id: "tenant".parse().unwrap(),
                     },
                     text: "hello".to_owned(),
                 },
@@ -616,8 +615,8 @@ mod tests {
         let queue = CodexEventQueue::load(&state_dir).expect("load queue");
         let attempts = Arc::new(AtomicUsize::new(0));
         let mut policy = AdmissionPolicy {
-            app_id: "app".to_owned(),
-            tenant_id: "tenant".to_owned(),
+            app_id: "app".parse().unwrap(),
+            tenant_id: "tenant".parse().unwrap(),
             allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
             channels: Default::default(),
         };
@@ -637,11 +636,11 @@ mod tests {
             reference: AuthenticatedConversationReference {
                 service_url: "https://connector.test/".parse().unwrap(),
                 channel_id: "msteams".to_owned(),
-                conversation_id: "conversation".to_owned(),
-                incoming_activity_id: "activity".to_owned(),
-                bot_id: "bot".to_owned(),
-                sender_id: "sender".to_owned(),
-                dione_authorized_tenant_id: "tenant".to_owned(),
+                conversation_id: "conversation".parse().unwrap(),
+                incoming_activity_id: "activity".parse().unwrap(),
+                bot_id: "bot".parse().unwrap(),
+                sender_id: "sender".parse().unwrap(),
+                dione_authorized_tenant_id: "tenant".parse().unwrap(),
             },
             text: "not stored".to_owned(),
         };
@@ -656,7 +655,11 @@ mod tests {
             .expect("durable store")
             .insert(
                 handle.clone(),
-                SealedReplyAuthority::seal(&envelope, "app", now + chrono::TimeDelta::minutes(15)),
+                SealedReplyAuthority::seal(
+                    &envelope,
+                    &"app".parse().unwrap(),
+                    now + chrono::TimeDelta::minutes(15),
+                ),
                 now,
             )
             .await
@@ -695,8 +698,8 @@ mod tests {
             reqwest::Client::new(),
             UnusedTokenProvider,
             AdmissionPolicy {
-                app_id: "app".to_owned(),
-                tenant_id: "tenant".to_owned(),
+                app_id: "app".parse().unwrap(),
+                tenant_id: "tenant".parse().unwrap(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: Default::default(),
             },
@@ -729,8 +732,8 @@ mod tests {
             reqwest::Client::new(),
             UnusedTokenProvider,
             AdmissionPolicy {
-                app_id: "app".to_owned(),
-                tenant_id: "tenant".to_owned(),
+                app_id: "app".parse().unwrap(),
+                tenant_id: "tenant".parse().unwrap(),
                 allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
                 channels: Default::default(),
             },

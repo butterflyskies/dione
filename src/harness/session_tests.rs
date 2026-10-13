@@ -157,15 +157,19 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
     assert_eq!(bound, json!({"bound":true,"thread_id":"second-thread"}));
     let receipt = teams
         .deliver(TeamsResidentEvent {
-            provider_key: ProviderEventKey::teams("tenant", "bot", "conversation", "activity")
-                .unwrap(),
+            provider_key: ProviderEventKey::teams(
+                "tenant".parse().unwrap(),
+                "bot".parse().unwrap(),
+                "conversation".parse().unwrap(),
+                "activity".parse().unwrap(),
+            ),
             content: "Teams after rebind".into(),
-            message_id: "activity".into(),
-            conversation_id: "conversation".into(),
+            message_id: "activity".parse().unwrap(),
+            conversation_id: "conversation".parse().unwrap(),
             channel_id: "channel".into(),
-            user_id: "user".into(),
-            bot_id: "bot".into(),
-            tenant_id: "tenant".into(),
+            user_id: "user".parse().unwrap(),
+            bot_id: "bot".parse().unwrap(),
+            tenant_id: "tenant".parse().unwrap(),
             reply_handle: ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
             timestamp: Timestamp::now(),
         })

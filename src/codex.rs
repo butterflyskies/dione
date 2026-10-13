@@ -1730,7 +1730,12 @@ mod tests {
     }
 
     fn teams_key(activity_id: &str) -> ProviderEventKey {
-        ProviderEventKey::teams("tenant-a", "bot-a", "conversation-a", activity_id).unwrap()
+        ProviderEventKey::teams(
+            "tenant-a".parse().unwrap(),
+            "bot-a".parse().unwrap(),
+            "conversation-a".parse().unwrap(),
+            activity_id.parse().unwrap(),
+        )
     }
 
     fn tool_result(response: Value) -> Value {
@@ -3458,14 +3463,60 @@ mod tests {
             Ok(LiveEnqueueReceipt::Duplicate)
         ));
         assert_eq!(reloaded.status().await.queued, 0);
-        let other_conversation =
-            ProviderEventKey::teams("tenant-a", "bot-a", "conversation-b", "activity/a").unwrap();
-        assert!(matches!(
-            reloaded
-                .enqueue_live(message("1", "other conversation"), other_conversation)
-                .await,
-            Ok(LiveEnqueueReceipt::Committed)
-        ));
+        for (tenant, bot, conversation, activity) in [
+            ("tenant-b", "bot-a", "conversation-a", "activity/a"),
+            ("tenant-a", "bot-b", "conversation-a", "activity/a"),
+            ("tenant-a", "bot-a", "conversation-b", "activity/a"),
+            ("tenant-a", "bot-a", "conversation-a", "activity/b"),
+        ] {
+            let scoped = ProviderEventKey::teams(
+                tenant.parse().unwrap(),
+                bot.parse().unwrap(),
+                conversation.parse().unwrap(),
+                activity.parse().unwrap(),
+            );
+            assert!(matches!(
+                reloaded
+                    .enqueue_live(message("1", "other scope"), scoped.clone())
+                    .await,
+                Ok(LiveEnqueueReceipt::Committed)
+            ));
+            assert!(matches!(
+                reloaded
+                    .enqueue_live(message("1", "same scope"), scoped)
+                    .await,
+                Ok(LiveEnqueueReceipt::Duplicate)
+            ));
+        }
+        assert_eq!(reloaded.status().await.queued, 4);
+    }
+
+    #[test]
+    fn literal_teams_inbox_preserves_scoped_keys_and_prior_wire_shape() {
+        let dir = TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let bytes = include_bytes!("../tests/fixtures/teams/codex-inbox-scoped-identities.json");
+        std::fs::write(path.join(INBOX_FILE_NAME), bytes).unwrap();
+        let inbox = DurableInbox::load(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&inbox.state).unwrap(),
+            serde_json::from_slice::<Value>(bytes).unwrap()
+        );
+        let pending = ProviderEventKey::teams(
+            " Tenant/A ".parse().unwrap(),
+            "Bot:A".parse().unwrap(),
+            "Room/A".parse().unwrap(),
+            "Activity/A".parse().unwrap(),
+        );
+        let processed = ProviderEventKey::teams(
+            " Tenant/A ".parse().unwrap(),
+            "Bot:A".parse().unwrap(),
+            "Room/A".parse().unwrap(),
+            "Already/A".parse().unwrap(),
+        );
+        assert!(inbox.provider_event_keys.contains(&pending));
+        assert!(inbox.processed_provider_event_keys.contains_key(&processed));
+        assert_eq!(std::fs::read(path.join(INBOX_FILE_NAME)).unwrap(), bytes);
     }
 
     #[tokio::test]
@@ -3491,25 +3542,13 @@ mod tests {
         std::fs::write(&inbox_path, &bytes).unwrap();
         assert!(matches!(
             CodexEventQueue::load(&path),
-            Err(CodexQueueError::InboxDecode { source, .. }) if source.to_string().contains("invalid provider event id")
+            Err(CodexQueueError::InboxDecode { source, .. }) if source.to_string().contains("invalid Teams")
         ));
         assert_eq!(std::fs::read(&inbox_path).unwrap(), bytes);
     }
 
     #[tokio::test]
     async fn live_enqueue_replay_key_validates_identity_and_expires_after_ack_window() {
-        assert!(matches!(
-            ProviderEventKey::teams("", "bot", "conversation", "activity"),
-            Err(crate::delivery::InvalidProviderEventId)
-        ));
-        assert!(matches!(
-            ProviderEventKey::teams("tenant", "bot", "conversation", "x\n"),
-            Err(crate::delivery::InvalidProviderEventId)
-        ));
-        assert!(matches!(
-            ProviderEventKey::teams("tenant", "bot", "conversation", &"x".repeat(513)),
-            Err(crate::delivery::InvalidProviderEventId)
-        ));
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
         let queue = CodexEventQueue::load(&path).unwrap();

@@ -3,6 +3,7 @@
 //! The types in this module enforce the documented Bot Connector JWT/JWKS
 //! boundary and preserve the correlated state needed to construct a reply.
 
+use super::{ActivityId, ActorId, ApplicationId, BotId, ConversationId, IdentityError, TenantId};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::Jwk};
 #[cfg(test)]
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -95,8 +96,8 @@ struct ConnectorJwks {
 #[derive(Clone)]
 /// The app, tenant, service hosts, and channels allowed to authenticate Teams Activities.
 pub struct AdmissionPolicy {
-    pub app_id: String,
-    pub tenant_id: String,
+    pub app_id: ApplicationId,
+    pub tenant_id: TenantId,
     pub allowed_service_hosts: BTreeSet<String>,
     pub channels: BTreeMap<String, ChannelPolicy>,
 }
@@ -157,11 +158,11 @@ struct Tenant {
 pub(crate) struct AuthenticatedConversationReference {
     pub(crate) service_url: Url,
     pub(crate) channel_id: String,
-    pub(crate) conversation_id: String,
-    pub(crate) incoming_activity_id: String,
-    pub(crate) bot_id: String,
-    pub(crate) sender_id: String,
-    pub(crate) dione_authorized_tenant_id: String,
+    pub(crate) conversation_id: ConversationId,
+    pub(crate) incoming_activity_id: ActivityId,
+    pub(crate) bot_id: BotId,
+    pub(crate) sender_id: ActorId,
+    pub(crate) dione_authorized_tenant_id: TenantId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +193,9 @@ pub(crate) struct CorrelatedReplyRequest {
 #[derive(Debug, Error)]
 /// A failed connector metadata, token, Activity, or reply-correlation check.
 pub enum ProbeError {
+    /// An authenticated activity contains an invalid coordinate.
+    #[error("invalid activity identity")]
+    Identity(#[source] IdentityError),
     #[error("connector metadata JSON is invalid")]
     InvalidMetadata(#[source] serde_json::Error),
     #[error("authorization header is not a bearer token")]
@@ -307,7 +311,7 @@ pub(crate) fn authenticate_activity(
     {
         return Err(ProbeError::ChannelNotEndorsed);
     }
-    if activity.channel_data.tenant.id != policy.tenant_id {
+    if activity.channel_data.tenant.id != policy.tenant_id.as_str() {
         return Err(ProbeError::TenantDenied);
     }
 
@@ -338,14 +342,16 @@ pub(crate) fn authenticate_activity(
         reference: AuthenticatedConversationReference {
             service_url,
             channel_id: activity.channel_id,
-            conversation_id: activity.conversation.id,
-            incoming_activity_id: activity.id,
-            bot_id: activity.recipient.id,
-            sender_id: activity.from.id,
+            conversation_id: ConversationId::parse(activity.conversation.id)
+                .map_err(ProbeError::Identity)?,
+            incoming_activity_id: ActivityId::parse(activity.id).map_err(ProbeError::Identity)?,
+            bot_id: BotId::parse(activity.recipient.id).map_err(ProbeError::Identity)?,
+            sender_id: ActorId::parse(activity.from.id).map_err(ProbeError::Identity)?,
             // The connector authentication makes the request admissible; this
             // tenant value comes from its body and is separately authorized by
             // Dione policy. It is not represented as a JWT claim.
-            dione_authorized_tenant_id: activity.channel_data.tenant.id,
+            dione_authorized_tenant_id: TenantId::parse(activity.channel_data.tenant.id)
+                .map_err(ProbeError::Identity)?,
         },
         text,
     })
@@ -373,15 +379,15 @@ pub(crate) fn correlated_reply(
         body: ReplyActivity {
             kind: "message",
             from: ChannelAccount {
-                id: reference.bot_id.clone(),
+                id: reference.bot_id.as_str().to_owned(),
             },
             recipient: ChannelAccount {
-                id: reference.sender_id.clone(),
+                id: reference.sender_id.as_str().to_owned(),
             },
             conversation: Conversation {
-                id: reference.conversation_id.clone(),
+                id: reference.conversation_id.as_str().to_owned(),
             },
-            reply_to_id: reference.incoming_activity_id.clone(),
+            reply_to_id: reference.incoming_activity_id.as_str().to_owned(),
             text: text.into(),
         },
     })
@@ -419,8 +425,8 @@ fn connector_key_parser_preserves_jwk_and_optional_endorsements() {
 #[cfg(test)]
 fn fixture_policy() -> AdmissionPolicy {
     AdmissionPolicy {
-        app_id: APP_ID.to_owned(),
-        tenant_id: TENANT_ID.to_owned(),
+        app_id: APP_ID.parse().unwrap(),
+        tenant_id: TENANT_ID.parse().unwrap(),
         // This is a Dione defense, not a Microsoft token-validation rule.
         allowed_service_hosts: BTreeSet::from(["smba.trafficmanager.net".to_owned()]),
         channels: BTreeMap::from([(
@@ -492,9 +498,12 @@ fn authenticated_activity_preserves_every_value_needed_for_a_correlated_reply() 
 
     assert_eq!(envelope.text, "hello from Teams");
     assert_eq!(envelope.reference.channel_id, "msteams");
-    assert_eq!(envelope.reference.dione_authorized_tenant_id, TENANT_ID);
-    assert_eq!(envelope.reference.bot_id, "teams-bot-9");
-    assert_eq!(envelope.reference.sender_id, "teams-user-7");
+    assert_eq!(
+        envelope.reference.dione_authorized_tenant_id.as_str(),
+        TENANT_ID
+    );
+    assert_eq!(envelope.reference.bot_id.as_str(), "teams-bot-9");
+    assert_eq!(envelope.reference.sender_id.as_str(), "teams-user-7");
 
     let reply = correlated_reply(&envelope, "hello back").expect("reply route is constructible");
     assert_eq!(reply.method, Method::POST);
@@ -676,4 +685,31 @@ fn key_endorsement_is_required_only_when_channel_policy_requires_it() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn authenticated_coordinates_are_validated_without_changing_opaque_spelling() {
+    for pointer in ["/id", "/conversation/id", "/from/id", "/recipient/id"] {
+        for invalid in [String::new(), "bad\n".to_owned(), "x".repeat(513)] {
+            let mut activity = fixture_activity();
+            *activity.pointer_mut(pointer).unwrap() = json!(invalid);
+            assert!(matches!(
+                authenticate_fixture(&fixture_claims(), &activity),
+                Err(ProbeError::Identity(_))
+            ));
+        }
+        let mut activity = fixture_activity();
+        *activity.pointer_mut(pointer).unwrap() = json!(" Opaque/ID +Case ");
+        let admitted = authenticate_fixture(&fixture_claims(), &activity).unwrap();
+        let reply = correlated_reply(&admitted, "unchanged text").unwrap();
+        let body = serde_json::to_value(reply.body).unwrap();
+        let output_pointer = match pointer {
+            "/id" => "/replyToId",
+            "/conversation/id" => "/conversation/id",
+            "/from/id" => "/recipient/id",
+            "/recipient/id" => "/from/id",
+            _ => unreachable!(),
+        };
+        assert_eq!(body.pointer(output_pointer).unwrap(), " Opaque/ID +Case ");
+    }
 }
