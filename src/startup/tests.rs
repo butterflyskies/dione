@@ -58,7 +58,18 @@ async fn startup_teams_capability_precedes_required_environment() {
 async fn startup_teams_required_environment_and_listen_precedence() {
     let dir = tempfile::tempdir().unwrap();
     let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
-    let session = HarnessSession::codex(&state, CodexSessionOptions::new(None, None)).unwrap();
+    let session = HarnessSession::codex(
+        &state,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .unwrap();
     let mut values = BTreeMap::from([("TEAMS_APP_ID", "app")]);
     for (key, value, message) in [
         (
@@ -137,7 +148,17 @@ fn startup_selection_policy_matches_prepared_connections() {
     ] {
         assert_eq!(selection.attention_policy(), expected);
         let session = selection
-            .prepare(&state, CodexSessionOptions::new(None, None))
+            .prepare(
+                &state,
+                CodexSessionOptions::new(
+                    None,
+                    None,
+                    crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                        crate::core::ProviderId::new("discord").unwrap(),
+                        crate::core::ModuleSlotId::new("primary").unwrap(),
+                    )),
+                ),
+            )
             .unwrap();
         assert_eq!(session.connection().attention_policy(), expected);
     }
@@ -148,7 +169,18 @@ fn startup_selection_policy_matches_prepared_connections() {
 async fn startup_teams_secret_errors_never_retain_secret_values() {
     let dir = tempfile::tempdir().unwrap();
     let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
-    let session = HarnessSession::codex(&state, CodexSessionOptions::new(None, None)).unwrap();
+    let session = HarnessSession::codex(
+        &state,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .unwrap();
     let canary = "secret-canary-7feca479";
     let mut malformed = canary.as_bytes().to_vec();
     malformed.push(0xff);

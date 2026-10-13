@@ -3,7 +3,7 @@ use super::{
     AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
     codex::{ToolArgumentError, recognizes},
 };
-use crate::{attention::types::SourceKey, mcp::harness_wire::HarnessProtocol};
+use crate::{core::MessageRef, mcp::harness_wire::HarnessProtocol};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -110,7 +110,7 @@ impl HarnessDelivery for OhMyPiAdapter {
         })
     }
 
-    fn invalidate_attention(&self, _source: SourceKey) -> BoxFuture<'_, Result<(), HarnessError>> {
+    fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
 }

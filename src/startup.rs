@@ -167,9 +167,17 @@ pub async fn run() -> Result<(), StartupError> {
 
     let (notif_tx, _notif_rx) = mpsc::channel::<serde_json::Value>(64);
 
+    let authority_module = crate::core::ModuleInstanceId::new(
+        crate::core::ProviderId::new("discord").map_err(StartupErrorKind::ModuleIdentity)?,
+        crate::core::ModuleSlotId::new("primary").map_err(StartupErrorKind::ModuleIdentity)?,
+    );
     let session = cli.mode.prepare(
         &state_dir,
-        CodexSessionOptions::new(cli.codex_app_server_socket, cli.codex_thread_id),
+        CodexSessionOptions::new(
+            cli.codex_app_server_socket,
+            cli.codex_thread_id,
+            crate::codex::LegacyDiscordScope::new(authority_module.clone()),
+        ),
     )?;
     let teams = prepare_teams(&session, &state_dir, |key| env::var(key)).await?;
 
@@ -234,6 +242,7 @@ pub async fn run() -> Result<(), StartupError> {
         session.connection(),
         Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
         ingress_ledger,
+        authority_module,
     )
     .await
     .with_presence(server_presence)
@@ -441,6 +450,12 @@ async fn run_attention_command(
                 ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
             },
             policy == AttentionPolicy::SafeTurn,
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord")
+                    .map_err(StartupErrorKind::ModuleIdentity)?,
+                crate::core::ModuleSlotId::new("primary")
+                    .map_err(StartupErrorKind::ModuleIdentity)?,
+            ),
         )
         .await,
     );

@@ -14,8 +14,8 @@ keywords = ["discord", "mcp", "claude-code", "codex", "bot"]
 categories = ["command-line-utilities"]
 
 [workspace.dependencies]
-png = "0.17.16"
 serde_path_to_error = "0.1"
+png = "0.17.16"
 
 [dependencies]
 png.workspace = true

@@ -42,6 +42,10 @@ pub enum StartupErrorKind {
     /// A module tool collided with another registered or built-in tool.
     #[error("failed to register module tools")]
     ModuleToolRegistration(#[source] RegistrationError),
+
+    /// The configured module identity is invalid.
+    #[error(transparent)]
+    ModuleIdentity(crate::core::IdentityError),
     /// The fallback CLI log filter is invalid.
     #[error("invalid log filter")]
     LogFilter(#[source] ParseError),

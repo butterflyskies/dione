@@ -21,6 +21,7 @@ use crate::{
     },
     codex::CodexEventQueue,
     config::ConfigRuntime,
+    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     discord::events::{MessageEvent, MessageTargeting},
 };
 use parking_lot::Mutex as SyncMutex;
@@ -379,11 +380,22 @@ impl Fixture {
                     ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
                 },
                 true,
+                crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                ),
             )
             .await
             .with_test_provider(network.provider()),
         );
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue
             .register_consumer(
                 "fixture consumer".into(),
@@ -402,7 +414,10 @@ impl Fixture {
             admissions: AdmissionController::default(),
             queue,
             consumer,
-            buffer: DeliveryBuffer::new(),
+            buffer: DeliveryBuffer::new(ModuleInstanceId::new(
+                ProviderId::new("discord").unwrap(),
+                ModuleSlotId::new("primary").unwrap(),
+            )),
             bells: Arc::new(BellEvaluator::new()),
         }
     }
@@ -522,6 +537,10 @@ impl Fixture {
             test_connection_for_queue(self.queue.clone()),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&self.path)),
             self.attention.resolver.ledger.clone(),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
         )
         .await;
         server.attention = self.attention.clone();
@@ -1580,6 +1599,10 @@ fn recipient_workflow_promotes_only_evaluated_policy_and_recovers_only_unconfirm
                     ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
                 },
                 true,
+                crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                ),
             )
             .await
             .with_test_provider(fixture.network.provider()),

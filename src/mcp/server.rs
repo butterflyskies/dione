@@ -11,12 +11,15 @@
 //! - Error    → `{"jsonrpc":"2.0","id":N,"error":{"code":-32000,"message":"..."}}`
 //! - Notification (no id) → `{"jsonrpc":"2.0","method":"...","params":{...}}`
 
+#[cfg(test)]
+use crate::core::{ModuleSlotId, ProviderId};
 pub use crate::tracing_channel::TraceLevelController;
 use crate::{
     bell_rings::{BellEvaluator, render_bells},
     coalesce::{CoalesceResult, coalesce},
     config::BellMode,
-    delivery_buffer::{BufferResult, DeliveryBuffer},
+    core::ModuleInstanceId,
+    delivery_buffer::BufferResult,
     discord::{
         access::AccessCtx,
         events::{MessageEvent, NotificationEvent},
@@ -24,6 +27,7 @@ use crate::{
         management::ManagementCtx,
         messaging::MessagingCtx,
         presence::PresenceCapability,
+        scheduling::DeliveryBuffer,
         typing::TypingCtx,
     },
     harness::{AttentionPolicy, HarnessConnection, ProtocolOutput},
@@ -87,6 +91,7 @@ impl DioneServer {
         harness: HarnessConnection,
         no_rly: Arc<ConsentGate>,
         ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
+        authority_module: ModuleInstanceId,
     ) -> Self {
         let attention = Arc::new(
             crate::attention::runtime::AttentionRuntime::new(
@@ -97,6 +102,7 @@ impl DioneServer {
                     ledger: ingress_ledger.clone(),
                 },
                 harness.attention_policy() == AttentionPolicy::SafeTurn,
+                authority_module,
             )
             .await,
         );
@@ -238,7 +244,7 @@ async fn run_with_input(
     // event; existing bucket state is preserved across config changes.
     let config = crate::config::load_config(&server.state_dir);
     let mut rate_limiter = RateLimiter::new(config.rate_limit_runtime().clone());
-    let mut delivery_buffer = DeliveryBuffer::new();
+    let mut delivery_buffer = DeliveryBuffer::new(server.attention.authority_module().clone());
     let bell_evaluator = Arc::new(BellEvaluator::new());
 
     // Lazy-init: providers connect on first message, no pre-warming.
@@ -484,7 +490,7 @@ async fn run_with_input(
                                 tracing::info!(
                                     user_id = key.user_id,
                                     chat_id = key.chat_id,
-                                    retry_after_ms = retry_after.as_millis() as u64,
+                                    retry_after_ms = %retry_after.as_millis(),
                                     "rate limiter: message denied, dropping"
                                 );
                                 continue;
@@ -497,8 +503,12 @@ async fn run_with_input(
                         | NotificationEvent::MessageDelete { chat_id, message_id, .. } = &event {
                         let source = crate::attention::types::SourceKey { channel_id: *chat_id, message_id: *message_id };
                         let ready = admissions.invalidate(source);
-                        if let Err(error) = attention.invalidate(source).await { attention.unknown(error); }
-                        if let Err(error) = notification_sink.invalidate_attention(source).await {
+                        if let Err(error) = attention.invalidate(source).await { attention.unknown(error.to_string()); }
+                        let scoped_source = crate::core::MessageRef::new(
+                            crate::core::ConversationRef::new(attention.authority_module().clone(), crate::core::ConversationId::numeric(source.channel_id.into())),
+                            crate::core::MessageId::numeric(source.message_id.into()),
+                        );
+                        if let Err(error) = notification_sink.invalidate_attention(scoped_source).await {
                             attention.unknown(error.to_string());
                         }
                         if let Err(error) = forward_attention_results(
@@ -1081,21 +1091,24 @@ fn message_rate_limit_key(event: &NotificationEvent) -> Option<MessageRateLimitK
     })
 }
 
-/// Extract the delivery delay (ms) for an event based on its channel ID.
+/// Extracts the configured duration at the Discord configuration boundary.
 ///
 /// Returns the configured delay for channel events (Message, MessageEdit,
-/// MessageDelete, Reaction). Non-channel events always return 0.
-fn extract_delay_ms(event: &NotificationEvent, config: &crate::config::LoadedConfig) -> u64 {
+/// MessageDelete, Reaction). Control events have no delay.
+fn extract_delay(event: &NotificationEvent, config: &crate::config::LoadedConfig) -> Duration {
     let channel_id = match event {
         NotificationEvent::Message(msg) => Some(msg.chat_id.get()),
         NotificationEvent::MessageEdit { chat_id, .. }
         | NotificationEvent::MessageDelete { chat_id, .. }
         | NotificationEvent::Reaction { chat_id, .. } => Some(chat_id.get()),
-        _ => None,
+        NotificationEvent::PermissionResponse { .. }
+        | NotificationEvent::Trace { .. }
+        | NotificationEvent::ConfigError { .. }
+        | NotificationEvent::Coordination(_) => None,
     };
     match channel_id {
-        Some(id) => config.delivery_delay_ms(id),
-        None => 0,
+        Some(id) => Duration::from_millis(config.delivery_delay_ms(id)),
+        None => Duration::ZERO,
     }
 }
 
@@ -1143,7 +1156,8 @@ mod tests {
     use super::*;
     use crate::{
         config::{ChannelConfig, Config, LoadedConfig},
-        delivery_buffer::{BufferResult, DeliveryBuffer},
+        delivery_buffer::BufferResult,
+        discord::scheduling::DeliveryBuffer,
         mcp::notifications::IntoNotification,
         rate_limiter::{OverflowPolicy, RateLimitConfig, ScopeConfig},
         teams::ReplyHandle,
@@ -1327,6 +1341,10 @@ mod tests {
             harness,
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
         )
         .await
         .with_module_tools(crate::teams::mcp_tools(Some(authority)).expect("valid Teams tool"))
@@ -1408,6 +1426,10 @@ mod tests {
             HarnessConnection::claude(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
         )
         .await;
 
@@ -1455,7 +1477,7 @@ mod tests {
         })
     }
 
-    fn evidence_message_event(index: u64) -> NotificationEvent {
+    pub(super) fn evidence_message_event(index: u64) -> NotificationEvent {
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(42),
             message_id: MessageId::new(100 + index),
@@ -1481,7 +1503,14 @@ mod tests {
     async fn evidence_burst_overflow_reaches_real_sink_losslessly_in_fifo_order() {
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = crate::codex::CodexEventQueue::load(&state_dir).unwrap();
+        let queue = crate::codex::CodexEventQueue::load(
+            &state_dir,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue
             .register_consumer(
                 "evidence overflow test".to_owned(),
@@ -1493,15 +1522,21 @@ mod tests {
             .unwrap()
             .consumer_id;
         let sink = test_connection_for_queue(queue.clone());
-        let mut buffer = DeliveryBuffer::new();
+        let mut buffer = DeliveryBuffer::new(ModuleInstanceId::new(
+            ProviderId::new("discord").unwrap(),
+            ModuleSlotId::new("primary").unwrap(),
+        ));
 
         for index in 0..6 {
-            match buffer.buffer_event(evidence_message_event(index), 500) {
+            match buffer.buffer_event(evidence_message_event(index), Duration::from_millis(500)) {
                 BufferResult::Immediate(event) => {
                     sink.deliver(&event.into_notification()).await.unwrap();
                 }
                 BufferResult::Buffered => {
                     assert!(index >= 4, "only budget overflow may be delayed");
+                }
+                BufferResult::Rejected { error, .. } => {
+                    panic!("valid fixture delay rejected: {error}")
                 }
                 BufferResult::FlushThenImmediate { .. } => {
                     panic!("one uninterrupted burst has no buffered predecessor recovery")
@@ -1551,7 +1586,14 @@ mod tests {
     async fn disabled_evidence_delivery_preserves_text_without_projection() {
         let dir = tempfile::TempDir::new().unwrap();
         let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = crate::codex::CodexEventQueue::load(&state_dir).unwrap();
+        let queue = crate::codex::CodexEventQueue::load(
+            &state_dir,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue
             .register_consumer(
                 "disabled evidence test".to_owned(),
@@ -1595,7 +1637,10 @@ mod tests {
     #[test]
     fn extract_delay_message_uses_channel_config() {
         let config = config_with_channel_delay(42, 500);
-        assert_eq!(extract_delay_ms(&message_event(42), &config), 500);
+        assert_eq!(
+            extract_delay(&message_event(42), &config),
+            Duration::from_millis(500)
+        );
     }
 
     #[test]
@@ -1651,7 +1696,7 @@ mod tests {
             emoji: "👍".into(),
             self_react: false,
         };
-        assert_eq!(extract_delay_ms(&event, &config), 200);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(200));
     }
 
     #[test]
@@ -1667,7 +1712,7 @@ mod tests {
             thread_parent_id: None,
             reply_to_message_id: None,
         };
-        assert_eq!(extract_delay_ms(&event, &config), 300);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(300));
     }
 
     #[test]
@@ -1678,7 +1723,7 @@ mod tests {
             message_id: MessageId::new(1),
             thread_parent_id: None,
         };
-        assert_eq!(extract_delay_ms(&event, &config), 100);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(100));
     }
 
     #[test]
@@ -1687,13 +1732,16 @@ mod tests {
         let event = NotificationEvent::ConfigError {
             error: "oops".into(),
         };
-        assert_eq!(extract_delay_ms(&event, &config), 0);
+        assert_eq!(extract_delay(&event, &config), Duration::from_millis(0));
     }
 
     #[test]
     fn extract_delay_unconfigured_channel_falls_back_to_global() {
         let config = config_with_global_delay(750);
-        assert_eq!(extract_delay_ms(&message_event(9999), &config), 750);
+        assert_eq!(
+            extract_delay(&message_event(9999), &config),
+            Duration::from_millis(750)
+        );
     }
 
     #[test]
@@ -1701,14 +1749,18 @@ mod tests {
         // server.rs consumes a Immediate(Box<event>) as (*event).into_notification().
         // Verify the dereference-then-consume pattern produces a well-formed notification
         // with the correct channel ID.
-        let mut buf = DeliveryBuffer::new();
-        let result = buf.buffer_event(message_event(42), 0);
+        let mut buf = DeliveryBuffer::new(ModuleInstanceId::new(
+            ProviderId::new("discord").unwrap(),
+            ModuleSlotId::new("primary").unwrap(),
+        ));
+        let result = buf.buffer_event(message_event(42), Duration::from_millis(0));
         let notification = match result {
             BufferResult::Immediate(event) => (*event).into_notification(),
             BufferResult::FlushThenImmediate { .. } => {
                 panic!("delay=0 cannot require a preceding flush")
             }
             BufferResult::Buffered => panic!("expected Immediate for delay=0"),
+            BufferResult::Rejected { error, .. } => panic!("zero delay rejected: {error}"),
         };
         assert_eq!(notification["jsonrpc"], "2.0");
         assert_eq!(notification["method"], "notifications/claude/channel");
@@ -1756,7 +1808,7 @@ async fn forward_ordinary(
 ) -> Result<(), String> {
     let event = prepare_bells(event, cfg, evaluator).await;
     let evidence = cfg.delivery.evidence_markers_enabled;
-    let delay = extract_delay_ms(&event, cfg);
+    let delay = extract_delay(&event, cfg);
     match buffer.buffer_event_with_evidence(event, delay, evidence) {
         BufferResult::Immediate(event) => sink
             .deliver(&(*event).into_notification_with_evidence(evidence))
@@ -1774,6 +1826,10 @@ async fn forward_ordinary(
                 .map_err(|error| error.to_string())
         }
         BufferResult::Buffered => Ok(()),
+        BufferResult::Rejected { event, error } => {
+            buffer.requeue(vec![*event]);
+            Err(error.to_string())
+        }
     }
 }
 
@@ -1823,7 +1879,7 @@ async fn forward_attention_results(
                     .mark_delivery(result.record.id, DeliveryState::Invalidated)
                     .await
                 {
-                    attention.unknown(error);
+                    attention.unknown(error.to_string());
                 }
                 continue;
             }
@@ -1845,7 +1901,7 @@ async fn forward_attention_results(
                 // ordinary work. Direct sink delivery would overtake its buffer.
                 let event = match buffer.buffer_event_with_evidence(
                     event,
-                    0,
+                    Duration::from_millis(0),
                     cfg.delivery.evidence_markers_enabled,
                 ) {
                     BufferResult::Immediate(event) => *event,
@@ -1863,8 +1919,56 @@ async fn forward_attention_results(
                         }
                         *event
                     }
-                    BufferResult::Buffered => unreachable!("zero-delay events are immediate"),
+                    BufferResult::Buffered | BufferResult::Rejected { .. } => {
+                        unreachable!("zero-delay events are immediate")
+                    }
                 };
+                let NotificationEvent::Message(managed_message) = &event else {
+                    return Err("managed attention delivery lost its source message".to_owned());
+                };
+                let module = attention.authority_module().clone();
+                let source = crate::core::MessageRef::new(
+                    crate::core::ConversationRef::new(
+                        module.clone(),
+                        crate::core::ConversationId::numeric(
+                            managed_message
+                                .chat_id
+                                .get()
+                                .try_into()
+                                .map_err(|_| "managed channel identity is zero")?,
+                        ),
+                    ),
+                    crate::core::MessageId::numeric(
+                        managed_message
+                            .message_id
+                            .get()
+                            .try_into()
+                            .map_err(|_| "managed message identity is zero")?,
+                    ),
+                );
+                let author = crate::core::ActorRef::new(
+                    module,
+                    crate::core::ActorId::numeric(
+                        managed_message
+                            .user_id
+                            .get()
+                            .try_into()
+                            .map_err(|_| "managed author identity is zero")?,
+                    ),
+                );
+                let directive = if result.record.actual == Admission::Prompt {
+                    crate::attention::delivery::AttentionDirective::Prompt
+                } else {
+                    crate::attention::delivery::AttentionDirective::NextTurn
+                };
+                let original_text = managed_message.content.clone();
+                let descriptor = crate::attention::delivery::AttentionDescriptor::new(
+                    &result.record.id,
+                    directive,
+                    &source,
+                    &author,
+                    &original_text,
+                );
                 let mut notification =
                     event.into_notification_with_evidence(cfg.delivery.evidence_markers_enabled);
                 notification["params"]["meta"]["attention_delivery"] =
@@ -1879,7 +1983,7 @@ async fn forward_attention_results(
                 // it with an ordinary event would erase its lifecycle fence.
                 match crate::attention::delivery::AttentionDeliveryGuard::check(
                     attention.as_ref(),
-                    &notification,
+                    &descriptor,
                 ) {
                     Ok(()) => sink
                         .deliver(&notification)
@@ -1898,7 +2002,7 @@ async fn forward_attention_results(
                             .mark_delivery(result.record.id, DeliveryState::Invalidated)
                             .await
                         {
-                            attention.unknown(error);
+                            attention.unknown(error.to_string());
                         }
                     }
                 }
@@ -1918,7 +2022,7 @@ async fn forward_attention_results(
                     .mark_delivery(result.record.id, DeliveryState::Observed)
                     .await
                 {
-                    attention.unknown(error);
+                    attention.unknown(error.to_string());
                 }
             }
         }
@@ -2017,7 +2121,16 @@ fn test_connection_for_queue(queue: crate::codex::CodexEventQueue) -> HarnessCon
 pub(super) fn test_codex_connection() -> (tempfile::TempDir, HarnessConnection) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-    let harness = test_connection_for_queue(crate::codex::CodexEventQueue::load(&path).unwrap());
+    let harness = test_connection_for_queue(
+        crate::codex::CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap(),
+    );
     (dir, harness)
 }
 
@@ -2028,3 +2141,7 @@ mod harness_tests;
 #[cfg(test)]
 #[path = "registration_tests.rs"]
 mod registration_tests;
+
+#[cfg(test)]
+#[path = "scheduling_tests.rs"]
+mod scheduling_tests;

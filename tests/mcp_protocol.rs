@@ -118,6 +118,10 @@ async fn make_server_with_connection(
         harness,
         Arc::new(ConsentGate::new(state_dir)),
         Arc::new(dione::ingress_ledger::IngressLedger::new()),
+        dione::core::ModuleInstanceId::new(
+            dione::core::ProviderId::new("discord").unwrap(),
+            dione::core::ModuleSlotId::new("primary").unwrap(),
+        ),
     )
     .await
 }
@@ -334,7 +338,14 @@ async fn harness_contract_claude_queue_tools_reject_before_parsing() {
 #[tokio::test]
 async fn harness_contract_codex_consumer_receives_and_acknowledges_event() {
     let (_dir, state_dir) = temp_state_dir();
-    let queue = dione::codex::CodexEventQueue::load(&state_dir).unwrap();
+    let queue = dione::codex::CodexEventQueue::load(
+        &state_dir,
+        dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+            dione::core::ProviderId::new("discord").unwrap(),
+            dione::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap();
     queue
         .enqueue(json!({
             "jsonrpc": "2.0", "method": "notifications/claude/channel",
@@ -1259,7 +1270,14 @@ async fn test_bind_codex_thread_updates_live_binding() {
     let server = make_server_with_harness(
         &state_dir,
         HarnessConnection::codex(
-            dione::codex::CodexEventQueue::load(&state_dir).unwrap(),
+            dione::codex::CodexEventQueue::load(
+                &state_dir,
+                dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+                    dione::core::ProviderId::new("discord").unwrap(),
+                    dione::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap(),
             binding_tx,
         ),
     )
@@ -2435,7 +2453,14 @@ async fn test_reply_preserves_discord_missing_access_after_gate() {
 
 fn codex_connection(state_dir: &camino::Utf8Path) -> HarnessConnection {
     HarnessConnection::codex(
-        dione::codex::CodexEventQueue::load(state_dir).unwrap(),
+        dione::codex::CodexEventQueue::load(
+            state_dir,
+            dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+                dione::core::ProviderId::new("discord").unwrap(),
+                dione::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap(),
         tokio::sync::watch::channel(None).0,
     )
 }

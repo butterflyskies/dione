@@ -24,14 +24,17 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 #[derive(Debug)]
 pub(crate) struct Guard;
 impl AttentionDeliveryGuard for Guard {
-    fn check(&self, _: &Value) -> Result<(), AttentionGuardFailure> {
+    fn check(
+        &self,
+        _: &crate::attention::delivery::AttentionDescriptor<'_>,
+    ) -> Result<(), AttentionGuardFailure> {
         Ok(())
     }
     fn receipt<'a>(
         self: Arc<Self>,
-        _: &'a Value,
+        _: &'a crate::attention::types::RecordId,
         _: AttentionDeliveryReceipt,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<(), crate::attention::delivery::AttentionReceiptError>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -97,7 +100,14 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
     let listener = UnixListener::bind(&socket).unwrap();
     let session = HarnessSession::codex(
         &root,
-        CodexSessionOptions::new(Some(socket), Some("first-thread".parse().unwrap())),
+        CodexSessionOptions::new(
+            Some(socket),
+            Some("first-thread".parse().unwrap()),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
     )
     .unwrap();
     let connection = session.connection();
@@ -187,10 +197,28 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
             .contains("teams-00000000-0000-4000-8000-000000000001")
     );
     running.shutdown().await.unwrap();
-    assert!(crate::codex::CodexEventQueue::load(&root).is_err());
+    assert!(
+        crate::codex::CodexEventQueue::load(
+            &root,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap()
+            ))
+        )
+        .is_err()
+    );
     drop(connection);
     drop(teams);
-    assert!(crate::codex::CodexEventQueue::load(&root).is_ok());
+    assert!(
+        crate::codex::CodexEventQueue::load(
+            &root,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap()
+            ))
+        )
+        .is_ok()
+    );
     peer.abort();
 }
 
@@ -205,6 +233,10 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
         CodexSessionOptions::new(
             Some(root.join("unused.sock")),
             Some("thread".parse().unwrap()),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
         ),
     )
     .unwrap();
@@ -219,11 +251,27 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
         .await
         .expect("worker failure requests process shutdown");
     assert!(
-        crate::codex::CodexEventQueue::load(&moved).is_err(),
+        crate::codex::CodexEventQueue::load(
+            &moved,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap()
+            ))
+        )
+        .is_err(),
         "running session retains moved inbox lock after worker exit"
     );
     running.shutdown().await.unwrap();
-    assert!(crate::codex::CodexEventQueue::load(&moved).is_ok());
+    assert!(
+        crate::codex::CodexEventQueue::load(
+            &moved,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap()
+            ))
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -247,8 +295,29 @@ fn harness_session_errors_preserve_sources_and_teams_capability() {
     );
     let dir = TempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
-    let owner = HarnessSession::codex(&root, CodexSessionOptions::new(None, None)).unwrap();
-    let error = match HarnessSession::codex(&root, CodexSessionOptions::new(None, None)) {
+    let owner = HarnessSession::codex(
+        &root,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .unwrap();
+    let error = match HarnessSession::codex(
+        &root,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    ) {
         Ok(_) => panic!("inbox lock must exclude another session"),
         Err(error) => error,
     };
@@ -304,7 +373,14 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
     let session = crate::harness::HarnessSelection::OhMyPi
         .prepare(
             &state,
-            CodexSessionOptions::new(Some(root.join("absent.sock")), None),
+            CodexSessionOptions::new(
+                Some(root.join("absent.sock")),
+                None,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            ),
         )
         .unwrap();
     assert_eq!(
@@ -328,7 +404,18 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
     assert!(!process.is_cancelled());
     running.shutdown().await.unwrap();
     assert!(!state.exists());
-    let codex = HarnessSession::codex(&state, CodexSessionOptions::new(None, None)).unwrap();
+    let codex = HarnessSession::codex(
+        &state,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .unwrap();
     assert!(codex.teams_delivery().is_ok());
     assert!(state.exists());
 }

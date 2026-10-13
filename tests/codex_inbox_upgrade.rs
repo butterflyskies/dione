@@ -20,7 +20,14 @@ fn historical_v048_inbox_loads_and_preserves_entries() {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let queue = CodexEventQueue::load(&state_dir).expect("old inbox must open");
+            let queue = CodexEventQueue::load(
+                &state_dir,
+                dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+                    dione::core::ProviderId::new("discord").unwrap(),
+                    dione::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .expect("old inbox must open");
             assert_eq!(queue.status().await.queued, 2);
             let consumer = queue
                 .register_consumer(
@@ -48,7 +55,14 @@ fn historical_v048_inbox_loads_and_preserves_entries() {
             assert_eq!(queue.status().await.queued, 0);
             drop(queue);
 
-            let reopened = CodexEventQueue::load(&state_dir).expect("upgraded inbox must reopen");
+            let reopened = CodexEventQueue::load(
+                &state_dir,
+                dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+                    dione::core::ProviderId::new("discord").unwrap(),
+                    dione::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .expect("upgraded inbox must reopen");
             assert_eq!(reopened.status().await.queued, 0);
         });
         return;
