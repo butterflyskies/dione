@@ -128,8 +128,14 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
             } else if path.starts_with("/api/v10/guilds/7/messages/search?") {
                 json!({"messages":[[message]]}).to_string()
             } else if path == "/api/v10/channels/42/messages/8" {
-                observed_message(json!([{"id":"1","filename":"captured.txt","size":16,"url":attachment_url,"proxy_url":attachment_url,"content_type":"text/plain"}])).to_string()
-            } else if path == "/api/v10/channels/42/messages/7" {
+                {
+                    let mut message = observed_message(
+                        json!([{"id":"1","filename":"captured.txt","size":16,"url":attachment_url,"proxy_url":attachment_url,"content_type":"text/plain"}]),
+                    );
+                    message["id"] = json!("8");
+                    message.to_string()
+                }
+            } else if path == "/api/v10/channels/42/messages/9001" {
                 message.to_string()
             } else if path == "/api/v10/channels/42/pins"
                 || path.starts_with("/api/v10/channels/42/messages?")
@@ -234,7 +240,7 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         ),
         (
             "get_message",
-            json!({"channel_id":"42","message_id":"7"}),
+            json!({"channel_id":"42","message_id":"9001"}),
             expected.clone(),
         ),
     ] {
@@ -288,7 +294,7 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
     let denied = registry
         .find("get_message")
         .unwrap()
-        .call(&json!({"channel_id":"42","message_id":"7"}))
+        .call(&json!({"channel_id":"42","message_id":"9001"}))
         .await
         .unwrap();
     assert!(denied["error"].as_str().unwrap().contains("42"));
@@ -340,4 +346,131 @@ fn malformed_search_retains_field_path_and_concrete_cause() {
     let cursor = parse_strict_optional_id(&json!({"before":"bad"}), "before").unwrap_err();
     assert_eq!(cursor.to_string(), "invalid before: not a valid u64");
     assert!(matches!(cursor.kind, CursorErrorKind::Decimal(_)));
+}
+
+#[tokio::test]
+async fn registered_queries_reject_wrong_observations_before_receipts_or_downloads() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wrong_observation_exchange(),
+    )
+    .await
+    .expect("registered query observation fixture timed out");
+}
+
+async fn wrong_observation_exchange() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let response = Arc::new(std::sync::Mutex::new((
+        "200 OK",
+        observed_message(json!([])),
+    )));
+    let served = response.clone();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured = requests.clone();
+    let peer = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            captured.lock().unwrap().push(line.trim().to_owned());
+            let (status, value) = served.lock().unwrap().clone();
+            let body = value.to_string();
+            reader.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let state_dir = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    tokio::fs::write(state_dir.join("config.toml"), format!("[[channels]]\nid = \"42\"\n[vaelii]\nserver_url = \"{base}\"\nactor_term = \"Fixture\"\n")).await.unwrap();
+    let (_, error) = crate::config::reload_config(&state_dir).await;
+    assert!(error.is_none(), "{error:?}");
+    let services = Arc::new(ReplyServices::new(
+        Arc::new(
+            serenity::http::HttpBuilder::new("fake")
+                .proxy(&base)
+                .ratelimiter_disabled(true)
+                .build(),
+        ),
+        crate::state::new_state(),
+        state_dir.clone(),
+        Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
+        Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        None,
+    ));
+    let registry = ToolRegistry::new(
+        &HarnessConnection::claude(),
+        registrations_with_search(
+            services,
+            search::SearchTransport::local(format!("{base}/api/v10")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for (channel, message) in [("42", "9002"), ("99", "9001")] {
+        let url = format!("{base}/bytes");
+        let mut observed = observed_message(
+            json!([{"id":"1","filename":"private.txt","size":1,"url":url,"proxy_url":url}]),
+        );
+        observed["channel_id"] = json!(channel);
+        observed["id"] = json!(message);
+        *response.lock().unwrap() = ("200 OK", observed);
+        for name in ["get_message", "download_attachment"] {
+            requests.lock().unwrap().clear();
+            let result = registry
+                .find(name)
+                .unwrap()
+                .call(&json!({"channel_id":"42","message_id":"9001"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                json!({"error":format!("invalid Discord observation for channel {channel}, message {message}: expected channel 42, message 9001")})
+            );
+            assert_eq!(
+                *requests.lock().unwrap(),
+                ["GET /api/v10/channels/42/messages/9001 HTTP/1.1"]
+            );
+            assert!(!state_dir.join("inbox").exists());
+        }
+    }
+    let mut wrong = observed_message(json!([]));
+    wrong["channel_id"] = json!("99");
+    *response.lock().unwrap() = ("200 OK", json!([observed_message(json!([])), wrong]));
+    for (name, args) in [
+        ("fetch_messages", json!({"channel_id":"42","before":"9999"})),
+        (
+            "fetch_new_since",
+            json!({"channel_id":"42","after_message_id":"7"}),
+        ),
+        ("fetch_pins", json!({"channel_id":"42"})),
+    ] {
+        let result = registry.find(name).unwrap().call(&args).await.unwrap();
+        assert_eq!(
+            result,
+            json!({"error":"invalid Discord observation for channel 99, message 9001: expected page channel 42"})
+        );
+    }
+    *response.lock().unwrap() = (
+        "403 Forbidden",
+        json!({"code":50001,"message":"Missing Access"}),
+    );
+    let denied = registry
+        .find("get_message")
+        .unwrap()
+        .call(&json!({"channel_id":"42","message_id":"9001"}))
+        .await
+        .unwrap();
+    assert!(
+        denied["error"].as_str().unwrap().contains("Missing Access"),
+        "{denied}"
+    );
+    assert!(denied.get("content").is_none());
+    peer.abort();
 }

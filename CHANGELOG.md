@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.77.0]
+
+### Changed
+
+- Reject Discord observations with mismatched message or channel identities
+  before returning data, writing read receipts, or downloading attachments.
+- Return typed observation errors when provider timestamps cannot be represented,
+  instead of substituting the current time; preserve timestamp precision and
+  the original offset unless a display timezone is configured.
+- Breaking Rust API: add `MessagingErrorKind::Observation(ObservationError)`
+  to the public exhaustive error enum. Downstream exhaustive matches must
+  handle this variant.
+
+### Fixed
+
+- Correct six Rustdoc links and a TOML example exposed by strict documentation
+  checks.
+
 ## [0.76.0]
 
 ### Changed

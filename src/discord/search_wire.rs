@@ -248,6 +248,7 @@ pub(crate) fn result(result: Result<SearchPage, SearchError>) -> Value {
             json!({"messages":messages,"count":page.messages().len(),"offset":page.offset().get(),"has_more":page.has_more()})
         }
         Err(error) => match error.kind() {
+            SearchErrorKind::Observation(source) => json!({"error": source.to_string()}),
             SearchErrorKind::Request(source) => {
                 json!({"error":format!("HTTP request failed: {source}")})
             }

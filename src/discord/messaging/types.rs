@@ -1,4 +1,5 @@
 //! Domain outcomes for Discord publication and typed preparation failures.
+use super::queries::ObservationError;
 use crate::{
     contradictionary::AutoRewrite,
     evidence::SentexLocator,
@@ -127,6 +128,9 @@ impl fmt::Display for RedirectRestrictedSurface {
 /// Failures of outbound preparation, delivery, and legacy Discord queries.
 #[derive(Debug, Error)]
 pub enum MessagingErrorKind {
+    /// Discord returned an invalid observation.
+    #[error(transparent)]
+    Observation(#[from] ObservationError),
     /// Current outbound policy denies the channel.
     #[error("channel {0} is not a permitted outbound target")]
     OutboundDenied(ChannelId),
@@ -347,5 +351,11 @@ impl LinkPreviews {
     }
     pub(crate) const fn suppressed(self) -> bool {
         matches!(self, Self::Suppress)
+    }
+}
+
+impl From<ObservationError> for MessagingError {
+    fn from(source: ObservationError) -> Self {
+        MessagingErrorKind::Observation(source).into()
     }
 }

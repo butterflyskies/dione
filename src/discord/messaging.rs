@@ -2974,16 +2974,14 @@ mod tests {
                         message.to_string()
                     })
                 } else if request_line.starts_with("GET ") && path.contains("/messages?") {
-                    (
-                        "200 OK",
-                        json!([wire_message(
-                            9002,
-                            "incidental fetch",
-                            "2026-08-15T09:00:01.000000+00:00",
-                            json!([]),
-                        )])
-                        .to_string(),
-                    )
+                    let mut message = wire_message(
+                        9002,
+                        "incidental fetch",
+                        "2026-08-15T09:00:01.000000+00:00",
+                        json!([]),
+                    );
+                    message["channel_id"] = json!("42");
+                    ("200 OK", json!([message]).to_string())
                 } else if request_line.starts_with("PUT ") && path.contains("/reactions/") {
                     ("204 No Content", String::new())
                 } else if request_line.starts_with("POST ")

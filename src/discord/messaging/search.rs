@@ -1,14 +1,21 @@
 //! Guild search requests, Discord execution, and authorized message observations.
 use crate::{
+    config::LoadedConfig,
     discord::{
         ids::Snowflake,
-        messaging::{MessagingCtx, queries::MessageView},
+        messaging::{
+            MessagingCtx,
+            queries::{MessageView, ObservationError},
+        },
     },
     gate::OutboundGate,
 };
 use serde::Deserialize;
 use serde_json::Value;
-use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
+use serenity::model::{
+    channel::Message,
+    id::{ChannelId, GuildId, MessageId, UserId},
+};
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
@@ -359,6 +366,12 @@ pub(crate) struct SearchHit {
 }
 
 impl SearchHit {
+    fn from_discord(config: &LoadedConfig, message: &Message) -> Result<Self, ObservationError> {
+        Ok(Self {
+            channel: message.channel_id,
+            message: MessageView::from_discord(config, message)?,
+        })
+    }
     pub(crate) fn channel(&self) -> ChannelId {
         self.channel
     }
@@ -417,6 +430,8 @@ impl SearchError {
 /// Transport, status, and decoding failures from an attempted search.
 #[derive(Debug, Error)]
 pub(crate) enum SearchErrorKind {
+    #[error(transparent)]
+    Observation(#[from] ObservationError),
     #[error("http request failed: {0}")]
     Request(#[source] reqwest::Error),
     #[error("rate limited by Discord")]
@@ -515,7 +530,8 @@ async fn execute_search(
         &state.dm_channel_ids,
         &state.thread_parents,
         raw_messages,
-    );
+    )
+    .map_err(|source| error(SearchErrorKind::Observation(source)))?;
     drop(state);
     Ok(SearchPage::new(
         messages,
@@ -525,11 +541,11 @@ async fn execute_search(
     ))
 }
 fn filter_results(
-    config: &crate::config::LoadedConfig,
+    config: &LoadedConfig,
     dm_channel_ids: &HashSet<u64>,
     thread_parents: &BTreeMap<u64, Option<u64>>,
     raw_messages: &[Value],
-) -> Vec<SearchHit> {
+) -> Result<Vec<SearchHit>, ObservationError> {
     let mut messages: Vec<SearchHit> = Vec::new();
 
     for group in raw_messages {
@@ -556,12 +572,9 @@ fn filter_results(
             continue;
         }
 
-        match serde_json::from_value::<serenity::model::channel::Message>(inner.clone()) {
+        match serde_json::from_value::<Message>(inner.clone()) {
             Ok(msg) => {
-                messages.push(SearchHit {
-                    channel: msg.channel_id,
-                    message: MessageView::from_discord(config, &msg),
-                });
+                messages.push(SearchHit::from_discord(config, &msg)?);
             }
             Err(e) => {
                 tracing::warn!(
@@ -573,14 +586,14 @@ fn filter_results(
         }
     }
 
-    messages
+    Ok(messages)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        config::{ChannelConfig, Config, LoadedConfig},
+        config::{ChannelConfig, Config},
         discord::search_wire,
         ingress_ledger::IngressLedger,
         no_rly::consent::ConsentGate,
@@ -685,7 +698,7 @@ mod tests {
         raw: &[Value],
     ) -> Vec<Value> {
         let page = SearchPage::new(
-            filter_results(config, dm, threads, raw),
+            filter_results(config, dm, threads, raw).unwrap(),
             SearchOffset::default(),
             raw.len(),
             SearchLimit::default(),
@@ -695,6 +708,30 @@ mod tests {
             .unwrap()
             .clone()
     }
+    #[test]
+    fn search_observation_conversion_error_is_visible_instead_of_a_hit() {
+        let mut message: Message = serde_json::from_value(wire_search_message("7", "42")).unwrap();
+        let config = LoadedConfig::from_raw(Config::default());
+        assert_eq!(
+            SearchHit::from_discord(&config, &message)
+                .unwrap()
+                .message()
+                .id(),
+            MessageId::new(7)
+        );
+        message.timestamp =
+            serenity::model::Timestamp::from_unix_timestamp(-62_167_219_201).unwrap();
+        let source = SearchHit::from_discord(&config, &message).unwrap_err();
+        let error = SearchError {
+            guild: GuildId::new(7),
+            kind: SearchErrorKind::Observation(source),
+        };
+        assert_eq!(
+            search_wire::result(Err(error)),
+            json!({"error":"invalid Discord observation for channel 42, message 7: timestamp cannot be formatted as RFC 3339"})
+        );
+    }
+
     #[tokio::test]
     async fn search_contract_raw_pagination_order_duplicates_and_first_member() {
         let mut numeric_channel = wire_search_message("40", "42");

@@ -8,6 +8,7 @@ use crate::{
     vaelii::{GetMessageReceipt, VaeliiError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
+use chrono::Utc;
 use serenity::{
     http::MessagePagination,
     model::{
@@ -18,6 +19,78 @@ use serenity::{
 use std::io;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+
+/// A provider observation that cannot satisfy a requested read.
+#[derive(Debug, Error)]
+#[error("invalid Discord observation for channel {channel_id}, message {message_id}: {kind}")]
+pub struct ObservationError {
+    /// Channel reported by the provider.
+    pub channel_id: ChannelId,
+    /// Message reported by the provider.
+    pub message_id: MessageId,
+    /// The failed observation constraint.
+    #[source]
+    pub kind: ObservationErrorKind,
+}
+
+/// Invalid identity or timestamp in a provider observation.
+#[derive(Debug, Error)]
+pub enum ObservationErrorKind {
+    /// The exact read returned a different target.
+    #[error("expected channel {channel_id}, message {message_id}")]
+    ExactTarget {
+        /// Requested channel.
+        channel_id: ChannelId,
+        /// Requested message.
+        message_id: MessageId,
+    },
+    /// A page contains a message from another channel.
+    #[error("expected page channel {0}")]
+    PageChannel(ChannelId),
+    /// The provider timestamp cannot be represented as RFC 3339.
+    #[error("timestamp cannot be formatted as RFC 3339")]
+    TimestampFormat,
+    /// The formatted timestamp cannot be parsed.
+    #[error("timestamp cannot be parsed: {0}")]
+    TimestampParse(#[source] chrono::ParseError),
+}
+
+fn observation_error(message: &Message, kind: ObservationErrorKind) -> ObservationError {
+    ObservationError {
+        channel_id: message.channel_id,
+        message_id: message.id,
+        kind,
+    }
+}
+
+fn check_exact_target(
+    message: &Message,
+    channel_id: ChannelId,
+    message_id: MessageId,
+) -> Result<(), ObservationError> {
+    if message.channel_id != channel_id || message.id != message_id {
+        return Err(observation_error(
+            message,
+            ObservationErrorKind::ExactTarget {
+                channel_id,
+                message_id,
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn check_page_channel(messages: &[Message], channel_id: ChannelId) -> Result<(), ObservationError> {
+    for message in messages {
+        if message.channel_id != channel_id {
+            return Err(observation_error(
+                message,
+                ObservationErrorKind::PageChannel(channel_id),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// An attachment size measured in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,13 +146,29 @@ pub struct MessageView {
 }
 
 impl MessageView {
-    pub(crate) fn from_discord(config: &LoadedConfig, message: &Message) -> Self {
-        Self {
+    pub(crate) fn from_discord(
+        config: &LoadedConfig,
+        message: &Message,
+    ) -> Result<Self, ObservationError> {
+        let formatted = message
+            .timestamp
+            .to_rfc3339()
+            .ok_or_else(|| observation_error(message, ObservationErrorKind::TimestampFormat))?;
+        let timestamp = Timestamp::parse(&formatted).map_err(|source| {
+            observation_error(message, ObservationErrorKind::TimestampParse(source))
+        })?;
+        let timestamp = if config.tz.is_some() {
+            let utc = timestamp.as_datetime().with_timezone(&Utc);
+            config.localize_utc(&utc)
+        } else {
+            timestamp
+        };
+        Ok(Self {
             id: message.id,
             author_id: message.author.id,
             author_name: message.author.name.clone(),
             content: message.content.clone(),
-            timestamp: config.localize_rfc3339(&serenity_ts_to_rfc3339(&message.timestamp)),
+            timestamp,
             attachments: message
                 .attachments
                 .iter()
@@ -109,7 +198,7 @@ impl MessageView {
             } else {
                 Vec::new()
             },
-        }
+        })
     }
     /// Returns the message identity.
     pub fn id(&self) -> MessageId {
@@ -148,7 +237,10 @@ impl MessageView {
     }
 }
 
-fn sorted_messages(config: &LoadedConfig, mut messages: Vec<Message>) -> Vec<MessageView> {
+fn sorted_messages(
+    config: &LoadedConfig,
+    mut messages: Vec<Message>,
+) -> Result<Vec<MessageView>, ObservationError> {
     messages.sort_unstable_by_key(|message| message.id);
     messages
         .iter()
@@ -163,11 +255,15 @@ pub struct FetchedMessages {
     limit: Option<u8>,
 }
 impl FetchedMessages {
-    fn new(config: &LoadedConfig, messages: Vec<Message>, limit: Option<u8>) -> Self {
-        Self {
-            messages: sorted_messages(config, messages),
+    fn new(
+        config: &LoadedConfig,
+        messages: Vec<Message>,
+        limit: Option<u8>,
+    ) -> Result<Self, ObservationError> {
+        Ok(Self {
+            messages: sorted_messages(config, messages)?,
             limit,
-        }
+        })
     }
     /// Returns the messages in ascending ID order.
     pub fn messages(&self) -> &[MessageView] {
@@ -187,11 +283,15 @@ pub struct NewMessages {
     limit: u8,
 }
 impl NewMessages {
-    fn new(config: &LoadedConfig, messages: Vec<Message>, limit: u8) -> Self {
-        Self {
-            messages: sorted_messages(config, messages),
+    fn new(
+        config: &LoadedConfig,
+        messages: Vec<Message>,
+        limit: u8,
+    ) -> Result<Self, ObservationError> {
+        Ok(Self {
+            messages: sorted_messages(config, messages)?,
             limit,
-        }
+        })
     }
     /// Returns the messages in ascending ID order.
     pub fn messages(&self) -> &[MessageView] {
@@ -209,10 +309,10 @@ pub struct PinnedMessages {
     messages: Vec<MessageView>,
 }
 impl PinnedMessages {
-    fn new(config: &LoadedConfig, messages: Vec<Message>) -> Self {
-        Self {
-            messages: sorted_messages(config, messages),
-        }
+    fn new(config: &LoadedConfig, messages: Vec<Message>) -> Result<Self, ObservationError> {
+        Ok(Self {
+            messages: sorted_messages(config, messages)?,
+        })
     }
     /// Returns the messages in ascending ID order.
     pub fn messages(&self) -> &[MessageView] {
@@ -267,11 +367,14 @@ pub async fn fetch_messages(
         .get_messages(channel_id, pagination, Some(limit))
         .await
     {
-        Ok(messages) => Ok(FetchedMessages::new(
-            &ctx.config,
-            messages,
-            paginating.then_some(limit),
-        )),
+        Ok(messages) => {
+            check_page_channel(&messages, channel_id)?;
+            Ok(FetchedMessages::new(
+                &ctx.config,
+                messages,
+                paginating.then_some(limit),
+            )?)
+        }
         Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
     }
 }
@@ -284,7 +387,10 @@ pub async fn fetch_pins(
     check_outbound(ctx, channel_id).await?;
 
     match ctx.http.get_pins(channel_id).await {
-        Ok(messages) => Ok(PinnedMessages::new(&ctx.config, messages)),
+        Ok(messages) => {
+            check_page_channel(&messages, channel_id)?;
+            Ok(PinnedMessages::new(&ctx.config, messages)?)
+        }
         Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
     }
 }
@@ -307,7 +413,10 @@ pub async fn fetch_new_since(
         )
         .await
     {
-        Ok(messages) => Ok(NewMessages::new(&ctx.config, messages, limit)),
+        Ok(messages) => {
+            check_page_channel(&messages, channel_id)?;
+            Ok(NewMessages::new(&ctx.config, messages, limit)?)
+        }
         Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
     }
 }
@@ -324,6 +433,8 @@ pub async fn download_attachment(
         Ok(m) => m,
         Err(e) => return Err(MessagingErrorKind::FetchMessage(e.into()).into()),
     };
+
+    check_exact_target(&msg, channel_id, message_id)?;
 
     if msg.attachments.is_empty() {
         return Err(MessagingErrorKind::NoAttachments.into());
@@ -467,7 +578,8 @@ pub async fn get_message(
         .get_message(channel_id, message_id)
         .await
         .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
-    let message = MessageView::from_discord(&ctx.config, &message);
+    check_exact_target(&message, channel_id, message_id)?;
+    let message = MessageView::from_discord(&ctx.config, &message)?;
     let receipt = if ctx.config.vaelii.is_enabled() {
         match crate::vaelii::write_get_message_receipt(
             &ctx.config.vaelii,
@@ -486,20 +598,6 @@ pub async fn get_message(
         None
     };
     Ok(RetrievedMessage { message, receipt })
-}
-
-fn serenity_ts_to_rfc3339(ts: &serenity::model::Timestamp) -> String {
-    match ts.to_rfc3339() {
-        Some(s) => s,
-        None => {
-            let fallback = chrono::Utc::now().to_rfc3339();
-            tracing::warn!(
-                fallback = %fallback,
-                "Discord timestamp failed to_rfc3339(); using current UTC time as fallback"
-            );
-            fallback
-        }
-    }
 }
 
 #[cfg(test)]
@@ -561,7 +659,14 @@ mod tests {
                                 "proxy_url": url,
                             })
                         }).collect::<Vec<_>>();
-                        ("200 OK", wire_message(message_id, "", "2026-08-15T09:00:00.000000+00:00", json!(attachments)).to_string())
+                        let mut message = wire_message(
+                            message_id,
+                            "",
+                            "2026-08-15T09:00:00.000000+00:00",
+                            json!(attachments),
+                        );
+                        message["channel_id"] = json!("42");
+                        ("200 OK", message.to_string())
                     } else {
                         if let Some(barrier) = barrier {
                             barrier.wait().await;
@@ -1097,9 +1202,10 @@ mod tests {
             json!([])
         )]));
 
-        let fetched = query_wire::message(&MessageView::from_discord(&test_config(), &messages[0]));
+        let fetched =
+            query_wire::message(&MessageView::from_discord(&test_config(), &messages[0]).unwrap());
         let single = query_wire::retrieved(Ok(RetrievedMessage {
-            message: MessageView::from_discord(&test_config(), &messages[0]),
+            message: MessageView::from_discord(&test_config(), &messages[0]).unwrap(),
             receipt: None,
         }));
         let expected_claims = json!([{
@@ -1133,7 +1239,8 @@ mod tests {
         )]));
         let disabled = LoadedConfig::from_raw(Config::default());
 
-        let projected = query_wire::message(&MessageView::from_discord(&disabled, &messages[0]));
+        let projected =
+            query_wire::message(&MessageView::from_discord(&disabled, &messages[0]).unwrap());
         assert_eq!(projected["content"], content);
         assert!(projected.get("claim_locators").is_none());
         assert!(projected.get("citation_locators").is_none());
@@ -1162,7 +1269,8 @@ mod tests {
             &test_config(),
             newest_first_batch(),
             20,
-        )));
+        )
+        .unwrap()));
         let ids: Vec<&str> = resp["messages"]
             .as_array()
             .expect("messages array")
@@ -1182,7 +1290,8 @@ mod tests {
             &test_config(),
             newest_first_batch(),
             20,
-        )));
+        )
+        .unwrap()));
         assert_eq!(resp["count"], 3);
         assert_eq!(
             resp["messages"].as_array().expect("messages array").len(),
@@ -1196,7 +1305,8 @@ mod tests {
             &test_config(),
             newest_first_batch(),
             3,
-        )));
+        )
+        .unwrap()));
         assert_eq!(
             resp["has_more"],
             json!(true),
@@ -1210,7 +1320,8 @@ mod tests {
             &test_config(),
             newest_first_batch(),
             4,
-        )));
+        )
+        .unwrap()));
         assert_eq!(
             resp["has_more"],
             json!(false),
@@ -1220,7 +1331,8 @@ mod tests {
 
     #[test]
     fn new_since_empty_when_caught_up() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 20)));
+        let resp =
+            query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 20).unwrap()));
         assert_eq!(resp["messages"], json!([]));
         assert_eq!(resp["count"], 0);
         assert_eq!(resp["has_more"], json!(false));
@@ -1228,7 +1340,8 @@ mod tests {
 
     #[test]
     fn new_since_zero_limit_never_signals_more() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 0)));
+        let resp =
+            query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 0).unwrap()));
         assert_eq!(resp["count"], 0);
         assert_eq!(
             resp["has_more"],
@@ -1254,7 +1367,7 @@ mod tests {
                 "width": null
             }])
         )]));
-        let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch, 20)));
+        let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch, 20).unwrap()));
         let msg = &resp["messages"][0];
 
         let mut keys: Vec<&str> = msg
@@ -1323,12 +1436,12 @@ mod tests {
         let messages = from_wire(json!([reply, plain]));
 
         let reply_json =
-            query_wire::message(&MessageView::from_discord(&test_config(), &messages[0]));
+            query_wire::message(&MessageView::from_discord(&test_config(), &messages[0]).unwrap());
         assert_eq!(reply_json["reply_to_message_id"], "3001");
         assert_eq!(reply_json["reply_to_user_id"], "333333333333333333");
 
         let plain_json =
-            query_wire::message(&MessageView::from_discord(&test_config(), &messages[1]));
+            query_wire::message(&MessageView::from_discord(&test_config(), &messages[1]).unwrap());
         assert!(
             plain_json.get("reply_to_message_id").is_none()
                 && plain_json.get("reply_to_user_id").is_none(),
@@ -1361,31 +1474,37 @@ mod tests {
         ]);
         let config = test_config();
         assert_eq!(
-            query_wire::fetched(Ok(FetchedMessages::new(&config, messages.clone(), None))),
+            query_wire::fetched(Ok(
+                FetchedMessages::new(&config, messages.clone(), None).unwrap()
+            )),
             json!({"messages":expected})
         );
         assert_eq!(
-            query_wire::fetched(Ok(FetchedMessages::new(&config, messages.clone(), Some(2)))),
+            query_wire::fetched(Ok(
+                FetchedMessages::new(&config, messages.clone(), Some(2)).unwrap()
+            )),
             json!({"messages":expected,"count":2,"has_more":true})
         );
         assert_eq!(
-            query_wire::new_since(Ok(NewMessages::new(&config, messages.clone(), 3))),
+            query_wire::new_since(Ok(NewMessages::new(&config, messages.clone(), 3).unwrap())),
             json!({"messages":expected,"count":2,"has_more":false})
         );
         assert_eq!(
-            query_wire::pins(Ok(PinnedMessages::new(&config, messages))),
+            query_wire::pins(Ok(PinnedMessages::new(&config, messages).unwrap())),
             json!({"messages":expected,"count":2})
         );
         assert_eq!(
-            query_wire::fetched(Ok(FetchedMessages::new(&config, Vec::new(), Some(0)))),
+            query_wire::fetched(Ok(
+                FetchedMessages::new(&config, Vec::new(), Some(0)).unwrap()
+            )),
             json!({"messages":[],"count":0,"has_more":false})
         );
         assert_eq!(
-            query_wire::new_since(Ok(NewMessages::new(&config, Vec::new(), 0))),
+            query_wire::new_since(Ok(NewMessages::new(&config, Vec::new(), 0).unwrap())),
             json!({"messages":[],"count":0,"has_more":false})
         );
         assert_eq!(
-            query_wire::pins(Ok(PinnedMessages::new(&config, Vec::new()))),
+            query_wire::pins(Ok(PinnedMessages::new(&config, Vec::new()).unwrap())),
             json!({"messages":[],"count":0})
         );
     }
@@ -1398,7 +1517,7 @@ mod tests {
         ]))).unwrap();
         assert_eq!(
             query_wire::retrieved(Ok(RetrievedMessage {
-                message: MessageView::from_discord(&test_config(), &message),
+                message: MessageView::from_discord(&test_config(), &message).unwrap(),
                 receipt: None
             })),
             json!({
@@ -1421,7 +1540,7 @@ mod tests {
         reply["referenced_message"]["author"]["id"] = json!("99");
         let message = serde_json::from_value(reply.clone()).unwrap();
         assert_eq!(
-            query_wire::message(&MessageView::from_discord(&test_config(), &message)),
+            query_wire::message(&MessageView::from_discord(&test_config(), &message).unwrap()),
             json!({
                 "id":"12","author":"example-user","author_id":"210987654321098765",
                 "content":"reply","timestamp":"2026-06-09T12:01:00+00:00","attachments":[],
@@ -1431,7 +1550,7 @@ mod tests {
         reply["message_reference"] = Value::Null;
         let message = serde_json::from_value(reply.clone()).unwrap();
         assert_eq!(
-            query_wire::message(&MessageView::from_discord(&test_config(), &message)),
+            query_wire::message(&MessageView::from_discord(&test_config(), &message).unwrap()),
             json!({
                 "id":"12","author":"example-user","author_id":"210987654321098765",
                 "content":"reply","timestamp":"2026-06-09T12:01:00+00:00","attachments":[],
@@ -1442,7 +1561,7 @@ mod tests {
         reply["referenced_message"] = Value::Null;
         let message = serde_json::from_value(reply).unwrap();
         assert_eq!(
-            query_wire::message(&MessageView::from_discord(&test_config(), &message)),
+            query_wire::message(&MessageView::from_discord(&test_config(), &message).unwrap()),
             json!({
                 "id":"12","author":"example-user","author_id":"210987654321098765",
                 "content":"reply","timestamp":"2026-06-09T12:01:00+00:00","attachments":[],
@@ -1555,7 +1674,7 @@ mod tests {
         proptest! {
             #[test]
             fn new_since_response_invariants(ids in ids_strategy(), limit in 0u8..=100) {
-                let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch_from_ids(&ids), limit)));
+                let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch_from_ids(&ids), limit).unwrap()));
 
                 let msgs = resp["messages"].as_array().expect("messages array");
                 prop_assert_eq!(
@@ -1624,7 +1743,8 @@ mod tests {
     #[test]
     fn build_fetch_response_sorts_oldest_first() {
         let msgs = newest_first_batch();
-        let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), msgs, None)));
+        let resp =
+            query_wire::fetched(Ok(FetchedMessages::new(&test_config(), msgs, None).unwrap()));
         let ids: Vec<&str> = resp["messages"]
             .as_array()
             .unwrap()
@@ -1639,7 +1759,8 @@ mod tests {
         let resp = query_wire::pins(Ok(PinnedMessages::new(
             &test_config(),
             newest_first_batch(),
-        )));
+        )
+        .unwrap()));
         let ids = resp["messages"]
             .as_array()
             .unwrap()
@@ -1653,7 +1774,7 @@ mod tests {
 
     #[test]
     fn build_pins_response_handles_empty_channels() {
-        let resp = query_wire::pins(Ok(PinnedMessages::new(&test_config(), Vec::new())));
+        let resp = query_wire::pins(Ok(PinnedMessages::new(&test_config(), Vec::new()).unwrap()));
 
         assert_eq!(resp["messages"], json!([]));
         assert_eq!(resp["count"], 0);
@@ -1662,7 +1783,8 @@ mod tests {
     #[test]
     fn build_fetch_response_no_metadata_without_pagination() {
         let msgs = newest_first_batch();
-        let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), msgs, None)));
+        let resp =
+            query_wire::fetched(Ok(FetchedMessages::new(&test_config(), msgs, None).unwrap()));
         assert!(resp.get("count").is_none());
         assert!(resp.get("has_more").is_none());
     }
@@ -1670,7 +1792,9 @@ mod tests {
     #[test]
     fn build_fetch_response_includes_metadata_with_pagination() {
         let msgs = newest_first_batch();
-        let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), msgs, Some(20))));
+        let resp = query_wire::fetched(Ok(
+            FetchedMessages::new(&test_config(), msgs, Some(20)).unwrap()
+        ));
         assert_eq!(resp["count"], 3);
         assert_eq!(resp["has_more"], false);
     }
@@ -1678,7 +1802,9 @@ mod tests {
     #[test]
     fn build_fetch_response_has_more_when_full_page() {
         let msgs = newest_first_batch();
-        let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), msgs, Some(3))));
+        let resp = query_wire::fetched(Ok(
+            FetchedMessages::new(&test_config(), msgs, Some(3)).unwrap()
+        ));
         assert_eq!(resp["count"], 3);
         assert_eq!(resp["has_more"], true);
     }
@@ -1691,16 +1817,85 @@ mod tests {
             "2026-06-09T12:00:00.000000+00:00",
             json!([])
         ),]));
-        let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), msgs, Some(20))));
+        let resp = query_wire::fetched(Ok(
+            FetchedMessages::new(&test_config(), msgs, Some(20)).unwrap()
+        ));
         assert_eq!(resp["count"], 1);
         assert_eq!(resp["has_more"], false);
     }
 
     #[test]
     fn build_fetch_response_empty_page() {
-        let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), vec![], Some(20))));
+        let resp = query_wire::fetched(Ok(
+            FetchedMessages::new(&test_config(), vec![], Some(20)).unwrap()
+        ));
         assert_eq!(resp["count"], 0);
         assert_eq!(resp["has_more"], false);
         assert!(resp["messages"].as_array().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::{
+        super::tests::{test_config, wire_message},
+        *,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn observation_timestamp_preserves_offset_instant_and_nanoseconds() {
+        let message: Message = serde_json::from_value(wire_message(
+            7,
+            "",
+            "2026-07-15T12:34:56.123456789+05:30",
+            json!([]),
+        ))
+        .unwrap();
+        let original = MessageView::from_discord(&test_config(), &message).unwrap();
+        assert_eq!(
+            original.timestamp().to_rfc3339(),
+            "2026-07-15T12:34:56.123456789+05:30"
+        );
+        let config = LoadedConfig::from_raw(crate::config::Config {
+            timezone: Some("UTC".into()),
+            ..Default::default()
+        });
+        let utc = MessageView::from_discord(&config, &message).unwrap();
+        assert_eq!(
+            utc.timestamp().to_rfc3339(),
+            "2026-07-15T07:04:56.123456789+00:00"
+        );
+        let config = LoadedConfig::from_raw(crate::config::Config {
+            timezone: Some("America/Chicago".into()),
+            ..Default::default()
+        });
+        let local = MessageView::from_discord(&config, &message).unwrap();
+        assert_eq!(
+            local.timestamp().to_rfc3339(),
+            "2026-07-15T02:04:56.123456789-05:00"
+        );
+    }
+
+    #[test]
+    fn observation_unformattable_timestamp_is_an_error_instead_of_now() {
+        let mut message: Message = serde_json::from_value(wire_message(
+            7,
+            "private content",
+            "2026-07-15T12:00:00Z",
+            json!([]),
+        ))
+        .unwrap();
+        message.timestamp =
+            serenity::model::Timestamp::from_unix_timestamp(-62_167_219_201).unwrap();
+        let error = MessageView::from_discord(&test_config(), &message).unwrap_err();
+        assert!(matches!(error.kind, ObservationErrorKind::TimestampFormat));
+        assert_eq!(
+            error.to_string(),
+            "invalid Discord observation for channel 1080000000000000001, message 7: timestamp cannot be formatted as RFC 3339"
+        );
+        assert!(FetchedMessages::new(&test_config(), vec![message.clone()], None).is_err());
+        assert!(NewMessages::new(&test_config(), vec![message.clone()], 20).is_err());
+        assert!(PinnedMessages::new(&test_config(), vec![message]).is_err());
     }
 }

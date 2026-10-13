@@ -122,6 +122,7 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::Discord(_)
         | MessagingErrorKind::SendAttachment(_)
         | MessagingErrorKind::ReadFile(_)
+        | MessagingErrorKind::Observation(_)
         | MessagingErrorKind::FetchMessage(_)
         | MessagingErrorKind::CreateInbox(_)
         | MessagingErrorKind::ConflictingPagination
