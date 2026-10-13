@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.73.0]
+
+### Changed
+
+- Preserve typed pre-send pipeline and construct-validation failures while
+  retaining existing validation rules and public error messages.
+- Distinguish returned sink errors from panics without discarding their causes.
+- Breaking Rust API: expose exhaustive pipeline error kinds and validated
+  construct errors; remove non-exhaustive markers from pre-send contracts.
+- Document public pre-send contracts and enforce missing documentation locally.
+
+## [0.72.0]
+
+### Changed
+
+- Register the reply tool from Discord, which now owns its schema, typed
+  arguments, execution, and wire response projection.
+- Preserve current evidence settings during tool discovery and reload current
+  configuration for each reply through shared owner services.
+- Breaking Rust API: construct MCP servers with explicit reply event services
+  and handle tool-registration errors; access owner services through borrowed
+  accessors instead of replacing public service fields independently.
 ## [0.71.0]
 
 ### Changed
@@ -17,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mutations with uncertain durability from failures before the current mutation.
 - Retain both admission and authority-cleanup failures without treating a prior
   storage synchronization failure as a committed current activity.
+
+## [0.68.1]
+
+### Fixed
+
+- Preserve acknowledged message IDs in partial reply, DM, held-message release,
+  and rephrase results. Partial responses retain their existing error fields and
+  add `partially_delivered: true` with the ordered numeric `message_ids` from the
+  current attempt. Sending and retry behavior are unchanged.
 
 ## [0.68.0]
 
@@ -30,36 +61,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   IDs. Reject malformed coordinates before exposing stored reply authority.
 - Treat a malformed successful Connector receipt as an uncertain send with consumed
   reply authority, preventing a second send through the same handle.
-
-## [0.66.0]
-
-### Changed
-
-- Carry validated Teams reply handles through MCP, resident delivery, reply
-  authority, and durable storage while preserving historical serialized spelling.
-- Breaking Rust API: reply authority and bridge calls require `ReplyHandle` instead
-  of raw strings. Reject malformed handles before authority lookup.
-## [0.72.0]
-
-### Changed
-
-- Register the reply tool from Discord, which now owns its schema, typed
-  arguments, execution, and wire response projection.
-- Preserve current evidence settings during tool discovery and reload current
-  configuration for each reply through shared owner services.
-- Breaking Rust API: construct MCP servers with explicit reply event services
-  and handle tool-registration errors; access owner services through borrowed
-  accessors instead of replacing public service fields independently.
-
-## [0.65.0]
-
-### Changed
-
-- Register Teams MCP tools through an immutable module-owned registry with validated
-  names, startup collision checks, and explicit resident access.
-- Breaking Rust API: replace `DioneServer::with_teams_reply` with fallible
-  `with_module_tools(teams::mcp_tools(...))` composition and concrete startup errors.
-- Reject non-object Teams reply arguments before consuming reply authority.
 
 ## [0.67.0]
 
@@ -84,6 +85,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Preserve managed work when an invalidation references the same local message ID
   in another conversation or configured module instance.
 
+## [0.66.0]
+
+### Changed
+
+- Carry validated Teams reply handles through MCP, resident delivery, reply
+  authority, and durable storage while preserving historical serialized spelling.
+- Breaking Rust API: reply authority and bridge calls require `ReplyHandle` instead
+  of raw strings. Reject malformed handles before authority lookup.
+## [0.65.0]
+
+### Changed
+
+- Register Teams MCP tools through an immutable module-owned registry with validated
+  names, startup collision checks, and explicit resident access.
+- Breaking Rust API: replace `DioneServer::with_teams_reply` with fallible
+  `with_module_tools(teams::mcp_tools(...))` composition and concrete startup errors.
+- Reject non-object Teams reply arguments before consuming reply authority.
+
 ## [0.64.0]
 
 ### Changed
@@ -94,15 +113,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   typed durations; Discord callers use its scoped scheduling adapter. Notification
   event variants are exhaustive.
 - Return an unrepresentable deadline with its retained payload instead of panicking.
-## [0.68.1]
-
-### Fixed
-
-- Preserve acknowledged message IDs in partial reply, DM, held-message release,
-  and rephrase results. Partial responses retain their existing error fields and
-  add `partially_delivered: true` with the ordered numeric `message_ids` from the
-  current attempt. Sending and retry behavior are unchanged.
-
 ## [0.63.0]
 
 ### Added
@@ -708,18 +718,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   use the same function (warn-only, does not block). `ManagementCtx` now
   carries `Arc<IngressLedger>`. (Ref: auspex PR #66, S115 phantom incident.)
 
-## [0.32.0] - 2026-08-07
-
-### Added
-- **Root registry with typed verdicts (Slice A).** Canonical root registry in
-  `auspex-core` mints opaque `RootId` on admission, tracks epochs, and returns
-  nine-variant typed verdicts (`Admitted`, `PreEpoch`, `Expired`, `Evicted`,
-  `RestartGap`, `TransportGap`, `ChannelMismatch`, `UnknownComplete`,
-  `Unavailable`) — no booleans, no null-as-unknown. New modules: `root_registry`,
-  `verdict`, `receipt`. New types: `RootId`, `EpochId`, `ActivationRoot`,
-  `DiscordIngressReceipt`, `RootVerdict`. Diagnostics only — does not gate egress
-  (Slice B requires harness custody binding). 12 new tests (23 total in crate).
-
 ## [0.33.0] - 2026-08-07
 
 ### Added
@@ -744,6 +742,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   workspace: dead-code guards in `auspex-core`, `needless_borrows` in
   bell provider tests, `assertions_on_constants` in app server,
   `await_holding_lock` in GAIE tests, and `useless_format` in nameplates.
+
+## [0.32.0] - 2026-08-07
+
+### Added
+- **Root registry with typed verdicts (Slice A).** Canonical root registry in
+  `auspex-core` mints opaque `RootId` on admission, tracks epochs, and returns
+  nine-variant typed verdicts (`Admitted`, `PreEpoch`, `Expired`, `Evicted`,
+  `RestartGap`, `TransportGap`, `ChannelMismatch`, `UnknownComplete`,
+  `Unavailable`) — no booleans, no null-as-unknown. New modules: `root_registry`,
+  `verdict`, `receipt`. New types: `RootId`, `EpochId`, `ActivationRoot`,
+  `DiscordIngressReceipt`, `RootVerdict`. Diagnostics only — does not gate egress
+  (Slice B requires harness custody binding). 12 new tests (23 total in crate).
 
 ## [0.31.3] - 2026-08-07
 

@@ -1,5 +1,7 @@
 //! Generic pre-send hook plumbing for outbound messages.
 
+#![warn(missing_docs)]
+
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use std::{
     collections::{HashMap, HashSet},
@@ -7,9 +9,9 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock, RwLock},
 };
+use thiserror::Error;
 
 /// Whether hook dispositions are observed or enforced.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PipelineMode {
     /// Record findings without changing, redirecting, or stopping output.
@@ -20,19 +22,22 @@ pub enum PipelineMode {
 }
 
 /// The Discord destination kind for an outbound message.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelType {
+    /// A guild channel visible under its normal access rules.
     Public,
+    /// A private direct-message conversation.
     DirectMessage,
+    /// A Discord thread within a parent channel.
     Thread,
 }
 
 /// The typed destination known before an outbound send reaches Discord.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundDestination {
+    /// An already identified Discord channel or thread.
     Channel(ChannelId),
+    /// A user whose DM channel will be resolved by the publication adapter.
     DmRecipient(UserId),
 }
 
@@ -41,15 +46,17 @@ pub enum OutboundDestination {
 pub struct HookName(String);
 
 impl HookName {
+    /// Accepts nonempty ASCII lowercase letters, digits, and internal hyphens.
     pub fn parse(value: impl Into<String>) -> Result<Self, PipelineError> {
         let value = value.into();
         if valid_identifier(&value) {
             Ok(Self(value))
         } else {
-            Err(PipelineError::InvalidHookName(value))
+            Err(PipelineErrorKind::InvalidHookName(value).into())
         }
     }
 
+    /// Borrows the validated spelling without normalization.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -66,16 +73,42 @@ impl fmt::Display for HookName {
 pub struct ConstructId(String);
 
 impl ConstructId {
-    pub fn parse(value: impl Into<String>) -> Result<Self, String> {
+    /// Accepts nonempty ASCII lowercase letters, digits, and internal hyphens.
+    pub fn parse(value: impl Into<String>) -> Result<Self, ConstructIdError> {
         let value = value.into();
-        valid_identifier(&value)
-            .then_some(Self(value.clone()))
-            .ok_or_else(|| format!("invalid construct id `{value}`"))
+        if valid_identifier(&value) {
+            Ok(Self(value))
+        } else {
+            Err(ConstructIdError {
+                value,
+                kind: ConstructIdErrorKind::InvalidIdentifier,
+            })
+        }
     }
 
+    /// Borrows the validated spelling without normalization.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// A rejected construct identifier and its validation category.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid construct id `{value}`")]
+pub struct ConstructIdError {
+    /// The rejected spelling, retained without normalization.
+    pub value: String,
+    /// The violated identifier contract.
+    #[source]
+    pub kind: ConstructIdErrorKind,
+}
+
+/// Why a construct identifier cannot be used for attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ConstructIdErrorKind {
+    /// Empty, non-ASCII-lowercase/digit/hyphen, or begins or ends with a hyphen.
+    #[error("expected lowercase letters, digits, and internal hyphens")]
+    InvalidIdentifier,
 }
 
 impl Default for ConstructId {
@@ -98,6 +131,7 @@ pub struct HookContext {
 }
 
 impl HookContext {
+    /// Creates outbound context without optional author, reply, guild, or metadata values.
     pub fn new(
         text: impl Into<String>,
         destination: OutboundDestination,
@@ -116,14 +150,17 @@ impl HookContext {
         }
     }
 
+    /// Borrows the outbound text visible to this hook.
     pub fn text(&self) -> &str {
         &self.text
     }
 
+    /// Returns the typed publication destination.
     pub fn destination(&self) -> OutboundDestination {
         self.destination
     }
 
+    /// Returns a known channel destination, absent for a DM recipient.
     pub fn channel_id(&self) -> Option<ChannelId> {
         match self.destination {
             OutboundDestination::Channel(channel_id) => Some(channel_id),
@@ -131,6 +168,7 @@ impl HookContext {
         }
     }
 
+    /// Returns the recipient when the destination is a direct message.
     pub fn dm_recipient_id(&self) -> Option<UserId> {
         match self.destination {
             OutboundDestination::DmRecipient(user_id) => Some(user_id),
@@ -138,40 +176,49 @@ impl HookContext {
         }
     }
 
+    /// Returns the caller-supplied destination classification.
     pub fn channel_type(&self) -> ChannelType {
         self.channel_type
     }
 
+    /// Returns the attributed author when available.
     pub fn author_id(&self) -> Option<UserId> {
         self.author_id
     }
 
+    /// Returns the guild context when available.
     pub fn guild_id(&self) -> Option<GuildId> {
         self.guild_id
     }
 
+    /// Returns the message this publication replies to, when supplied.
     pub fn reply_to_message_id(&self) -> Option<MessageId> {
         self.reply_to_message_id
     }
 
+    /// Borrows the validated construct spelling used for attribution.
     pub fn construct_id(&self) -> &str {
         self.construct_id.as_str()
     }
 
+    /// Borrows a caller-supplied metadata value, if present.
     pub fn metadata(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).map(String::as_str)
     }
 
+    /// Sets or clears the message being replied to.
     pub fn with_reply_to(mut self, message_id: Option<MessageId>) -> Self {
         self.reply_to_message_id = message_id;
         self
     }
 
+    /// Adds metadata, replacing any previous value for this key.
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
 
+    /// Sets or clears the attributed author.
     pub fn with_author_id(mut self, author_id: Option<UserId>) -> Self {
         self.author_id = author_id;
         self
@@ -188,6 +235,7 @@ pub struct Assessment {
 }
 
 impl Assessment {
+    /// Creates an unattributed assessment, clamping finite confidence to `0..=1` and nonfinite values to zero.
     pub fn new(category: impl Into<String>, confidence: f32, detail: impl Into<String>) -> Self {
         let confidence = if confidence.is_finite() {
             confidence.clamp(0.0, 1.0)
@@ -202,18 +250,22 @@ impl Assessment {
         }
     }
 
+    /// Returns the hook attribution stamped by the pipeline, if any.
     pub fn hook_name(&self) -> Option<&HookName> {
         self.hook_name.as_ref()
     }
 
+    /// Borrows the hook-defined finding category.
     pub fn category(&self) -> &str {
         &self.category
     }
 
+    /// Returns normalized confidence between zero and one, inclusive.
     pub fn confidence(&self) -> f32 {
         self.confidence
     }
 
+    /// Borrows the human-readable explanation.
     pub fn detail(&self) -> &str {
         &self.detail
     }
@@ -228,10 +280,12 @@ impl Assessment {
 pub struct ConstructFeedback(Vec<Assessment>);
 
 impl ConstructFeedback {
+    /// Collects assessments in their supplied order.
     pub fn new(assessments: Vec<Assessment>) -> Self {
         Self(assessments)
     }
 
+    /// Borrows assessments in routing order.
     pub fn as_slice(&self) -> &[Assessment] {
         &self.0
     }
@@ -250,10 +304,12 @@ impl ConstructFeedback {
 pub struct AuditTrail(Vec<Assessment>);
 
 impl AuditTrail {
+    /// Collects assessments in their supplied order.
     pub fn new(assessments: Vec<Assessment>) -> Self {
         Self(assessments)
     }
 
+    /// Borrows assessments in routing order.
     pub fn as_slice(&self) -> &[Assessment] {
         &self.0
     }
@@ -273,13 +329,25 @@ impl AuditTrail {
 }
 
 /// Assessment-free disposition returned by one hook.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookDecision {
+    /// Leaves the current publication text and destination unchanged.
     Continue,
-    Rewrite { text: String },
-    Halt { reason: String },
-    Redirect { channel_id: ChannelId },
+    /// Replaces the publication text in enforcement mode.
+    Rewrite {
+        /// The complete replacement text.
+        text: String,
+    },
+    /// Prevents publication in enforcement mode.
+    Halt {
+        /// The explanation for withholding publication.
+        reason: String,
+    },
+    /// Selects another Discord channel in enforcement mode.
+    Redirect {
+        /// The channel selected by the hook.
+        channel_id: ChannelId,
+    },
 }
 
 impl HookDecision {
@@ -302,6 +370,7 @@ pub struct HookOutput {
 }
 
 impl HookOutput {
+    /// Combines a disposition with separate construct and audit assessment streams.
     pub fn new(
         decision: HookDecision,
         to_construct: ConstructFeedback,
@@ -324,38 +393,57 @@ impl HookOutput {
 
 /// A synchronous, immutable pre-send hook.
 pub trait PreSendHook: Send + Sync {
+    /// Returns this hook's stable validated registration name.
     fn name(&self) -> HookName;
+    /// Assesses the current outbound context without mutating it.
     fn execute(&self, context: &HookContext) -> HookOutput;
 }
 
-/// A failure writing one assessment stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SinkError(String);
-
-impl SinkError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
+/// A sink-reported failure writing one assessment stream.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{kind}")]
+pub struct SinkError {
+    /// The semantic failure reported by the sink.
+    #[source]
+    pub kind: SinkErrorKind,
 }
 
-impl fmt::Display for SinkError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+/// Failures a sink can report through the current synchronous contract.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SinkErrorKind {
+    /// A sink-reported explanation with no underlying error object.
+    #[error("{0}")]
+    Reported(String),
+}
+
+impl SinkError {
+    /// Records a sink's semantic explanation without inventing an underlying cause.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            kind: SinkErrorKind::Reported(message.into()),
+        }
+    }
+
+    fn message(&self) -> &str {
+        match &self.kind {
+            SinkErrorKind::Reported(message) => message,
+        }
     }
 }
 
 /// Receives accumulated construct-facing feedback once per pipeline run.
 pub trait FeedbackSink: Send + Sync {
+    /// Delivers accumulated construct feedback or reports a sink failure.
     fn record(&self, feedback: &ConstructFeedback, context: &HookContext) -> Result<(), SinkError>;
 }
 
 /// Receives accumulated audit assessments once per pipeline run.
 pub trait AuditSink: Send + Sync {
+    /// Delivers accumulated audit assessments or reports a sink failure.
     fn record(&self, trail: &AuditTrail, context: &HookContext) -> Result<(), SinkError>;
 }
 
 /// What to do when either routing sink fails or panics.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SinkFailurePolicy {
     /// Preserve the send and report degraded routing in the outcome.
@@ -366,29 +454,52 @@ pub enum SinkFailurePolicy {
 }
 
 /// A sink failure captured without losing the other routing stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{kind}")]
 pub struct SinkFailure {
     sink: SinkKind,
-    detail: String,
+    /// The returned sink error or caught panic category.
+    #[source]
+    pub kind: SinkFailureKind,
+}
+
+/// Distinguishes a sink's returned error from a caught panic.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SinkFailureKind {
+    /// The original failure returned by the sink.
+    #[error("{0}")]
+    Returned(#[source] SinkError),
+    /// The sink unwound without returning a typed error.
+    #[error("sink panicked")]
+    Panicked,
 }
 
 impl SinkFailure {
+    /// Returns the stream whose delivery failed.
     pub fn sink(&self) -> SinkKind {
         self.sink
     }
 
+    /// Borrows the human-readable explanation.
     pub fn detail(&self) -> &str {
-        &self.detail
+        match &self.kind {
+            SinkFailureKind::Returned(error) => error.message(),
+            SinkFailureKind::Panicked => "sink panicked",
+        }
     }
 }
 
+/// The assessment stream whose delivery failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SinkKind {
+    /// Construct-facing self-correction assessments.
     Feedback,
+    /// Operator-facing audit assessments.
     Audit,
 }
 
 impl SinkKind {
+    /// Returns the stable lowercase stream label used in diagnostics.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Feedback => "feedback",
@@ -398,35 +509,39 @@ impl SinkKind {
 }
 
 /// Pipeline construction or fail-closed execution error.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PipelineError {
-    InvalidHookName(String),
-    DuplicateHookName(String),
-    UnknownHookName(HookName),
-    SinkFailures(Vec<SinkFailure>),
-    HookPanicked(String),
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{kind}")]
+pub struct PipelineError {
+    /// The failure category and its hook context or captured sink failures.
+    #[source]
+    pub kind: PipelineErrorKind,
 }
 
-impl fmt::Display for PipelineError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidHookName(name) => write!(formatter, "invalid pre-send hook name `{name}`"),
-            Self::DuplicateHookName(name) => {
-                write!(formatter, "duplicate pre-send hook name `{name}`")
-            }
-            Self::UnknownHookName(name) => write!(formatter, "unknown pre-send hook name `{name}`"),
-            Self::SinkFailures(failures) => write!(
-                formatter,
-                "pre-send assessment routing failed for {} sink(s)",
-                failures.len()
-            ),
-            Self::HookPanicked(name) => write!(formatter, "pre-send hook `{name}` panicked"),
-        }
+impl From<PipelineErrorKind> for PipelineError {
+    fn from(kind: PipelineErrorKind) -> Self {
+        Self { kind }
     }
 }
 
-impl std::error::Error for PipelineError {}
+/// Construction, override validation, and fail-closed execution failures.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PipelineErrorKind {
+    /// A rejected raw hook spelling.
+    #[error("invalid pre-send hook name `{0}`")]
+    InvalidHookName(String),
+    /// Two registered hooks have the same validated name.
+    #[error("duplicate pre-send hook name `{0}`")]
+    DuplicateHookName(HookName),
+    /// An override names a hook absent from this pipeline.
+    #[error("unknown pre-send hook name `{0}`")]
+    UnknownHookName(HookName),
+    /// Both sink attempts have completed; each failure retains its own cause.
+    #[error("pre-send assessment routing failed for {} sink(s)", .0.len())]
+    SinkFailures(Vec<SinkFailure>),
+    /// Enforcement stopped after this hook unwound.
+    #[error("pre-send hook `{0}` panicked")]
+    HookPanicked(HookName),
+}
 
 /// Names individual hooks bypassed for one send.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -447,7 +562,6 @@ impl NoRly {
 }
 
 /// Final disposition of one pre-send pipeline run.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineOutcome {
     decision: HookDecision,
@@ -458,18 +572,23 @@ pub struct PipelineOutcome {
 }
 
 impl PipelineOutcome {
+    /// Borrows the effective disposition after applying the pipeline mode.
     pub fn decision(&self) -> &HookDecision {
         &self.decision
     }
+    /// Borrows attributed feedback routed to the construct.
     pub fn to_construct(&self) -> &ConstructFeedback {
         &self.to_construct
     }
+    /// Borrows attributed assessments routed to the audit sink.
     pub fn to_audit(&self) -> &AuditTrail {
         &self.to_audit
     }
+    /// Borrows the publication text, absent when enforcement halted the send.
     pub fn final_text(&self) -> Option<&str> {
         self.final_text.as_deref()
     }
+    /// Borrows failures from degraded sink delivery in attempt order.
     pub fn sink_failures(&self) -> &[SinkFailure] {
         &self.sink_failures
     }
@@ -624,11 +743,13 @@ impl PreSendPipeline {
         })
     }
 
+    /// Selects observation or enforcement for subsequent runs.
     pub fn with_mode(mut self, mode: PipelineMode) -> Self {
         self.mode = mode;
         self
     }
 
+    /// Replaces both assessment sinks and selects their failure policy.
     pub fn with_sinks(
         mut self,
         feedback_sink: Box<dyn FeedbackSink>,
@@ -646,24 +767,26 @@ impl PreSendPipeline {
         for hook in hooks {
             let name = hook.name();
             if !valid_identifier(name.as_str()) {
-                return Err(PipelineError::InvalidHookName(name.to_string()));
+                return Err(PipelineErrorKind::InvalidHookName(name.to_string()).into());
             }
             if !names.insert(name.clone()) {
-                return Err(PipelineError::DuplicateHookName(name.to_string()));
+                return Err(PipelineErrorKind::DuplicateHookName(name).into());
             }
         }
         Ok(())
     }
 
+    /// Validates that every requested bypass names a registered hook.
     pub fn no_rly(&self, names: &[HookName]) -> Result<NoRly, PipelineError> {
         for name in names {
             if !self.hooks.iter().any(|hook| hook.name() == *name) {
-                return Err(PipelineError::UnknownHookName(name.clone()));
+                return Err(PipelineErrorKind::UnknownHookName(name.clone()).into());
             }
         }
         Ok(NoRly::new(names.iter().cloned()))
     }
 
+    /// Runs hooks in order and routes assessments, returning fail-closed errors when configured.
     pub fn run(
         &self,
         context: &HookContext,
@@ -671,7 +794,7 @@ impl PreSendPipeline {
     ) -> Result<PipelineOutcome, PipelineError> {
         for hook_name in &no_rly.hook_names {
             if !self.hooks.iter().any(|hook| hook.name() == *hook_name) {
-                return Err(PipelineError::UnknownHookName(hook_name.clone()));
+                return Err(PipelineErrorKind::UnknownHookName(hook_name.clone()).into());
             }
         }
         let original_text = context.text.clone();
@@ -706,7 +829,7 @@ impl PreSendPipeline {
                         "hook panicked during execution",
                     )]),
                 ),
-                Err(_) => return Err(PipelineError::HookPanicked(hook_name.to_string())),
+                Err(_) => return Err(PipelineErrorKind::HookPanicked(hook_name).into()),
             };
             let (construct_assessments, audit_assessments) = result.routed();
             if self.mode == PipelineMode::Enforce {
@@ -749,7 +872,7 @@ impl PreSendPipeline {
         };
         let sink_failures = self.route_to_sinks(&to_construct, &to_audit, &sink_context);
         if self.sink_failure_policy == SinkFailurePolicy::FailClosed && !sink_failures.is_empty() {
-            return Err(PipelineError::SinkFailures(sink_failures));
+            return Err(PipelineErrorKind::SinkFailures(sink_failures).into());
         }
 
         Ok(PipelineOutcome {
@@ -796,11 +919,11 @@ fn capture_sink_failure(
         Ok(Ok(())) => {}
         Ok(Err(error)) => failures.push(SinkFailure {
             sink,
-            detail: error.to_string(),
+            kind: SinkFailureKind::Returned(error),
         }),
         Err(_) => failures.push(SinkFailure {
             sink,
-            detail: "sink panicked".to_owned(),
+            kind: SinkFailureKind::Panicked,
         }),
     }
 }
@@ -808,7 +931,10 @@ fn capture_sink_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        error::Error as _,
+        sync::{Arc, Mutex},
+    };
 
     struct FailingSink;
 
@@ -963,7 +1089,7 @@ mod tests {
         let enforce = pipeline(vec![Box::new(PanickingHook)], PipelineMode::Enforce);
         assert!(matches!(
             enforce.run(&context(), &NoRly::default()),
-            Err(PipelineError::HookPanicked(name)) if name == "panicking-hook"
+            Err(PipelineError { kind: PipelineErrorKind::HookPanicked(name) }) if name.as_str() == "panicking-hook"
         ));
     }
 
@@ -1136,14 +1262,14 @@ mod tests {
                 Box::new(TestHook { name: HookName::parse("same").unwrap(), result: empty() }),
                 Box::new(TestHook { name: HookName::parse("same").unwrap(), result: empty() }),
             ]),
-            Err(PipelineError::DuplicateHookName(name)) if name == "same"
+            Err(PipelineError { kind: PipelineErrorKind::DuplicateHookName(name) }) if name.as_str() == "same"
         ));
         assert!(matches!(
             PreSendPipeline::new(vec![Box::new(TestHook {
                 name: HookName("Not Valid".to_owned()),
                 result: empty(),
             })]),
-            Err(PipelineError::InvalidHookName(name)) if name == "Not Valid"
+            Err(PipelineError { kind: PipelineErrorKind::InvalidHookName(name) }) if name == "Not Valid"
         ));
     }
 
@@ -1153,7 +1279,9 @@ mod tests {
         for invalid in ["", "-leading", "trailing-", "UPPER", "under_score"] {
             assert!(matches!(
                 HookName::parse(invalid),
-                Err(PipelineError::InvalidHookName(_))
+                Err(PipelineError {
+                    kind: PipelineErrorKind::InvalidHookName(_)
+                })
             ));
         }
     }
@@ -1169,7 +1297,7 @@ mod tests {
 
         assert_eq!(
             pipeline.no_rly(std::slice::from_ref(&unknown)),
-            Err(PipelineError::UnknownHookName(unknown))
+            Err(PipelineErrorKind::UnknownHookName(unknown).into())
         );
     }
 
@@ -1181,7 +1309,7 @@ mod tests {
 
         assert_eq!(
             pipeline.run(&context(), &bypass),
-            Err(PipelineError::UnknownHookName(unknown))
+            Err(PipelineErrorKind::UnknownHookName(unknown).into())
         );
     }
 
@@ -1243,8 +1371,100 @@ mod tests {
 
         assert!(matches!(
             pipeline.run(&context(), &NoRly::default()),
-            Err(PipelineError::SinkFailures(failures)) if failures.len() == 1
+            Err(PipelineError { kind: PipelineErrorKind::SinkFailures(failures) }) if failures.len() == 1
         ));
+    }
+
+    #[test]
+    fn pipeline_errors_preserve_literal_messages_and_typed_categories() {
+        let name = HookName::parse("test-hook").unwrap();
+        let cases = [
+            (
+                PipelineErrorKind::InvalidHookName("Bad Name".to_owned()),
+                "invalid pre-send hook name `Bad Name`",
+            ),
+            (
+                PipelineErrorKind::DuplicateHookName(name.clone()),
+                "duplicate pre-send hook name `test-hook`",
+            ),
+            (
+                PipelineErrorKind::UnknownHookName(name.clone()),
+                "unknown pre-send hook name `test-hook`",
+            ),
+            (
+                PipelineErrorKind::HookPanicked(name),
+                "pre-send hook `test-hook` panicked",
+            ),
+        ];
+        for (kind, expected) in cases {
+            let error = PipelineError::from(kind.clone());
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<PipelineErrorKind>(),
+                Some(&kind)
+            );
+        }
+    }
+
+    #[test]
+    fn fail_closed_routing_retains_both_sink_failures_and_returned_source() {
+        let pipeline = PreSendPipeline::new(Vec::new()).unwrap().with_sinks(
+            Box::new(FailingSink),
+            Box::new(PanickingAudit),
+            SinkFailurePolicy::FailClosed,
+        );
+        let error = pipeline.run(&context(), &NoRly::default()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pre-send assessment routing failed for 2 sink(s)"
+        );
+        let kind = error
+            .source()
+            .unwrap()
+            .downcast_ref::<PipelineErrorKind>()
+            .unwrap();
+        let PipelineErrorKind::SinkFailures(failures) = kind else {
+            panic!("expected routing failures")
+        };
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].sink(), SinkKind::Feedback);
+        assert_eq!(failures[0].detail(), "feedback unavailable");
+        let returned = failures[0]
+            .source()
+            .unwrap()
+            .downcast_ref::<SinkFailureKind>()
+            .unwrap();
+        let sink_error = returned
+            .source()
+            .unwrap()
+            .downcast_ref::<SinkError>()
+            .unwrap();
+        assert_eq!(
+            sink_error.kind,
+            SinkErrorKind::Reported("feedback unavailable".to_owned())
+        );
+        assert_eq!(failures[1].sink(), SinkKind::Audit);
+        assert_eq!(failures[1].kind, SinkFailureKind::Panicked);
+        assert_eq!(failures[1].detail(), "sink panicked");
+        assert!(failures[1].kind.source().is_none());
+    }
+
+    #[test]
+    fn construct_validation_preserves_rejected_spelling_and_typed_reason() {
+        assert_eq!(ConstructId::parse("unit-2").unwrap().as_str(), "unit-2");
+        for value in ["", "Bad Name", "unit_2", "-unit", "unit-"] {
+            let error = ConstructId::parse(value).unwrap_err();
+            assert_eq!(error.value, value);
+            assert_eq!(error.kind, ConstructIdErrorKind::InvalidIdentifier);
+            assert_eq!(error.to_string(), format!("invalid construct id `{value}`"));
+            assert_eq!(
+                error
+                    .source()
+                    .unwrap()
+                    .downcast_ref::<ConstructIdErrorKind>(),
+                Some(&ConstructIdErrorKind::InvalidIdentifier)
+            );
+        }
     }
 
     #[test]
@@ -1296,7 +1516,7 @@ mod audit_sink_tests {
     struct Fields(BTreeMap<String, String>);
 
     impl tracing::field::Visit for Fields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
             self.0.insert(field.name().to_owned(), format!("{value:?}"));
         }
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
