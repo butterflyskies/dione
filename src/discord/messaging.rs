@@ -2164,7 +2164,7 @@ mod tests {
             false,
             |channel, content| alerts.push((channel, content)),
         )
-        .map_err(crate::mcp::messaging_wire::target_error)
+        .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a channel mismatch must be blocked");
 
         assert_eq!(mismatch["reason"], "channel_mismatch");
@@ -2192,7 +2192,7 @@ mod tests {
             false,
             |channel, content| alerts.push((channel, content)),
         )
-        .map_err(crate::mcp::messaging_wire::target_error)
+        .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("an unknown target must be blocked");
 
         assert_eq!(unknown["reason"], "target_not_found");
@@ -2221,7 +2221,7 @@ mod tests {
             true, // authenticated own-send
             |channel, content| alerts.push((channel, content)),
         )
-        .map_err(crate::mcp::messaging_wire::target_error)
+        .map_err(crate::discord::messaging_wire::target_error)
         .expect("an own-authored target must be exempt from the phantom canary");
         assert!(
             alerts.is_empty(),
@@ -2242,7 +2242,7 @@ mod tests {
             false, // no authenticated own-send record
             |channel, content| alerts.push((channel, content)),
         )
-        .map_err(crate::mcp::messaging_wire::target_error)
+        .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a target with no authenticated own-send record must be blocked");
         assert_eq!(spoof["reason"], "target_not_found");
         assert_eq!(alerts.len(), 1, "the spoof case must page exactly once");
@@ -2267,7 +2267,7 @@ mod tests {
             true,
             |channel, content| alerts.push((channel, content)),
         )
-        .map_err(crate::mcp::messaging_wire::target_error)
+        .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("own_send must not exempt a channel mismatch");
         assert_eq!(mismatch["reason"], "channel_mismatch");
         assert_eq!(
@@ -2289,7 +2289,7 @@ mod tests {
             Arc::new(IngressLedger::new()),
         );
 
-        let result = crate::mcp::messaging_wire::reply(
+        let result = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2327,7 +2327,7 @@ mod tests {
     async fn react_to_canonical_message_outside_ingress_window() {
         let (http, requests, server) = fake_discord_http().await;
         let ctx = messaging_ctx_with_http(configured_ingress_test_config(), http);
-        let result = crate::mcp::messaging_wire::unit(
+        let result = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(9001), "✅").await,
         );
         assert_eq!(
@@ -2356,7 +2356,7 @@ mod tests {
             ..Default::default()
         });
         let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
-        let result = crate::mcp::messaging_wire::reply(
+        let result = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2387,7 +2387,7 @@ mod tests {
             TargetPolicy::IngressOrOwnSend(false),
         )
         .await
-        .map_err(crate::mcp::messaging_wire::target_error)
+        .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("unledgered management must block");
         assert_eq!(result["reason"], "ingress_required");
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -2421,7 +2421,7 @@ mod tests {
         raw.phantom_canary.alert_channel_id = "99".into();
         let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
 
-        let result = crate::mcp::messaging_wire::reply(
+        let result = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2439,7 +2439,7 @@ mod tests {
             assert!(seen[0].0.ends_with("/channels/42/messages/9001"));
         }
 
-        let missing = crate::mcp::messaging_wire::unit(
+        let missing = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(8), "✅").await,
         );
         assert_eq!(missing["reason"], "target_not_found");
@@ -2457,7 +2457,7 @@ mod tests {
         });
         raw.access.ignore_from.push("210987654321098765".into());
         let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
-        let result = crate::mcp::messaging_wire::reply(
+        let result = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2482,7 +2482,7 @@ mod tests {
         let channel = ChannelId::new(42);
         crate::drop_ledger::global().record(channel, MessageId::new(9006));
         for id in [9004, 9006, 9007] {
-            let result = crate::mcp::messaging_wire::reply(
+            let result = crate::discord::messaging_wire::reply(
                 reply(
                     &ctx,
                     channel,
@@ -2540,7 +2540,7 @@ mod tests {
                 TargetPolicy::CanonicalReplyOrReact(false),
             )
             .await
-            .map_err(crate::mcp::messaging_wire::target_error)
+            .map_err(crate::discord::messaging_wire::target_error)
             .expect_err("muted guild must not admit a canonical target");
             assert_eq!(
                 result["reason"], "canonical_requires_ingress",
@@ -2604,7 +2604,7 @@ mod tests {
 
         let (http, requests, server) = fake_discord_http().await;
         let ctx = messaging_ctx_with_http(configured_ingress_test_config(), http);
-        let replied = crate::mcp::messaging_wire::reply(
+        let replied = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2615,7 +2615,7 @@ mod tests {
             .await,
         );
         assert_eq!(replied["reason"], "canonical_requires_ingress");
-        let reacted = crate::mcp::messaging_wire::unit(
+        let reacted = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(9008), "✅").await,
         );
         assert_eq!(reacted["reason"], "canonical_requires_ingress");
@@ -2645,7 +2645,7 @@ mod tests {
         let (http, requests, server) = fake_discord_http().await;
         let ctx = messaging_ctx_with_http(configured_ingress_test_config(), http);
 
-        let result = crate::mcp::messaging_wire::reply(
+        let result = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2687,13 +2687,13 @@ mod tests {
             ledger,
         );
 
-        let mismatch = crate::mcp::messaging_wire::unit(
+        let mismatch = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(7), "✅").await,
         );
-        let unknown = crate::mcp::messaging_wire::unit(
+        let unknown = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(8), "✅").await,
         );
-        let mismatched_reply = crate::mcp::messaging_wire::reply(
+        let mismatched_reply = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2703,7 +2703,7 @@ mod tests {
             )
             .await,
         );
-        let unknown_reply = crate::mcp::messaging_wire::reply(
+        let unknown_reply = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -2713,7 +2713,7 @@ mod tests {
             )
             .await,
         );
-        let disallowed_reply = crate::mcp::messaging_wire::reply(
+        let disallowed_reply = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(43),
@@ -2769,14 +2769,14 @@ mod tests {
         );
 
         // Non-own target: blocked by the canary before any Discord mutation.
-        let blocked = crate::mcp::messaging_wire::unit(
+        let blocked = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(8), "✅").await,
         );
         assert_eq!(blocked["reason"], "target_not_found");
 
         // Own send recorded via note_sent: exempt, reaction reaches Discord.
         ctx.state.write().await.note_sent(500);
-        let exempt = crate::mcp::messaging_wire::unit(
+        let exempt = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(500), "✅").await,
         );
         assert_ne!(exempt["reason"], "target_not_found");
@@ -3094,7 +3094,7 @@ mod tests {
             .with_sentex_handles(&handles),
         )
         .await
-        .map_err(crate::mcp::messaging_wire::error)
+        .map_err(crate::discord::messaging_wire::error)
         .unwrap();
 
         let hook_context = hook_context.lock().unwrap().clone().unwrap();
@@ -3170,7 +3170,7 @@ mod tests {
                     ),
                 )
                 .await
-                .map_err(crate::mcp::messaging_wire::error)
+                .map_err(crate::discord::messaging_wire::error)
                 .unwrap_err();
                 assert_eq!(
                     error["error"],
@@ -3206,7 +3206,7 @@ mod tests {
             ),
         )
         .await
-        .map_err(crate::mcp::messaging_wire::error)
+        .map_err(crate::discord::messaging_wire::error)
         .unwrap_err();
 
         assert_eq!(
@@ -3234,7 +3234,7 @@ mod tests {
             ),
         )
         .await
-        .map_err(crate::mcp::messaging_wire::error)
+        .map_err(crate::discord::messaging_wire::error)
         .expect("mid-message sentex prose is not a terminal locator");
 
         assert_eq!(prepared.text, content);
@@ -3278,7 +3278,7 @@ mod tests {
                 ),
             )
             .await
-            .map_err(crate::mcp::messaging_wire::error)
+            .map_err(crate::discord::messaging_wire::error)
             .unwrap_err();
 
             assert_eq!(
@@ -3302,7 +3302,7 @@ mod tests {
             crate::evidence::parse_tool_sentex_handles(&json!({ "claim_handles": ["12"] }))
                 .expect("valid sentex handle");
 
-        let response = crate::mcp::messaging_wire::reply(
+        let response = crate::discord::messaging_wire::reply(
             reply_with_evidence_and_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -3350,7 +3350,7 @@ mod tests {
             .with_sentex_handles(&handles),
         )
         .await
-        .map_err(crate::mcp::messaging_wire::error)
+        .map_err(crate::discord::messaging_wire::error)
         .unwrap();
 
         assert_eq!(prepared.text, "byte exact");
@@ -3364,7 +3364,7 @@ mod tests {
         }))
         .expect("valid sentex handle");
 
-        let response = crate::mcp::messaging_wire::reply(
+        let response = crate::discord::messaging_wire::reply(
             reply_with_evidence_and_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -3391,7 +3391,7 @@ mod tests {
     async fn sentex_bearing_rephrase_is_refused_without_consuming_handle() {
         for enabled in [false, true] {
             let ctx = messaging_ctx(blocking_test_config_with_evidence_markers(enabled));
-            let bounce = crate::mcp::messaging_wire::reply(
+            let bounce = crate::discord::messaging_wire::reply(
                 reply(
                     &ctx,
                     ChannelId::new(42),
@@ -3417,7 +3417,7 @@ mod tests {
                     "[🔍=v2:claim:AAAAAAAAAAU]"
                 ),
             ] {
-                let response = crate::mcp::messaging_wire::rephrase(
+                let response = crate::discord::messaging_wire::rephrase(
                     &HoldHandle::new(handle),
                     rephrase_held(
                         &ctx,
@@ -3501,7 +3501,7 @@ mod tests {
         let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
         for suppress_embeds in [false, true] {
             let content = "https://example.com/ ".repeat(5);
-            let response = crate::mcp::messaging_wire::reply(
+            let response = crate::discord::messaging_wire::reply(
                 reply_with_evidence_and_hook_overrides(
                     &ctx,
                     ChannelId::new(42),
@@ -3530,7 +3530,7 @@ mod tests {
             captured.clear();
         }
         for rephrase in [false, true] {
-            let bounce = crate::mcp::messaging_wire::reply(
+            let bounce = crate::discord::messaging_wire::reply(
                 reply_with_evidence_and_hook_overrides(
                     &ctx,
                     ChannelId::new(42),
@@ -3548,12 +3548,12 @@ mod tests {
             let handle = bounce["held"]["handle"].as_str().expect("held");
             assert!(posted_contents(&requests).is_empty());
             let sent = if rephrase {
-                crate::mcp::messaging_wire::rephrase(
+                crate::discord::messaging_wire::rephrase(
                     &HoldHandle::new(handle),
                     rephrase_held(&ctx, &HoldHandle::new(handle), "https://example.com/").await,
                 )
             } else {
-                crate::mcp::messaging_wire::release(
+                crate::discord::messaging_wire::release(
                     &HoldHandle::new(handle),
                     release_held(&ctx, &HoldHandle::new(handle)).await,
                 )
@@ -3576,7 +3576,7 @@ mod tests {
     async fn suppress_embeds_dm_and_edit_wire_semantics() {
         let (ctx, requests, server, _dir) = auto_test_ctx().await;
         for suppress in [false, true] {
-            let result = crate::mcp::messaging_wire::dm(
+            let result = crate::discord::messaging_wire::dm(
                 send_dm_with_evidence_and_hook_overrides(
                     &ctx,
                     UserId::new(77),
@@ -3598,7 +3598,7 @@ mod tests {
             captured.clear();
         }
         for suppress in [None, Some(true), Some(false)] {
-            let result = crate::mcp::messaging_wire::message(
+            let result = crate::discord::messaging_wire::message(
                 edit_message_with_embed_control(
                     &ctx,
                     ChannelId::new(42),
@@ -3644,7 +3644,7 @@ mod tests {
     async fn suppress_embeds_edit_fetch_errors_never_patch() {
         let (ctx, requests, server, _dir) = auto_test_ctx().await;
         for message_id in [9003, 9016] {
-            let result = crate::mcp::messaging_wire::message(
+            let result = crate::discord::messaging_wire::message(
                 edit_message_with_embed_control(
                     &ctx,
                     ChannelId::new(42),
@@ -3691,7 +3691,7 @@ mod tests {
                 .with_mode(PipelineMode::Enforce),
         ));
 
-        let response = crate::mcp::messaging_wire::reply(
+        let response = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -3722,7 +3722,7 @@ mod tests {
         }))
         .unwrap();
 
-        let response = crate::mcp::messaging_wire::reply(
+        let response = crate::discord::messaging_wire::reply(
             reply_with_evidence_and_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -3771,7 +3771,7 @@ mod tests {
         }))
         .unwrap();
 
-        let response = crate::mcp::messaging_wire::reply(
+        let response = crate::discord::messaging_wire::reply(
             reply_with_evidence_and_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -3825,7 +3825,7 @@ mod tests {
                 &result.as_ref().unwrap().outcome,
                 ReplyOutcome::Delivered(_)
             ));
-            crate::mcp::messaging_wire::reply(result)
+            crate::discord::messaging_wire::reply(result)
         };
 
         assert_eq!(response["ok"], true, "a clean auto hit sends: {response}");
@@ -3855,7 +3855,7 @@ mod tests {
     async fn send_dm_sends_auto_rewrite_and_reports_it() {
         let (ctx, requests, server, dir) = auto_test_ctx().await;
 
-        let response = crate::mcp::messaging_wire::dm(
+        let response = crate::discord::messaging_wire::dm(
             send_dm(&ctx, UserId::new(77), "we utilize the cache").await,
         );
 
@@ -3877,7 +3877,7 @@ mod tests {
         let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
         let handles =
             crate::evidence::parse_tool_sentex_handles(&json!({"claim_handles": ["12"]})).unwrap();
-        let preflight = crate::mcp::messaging_wire::dm(
+        let preflight = crate::discord::messaging_wire::dm(
             send_dm_with_evidence_and_hook_overrides(
                 &ctx,
                 UserId::new(77),
@@ -3898,7 +3898,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(&failure.kind, MessagingErrorKind::CreateDm(_)));
-        let response = crate::mcp::messaging_wire::error(failure);
+        let response = crate::discord::messaging_wire::error(failure);
         assert!(
             response["error"]
                 .as_str()
@@ -3922,7 +3922,7 @@ mod tests {
                 "raw terminal sentex locators are not accepted in content; use structured handles on reply or send_dm",
             ),
         ] {
-            let response = crate::mcp::messaging_wire::rephrase(
+            let response = crate::discord::messaging_wire::rephrase(
                 &handle,
                 rephrase_held(&ctx, &handle, content).await,
             );
@@ -3935,7 +3935,7 @@ mod tests {
             &failure.kind,
             MessagingErrorKind::Handle(RejectedHandle::Unknown(_))
         ));
-        let response = crate::mcp::messaging_wire::error(failure);
+        let response = crate::discord::messaging_wire::error(failure);
         assert_eq!(
             response["auto_rewrites"],
             json!(["auto: utilize \u{2192} use"])
@@ -3958,7 +3958,7 @@ mod tests {
                     &result.as_ref().unwrap().outcome,
                     ReplyOutcome::Held(_)
                 ));
-                crate::mcp::messaging_wire::reply(result)
+                crate::discord::messaging_wire::reply(result)
             };
 
             let handle = response["held"]["handle"].as_str().expect("held");
@@ -3969,7 +3969,7 @@ mod tests {
             assert_eq!(records[0]["action"], "block");
             assert_eq!(records[0]["message"], content);
 
-            let released = crate::mcp::messaging_wire::release(
+            let released = crate::discord::messaging_wire::release(
                 &HoldHandle::new(handle),
                 release_held(&ctx, &HoldHandle::new(handle)).await,
             );
@@ -3983,7 +3983,7 @@ mod tests {
     #[tokio::test]
     async fn rephrase_sends_auto_rewrite_reports_and_records_it() {
         let (ctx, requests, server, dir) = auto_test_ctx().await;
-        let bounce = crate::mcp::messaging_wire::reply(
+        let bounce = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -3995,7 +3995,7 @@ mod tests {
         );
         let handle = bounce["held"]["handle"].as_str().expect("held");
 
-        let response = crate::mcp::messaging_wire::rephrase(
+        let response = crate::discord::messaging_wire::rephrase(
             &HoldHandle::new(handle),
             rephrase_held(&ctx, &HoldHandle::new(handle), "we utilize the cache").await,
         );
@@ -4043,7 +4043,7 @@ mod tests {
                 &result.as_ref().unwrap().outcome,
                 ReplyOutcome::PartiallyDelivered(_)
             ));
-            crate::mcp::messaging_wire::reply(result)
+            crate::discord::messaging_wire::reply(result)
         };
 
         assert!(response["error"].is_string(), "{response}");
@@ -4096,7 +4096,7 @@ mod tests {
                 &result.as_ref().unwrap_err().kind,
                 MessagingErrorKind::Delivery(DeliveryCause::ChunkSend { index: 0, .. })
             ));
-            crate::mcp::messaging_wire::reply(result)
+            crate::discord::messaging_wire::reply(result)
         };
 
         assert!(response["error"].is_string(), "{response}");
@@ -4117,7 +4117,7 @@ mod tests {
     #[tokio::test]
     async fn failed_rephrase_holds_the_replacement_as_written() {
         let (ctx, requests, server, dir) = auto_test_ctx().await;
-        let bounce = crate::mcp::messaging_wire::reply(
+        let bounce = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -4129,7 +4129,7 @@ mod tests {
         );
         let handle = bounce["held"]["handle"].as_str().expect("held");
 
-        let response = crate::mcp::messaging_wire::rephrase(
+        let response = crate::discord::messaging_wire::rephrase(
             &HoldHandle::new(handle),
             rephrase_held(
                 &ctx,
@@ -4140,7 +4140,7 @@ mod tests {
         );
         assert_eq!(response["handle_still_live"], handle, "{response}");
 
-        let released = crate::mcp::messaging_wire::release(
+        let released = crate::discord::messaging_wire::release(
             &HoldHandle::new(handle),
             release_held(&ctx, &HoldHandle::new(handle)).await,
         );
@@ -4177,7 +4177,7 @@ mod tests {
         }))
         .expect("valid sentex handles");
 
-        let result = crate::mcp::messaging_wire::dm(
+        let result = crate::discord::messaging_wire::dm(
             send_dm_with_evidence_and_hook_overrides(
                 &ctx,
                 UserId::new(77),
@@ -4281,7 +4281,7 @@ mod tests {
         let mut ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
         ctx.event_tx = Some(tx);
 
-        let result = crate::mcp::messaging_wire::unit(
+        let result = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(9001), "👍").await,
         );
         assert_eq!(result["ok"], true);
@@ -4317,7 +4317,7 @@ mod tests {
             ),
         )
         .await
-        .map_err(crate::mcp::messaging_wire::error)
+        .map_err(crate::discord::messaging_wire::error)
         .unwrap_err();
 
         assert!(
@@ -4363,7 +4363,7 @@ mod tests {
         });
         let (ctx, surfaces) = messaging_ctx_with_halt_pipeline(LoadedConfig::from_raw(raw));
 
-        let result = crate::mcp::messaging_wire::reply(
+        let result = crate::discord::messaging_wire::reply(
             reply(&ctx, ChannelId::new(42), "text", None, ReplyPing::Allow).await,
         );
 
@@ -4397,7 +4397,7 @@ mod tests {
         ctx.ingress_ledger = Arc::clone(&ledger);
 
         // Admitted reply (msg 7 in ch 42) → reaches halt hook.
-        let admitted = crate::mcp::messaging_wire::reply(
+        let admitted = crate::discord::messaging_wire::reply(
             reply_with_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -4411,7 +4411,7 @@ mod tests {
         assert_eq!(admitted["error"], "blocked by test hook");
 
         // Unknown reply (msg 9003 not in ledger; REST 403) → blocked before halt hook.
-        let unknown = crate::mcp::messaging_wire::reply(
+        let unknown = crate::discord::messaging_wire::reply(
             reply_with_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -4428,7 +4428,7 @@ mod tests {
         );
 
         // Mismatch reply (msg 8 admitted in ch 41, claimed ch 42) → blocked before halt hook.
-        let mismatch = crate::mcp::messaging_wire::reply(
+        let mismatch = crate::discord::messaging_wire::reply(
             reply_with_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -4476,7 +4476,7 @@ mod tests {
         });
         let (ctx, surfaces) = messaging_ctx_with_halt_pipeline(LoadedConfig::from_raw(raw));
 
-        let result = crate::mcp::messaging_wire::message(
+        let result = crate::discord::messaging_wire::message(
             edit_message(&ctx, ChannelId::new(42), MessageId::new(7), "text").await,
         );
 
@@ -4497,7 +4497,7 @@ mod tests {
         let (ctx, surfaces) = messaging_ctx_with_halt_pipeline(LoadedConfig::from_raw(raw));
         let attachment = CreateAttachment::bytes(b"body".as_slice(), "test.txt");
 
-        let result = crate::mcp::messaging_wire::message(
+        let result = crate::discord::messaging_wire::message(
             send_attachment_with_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -4521,7 +4521,8 @@ mod tests {
         let (ctx, surfaces) =
             messaging_ctx_with_halt_pipeline(LoadedConfig::from_raw(Config::default()));
 
-        let result = crate::mcp::messaging_wire::dm(send_dm(&ctx, UserId::new(77), "text").await);
+        let result =
+            crate::discord::messaging_wire::dm(send_dm(&ctx, UserId::new(77), "text").await);
 
         assert_eq!(result["error"], "blocked by test hook");
         assert_eq!(*surfaces.lock().expect("surface lock"), vec!["send-dm"]);
@@ -4536,7 +4537,8 @@ mod tests {
                 .with_mode(PipelineMode::Enforce);
         let ctx = messaging_ctx(test_config()).with_pre_send_pipeline(Arc::new(pipeline));
 
-        let result = crate::mcp::messaging_wire::dm(send_dm(&ctx, UserId::new(77), "text").await);
+        let result =
+            crate::discord::messaging_wire::dm(send_dm(&ctx, UserId::new(77), "text").await);
 
         assert_eq!(result["error"], "captured");
         let context = captured.lock().unwrap().clone().unwrap();
@@ -4590,7 +4592,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            crate::mcp::messaging_wire::dm(result),
+            crate::discord::messaging_wire::dm(result),
             json!({"ok":true,"message_ids":[9001],"claim_locators":["v2:claim:AAAAAAAAACI"],"citation_locators":["v2:citation:AAAAAAAAAAw"]})
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -4609,7 +4611,7 @@ mod tests {
         let ctx = messaging_ctx(test_config());
         let hook = HookName::parse("surface-halt").unwrap();
 
-        let result = crate::mcp::messaging_wire::message(
+        let result = crate::discord::messaging_wire::message(
             send_file_with_hook_overrides(
                 &ctx,
                 ChannelId::new(42),
@@ -4637,7 +4639,7 @@ mod tests {
 
         let result = prepare_voice_text(&ctx, ChannelId::new(42), "speech", &[])
             .await
-            .map_err(crate::mcp::messaging_wire::error);
+            .map_err(crate::discord::messaging_wire::error);
 
         assert_eq!(
             result.expect_err("halt should stop TTS")["error"],
@@ -4672,7 +4674,7 @@ mod tests {
 
         let error = prepare_voice_text(&ctx, ChannelId::new(42), "speech", &[])
             .await
-            .map_err(crate::mcp::messaging_wire::error)
+            .map_err(crate::discord::messaging_wire::error)
             .unwrap_err();
 
         assert_eq!(
@@ -4699,7 +4701,7 @@ mod tests {
         let ctx =
             messaging_ctx(LoadedConfig::from_raw(raw)).with_pre_send_pipeline(Arc::new(pipeline));
 
-        let result = crate::mcp::messaging_wire::reply(
+        let result = crate::discord::messaging_wire::reply(
             reply(&ctx, ChannelId::new(42), "text", None, ReplyPing::Allow).await,
         );
 
@@ -5012,7 +5014,7 @@ mod tests {
             .with_pre_send_pipeline(Arc::new(pipeline));
         let ctx_b = messaging_ctx_with_http(coordinated_config(&addr, 222), http);
 
-        let refused = crate::mcp::messaging_wire::reply(
+        let refused = crate::discord::messaging_wire::reply(
             reply(
                 &ctx_a,
                 ChannelId::new(42),
@@ -5061,7 +5063,7 @@ mod tests {
                 &result.as_ref().unwrap_err().kind,
                 MessagingErrorKind::Delivery(DeliveryCause::ChunkSend { index: 0, .. })
             ));
-            crate::mcp::messaging_wire::reply(result)
+            crate::discord::messaging_wire::reply(result)
         };
         assert!(
             failed.get("error").is_some(),
@@ -5109,7 +5111,7 @@ mod tests {
                 &result.as_ref().unwrap().outcome,
                 ReplyOutcome::PartiallyDelivered(_)
             ));
-            crate::mcp::messaging_wire::reply(result)
+            crate::discord::messaging_wire::reply(result)
         };
         assert!(
             partial.get("error").is_some(),
@@ -5235,7 +5237,7 @@ mod tests {
         let (addr, log) = fake_claim_server_silent_on_claim().await;
         let (http, _requests, server) = fake_discord_http().await;
         let ctx = messaging_ctx_with_http(coordinated_config(&addr, 111), http);
-        let sent = crate::mcp::messaging_wire::reply(
+        let sent = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -5265,7 +5267,7 @@ mod tests {
         let (addr, log) = fake_claim_server_silent_on_claim().await;
         let (http, _requests, server) = fake_discord_http().await;
         let ctx = messaging_ctx_with_http(coordinated_config(&addr, 111), Arc::clone(&http));
-        let failed = crate::mcp::messaging_wire::reply(
+        let failed = crate::discord::messaging_wire::reply(
             reply(
                 &ctx,
                 ChannelId::new(42),
@@ -5369,7 +5371,7 @@ mod tests {
                 &result.as_ref().unwrap().outcome,
                 ReplyOutcome::Delivered(_)
             ));
-            crate::mcp::messaging_wire::reply(result)
+            crate::discord::messaging_wire::reply(result)
         };
         assert_eq!(sent["ok"], true, "{sent}");
         assert!(
@@ -5480,10 +5482,188 @@ mod tests {
         };
         assert_eq!(delivery.message_ids(), [MessageId::new(9001)]);
         assert_eq!(
-            crate::mcp::messaging_wire::reply(result),
+            crate::discord::messaging_wire::reply(result),
             json!({"ok": true, "message_ids": [9001]})
         );
         assert_eq!(posted_contents(&requests), [""]);
         server.abort();
+    }
+    #[tokio::test]
+    async fn registered_reply_reloads_discovery_and_policy_and_preserves_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        std::fs::write(
+            path.join("config.toml"),
+            "[delivery]\nevidence_markers_enabled = false\n",
+        )
+        .unwrap();
+        assert!(crate::config::reload_config(&path).await.1.is_none());
+        let (http, requests, peer) = fake_discord_http().await;
+        let (notifications, _rx) = tokio::sync::mpsc::channel(4);
+        let server = crate::mcp::server::DioneServer::new(
+            new_state(),
+            Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
+                &path,
+            ))),
+            http,
+            path.clone(),
+            notifications,
+            crate::tracing_channel::TraceLevelController::noop(),
+            crate::harness::HarnessConnection::claude(),
+            Arc::new(ConsentGate::new(&path)),
+            Arc::new(IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(crate::core::ProviderId::new("discord").unwrap(), crate::core::ModuleSlotId::new("primary").unwrap()),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_module_tools(Vec::new())
+        .unwrap();
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let initial = crate::mcp::server::test_helpers::dispatch_request(&server, list.clone())
+            .await
+            .unwrap();
+        let reply = initial["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "reply")
+            .unwrap();
+        assert!(
+            reply["inputSchema"]["properties"]
+                .get("claim_handles")
+                .is_none()
+        );
+        assert_eq!(
+            initial["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tool| tool["name"] == "reply")
+                .count(),
+            1
+        );
+        let call = |arguments| json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply","arguments":arguments}});
+        let disabled = crate::mcp::server::test_helpers::dispatch_request(
+            &server,
+            call(json!({"channel_id":"42","content":"hello","claim_handles":[]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            disabled["error"]["message"],
+            "claim_handles and citation_handles require evidence_markers_enabled"
+        );
+        let denied = crate::mcp::server::test_helpers::dispatch_request(
+            &server,
+            call(json!({"channel_id":"42","content":"hello"})),
+        )
+        .await
+        .unwrap();
+        let denied: Value =
+            serde_json::from_str(denied["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(
+            denied["error"]
+                .as_str()
+                .unwrap()
+                .contains("not a permitted outbound target")
+        );
+        assert!(requests.lock().unwrap().is_empty());
+
+        std::fs::write(path.join("config.toml"), "[[channels]]\nid = \"42\"\nrequire_mention = false\n[delivery]\nevidence_markers_enabled = true\n").unwrap();
+        assert!(crate::config::reload_config(&path).await.1.is_none());
+        let enabled = crate::mcp::server::test_helpers::dispatch_request(&server, list)
+            .await
+            .unwrap();
+        let reply = enabled["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "reply")
+            .unwrap();
+        assert_eq!(
+            reply["inputSchema"]["properties"]["claim_handles"]["type"],
+            "array"
+        );
+        assert_eq!(
+            reply["inputSchema"]["properties"]["citation_handles"]["type"],
+            "array"
+        );
+        let accepted = crate::mcp::server::test_helpers::dispatch_request(&server, call(json!({"channel_id":42,"content":"hello","reply_to_message_id":"7001","suppress_ping":true,"suppress_embeds":true,"no_rly_hooks":[],"claim_handles":["1"]}))).await.unwrap();
+        assert!(accepted["result"].get("isError").is_none(), "{accepted}");
+        let accepted: Value =
+            serde_json::from_str(accepted["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(accepted["message_ids"], json!([9001]));
+        assert_eq!(accepted["ok"], true);
+        assert_eq!(accepted["claim_locators"].as_array().unwrap().len(), 1);
+        let sent: Vec<Value> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(route, body)| route.ends_with("/channels/42/messages") && !body.is_empty())
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["message_reference"]["message_id"], "7001");
+        assert_eq!(sent[0]["allowed_mentions"]["replied_user"], false);
+        assert_eq!(sent[0]["flags"], 4);
+        assert!(
+            sent[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("hello [🔍=v2:claim:")
+        );
+
+        std::fs::write(path.join("config.toml"), "[[channels]]\nid = \"42\"\nrequire_mention = false\n[contradictionary]\nenabled = true\n[[contradictionary.entries]]\npattern = \"blocked\"\naction = \"block\"\nmatch_mode = \"word\"\n").unwrap();
+        assert!(crate::config::reload_config(&path).await.1.is_none());
+        let before_hold = requests.lock().unwrap().len();
+        let held = crate::mcp::server::test_helpers::dispatch_request(
+            &server,
+            call(json!({"channel_id":"42","content":"blocked"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(held["result"]["isError"], true);
+        let held: Value =
+            serde_json::from_str(held["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let handle = held["held"]["handle"]
+            .as_str()
+            .expect("reply issued a held capability");
+        assert_eq!(requests.lock().unwrap().len(), before_hold);
+        let release = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"no_rly","arguments":{"handle":handle}}});
+        let released = crate::mcp::server::test_helpers::dispatch_request(&server, release.clone())
+            .await
+            .unwrap();
+        assert!(released["result"].get("isError").is_none(), "{released}");
+        let released: Value =
+            serde_json::from_str(released["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(released["ok"], true);
+        assert_eq!(released["released"], handle);
+        assert_eq!(released["message_ids"], json!([9002]));
+        let release_count = requests.lock().unwrap().len();
+        let duplicate = crate::mcp::server::test_helpers::dispatch_request(&server, release)
+            .await
+            .unwrap();
+        assert_eq!(duplicate["result"]["isError"], true);
+        assert_eq!(requests.lock().unwrap().len(), release_count);
+
+        let before_denial = requests.lock().unwrap().len();
+        std::fs::write(
+            path.join("config.toml"),
+            "[delivery]\nevidence_markers_enabled = false\n",
+        )
+        .unwrap();
+        assert!(crate::config::reload_config(&path).await.1.is_none());
+        let denied = crate::mcp::server::test_helpers::dispatch_request(
+            &server,
+            call(json!({"channel_id":"42","content":"after revocation"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(requests.lock().unwrap().len(), before_denial);
+        peer.abort();
     }
 }

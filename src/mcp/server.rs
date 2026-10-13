@@ -58,28 +58,48 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 /// Runtime context for the MCP server.
 #[derive(Clone)]
 pub struct DioneServer {
-    pub state: crate::state::State,
     pub queue: Arc<Mutex<crate::queue::AccessQueue>>,
-    pub http: Arc<serenity::http::Http>,
-    pub state_dir: Utf8PathBuf,
     pub notification_tx: mpsc::Sender<Value>,
     pub presence: PresenceCapability,
     pub trace_controller: TraceLevelController,
     harness: HarnessConnection,
-    pub no_rly: Arc<ConsentGate>,
-    pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
-    pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
     pub attention: Arc<crate::attention::runtime::AttentionRuntime>,
     pub(super) module_tools: ToolRegistry,
+    discord_reply: RegisteredTool,
+    discord: Arc<crate::discord::reply_tool::ReplyServices>,
 }
 
 impl DioneServer {
+    /// Borrows the Discord HTTP service shared by registered and legacy tools.
+    pub fn http(&self) -> &Arc<serenity::http::Http> {
+        self.discord.http()
+    }
+    /// Borrows the shared Discord state.
+    pub fn state(&self) -> &crate::state::State {
+        self.discord.state()
+    }
+    /// Borrows the state directory shared by every tool.
+    pub fn state_dir(&self) -> &Utf8PathBuf {
+        self.discord.state_dir()
+    }
+    /// Borrows the consent authority used by reply and release tools.
+    pub fn no_rly(&self) -> &Arc<ConsentGate> {
+        self.discord.no_rly()
+    }
+    /// Borrows the ingress authority shared by Discord tools.
+    pub fn ingress_ledger(&self) -> &Arc<crate::ingress_ledger::IngressLedger> {
+        self.discord.ingress_ledger()
+    }
+    /// Borrows the configured gateway event sender.
+    pub fn event_tx(&self) -> &Option<mpsc::Sender<NotificationEvent>> {
+        self.discord.event_tx()
+    }
     /// Builds the core server and awaits attention state initialization.
     /// The harness connection supplies delivery, protocol capabilities, and
-    /// the attention policy. Builders attach optional gateway and module services.
+    /// the attention policy. Construction fixes shared Discord services; builders attach presence and module tools.
     #[expect(
         clippy::too_many_arguments,
-        reason = "these are the always-required core dependencies; optional wiring goes through the with_* builders instead of widening this list"
+        reason = "composition supplies the shared services and event sender together so registered and legacy tools use one authority"
     )]
     pub async fn new(
         state: crate::state::State,
@@ -92,7 +112,8 @@ impl DioneServer {
         no_rly: Arc<ConsentGate>,
         ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
         authority_module: ModuleInstanceId,
-    ) -> Self {
+        event_tx: Option<mpsc::Sender<NotificationEvent>>,
+    ) -> Result<Self, crate::mcp::ToolNameError> {
         let attention = Arc::new(
             crate::attention::runtime::AttentionRuntime::new(
                 crate::attention::source::SourceResolver {
@@ -106,21 +127,26 @@ impl DioneServer {
             )
             .await,
         );
-        Self {
-            state,
-            queue,
+        let discord = Arc::new(crate::discord::reply_tool::ReplyServices::new(
             http,
+            state,
             state_dir,
+            no_rly,
+            ingress_ledger,
+            event_tx,
+        ));
+        let discord_reply = crate::discord::reply_tool::registration(discord.clone())?;
+        Ok(Self {
+            queue,
             notification_tx,
             presence: PresenceCapability::Unavailable,
             trace_controller,
             harness,
-            no_rly,
-            event_tx: None,
-            ingress_ledger,
             attention,
-            module_tools: ToolRegistry::default(),
-        }
+            module_tools: ToolRegistry::single(discord_reply.clone()),
+            discord_reply,
+            discord,
+        })
     }
 
     /// Selects the direct, queued, or unavailable presence connection.
@@ -129,19 +155,15 @@ impl DioneServer {
         self
     }
 
-    /// Replaces the module tools after rejecting duplicate or reserved names.
+    /// Replaces optional module tools while retaining the Discord reply registration.
     /// The resulting registrations remain immutable while serving requests.
     pub fn with_module_tools(
         mut self,
-        tools: Vec<RegisteredTool>,
+        mut tools: Vec<RegisteredTool>,
     ) -> Result<Self, RegistrationError> {
+        tools.push(self.discord_reply.clone());
         self.module_tools = ToolRegistry::new(&self.harness, tools)?;
         Ok(self)
-    }
-
-    pub fn with_event_tx(mut self, event_tx: Option<mpsc::Sender<NotificationEvent>>) -> Self {
-        self.event_tx = event_tx;
-        self
     }
 }
 
@@ -151,21 +173,12 @@ impl DioneServer {
     }
 
     pub(crate) fn messaging_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> MessagingCtx {
-        let mut ctx = MessagingCtx::new(
-            self.http.clone(),
-            self.state.clone(),
-            config,
-            self.state_dir.clone(),
-            self.no_rly.clone(),
-            self.ingress_ledger.clone(),
-        );
-        ctx.event_tx = self.event_tx.clone();
-        ctx
+        self.discord.messaging_ctx(config)
     }
 
     pub(crate) fn no_rly_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> NoRlyCtx {
         NoRlyCtx {
-            gate: self.no_rly.clone(),
+            gate: self.no_rly().clone(),
             config,
         }
     }
@@ -175,26 +188,26 @@ impl DioneServer {
         config: Arc<crate::config::LoadedConfig>,
     ) -> IntrospectionCtx {
         IntrospectionCtx {
-            http: self.http.clone(),
+            http: self.http().clone(),
             config,
         }
     }
 
     pub(crate) fn management_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> ManagementCtx {
         ManagementCtx {
-            http: self.http.clone(),
-            state: self.state.clone(),
+            http: self.http().clone(),
+            state: self.state().clone(),
             config,
-            ingress_ledger: self.ingress_ledger.clone(),
+            ingress_ledger: self.ingress_ledger().clone(),
         }
     }
 
     pub(crate) fn access_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> AccessCtx {
-        AccessCtx::new(self.queue.clone(), config, self.state_dir.clone())
+        AccessCtx::new(self.queue.clone(), config, self.state_dir().clone())
     }
 
     pub(crate) fn typing_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> TypingCtx {
-        TypingCtx::new(self.http.clone(), self.state.clone(), config)
+        TypingCtx::new(self.http().clone(), self.state().clone(), config)
     }
 
     pub(crate) fn diagnostics_ctx(&self) -> DiagnosticsCtx<'_> {
@@ -242,7 +255,7 @@ async fn run_with_input(
     // Both rate limiter and delivery buffer configs are live-reloadable
     // via the ArcSwap config cache. Rate limiter config is refreshed per
     // event; existing bucket state is preserved across config changes.
-    let config = crate::config::load_config(&server.state_dir);
+    let config = crate::config::load_config(server.state_dir());
     let mut rate_limiter = RateLimiter::new(config.rate_limit_runtime().clone());
     let mut delivery_buffer = DeliveryBuffer::new(server.attention.authority_module().clone());
     let bell_evaluator = Arc::new(BellEvaluator::new());
@@ -255,14 +268,14 @@ async fn run_with_input(
     let initial_tz = config.tz;
     let initial_evidence_markers_enabled = config.delivery.evidence_markers_enabled;
 
-    let state_dir_notif = server.state_dir.clone();
+    let state_dir_notif = server.state_dir().clone();
 
     // Expiry sweeper for the no_rly hold queue. Expiry is enforced lazily at
     // claim time too — this task just makes sure abandoned handles get their
     // journal record promptly instead of at the next claim. On shutdown it
     // drains everything still pending as expired, so the in-memory queue
     // never swallows a bounce without an audit trail.
-    let no_rly_sweeper = server.no_rly.clone();
+    let no_rly_sweeper = server.no_rly().clone();
     let cancel_sweep = cancel.clone();
     let sweep_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -290,8 +303,8 @@ async fn run_with_input(
     let notification_sink = server.harness.clone();
     let cancel_notif = cancel.clone();
     let attention = server.attention.clone();
-    let notice_no_rly = server.no_rly.clone();
-    let notice_event_tx = server.event_tx.clone();
+    let notice_no_rly = server.no_rly().clone();
+    let notice_event_tx = server.event_tx().clone();
     let notif_task = tokio::spawn(async move {
         let mut rx = event_rx;
         let mut events_since_prune: u64 = 0;
@@ -671,7 +684,6 @@ const RESIDENT_SOCIAL_TOOLS: &[&str] = &[
     "list_emojis",
     "list_roles",
     "download_attachment",
-    "reply",
     "react",
     "edit_message",
     "delete_message",
@@ -891,10 +903,15 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
         )),
         "notifications/initialized" => Ok(json!({})),
         "tools/list" => {
-            let config = crate::config::load_config(&server.state_dir);
+            let config = crate::config::load_config(server.state_dir());
             let mut response =
                 tools_list(&server.harness, config.delivery.evidence_markers_enabled);
-            server.module_tools.append_definitions(&mut response);
+            server.module_tools.append_definitions(
+                &mut response,
+                crate::mcp::tool_registry::ToolDiscoveryContext {
+                    evidence_markers_enabled: config.delivery.evidence_markers_enabled,
+                },
+            );
             Ok(response)
         }
         "tools/call" => {
@@ -929,11 +946,11 @@ async fn dispatch(server: &DioneServer, method: &str, params: Value) -> Result<V
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            let config = crate::config::load_config(&server.state_dir);
+            let config = crate::config::load_config(server.state_dir());
             if let Err(e) = crate::permissions::send_permission_request(
-                &server.http,
+                server.http(),
                 &config,
-                &server.state,
+                server.state(),
                 request_id,
                 tool_name,
                 description,
@@ -1122,17 +1139,26 @@ pub mod test_helpers {
         event.into_notification()
     }
 
+    fn complete_tools_list(harness: &HarnessConnection, evidence: bool) -> Value {
+        let mut response = crate::mcp::protocol::tools_list(harness, evidence);
+        response["tools"]
+            .as_array_mut()
+            .expect("tools array")
+            .push(crate::discord::reply_tool::definition(evidence));
+        response
+    }
+
     /// Exposes `tools_list` for unit testing tool discovery.
     pub fn get_tools_list() -> Value {
-        crate::mcp::protocol::tools_list(&HarnessConnection::claude(), false)
+        complete_tools_list(&HarnessConnection::claude(), false)
     }
 
     pub fn get_tools_list_with_evidence() -> Value {
-        crate::mcp::protocol::tools_list(&HarnessConnection::claude(), true)
+        complete_tools_list(&HarnessConnection::claude(), true)
     }
 
     pub fn get_codex_tools_list(harness: &HarnessConnection) -> Value {
-        crate::mcp::protocol::tools_list(harness, false)
+        complete_tools_list(harness, false)
     }
 
     /// Exposes `initialize_response` for unit testing the handshake.
@@ -1207,7 +1233,6 @@ mod tests {
                 "list_emojis",
                 "list_roles",
                 "download_attachment",
-                "reply",
                 "react",
                 "edit_message",
                 "delete_message",
@@ -1345,8 +1370,10 @@ mod tests {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             ),
+            None,
         )
         .await
+        .expect("Discord reply registration")
         .with_module_tools(crate::teams::mcp_tools(Some(authority)).expect("valid Teams tool"))
         .expect("disjoint tool registrations");
         let cancel = CancellationToken::new();
@@ -1430,8 +1457,10 @@ mod tests {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             ),
+            None,
         )
-        .await;
+        .await
+        .expect("Discord reply registration");
 
         let context = server.messaging_ctx(Arc::new(LoadedConfig::from_raw(Config::default())));
 

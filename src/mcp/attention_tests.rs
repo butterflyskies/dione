@@ -541,8 +541,10 @@ impl Fixture {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             ),
+            None,
         )
-        .await;
+        .await
+        .expect("Discord reply registration");
         server.attention = self.attention.clone();
         super::test_helpers::dispatch_request(
             &server,

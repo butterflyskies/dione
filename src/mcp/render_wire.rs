@@ -1,8 +1,10 @@
 //! MCP projections of rendered files and Discord rendering outcomes.
 
 use crate::{
-    discord::rendering::{RenderToChannelError, RenderToChannelErrorKind},
-    mcp::messaging_wire,
+    discord::{
+        messaging_wire,
+        rendering::{RenderToChannelError, RenderToChannelErrorKind},
+    },
     rendering::{
         FileRenderError, FileRenderErrorKind, PersistedImage, RenderError, RenderErrorKind,
     },

@@ -2579,8 +2579,10 @@ mod tests {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             ),
+            None,
         )
-        .await;
+        .await
+        .expect("Discord reply registration");
         (server, binding_rx)
     }
 

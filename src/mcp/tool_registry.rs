@@ -76,13 +76,26 @@ pub(crate) enum ToolExposure {
     SeatAndResident,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ToolDiscoveryContext {
+    pub(crate) evidence_markers_enabled: bool,
+}
+
 pub(crate) trait McpTool: Send + Sync {
+    fn present_definition(
+        &self,
+        definition: &ToolDefinition,
+        _context: ToolDiscoveryContext,
+    ) -> Value {
+        serde_json::json!(definition)
+    }
     fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>>;
 }
 
 /// An owner-provided MCP definition, exposure policy, and execution handler.
 ///
 /// Construct registrations through the platform module that owns their authority.
+#[derive(Clone)]
 pub struct RegisteredTool {
     definition: ToolDefinition,
     exposure: ToolExposure,
@@ -109,16 +122,18 @@ impl RegisteredTool {
 }
 
 #[derive(Debug, Error)]
-#[error("tool call failed: {kind}")]
+#[error("{kind}")]
 pub(crate) struct ToolCallError {
     #[source]
     pub(crate) kind: ToolCallErrorKind,
 }
 #[derive(Debug, Error)]
 pub(crate) enum ToolCallErrorKind {
-    #[error("invalid arguments: {0}")]
+    #[error("{0}")]
+    OwnerInput(#[source] Box<dyn Error + Send + Sync>),
+    #[error("tool call failed: invalid arguments: {0}")]
     Arguments(#[source] Box<dyn Error + Send + Sync>),
-    #[error("execution failed: {0}")]
+    #[error("tool call failed: execution failed: {0}")]
     Execution(#[source] Box<dyn Error + Send + Sync>),
 }
 
@@ -148,6 +163,14 @@ pub(crate) struct ToolRegistry {
     tools: Arc<BTreeMap<ToolName, RegisteredTool>>,
 }
 impl ToolRegistry {
+    pub(crate) fn single(registration: RegisteredTool) -> Self {
+        Self {
+            tools: Arc::new(BTreeMap::from([(
+                registration.definition.name.clone(),
+                registration,
+            )])),
+        }
+    }
     pub(crate) fn new(
         harness: &HarnessConnection,
         registrations: Vec<RegisteredTool>,
@@ -183,12 +206,12 @@ impl ToolRegistry {
         self.find(name)
             .is_some_and(|tool| tool.exposure == ToolExposure::SeatAndResident)
     }
-    pub(crate) fn append_definitions(&self, response: &mut Value) {
+    pub(crate) fn append_definitions(&self, response: &mut Value, context: ToolDiscoveryContext) {
         if let Some(tools) = response["tools"].as_array_mut() {
             tools.extend(
                 self.tools
                     .values()
-                    .map(|tool| serde_json::json!(tool.definition)),
+                    .map(|tool| tool.handler.present_definition(&tool.definition, context)),
             );
         }
     }

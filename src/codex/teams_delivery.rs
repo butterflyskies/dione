@@ -119,7 +119,7 @@ mod tests {
     async fn adapter_preserves_causes_and_current_event_commit_classification() {
         let temp = TempDir::new().unwrap();
         let path = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(&path, crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(crate::core::ProviderId::new("discord").unwrap(), crate::core::ModuleSlotId::new("primary").unwrap()))).unwrap();
         let unavailable = queue.deliver(event("first")).await.err().unwrap();
         assert!(
             matches!(&unavailable.kind, TeamsDeliveryErrorKind::RouteUnavailable(source) if matches!(source.downcast_ref::<LiveQueueError>(), Some(LiveQueueError::ResidentUnavailable)))
@@ -171,7 +171,7 @@ mod tests {
     async fn adapter_capacity_classification_preserves_original_rejection_and_duplicates() {
         let temp = TempDir::new().unwrap();
         let path = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(&path, crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(crate::core::ProviderId::new("discord").unwrap(), crate::core::ModuleSlotId::new("primary").unwrap()))).unwrap();
         queue.register_live_consumer().await.unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("resident").unwrap()))

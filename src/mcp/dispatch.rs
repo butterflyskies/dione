@@ -1,5 +1,4 @@
 //! Tool dispatch: routes `tools/call` requests to the correct handler.
-
 use crate::{
     config_store::{ConfigStore, DiscordId},
     discord::{
@@ -7,22 +6,25 @@ use crate::{
         introspection,
         management::{MessageAction, MessageCommand, create_thread, mutate_message},
         messaging::{
-            LinkPreviews, ReplyPing, ReplyToolOptions, edit_message_with_embed_control,
+            LinkPreviews, edit_message_with_embed_control,
             queries::{
                 download_attachment, fetch_messages, fetch_new_since, fetch_pins, get_message,
             },
             react as discord_react, release_held, rephrase_held,
-            reply_with_evidence_and_hook_overrides,
             search::search_messages,
             send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
         },
+        messaging_wire,
         rendering::render_to_channel,
+        tool_arguments::{
+            parse_enabled_sentex_handles, parse_hook_overrides, parse_id, parse_optional_bool,
+            parse_optional_id,
+        },
         typing::send_typing,
     },
-    evidence::{SentexHandles, parse_tool_sentex_handles},
     mcp::{
-        access_wire, introspection_wire, management_wire, messaging_wire, presence_wire,
-        query_wire, render_wire, search_wire,
+        access_wire, introspection_wire, management_wire, presence_wire, query_wire, render_wire,
+        search_wire,
         server::DioneServer,
         tools::{
             diagnostics::{get_version, set_stderr_level, set_trace_level},
@@ -30,7 +32,6 @@ use crate::{
         },
     },
     no_rly::queue::HoldHandle,
-    pre_send::HookName,
     rendering,
 };
 use serde_json::{Value, json};
@@ -78,7 +79,7 @@ pub(crate) async fn call_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let config = crate::config::load_config(&server.state_dir);
+    let config = crate::config::load_config(server.state_dir());
 
     let result = if let Some(tool) = server.module_tools.find(name) {
         tool.call(&args).await.map_err(|error| error.to_string())?
@@ -87,40 +88,6 @@ pub(crate) async fn call_tool(
     } else {
         match name {
             // Messaging
-            "reply" => {
-                let ctx = server.messaging_ctx(config.clone());
-                let channel_id = parse_id(&args, "channel_id")?.channel();
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing content".to_string())?;
-                let reply_to =
-                    parse_optional_id(&args, "reply_to_message_id")?.map(Snowflake::message);
-                let suppress_ping = args
-                    .get("suppress_ping")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let no_rly_hooks = parse_hook_overrides(&args)?;
-                let sentex_handles =
-                    parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
-                messaging_wire::reply(
-                    reply_with_evidence_and_hook_overrides(
-                        &ctx,
-                        channel_id,
-                        content,
-                        reply_to,
-                        ReplyToolOptions {
-                            suppress_ping: ReplyPing::from_suppressed(suppress_ping),
-                            suppress_embeds: LinkPreviews::from_suppressed(
-                                parse_optional_bool(&args, "suppress_embeds")?.unwrap_or(false),
-                            ),
-                            no_rly_hooks: &no_rly_hooks,
-                            sentex_handles: &sentex_handles,
-                        },
-                    )
-                    .await,
-                )
-            }
             "no_rly" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let handle = HoldHandle::new(parse_str(&args, "handle")?);
@@ -391,7 +358,7 @@ pub(crate) async fn call_tool(
 
             // Config management — read-only (no ConfigStore mutation needed)
             "list_config_channels" => {
-                let mut result = ConfigStore::list_channels(&server.state_dir);
+                let mut result = ConfigStore::list_channels(server.state_dir());
                 // Annotate with active guild mutes so the caller sees muted guilds
                 // alongside the channel list (channels don't carry guild_id, so
                 // per-channel annotation isn't possible).
@@ -415,7 +382,7 @@ pub(crate) async fn call_tool(
                 }
                 result
             }
-            "get_access_config" => ConfigStore::get_access(&server.state_dir),
+            "get_access_config" => ConfigStore::get_access(server.state_dir()),
             "attention" => {
                 let command: crate::attention::control::AttentionCommand =
                     serde_json::from_value(args.clone())
@@ -439,7 +406,7 @@ pub(crate) async fn call_tool(
                 for af in &allow_from {
                     DiscordId::parse(af)?;
                 }
-                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| {
                         editor.add_channel_entry(&id, require_mention.unwrap_or(true), allow_from)
                     })
@@ -454,7 +421,7 @@ pub(crate) async fn call_tool(
                 let id = parse_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
                 DiscordId::parse(&id)?;
-                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.remove_channel_entry(&id))
                     .await
                 {
@@ -477,7 +444,7 @@ pub(crate) async fn call_tool(
                             DiscordId::parse(entry)?;
                         }
                     }
-                    match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                    match crate::config::ConfigRuntime::new(server.state_dir().clone())
                         .mutate(move |editor| {
                             editor.update_channel_entry(&id, require_mention, allow_from)
                         })
@@ -495,7 +462,7 @@ pub(crate) async fn call_tool(
                 if !matches!(policy.as_str(), "drop" | "queue" | "disabled") {
                     json!({ "error": format!("invalid dm_policy: {policy}; must be one of: drop, queue, disabled") })
                 } else {
-                    match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                    match crate::config::ConfigRuntime::new(server.state_dir().clone())
                         .mutate(move |editor| {
                             editor.set_dm_policy(&policy);
                             Ok(())
@@ -512,7 +479,7 @@ pub(crate) async fn call_tool(
                 let user_id = parse_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
                 DiscordId::parse(&user_id)?;
-                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.add_to_allow_from(&user_id))
                     .await
                 {
@@ -525,7 +492,7 @@ pub(crate) async fn call_tool(
                 let user_id = parse_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
                 DiscordId::parse(&user_id)?;
-                match crate::config::ConfigRuntime::new(server.state_dir.clone())
+                match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.remove_from_allow_from(&user_id))
                     .await
                 {
@@ -573,7 +540,7 @@ pub(crate) async fn call_tool(
                 check_admin_gate(&config)?;
                 // Async entry: serialized under the config writer, file I/O on
                 // the blocking pool — never blocks the async runtime.
-                let (_, error) = crate::config::ConfigRuntime::new(server.state_dir.clone())
+                let (_, error) = crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .reload()
                     .await;
                 match error {
@@ -696,37 +663,6 @@ pub(crate) async fn call_tool(
     Ok(response)
 }
 
-fn parse_enabled_sentex_handles(
-    args: &Value,
-    evidence_markers_enabled: bool,
-) -> Result<SentexHandles, String> {
-    let handles = parse_tool_sentex_handles(args)?;
-    if evidence_markers_enabled {
-        return Ok(handles);
-    }
-    if args.get("claim_handles").is_some() || args.get("citation_handles").is_some() {
-        return Err(
-            "claim_handles and citation_handles require evidence_markers_enabled".to_string(),
-        );
-    }
-    Ok(SentexHandles::empty())
-}
-
-pub(crate) fn parse_id(args: &Value, key: &str) -> Result<Snowflake, String> {
-    // Accept both numeric and string IDs.
-    let id = if let Some(n) = args.get(key).and_then(Value::as_u64) {
-        n
-    } else if let Some(s) = args.get(key).and_then(Value::as_str) {
-        s.parse::<u64>()
-            .map_err(|_| format!("invalid {key}: not a valid u64"))?
-    } else if args.get(key).is_some() {
-        return Err(format!("invalid {key}: expected a numeric or string ID"));
-    } else {
-        return Err(format!("missing {key}"));
-    };
-    Snowflake::new(id).ok_or_else(|| format!("invalid {key}: must be a nonzero Discord snowflake"))
-}
-
 /// Parses an optional `limit` argument, clamping it into Discord's accepted
 /// `1..=100` range.
 ///
@@ -738,38 +674,6 @@ pub(crate) fn parse_limit(args: &Value, default: u8) -> u8 {
         .and_then(Value::as_u64)
         .map(|v| v.clamp(1, 100) as u8)
         .unwrap_or(default)
-}
-
-pub(crate) fn parse_optional_id(args: &Value, key: &str) -> Result<Option<Snowflake>, String> {
-    // A value of zero is explicitly wrong — silently promoting it to "absent"
-    // would hide the caller's bug; return an error so they know their ID is invalid.
-    if let Some(n) = args.get(key).and_then(Value::as_u64) {
-        return Snowflake::new(n)
-            .map(Some)
-            .ok_or_else(|| format!("invalid {key}: must be a nonzero Discord snowflake"));
-    }
-    if let Some(s) = args.get(key).and_then(Value::as_str) {
-        if s.is_empty() {
-            return Ok(None);
-        }
-        let n = s
-            .parse::<u64>()
-            .map_err(|_| format!("invalid {key}: not a valid u64"))?;
-        return Snowflake::new(n)
-            .map(Some)
-            .ok_or_else(|| format!("invalid {key}: must be a nonzero Discord snowflake"));
-    }
-    Ok(None)
-}
-
-fn parse_optional_bool(args: &Value, name: &str) -> Result<Option<bool>, String> {
-    args.get(name)
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| format!("{name} must be a boolean"))
-        })
-        .transpose()
 }
 
 fn parse_strict_optional_id(args: &Value, key: &str) -> Result<Option<Snowflake>, String> {
@@ -842,40 +746,22 @@ fn parse_string_array(args: &Value, key: &str) -> Option<Vec<String>> {
     })
 }
 
-fn parse_hook_overrides(args: &Value) -> Result<Vec<HookName>, String> {
-    let Some(value) = args.get("no_rly_hooks") else {
-        return Ok(Vec::new());
-    };
-    let values = value
-        .as_array()
-        .ok_or_else(|| "no_rly_hooks must be an array of hook-name strings".to_owned())?;
-    values
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(|name| HookName::parse(name).map_err(|error| error.to_string()))
-                .ok_or_else(|| "no_rly_hooks must contain only strings".to_owned())
-                .and_then(std::convert::identity)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pre_send::HookName;
     use proptest::prelude::*;
 
     #[tokio::test]
     async fn access_contract_dispatch_gate_parser_and_tool_error_envelopes() {
         let (_dir, server) = presence_test_server().await;
         std::fs::write(
-            server.state_dir.join("config.toml"),
+            server.state_dir().join("config.toml"),
             "[access]\nadmin_only_mutations = true\n",
         )
         .unwrap();
         assert!(
-            crate::config::reload_config(&server.state_dir)
+            crate::config::reload_config(server.state_dir())
                 .await
                 .1
                 .is_none()
@@ -895,12 +781,12 @@ mod tests {
             json!({"content":[{"type":"text","text":"{\"requests\":[]}"}]})
         );
         std::fs::write(
-            server.state_dir.join("config.toml"),
+            server.state_dir().join("config.toml"),
             "[access]\nadmin_only_mutations = false\n",
         )
         .unwrap();
         assert!(
-            crate::config::reload_config(&server.state_dir)
+            crate::config::reload_config(server.state_dir())
                 .await
                 .1
                 .is_none()
@@ -1051,8 +937,7 @@ mod tests {
             ("200 OK", json!([])),
             ("403 Forbidden", json!({"code":50013,"message":"Missing Permissions"})),
         ]).await;
-        let (_dir, mut server) = presence_test_server().await;
-        server.http = ctx.http;
+        let (_dir, server) = presence_test_server_with_http(ctx.http).await;
         for (tool, args, expected) in [
             ("list_channels", json!({}), "missing guild_id"),
             (
@@ -1318,6 +1203,11 @@ mod tests {
         }
     }
     async fn presence_test_server() -> (tempfile::TempDir, DioneServer) {
+        presence_test_server_with_http(std::sync::Arc::new(serenity::http::Http::new("fake"))).await
+    }
+    async fn presence_test_server_with_http(
+        http: std::sync::Arc<serenity::http::Http>,
+    ) -> (tempfile::TempDir, DioneServer) {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
@@ -1327,7 +1217,7 @@ mod tests {
             std::sync::Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
                 &state_dir,
             ))),
-            std::sync::Arc::new(serenity::http::Http::new("fake")),
+            http,
             state_dir.clone(),
             notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
@@ -1338,8 +1228,10 @@ mod tests {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             ),
+            None,
         )
-        .await;
+        .await
+        .expect("Discord reply registration");
         (dir, server)
     }
 
@@ -1578,8 +1470,10 @@ mod tests {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             ),
+            None,
         )
         .await
+        .expect("Discord reply registration")
         .with_presence(server_presence);
 
         fn unwrap_tool_result(response: &Value) -> Value {
@@ -1668,7 +1562,7 @@ mod tests {
             if id == 0 {
                 prop_assert!(result.is_err(), "zero must be rejected, got: {:?}", result);
             } else {
-                prop_assert_eq!(result.map(|s| s.get()), Ok(id));
+                prop_assert_eq!(result.unwrap().get(), id);
             }
         }
 
@@ -1693,7 +1587,7 @@ mod tests {
                     result
                 );
             } else {
-                prop_assert_eq!(result.map(|opt| opt.map(|s| s.get())), Ok(Some(id)));
+                prop_assert_eq!(result.unwrap().map(|s| s.get()), Some(id));
             }
         }
 
@@ -1702,10 +1596,10 @@ mod tests {
         fn parse_optional_id_absent_yields_none(_id in id_strategy()) {
             // Completely absent key
             let args_absent = json!({});
-            prop_assert_eq!(parse_optional_id(&args_absent, "id").map(|opt| opt.map(|s| s.get())), Ok(None));
+            prop_assert_eq!(parse_optional_id(&args_absent, "id").unwrap(), None);
             // Empty string
             let args_empty = json!({ "id": "" });
-            prop_assert_eq!(parse_optional_id(&args_empty, "id").map(|opt| opt.map(|s| s.get())), Ok(None));
+            prop_assert_eq!(parse_optional_id(&args_empty, "id").unwrap(), None);
         }
 
         /// The parsed limit always lands in Discord's accepted 1..=100 window
@@ -1795,11 +1689,14 @@ mod embed_control_tests {
     use super::*;
     #[test]
     fn suppress_embeds_requires_boolean_when_present() {
-        assert_eq!(parse_optional_bool(&json!({}), "suppress_embeds"), Ok(None));
+        assert_eq!(
+            parse_optional_bool(&json!({}), "suppress_embeds").unwrap(),
+            None
+        );
         for value in [true, false] {
             assert_eq!(
-                parse_optional_bool(&json!({"suppress_embeds": value}), "suppress_embeds"),
-                Ok(Some(value))
+                parse_optional_bool(&json!({"suppress_embeds": value}), "suppress_embeds").unwrap(),
+                Some(value)
             );
         }
         for value in [Value::Null, json!("true"), json!(1), json!([]), json!({})] {
