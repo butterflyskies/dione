@@ -176,6 +176,10 @@ impl DioneServer {
         ));
         let mut discord_tools = crate::discord::introspection_tools::registrations(discord.clone())
             .map_err(ServerConstructionError::definition)?;
+        discord_tools.extend(
+            crate::discord::query_tools::registrations(discord.clone())
+                .map_err(ServerConstructionError::definition)?,
+        );
         discord_tools.push(
             crate::discord::reply_tool::registration(discord.clone())
                 .map_err(ServerConstructionError::definition)?,
@@ -714,12 +718,6 @@ const RESIDENT_QUEUE_TOOLS: &[&str] = &[
     "event_queue_status",
 ];
 const RESIDENT_SOCIAL_TOOLS: &[&str] = &[
-    "fetch_messages",
-    "fetch_new_since",
-    "fetch_pins",
-    "get_message",
-    "search_messages",
-    "download_attachment",
     "react",
     "edit_message",
     "delete_message",
@@ -1189,6 +1187,10 @@ pub mod test_helpers {
             .as_array_mut()
             .expect("tools array")
             .extend(crate::discord::introspection_tools::definitions());
+        response["tools"]
+            .as_array_mut()
+            .unwrap()
+            .extend(crate::discord::query_tools::definitions());
         response
     }
 
@@ -1264,12 +1266,6 @@ mod tests {
         assert_eq!(
             RESIDENT_SOCIAL_TOOLS,
             &[
-                "fetch_messages",
-                "fetch_new_since",
-                "fetch_pins",
-                "get_message",
-                "search_messages",
-                "download_attachment",
                 "react",
                 "edit_message",
                 "delete_message",

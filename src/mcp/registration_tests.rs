@@ -513,3 +513,61 @@ async fn discord_introspection_resident_call_uses_registered_owner_without_disco
     task.await.unwrap().unwrap();
     assert_eq!(requests.await.unwrap(), ["GET /api/v10/users/80 HTTP/1.1"]);
 }
+
+#[tokio::test]
+async fn discord_query_registration_preserves_discovery_and_resident_authority() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let server = server
+        .with_module_tools(vec![fake("extension", false)])
+        .unwrap();
+    let response = handle_request(&server, json!({"id":1,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let definitions = response["result"]["tools"].as_array().unwrap();
+    for (name, required) in [
+        ("fetch_messages", json!(["channel_id"])),
+        ("fetch_new_since", json!(["channel_id", "after_message_id"])),
+        ("fetch_pins", json!(["channel_id"])),
+        ("download_attachment", json!(["channel_id", "message_id"])),
+        ("get_message", json!(["channel_id", "message_id"])),
+        ("search_messages", json!(["guild_id"])),
+    ] {
+        let found: Vec<_> = definitions
+            .iter()
+            .filter(|definition| definition["name"] == name)
+            .collect();
+        assert_eq!(found.len(), 1, "{name} has exactly one definition");
+        assert_eq!(found[0]["inputSchema"]["type"], "object");
+        assert_eq!(found[0]["inputSchema"]["required"], required);
+        assert!(
+            server.module_tools.find(name).is_some(),
+            "{name} is registered"
+        );
+        assert!(resident_request_allowed(
+            &server.module_tools,
+            &request(name, json!({}))
+        ));
+        assert!(!resident_request_allowed(
+            &ToolRegistry::default(),
+            &request(name, json!({}))
+        ));
+        let error = server
+            .clone()
+            .with_module_tools(vec![fake(name, false)])
+            .err()
+            .unwrap();
+        assert_eq!(error.name.to_string(), name);
+        assert!(matches!(error.kind, RegistrationErrorKind::Duplicate));
+    }
+    assert!(server.module_tools.find("extension").is_some());
+    for name in ["send_dm", "get_presence", "approve_access"] {
+        assert!(!resident_request_allowed(
+            &server.module_tools,
+            &request(name, json!({}))
+        ));
+    }
+    assert!(!resident_request_allowed(
+        &server.module_tools,
+        &json!({"method":"tools/list"})
+    ));
+}

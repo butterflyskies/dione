@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.76.0]
+
+### Changed
+
+- Register Discord history, pins, message retrieval, attachment downloads, and
+  search with their owner, preserving argument and response compatibility,
+  current configuration checks, and resident access policy.
+- Retain concrete cursor, search parsing, and attachment download error causes
+  through typed owner boundaries.
+
 ## [0.74.0]
 
 ### Changed

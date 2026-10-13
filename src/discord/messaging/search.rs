@@ -17,7 +17,15 @@ use thiserror::Error;
 
 /// A rejected search input, before HTTP execution.
 #[derive(Debug, Error)]
-pub(crate) enum SearchPreparationError {
+#[error("{kind}")]
+pub(crate) struct SearchPreparationError {
+    #[source]
+    kind: SearchPreparationErrorKind,
+}
+
+/// Exhaustive reasons a search request cannot be prepared.
+#[derive(Debug, Error)]
+pub(crate) enum SearchPreparationErrorKind {
     #[error(
         "at least one search filter is required (content, author_id, mentions, has, before, after, or channel_id)"
     )]
@@ -28,6 +36,12 @@ pub(crate) enum SearchPreparationError {
     InvalidLimit(u64),
     #[error("search offset must be 0..=9975, got {0}")]
     InvalidOffset(u64),
+}
+
+impl From<SearchPreparationErrorKind> for SearchPreparationError {
+    fn from(kind: SearchPreparationErrorKind) -> Self {
+        Self { kind }
+    }
 }
 
 /// Search result limit, validated to Discord's 1..=25 range. Default: 25.
@@ -52,11 +66,11 @@ impl TryFrom<u64> for SearchLimit {
 
     fn try_from(v: u64) -> Result<Self, Self::Error> {
         if !(1..=25).contains(&v) {
-            return Err(SearchPreparationError::InvalidLimit(v));
+            return Err(SearchPreparationErrorKind::InvalidLimit(v).into());
         }
         u8::try_from(v)
             .map(Self)
-            .map_err(|_| SearchPreparationError::InvalidLimit(v))
+            .map_err(|_| SearchPreparationErrorKind::InvalidLimit(v).into())
     }
 }
 
@@ -76,11 +90,11 @@ impl TryFrom<u64> for SearchOffset {
 
     fn try_from(v: u64) -> Result<Self, Self::Error> {
         if v > 9975 {
-            return Err(SearchPreparationError::InvalidOffset(v));
+            return Err(SearchPreparationErrorKind::InvalidOffset(v).into());
         }
         u16::try_from(v)
             .map(Self)
-            .map_err(|_| SearchPreparationError::InvalidOffset(v))
+            .map_err(|_| SearchPreparationErrorKind::InvalidOffset(v).into())
     }
 }
 
@@ -99,11 +113,11 @@ impl SearchTimestamp {
             Self::Date(nd) => {
                 let dt = nd
                     .and_hms_opt(0, 0, 0)
-                    .ok_or_else(|| SearchPreparationError::InvalidDate(nd.to_string()))?;
+                    .ok_or_else(|| SearchPreparationErrorKind::InvalidDate(nd.to_string()))?;
                 let ms = dt.and_utc().timestamp_millis();
                 let discord_ms = ms - DISCORD_EPOCH_MS;
                 let discord_ms = u64::try_from(discord_ms).map_err(|_| {
-                    SearchPreparationError::InvalidDate(format!(
+                    SearchPreparationErrorKind::InvalidDate(format!(
                         "{nd}: date is before Discord epoch (2015-01-01)"
                     ))
                 })?;
@@ -256,7 +270,7 @@ impl SearchRequestBuilder {
 
     pub(crate) fn build(self) -> Result<SearchRequest, SearchPreparationError> {
         if !self.has_any_filter() {
-            return Err(SearchPreparationError::NoFilters);
+            return Err(SearchPreparationErrorKind::NoFilters.into());
         }
         let mut query: Vec<(&'static str, String)> = Vec::new();
 
@@ -418,19 +432,40 @@ pub(crate) enum SearchErrorKind {
     Parse(#[source] serde_json::Error),
 }
 
-/// Execute a prepared search using the current DM and thread permissions.
-pub(crate) async fn search_messages(
-    ctx: &MessagingCtx,
-    request: SearchRequest,
-) -> Result<SearchPage, SearchError> {
-    let url = format!(
-        "https://discord.com/api/v10/guilds/{}/messages/search",
-        request.guild.get()
-    );
-    let http = reqwest::Client::new()
-        .get(&url)
-        .header("Authorization", ctx.http.token());
-    execute_search(ctx, request, http).await
+/// Discord search endpoint; production always uses the fixed Discord API base.
+pub(crate) struct SearchTransport {
+    api_base: String,
+}
+impl Default for SearchTransport {
+    fn default() -> Self {
+        Self {
+            api_base: "https://discord.com/api/v10".to_owned(),
+        }
+    }
+}
+impl SearchTransport {
+    #[cfg(test)]
+    /// Uses a local HTTP fixture endpoint.
+    pub(crate) fn local(api_base: String) -> Self {
+        Self { api_base }
+    }
+
+    /// Executes a prepared search and filters observations through current policy.
+    pub(crate) async fn search_messages(
+        &self,
+        ctx: &MessagingCtx,
+        request: SearchRequest,
+    ) -> Result<SearchPage, SearchError> {
+        let url = format!(
+            "{}/guilds/{}/messages/search",
+            self.api_base,
+            request.guild.get()
+        );
+        let http = reqwest::Client::new()
+            .get(&url)
+            .header("Authorization", ctx.http.token());
+        execute_search(ctx, request, http).await
+    }
 }
 
 async fn execute_search(
@@ -546,8 +581,8 @@ mod tests {
     use super::*;
     use crate::{
         config::{ChannelConfig, Config, LoadedConfig},
+        discord::search_wire,
         ingress_ledger::IngressLedger,
-        mcp::search_wire,
         no_rly::consent::ConsentGate,
         state::new_state,
     };
@@ -634,9 +669,7 @@ mod tests {
         fixture.respond.send(response).unwrap();
         let result = execute_search(
             &search_context(),
-            search_wire::parse_request(GuildId::new(7), arguments)
-                .unwrap()
-                .unwrap(),
+            search_wire::parse_request(GuildId::new(7), &arguments).unwrap(),
             fixture.request,
         )
         .await;
@@ -740,9 +773,7 @@ mod tests {
         let fixture = SearchHttpFixture::new().await;
         let search = execute_search(
             &ctx,
-            search_wire::parse_request(GuildId::new(7), json!({"content":"x"}))
-                .unwrap()
-                .unwrap(),
+            search_wire::parse_request(GuildId::new(7), &json!({"content":"x"})).unwrap(),
             fixture.request,
         );
         let change_permissions = async {
@@ -843,9 +874,7 @@ mod tests {
         drop(listener);
         let actual = execute_search(
             &search_context(),
-            search_wire::parse_request(GuildId::new(7), json!({"content":"x"}))
-                .unwrap()
-                .unwrap(),
+            search_wire::parse_request(GuildId::new(7), &json!({"content":"x"})).unwrap(),
             reqwest::Client::new().get(format!("http://{address}/search")),
         )
         .await;

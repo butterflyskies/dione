@@ -15,6 +15,7 @@ use crate::{
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 
+/// Projects fetched history while preserving optional cursor metadata.
 pub(crate) fn fetched(result: Result<FetchedMessages, MessagingError>) -> Value {
     match result {
         Ok(result) => {
@@ -30,6 +31,7 @@ pub(crate) fn fetched(result: Result<FetchedMessages, MessagingError>) -> Value 
     }
 }
 
+/// Projects a forward history page and its pagination hint.
 pub(crate) fn new_since(result: Result<NewMessages, MessagingError>) -> Value {
     match result {
         Ok(result) => json!({
@@ -41,6 +43,7 @@ pub(crate) fn new_since(result: Result<NewMessages, MessagingError>) -> Value {
     }
 }
 
+/// Projects pinned observations and their count.
 pub(crate) fn pins(result: Result<PinnedMessages, MessagingError>) -> Value {
     match result {
         Ok(result) => json!({
@@ -51,6 +54,7 @@ pub(crate) fn pins(result: Result<PinnedMessages, MessagingError>) -> Value {
     }
 }
 
+/// Projects successfully saved attachment paths.
 pub(crate) fn downloaded(result: Result<Vec<Utf8PathBuf>, MessagingError>) -> Value {
     match result {
         Ok(paths) => json!({"saved": paths}),
@@ -58,6 +62,7 @@ pub(crate) fn downloaded(result: Result<Vec<Utf8PathBuf>, MessagingError>) -> Va
     }
 }
 
+/// Projects a single observation and its optional evidence receipt.
 pub(crate) fn retrieved(result: Result<RetrievedMessage, MessagingError>) -> Value {
     let result = match result {
         Ok(result) => result,
@@ -83,6 +88,7 @@ enum AttachmentProjection {
     Details,
 }
 
+/// Projects an observed message with summary attachment metadata.
 pub(crate) fn message(message: &MessageView) -> Value {
     project_message(message, AttachmentProjection::Summary)
 }

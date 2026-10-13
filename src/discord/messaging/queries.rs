@@ -16,6 +16,7 @@ use serenity::{
     },
 };
 use std::io;
+use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
 /// An attachment size measured in bytes.
@@ -411,24 +412,44 @@ async fn save_attachment(
 
 const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
-async fn download_url(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+#[derive(Debug, Error)]
+#[error("{kind}")]
+struct DownloadError {
+    #[source]
+    kind: DownloadErrorKind,
+}
+#[derive(Debug, Error)]
+enum DownloadErrorKind {
+    #[error("{0}")]
+    Request(#[from] reqwest::Error),
+    #[error("attachment too large: {bytes} bytes (max {MAX_ATTACHMENT_BYTES})")]
+    TooLarge { bytes: u64 },
+}
+impl From<reqwest::Error> for DownloadError {
+    fn from(source: reqwest::Error) -> Self {
+        Self {
+            kind: DownloadErrorKind::Request(source),
+        }
+    }
+}
+async fn download_url(url: &str) -> Result<Vec<u8>, DownloadError> {
     let resp = reqwest::get(url).await?.error_for_status()?;
 
     if let Some(len) = resp.content_length()
         && len > MAX_ATTACHMENT_BYTES
     {
-        return Err(
-            format!("attachment too large: {len} bytes (max {MAX_ATTACHMENT_BYTES})").into(),
-        );
+        return Err(DownloadError {
+            kind: DownloadErrorKind::TooLarge { bytes: len },
+        });
     }
 
     let bytes = resp.bytes().await?;
     if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-        return Err(format!(
-            "attachment too large: {} bytes (max {MAX_ATTACHMENT_BYTES})",
-            bytes.len()
-        )
-        .into());
+        return Err(DownloadError {
+            kind: DownloadErrorKind::TooLarge {
+                bytes: bytes.len() as u64,
+            },
+        });
     }
 
     Ok(bytes.to_vec())
@@ -491,8 +512,8 @@ mod tests {
     };
     use crate::{
         config::{ChannelConfig, Config},
+        discord::query_wire,
         gate::OutboundGate,
-        mcp::query_wire,
         no_rly::consent::ConsentGate,
     };
     use serde_json::{Value, json};

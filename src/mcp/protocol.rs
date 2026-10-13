@@ -96,89 +96,6 @@ pub(crate) fn tools_list(harness: &HarnessConnection, evidence_markers_enabled: 
                     "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass; every bypass is audited." }
                 }
             })),
-            tool("fetch_messages", "Fetch messages from a channel. Returns messages oldest-first. Without cursors, returns the most recent messages. With before/after, paginates through history; use the first returned id as the next before cursor (backward) or the last returned id as the next after cursor (forward). before and after are mutually exclusive. count and has_more (a hint, not a guarantee) are included when a cursor is provided.", json!({
-                "type": "object",
-                "required": ["channel_id"],
-                "properties": {
-                    "channel_id": { "type": "string" },
-                    "before": { "type": "string", "description": "Discord message ID (snowflake); return messages older than this ID. Mutually exclusive with after." },
-                    "after": { "type": "string", "description": "Discord message ID (snowflake); return messages newer than this ID. Mutually exclusive with before." },
-                    "limit": { "type": "integer", "default": 20, "maximum": 100 }
-                }
-            })),
-            tool("fetch_new_since", "Fetch only messages newer than a known message ID (cursor-based). Returns messages oldest-first with a count and a has_more pagination hint; the id of the last returned message is the next cursor.", json!({
-                "type": "object",
-                "required": ["channel_id", "after_message_id"],
-                "properties": {
-                    "channel_id": { "type": "string", "description": "Discord channel ID" },
-                    "after_message_id": { "type": "string", "description": "Discord message ID (snowflake); only messages after this ID are returned" },
-                    "limit": { "type": "integer", "default": 20, "maximum": 100 }
-                }
-            })),
-            tool("fetch_pins", "Fetch every pinned message visible in a channel, oldest-first. Pins are retrieved explicitly and are not injected into context automatically.", json!({
-                "type": "object",
-                "required": ["channel_id"],
-                "properties": {
-                    "channel_id": { "type": "string", "description": "Discord channel ID" }
-                }
-            })),
-            tool("download_attachment", "Download all attachments from a message to the inbox", json!({
-                "type": "object",
-                "required": ["channel_id", "message_id"],
-                "properties": {
-                    "channel_id": { "type": "string" },
-                    "message_id": { "type": "string" }
-                }
-            })),
-            tool("get_message", "Retrieve a single message", json!({
-                "type": "object",
-                "required": ["channel_id", "message_id"],
-                "properties": {
-                    "channel_id": { "type": "string" },
-                    "message_id": { "type": "string" }
-                }
-            })),
-            tool("search_messages", "Search messages in a guild. At least one filter required. Results filtered to configured channels.", json!({
-                "type": "object",
-                "required": ["guild_id"],
-                "properties": {
-                    "guild_id": { "type": "string", "description": "Discord guild (server) ID to search" },
-                    "content": { "type": "string", "description": "Text content to search for" },
-                    "author_id": {
-                        "description": "Filter by message author ID(s). Single string/number or array.",
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                    "mentions": {
-                        "description": "Filter by mentioned user ID(s). Single string/number or array.",
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                    "has": {
-                        "type": "array",
-                        "items": { "type": "string", "enum": ["link", "embed", "file", "video", "image", "sound", "sticker"] },
-                        "description": "Filter by attachment type"
-                    },
-                    "before": { "type": "string", "description": "ISO 8601 date (YYYY-MM-DD); return messages before this date" },
-                    "after": { "type": "string", "description": "ISO 8601 date (YYYY-MM-DD); return messages after this date" },
-                    "channel_id": {
-                        "description": "Filter to specific channel ID(s). Single string/number or array.",
-                        "oneOf": [
-                            { "type": "string" },
-                            { "type": "array", "items": { "type": "string" } }
-                        ]
-                    },
-                    "pinned": { "type": "boolean", "description": "Filter to pinned (true) or unpinned (false) messages" },
-                    "sort_by": { "type": "string", "enum": ["timestamp", "relevance"], "description": "Sort field (default: timestamp)" },
-                    "sort_order": { "type": "string", "enum": ["asc", "desc"], "description": "Sort direction (default: desc)" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 25, "description": "Results per page (1-25)" },
-                    "offset": { "type": "integer", "minimum": 0, "maximum": 9975, "default": 0, "description": "Pagination offset (0-9975)" }
-                }
-            })),
             tool("send_file", "Upload a file as an attachment to a Discord channel", json!({
                 "type": "object",
                 "required": ["channel_id", "file_path"],
@@ -426,14 +343,9 @@ mod tests {
     use super::*;
 
     fn fetch_messages_schema() -> Value {
-        let list = tools_list(&HarnessConnection::claude(), false);
-        list["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "fetch_messages")
-            .expect("fetch_messages must be in tools list")
-            .clone()
+        crate::discord::query_tools::definitions()
+            .find(|tool| tool["name"] == "fetch_messages")
+            .expect("fetch_messages must be in owner definitions")
     }
 
     /// Boundary pin for the presence tools: deleting either from the

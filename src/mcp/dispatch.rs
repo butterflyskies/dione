@@ -5,13 +5,8 @@ use crate::{
         ids::Snowflake,
         management::{MessageAction, MessageCommand, create_thread, mutate_message},
         messaging::{
-            LinkPreviews, edit_message_with_embed_control,
-            queries::{
-                download_attachment, fetch_messages, fetch_new_since, fetch_pins, get_message,
-            },
-            react as discord_react, release_held, rephrase_held,
-            search::search_messages,
-            send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
+            LinkPreviews, edit_message_with_embed_control, react as discord_react, release_held,
+            rephrase_held, send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
         },
         messaging_wire,
         rendering::render_to_channel,
@@ -22,7 +17,7 @@ use crate::{
         typing::send_typing,
     },
     mcp::{
-        access_wire, management_wire, presence_wire, query_wire, render_wire, search_wire,
+        access_wire, management_wire, presence_wire, render_wire,
         server::DioneServer,
         tools::{
             diagnostics::{get_version, set_stderr_level, set_trace_level},
@@ -151,49 +146,6 @@ pub(crate) async fn call_tool(
                     .await,
                 )
             }
-            "fetch_messages" => {
-                let ctx = server.messaging_ctx(config.clone());
-                let channel_id = parse_id(&args, "channel_id")?.channel();
-                let before = parse_strict_optional_id(&args, "before")?.map(|s| s.message());
-                let after = parse_strict_optional_id(&args, "after")?.map(|s| s.message());
-                let limit = parse_limit(&args, 20);
-                query_wire::fetched(fetch_messages(&ctx, channel_id, before, after, limit).await)
-            }
-            "fetch_new_since" => {
-                let ctx = server.messaging_ctx(config.clone());
-                let channel_id = parse_id(&args, "channel_id")?.channel();
-                let after_message_id = parse_id(&args, "after_message_id")?.message();
-                let limit = parse_limit(&args, 20);
-                query_wire::new_since(
-                    fetch_new_since(&ctx, channel_id, after_message_id, limit).await,
-                )
-            }
-            "fetch_pins" => {
-                let ctx = server.messaging_ctx(config.clone());
-                let channel_id = parse_id(&args, "channel_id")?.channel();
-                query_wire::pins(fetch_pins(&ctx, channel_id).await)
-            }
-            "download_attachment" => {
-                let ctx = server.messaging_ctx(config.clone());
-                let channel_id = parse_id(&args, "channel_id")?.channel();
-                let message_id = parse_id(&args, "message_id")?.message();
-                query_wire::downloaded(download_attachment(&ctx, channel_id, message_id).await)
-            }
-            "get_message" => {
-                let ctx = server.messaging_ctx(config.clone());
-                let channel_id = parse_id(&args, "channel_id")?.channel();
-                let message_id = parse_id(&args, "message_id")?.message();
-                query_wire::retrieved(get_message(&ctx, channel_id, message_id).await)
-            }
-            "search_messages" => {
-                let ctx = server.messaging_ctx(config.clone());
-                let guild_id = parse_id(&args, "guild_id")?.guild();
-                match search_wire::parse_request(guild_id, args)? {
-                    Ok(request) => search_wire::result(search_messages(&ctx, request).await),
-                    Err(error) => search_wire::invalid_request(error),
-                }
-            }
-
             "send_file" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let channel_id = parse_id(&args, "channel_id")?.channel();
@@ -623,51 +575,6 @@ pub(crate) async fn call_tool(
         response["isError"] = json!(true);
     }
     Ok(response)
-}
-
-/// Parses an optional `limit` argument, clamping it into Discord's accepted
-/// `1..=100` range.
-///
-/// Clamping the lower bound matters for cursor-based pagination: a `limit` of
-/// 0 would always satisfy `count == limit`, producing an empty page that
-/// claims `has_more: true` — a pagination dead end.
-pub(crate) fn parse_limit(args: &Value, default: u8) -> u8 {
-    args.get("limit")
-        .and_then(Value::as_u64)
-        .map(|v| v.clamp(1, 100) as u8)
-        .unwrap_or(default)
-}
-
-fn parse_strict_optional_id(args: &Value, key: &str) -> Result<Option<Snowflake>, String> {
-    match args.get(key) {
-        None => Ok(None),
-        Some(v) if v.is_null() => Err(format!(
-            "invalid {key}: null is not a valid snowflake; omit the field instead"
-        )),
-        Some(v) if v.is_u64() => {
-            let n = v.as_u64().unwrap();
-            Snowflake::new(n)
-                .map(Some)
-                .ok_or_else(|| format!("invalid {key}: must be a nonzero Discord snowflake"))
-        }
-        Some(v) if v.is_string() => {
-            let s = v.as_str().unwrap();
-            if s.is_empty() {
-                return Err(format!(
-                    "invalid {key}: empty string is not a valid snowflake"
-                ));
-            }
-            let n = s
-                .parse::<u64>()
-                .map_err(|_| format!("invalid {key}: not a valid u64"))?;
-            Snowflake::new(n)
-                .map(Some)
-                .ok_or_else(|| format!("invalid {key}: must be a nonzero Discord snowflake"))
-        }
-        Some(_) => Err(format!(
-            "invalid {key}: expected a Discord snowflake (string or integer), got unexpected type"
-        )),
-    }
 }
 
 fn parse_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1611,86 +1518,6 @@ mod tests {
             let args_empty = json!({ "id": "" });
             prop_assert_eq!(parse_optional_id(&args_empty, "id").unwrap(), None);
         }
-
-        /// The parsed limit always lands in Discord's accepted 1..=100 window
-        /// (a limit of 0 would make `has_more: count == limit` hold vacuously
-        /// on an empty page), and an absent limit yields the default.
-        #[test]
-        fn parse_limit_always_in_range(
-            // Edge-weighted for the same reason as id_strategy: uniform u64
-            // almost never lands on 0 (clamp-to-1 branch) or in 1..=100
-            // (exact passthrough branch), leaving both untested.
-            limit in proptest::option::of(prop_oneof![
-                1 => Just(0u64),
-                5 => 1u64..=100,
-                4 => 101u64..,
-            ]),
-            default in 1u8..=100,
-        ) {
-            let args = match limit {
-                Some(l) => json!({ "limit": l }),
-                None => json!({}),
-            };
-            let parsed = parse_limit(&args, default);
-            prop_assert!((1..=100).contains(&parsed));
-            match limit {
-                None => prop_assert_eq!(parsed, default),
-                Some(l) => prop_assert_eq!(u64::from(parsed), l.clamp(1, 100)),
-            }
-        }
-    }
-
-    #[test]
-    fn strict_optional_id_absent_yields_none() {
-        assert_eq!(
-            parse_strict_optional_id(&json!({}), "id").map(|o| o.map(|s| s.get())),
-            Ok(None)
-        );
-    }
-
-    #[test]
-    fn strict_optional_id_valid_snowflake() {
-        let result = parse_strict_optional_id(&json!({"id": "1234567890"}), "id");
-        assert_eq!(result.map(|o| o.map(|s| s.get())), Ok(Some(1234567890)));
-
-        let result = parse_strict_optional_id(&json!({"id": 1234567890u64}), "id");
-        assert_eq!(result.map(|o| o.map(|s| s.get())), Ok(Some(1234567890)));
-    }
-
-    #[test]
-    fn strict_optional_id_rejects_null() {
-        assert!(parse_strict_optional_id(&json!({"id": null}), "id").is_err());
-    }
-
-    #[test]
-    fn strict_optional_id_rejects_bool() {
-        assert!(parse_strict_optional_id(&json!({"id": true}), "id").is_err());
-    }
-
-    #[test]
-    fn strict_optional_id_rejects_object() {
-        assert!(parse_strict_optional_id(&json!({"id": {}}), "id").is_err());
-    }
-
-    #[test]
-    fn strict_optional_id_rejects_array() {
-        assert!(parse_strict_optional_id(&json!({"id": []}), "id").is_err());
-    }
-
-    #[test]
-    fn strict_optional_id_rejects_empty_string() {
-        assert!(parse_strict_optional_id(&json!({"id": ""}), "id").is_err());
-    }
-
-    #[test]
-    fn strict_optional_id_rejects_zero() {
-        assert!(parse_strict_optional_id(&json!({"id": 0}), "id").is_err());
-        assert!(parse_strict_optional_id(&json!({"id": "0"}), "id").is_err());
-    }
-
-    #[test]
-    fn strict_optional_id_rejects_non_numeric_string() {
-        assert!(parse_strict_optional_id(&json!({"id": "abc"}), "id").is_err());
     }
 }
 

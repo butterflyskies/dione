@@ -1,18 +1,17 @@
 //! MCP search argument parsing and response formatting.
-use crate::{
-    discord::{
-        ids::Snowflake,
-        messaging::search::{
-            SearchError, SearchErrorKind, SearchHas, SearchLimit, SearchOffset, SearchPage,
-            SearchPreparationError, SearchRequest, SearchTimestamp, SortBy, SortOrder,
-        },
+use crate::discord::{
+    ids::Snowflake,
+    messaging::search::{
+        SearchError, SearchErrorKind, SearchHas, SearchLimit, SearchOffset, SearchPage,
+        SearchPreparationError, SearchRequest, SearchTimestamp, SortBy, SortOrder,
     },
-    mcp::query_wire,
+    query_wire,
 };
 use serde::{Deserialize, de};
 use serde_json::{Value, json};
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use std::fmt;
+use thiserror::Error;
 
 #[derive(Debug)]
 struct InputTimestamp(SearchTimestamp);
@@ -196,19 +195,44 @@ impl SearchArguments {
     }
 }
 
-pub(crate) fn parse_request(
-    guild: GuildId,
-    args: Value,
-) -> Result<Result<SearchRequest, SearchPreparationError>, String> {
-    let arguments: SearchArguments =
-        serde_json::from_value(args).map_err(|error| format!("invalid search params: {error}"))?;
-    Ok(arguments.into_request(guild))
+/// Search input failure retaining its deserialization path or preparation cause.
+#[derive(Debug, Error)]
+#[error("{kind}")]
+pub(crate) struct SearchInputError {
+    #[source]
+    pub(crate) kind: SearchInputErrorKind,
+}
+/// Distinguishes malformed arguments from a well-formed, rejected search request.
+#[derive(Debug, Error)]
+pub(crate) enum SearchInputErrorKind {
+    #[error("invalid search params: {}", .0.inner())]
+    Deserialize(#[source] serde_path_to_error::Error<serde_json::Error>),
+    #[error("{0}")]
+    Preparation(#[source] SearchPreparationError),
 }
 
+/// Parses owner arguments without losing the concrete JSON deserialization error.
+pub(crate) fn parse_request(
+    guild: GuildId,
+    args: &Value,
+) -> Result<SearchRequest, SearchInputError> {
+    let arguments: SearchArguments =
+        serde_path_to_error::deserialize(args).map_err(|source| SearchInputError {
+            kind: SearchInputErrorKind::Deserialize(source),
+        })?;
+    arguments
+        .into_request(guild)
+        .map_err(|source| SearchInputError {
+            kind: SearchInputErrorKind::Preparation(source),
+        })
+}
+
+/// Projects a known preparation rejection as the existing tool error shape.
 pub(crate) fn invalid_request(error: SearchPreparationError) -> Value {
     json!({"error": error.to_string()})
 }
 
+/// Projects a search page or its concrete execution failure.
 pub(crate) fn result(result: Result<SearchPage, SearchError>) -> Value {
     match result {
         Ok(page) => {

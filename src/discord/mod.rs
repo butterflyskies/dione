@@ -22,3 +22,7 @@ pub(crate) mod delivery;
 pub(crate) mod messaging_wire;
 pub(crate) mod reply_tool;
 pub(crate) mod tool_arguments;
+
+pub(crate) mod query_tools;
+pub(crate) mod query_wire;
+pub(crate) mod search_wire;
