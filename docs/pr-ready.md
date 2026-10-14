@@ -17,7 +17,7 @@ cannot run this gate.
    approval of the final commit.
    A member of `lacuna-blinkers` performs the final merge.
 
-The command requires Rust 1.98, `cargo-nextest`, `cargo-deny`, and Python 3. It
+The command requires Rust 1.98, `cargo-nextest`, `cargo-deny`, and Python 3.9 or newer. It
 fails if a tool is missing. It runs release hygiene, formatting, both Clippy feature
 sets, both Nextest runs, the minimum Rust version check, the public package
 boundary, review receipt tests, dependency policy, a release build, and a binary launch check. CI
@@ -51,6 +51,12 @@ receipt. Keep `block_on_outdated_branch` and stale-approval dismissal enabled.
 Repository files cannot prove the server rule is enabled.
 
 ## Forgejo review status integration
+
+The receipt status applies to PRs targeting `main`. For PR events targeting
+another branch, the checker exits before requesting an integration token.
+Keep the integration restricted to `refs/heads/main`; refactor-stack PRs
+still need source review, but do not receive this main-branch approval status.
+Comments still use the authenticated API to determine the current PR target.
 
 Configure this before merging the receipt workflow. Forgejo does not apply
 GitHub-style `permissions:` keys; [Forgejo v16 introduced Authorized Integrations][forgejo-v16]
