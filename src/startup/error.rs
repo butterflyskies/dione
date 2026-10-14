@@ -36,6 +36,9 @@ pub enum StartupErrorKind {
     /// A configured Teams identity violates its wire constraints.
     #[error("invalid Teams configuration identity")]
     TeamsIdentity(#[source] crate::teams::IdentityError),
+    /// The configured module identity is invalid.
+    #[error(transparent)]
+    ModuleIdentity(crate::core::IdentityError),
     /// A module supplied an invalid MCP tool definition.
     #[error("invalid module tool definition")]
     ModuleToolDefinition(#[source] ToolNameError),

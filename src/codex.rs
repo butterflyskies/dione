@@ -7,6 +7,11 @@
 //! lease. Expired leases become eligible for redelivery.
 
 mod app_server;
+mod legacy_delivery;
+use legacy_delivery::decode_attention;
+#[cfg(test)]
+pub(crate) use legacy_delivery::decode_attention as decode_legacy_attention_for_test;
+pub use legacy_delivery::{LegacyDeliveryError, LegacyDiscordScope};
 mod teams_delivery;
 
 use crate::{attention::types::RecordId, delivery::ProviderEventKey};
@@ -41,7 +46,6 @@ const MAX_PROCESSED_MESSAGE_IDS: usize = 10_000;
 const PROCESSED_TEAMS_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_RETAINED_TEAMS_EVENT_KEYS: usize = 10_000;
 const LIVE_CONSUMER_LABEL: &str = "dione-live-app-server";
-const MAX_ATTENTION_RECORD_ID_BYTES: usize = 512;
 const MIN_ATTENTION_DEFER: Duration = Duration::from_millis(100);
 const MAX_ATTENTION_DEFER: Duration = Duration::from_secs(30);
 
@@ -299,6 +303,7 @@ enum PersistFailure {
 }
 
 struct DurableInbox {
+    legacy_scope: LegacyDiscordScope,
     path: Utf8PathBuf,
     temporary_path: Utf8PathBuf,
     directory_sync_pending: bool,
@@ -317,6 +322,7 @@ struct DurableInbox {
 /// A single-owner, durable queue shared by Discord ingress and MCP pull tools.
 #[derive(Clone)]
 pub struct CodexEventQueue {
+    legacy_scope: LegacyDiscordScope,
     inbox: Arc<Mutex<DurableInbox>>,
     changed: Arc<Notify>,
     #[cfg(test)]
@@ -355,6 +361,15 @@ pub struct LeasedEvent {
 struct LeasePoll {
     event: Option<LeasedEvent>,
     deferred_for: Option<Duration>,
+}
+
+/// One required selector for invalidating managed pending work.
+#[derive(Debug, Clone, Copy)]
+pub enum AttentionInvalidation<'a> {
+    /// Match the complete configured module, conversation, and message identity.
+    Source(&'a crate::core::MessageRef),
+    /// Match a validated decision identity.
+    Record(&'a RecordId),
 }
 
 /// Durable result of narrowly invalidating attention-managed pending work.
@@ -400,6 +415,26 @@ pub struct HandoffResult {
 
 #[derive(Debug, Error)]
 pub enum CodexQueueError {
+    /// The parsed inbox had non-whitespace bytes after its JSON value.
+    #[error("unexpected trailing input in Codex inbox `{path}`")]
+    InboxTrailing {
+        path: Utf8PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Serializing the durable queue failed.
+    #[error("failed to encode Codex inbox `{path}`")]
+    InboxEncode {
+        path: Utf8PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A legacy managed notification failed validation.
+    #[error("malformed legacy attention metadata")]
+    LegacyAttention {
+        #[source]
+        source: LegacyDeliveryError,
+    },
     #[error("failed to access Codex inbox `{path}`")]
     InboxIo {
         path: Utf8PathBuf,
@@ -424,7 +459,7 @@ pub enum CodexQueueError {
     InboxDecode {
         path: Utf8PathBuf,
         #[source]
-        source: serde_json::Error,
+        source: serde_path_to_error::Error<serde_json::Error>,
     },
     #[error("another Dione process owns Codex inbox `{path}`")]
     InboxLocked { path: Utf8PathBuf },
@@ -442,10 +477,6 @@ pub enum CodexQueueError {
     PrimaryConsumerExists,
     #[error("delivery token is unknown or its lease expired")]
     UnknownDeliveryToken,
-    #[error("malformed attention scheduling metadata: {reason}")]
-    MalformedAttentionMetadata { reason: &'static str },
-    #[error("attention invalidation requires a source message id or record id")]
-    AttentionSelectorRequired,
     #[error("delivery token does not identify an attention-managed event")]
     NotAttentionManaged,
 }
@@ -463,7 +494,10 @@ pub(crate) enum LiveQueueError {
 }
 
 impl DurableInbox {
-    fn load(state_dir: &Utf8Path) -> Result<Self, CodexQueueError> {
+    fn load(
+        state_dir: &Utf8Path,
+        legacy_scope: LegacyDiscordScope,
+    ) -> Result<Self, CodexQueueError> {
         std::fs::create_dir_all(state_dir.as_std_path()).map_err(|source| {
             CodexQueueError::InboxIo {
                 path: state_dir.to_owned(),
@@ -492,15 +526,23 @@ impl DurableInbox {
         let temporary_path = state_dir.join(format!("{INBOX_FILE_NAME}.tmp"));
         let (mut state, directory_sync_pending): (InboxState, bool) =
             match std::fs::read(path.as_std_path()) {
-                Ok(bytes) => (
-                    serde_json::from_slice(&bytes).map_err(|source| {
-                        CodexQueueError::InboxDecode {
+                Ok(bytes) => {
+                    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+                    let state =
+                        serde_path_to_error::deserialize(&mut deserializer).map_err(|source| {
+                            CodexQueueError::InboxDecode {
+                                path: path.clone(),
+                                source,
+                            }
+                        })?;
+                    deserializer
+                        .end()
+                        .map_err(|source| CodexQueueError::InboxTrailing {
                             path: path.clone(),
                             source,
-                        }
-                    })?,
-                    true,
-                ),
+                        })?;
+                    (state, true)
+                }
                 Err(source) if source.kind() == io::ErrorKind::NotFound => {
                     (InboxState::default(), false)
                 }
@@ -515,7 +557,7 @@ impl DurableInbox {
             if event.discord_message_id.is_none() && event.provider_event_key.is_none() {
                 event.discord_message_id = discord_message_id(&event.payload);
             }
-            event.attention = parse_attention_scheduling(&event.payload)?;
+            event.attention = parse_attention_scheduling(&event.payload, &legacy_scope)?;
             migrate_legacy_evidence_projection(&mut event.payload);
         }
         let message_ids = state
@@ -537,6 +579,7 @@ impl DurableInbox {
         Ok(Self {
             path,
             temporary_path,
+            legacy_scope,
             directory_sync_pending,
             _lock_file: lock_file,
             #[cfg(test)]
@@ -555,7 +598,7 @@ impl DurableInbox {
         self.sync_directory()?;
         let now = Utc::now();
         let discord_message_id = discord_message_id(&payload);
-        let attention = parse_attention_scheduling(&payload)?;
+        let attention = parse_attention_scheduling(&payload, &self.legacy_scope)?;
         if discord_message_id.as_ref().is_some_and(|id| {
             self.message_ids.contains(id) || self.processed_message_ids.contains(id)
         }) {
@@ -597,7 +640,7 @@ impl DurableInbox {
         if self.contains_provider_event(&provider_event_key, now) {
             return Ok(LiveEnqueueReceipt::Duplicate);
         }
-        let attention = parse_attention_scheduling(&payload)?;
+        let attention = parse_attention_scheduling(&payload, &self.legacy_scope)?;
         let result = self.transaction(move |inbox| {
             inbox.prune_processed_provider_events(now);
             if inbox.teams_event_capacity_used() >= MAX_RETAINED_TEAMS_EVENT_KEYS {
@@ -834,18 +877,24 @@ impl DurableInbox {
 
     fn invalidate_attention(
         &mut self,
-        source_message_id: Option<DiscordMessageId>,
-        record_id: Option<&RecordId>,
+        selector: AttentionInvalidation<'_>,
     ) -> Result<AttentionInvalidationResult, CodexQueueError> {
-        if source_message_id.is_none() && record_id.is_none() {
-            return Err(CodexQueueError::AttentionSelectorRequired);
-        }
         self.transaction(|inbox| {
+            let legacy_scope = inbox.legacy_scope.clone();
             let matches = |event: &QueuedEvent| {
-                event.attention.as_ref().is_some_and(|attention| {
-                    source_message_id.is_some_and(|id| event.discord_message_id == Some(id))
-                        || record_id.is_some_and(|id| &attention.record_id == id)
-                })
+                event
+                    .attention
+                    .as_ref()
+                    .is_some_and(|attention| match selector {
+                        AttentionInvalidation::Record(id) => &attention.record_id == id,
+                        AttentionInvalidation::Source(source) => decode_attention(
+                            &event.payload,
+                            &legacy_scope,
+                        )
+                        .is_ok_and(|descriptor| {
+                            descriptor.is_some_and(|owned| owned.descriptor().source() == source)
+                        }),
+                    })
             };
             let mut invalidated_leases = 0;
             for event in &mut inbox.state.entries {
@@ -1226,7 +1275,7 @@ impl DurableInbox {
 
     fn persist(&mut self) -> Result<(), CodexQueueError> {
         let bytes = serde_json::to_vec_pretty(&self.state).map_err(|source| {
-            CodexQueueError::InboxDecode {
+            CodexQueueError::InboxEncode {
                 path: self.path.clone(),
                 source,
             }
@@ -1296,13 +1345,26 @@ impl DurableInbox {
 }
 
 impl CodexEventQueue {
-    pub fn load(state_dir: &Utf8Path) -> Result<Self, CodexQueueError> {
+    /// Opens the durable inbox, assigning legacy attention payloads to the supplied module scope.
+    pub fn load(
+        state_dir: &Utf8Path,
+        legacy_scope: LegacyDiscordScope,
+    ) -> Result<Self, CodexQueueError> {
         Ok(Self {
-            inbox: Arc::new(Mutex::new(DurableInbox::load(state_dir)?)),
+            inbox: Arc::new(Mutex::new(DurableInbox::load(
+                state_dir,
+                legacy_scope.clone(),
+            )?)),
+            legacy_scope,
             changed: Arc::new(Notify::new()),
             #[cfg(test)]
             binding_publish_gate: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_scope(&self) -> &LegacyDiscordScope {
+        &self.legacy_scope
     }
 
     /// Persist an event before making it visible to consumers.
@@ -1493,26 +1555,23 @@ impl CodexEventQueue {
         Ok(())
     }
 
-    /// Remove only attention-managed pending work matching either selector.
-    /// Active leases are invalidated transactionally before entries disappear.
+    /// Removes managed create entries selected by a complete source or validated record.
+    /// Active leases and deduplication entries change in the same transaction.
     pub async fn invalidate_attention(
         &self,
-        source_message_id: Option<MessageId>,
-        record_id: Option<&RecordId>,
+        selector: AttentionInvalidation<'_>,
     ) -> Result<AttentionInvalidationResult, CodexQueueError> {
-        if let Some(record_id) = record_id
-            && (record_id.as_str().trim().is_empty()
-                || record_id.as_str().len() > MAX_ATTENTION_RECORD_ID_BYTES)
+        if let AttentionInvalidation::Source(source) = selector
+            && (source.conversation().module() != self.legacy_scope.module()
+                || source.conversation().local().as_numeric().is_none()
+                || source.local().as_numeric().is_none())
         {
-            return Err(CodexQueueError::MalformedAttentionMetadata {
-                reason: "attention_record must be a non-empty bounded string",
+            return Ok(AttentionInvalidationResult {
+                removed: 0,
+                invalidated_leases: 0,
             });
         }
-        let result = self
-            .inbox
-            .lock()
-            .await
-            .invalidate_attention(source_message_id.map(DiscordMessageId), record_id)?;
+        let result = self.inbox.lock().await.invalidate_attention(selector)?;
         self.changed.notify_waiters();
         Ok(result)
     }
@@ -1624,50 +1683,26 @@ fn discord_message_id(payload: &Value) -> Option<DiscordMessageId> {
 
 fn parse_attention_scheduling(
     notification: &Value,
+    scope: &LegacyDiscordScope,
 ) -> Result<Option<AttentionScheduling>, CodexQueueError> {
-    let Some(meta) = notification
-        .pointer("/params/meta")
-        .and_then(Value::as_object)
-    else {
-        return Ok(None);
-    };
-    let delivery = meta.get("attention_delivery");
-    let record_id = meta.get("attention_record");
-    if delivery.is_none() && record_id.is_none() {
-        return Ok(None);
-    }
-
-    let delivery =
-        delivery
-            .and_then(Value::as_str)
-            .ok_or(CodexQueueError::MalformedAttentionMetadata {
-                reason: "attention_delivery must be prompt or next_turn",
-            })?;
-    let delivery = match delivery {
-        "prompt" => AttentionDelivery::Prompt,
-        "next_turn" => AttentionDelivery::NextTurn,
-        _ => {
-            return Err(CodexQueueError::MalformedAttentionMetadata {
-                reason: "attention_delivery must be prompt or next_turn",
-            });
-        }
-    };
-    let record_id =
-        record_id
-            .and_then(Value::as_str)
-            .ok_or(CodexQueueError::MalformedAttentionMetadata {
-                reason: "attention_record must be a non-empty bounded string",
-            })?;
-    if record_id.trim().is_empty() || record_id.len() > MAX_ATTENTION_RECORD_ID_BYTES {
-        return Err(CodexQueueError::MalformedAttentionMetadata {
-            reason: "attention_record must be a non-empty bounded string",
-        });
-    }
-
-    Ok(Some(AttentionScheduling {
-        delivery,
-        record_id: record_id.into(),
-    }))
+    decode_attention(notification, scope)
+        .map_err(|source| CodexQueueError::LegacyAttention { source })
+        .map(|descriptor| {
+            descriptor.map(|owned| {
+                let view = owned.descriptor();
+                AttentionScheduling {
+                    delivery: match view.directive() {
+                        crate::attention::delivery::AttentionDirective::Prompt => {
+                            AttentionDelivery::Prompt
+                        }
+                        crate::attention::delivery::AttentionDirective::NextTurn => {
+                            AttentionDelivery::NextTurn
+                        }
+                    },
+                    record_id: view.record().clone(),
+                }
+            })
+        })
 }
 
 /// Renames the pre-v2 structured projection on queued notifications.
@@ -1747,6 +1782,7 @@ mod tests {
 
     fn managed_message(id: &str, record_id: &str, delivery: &str, content: &str) -> Value {
         let mut notification = message(id, content);
+        notification["params"]["meta"]["user_id"] = json!("456");
         notification["params"]["meta"]["attention_delivery"] = json!(delivery);
         notification["params"]["meta"]["attention_record"] = json!(record_id);
         notification
@@ -1764,7 +1800,14 @@ mod tests {
     async fn durable_payload_migrates_legacy_evidence_projection_to_citations() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         let mut payload = message("1", "claim [🔍=v1:AAAAAAAAAAw]");
         payload["params"]["meta"]["evidence"] = json!([{
@@ -1775,7 +1818,14 @@ mod tests {
         assert!(queue.enqueue(payload).await.unwrap());
         drop(queue);
 
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let leased = reloaded
             .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
             .await
@@ -1837,7 +1887,14 @@ mod tests {
     async fn lease_ack_removes_event_durably() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         queue.enqueue(message("1", "hello")).await.unwrap();
         let event = queue
@@ -1856,7 +1913,14 @@ mod tests {
     #[tokio::test]
     async fn lease_and_ack_refresh_the_registered_consumer_ttl() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let registered_at = Utc::now();
         let ttl = Duration::from_secs(60);
         let consumer = queue
@@ -1912,7 +1976,14 @@ mod tests {
     #[tokio::test]
     async fn expired_lease_is_redelivered_with_new_token() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         queue.enqueue(message("1", "hello")).await.unwrap();
         let first = queue
@@ -1933,7 +2004,14 @@ mod tests {
     #[tokio::test]
     async fn duplicate_discord_message_is_not_enqueued_twice() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         primary_consumer(&queue).await;
         assert!(queue.enqueue(message("1", "first")).await.unwrap());
         assert!(!queue.enqueue(message("1", "duplicate")).await.unwrap());
@@ -1944,7 +2022,14 @@ mod tests {
     async fn durable_lifecycle_events_are_not_deduplicated_as_duplicate_creates() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         let mut edit = message("1", "edited");
         edit["params"]["meta"]["type"] = json!("message_edit");
@@ -1962,7 +2047,14 @@ mod tests {
         );
         drop(queue);
 
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let mut delivered_kinds = Vec::new();
         while let Some(event) = queue
             .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
@@ -1996,8 +2088,21 @@ mod tests {
     fn second_process_owner_is_rejected() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let _first = CodexEventQueue::load(&path).unwrap();
-        let second = CodexEventQueue::load(&path);
+        let _first = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let second = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        );
         assert!(matches!(second, Err(CodexQueueError::InboxLocked { .. })));
     }
 
@@ -2014,7 +2119,14 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("legacy-thread").unwrap()))
             .await
@@ -2027,7 +2139,14 @@ mod tests {
         assert_eq!(persisted["entries"][0]["discord_message_id"], "1");
         assert_eq!(persisted["live_thread_id"], "legacy-thread");
 
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let inbox = reloaded.inbox.lock().await;
         assert_eq!(inbox.state.entries[0].id, EventId::new(1));
         assert_eq!(
@@ -2065,7 +2184,14 @@ mod tests {
         )
         .unwrap();
 
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = ConsumerId::parse("codex-consumer-0").unwrap();
         let refreshed_at = now + TimeDelta::minutes(1);
         let mut inbox = queue.inbox.lock().await;
@@ -2089,7 +2215,14 @@ mod tests {
         let path = temp_path(&dir);
         let registered_at = Utc::now();
         let consumer = {
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             queue
                 .inbox
                 .lock()
@@ -2105,7 +2238,14 @@ mod tests {
                 .consumer_id
         };
 
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let refreshed_at = registered_at + TimeDelta::seconds(30);
         let mut inbox = queue.inbox.lock().await;
         inbox.touch_consumer(&consumer, refreshed_at).unwrap();
@@ -2125,7 +2265,14 @@ mod tests {
     #[tokio::test]
     async fn handoff_moves_future_and_pending_events_to_new_consumer() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let first = primary_consumer(&queue).await;
         queue.enqueue(message("1", "pending")).await.unwrap();
         let second = queue
@@ -2169,7 +2316,14 @@ mod tests {
     #[tokio::test]
     async fn acknowledged_discord_message_remains_deduplicated() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         queue.enqueue(message("1", "first")).await.unwrap();
         let event = queue
@@ -2187,7 +2341,14 @@ mod tests {
     #[tokio::test]
     async fn registered_consumer_can_claim_after_primary_expires() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let first = queue
             .register_consumer(
                 "short lived".to_owned(),
@@ -2224,11 +2385,25 @@ mod tests {
     async fn live_consumer_is_reused_after_process_restart() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
 
         let first = queue.register_live_consumer().await.unwrap();
         drop(queue);
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let resumed = reloaded.register_live_consumer().await.unwrap();
 
         assert_eq!(resumed, first);
@@ -2241,7 +2416,14 @@ mod tests {
     async fn expired_live_consumer_keeps_routed_events_after_long_outage() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let first = queue.register_live_consumer().await.unwrap();
         let thread = CodexThreadId::parse("thread-outage").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -2258,7 +2440,14 @@ mod tests {
             inbox.persist().unwrap();
         }
         drop(queue);
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let resumed = reloaded.register_live_consumer().await.unwrap();
 
         assert_eq!(resumed, first);
@@ -2274,7 +2463,14 @@ mod tests {
     #[tokio::test]
     async fn live_rebind_does_not_replay_unleased_event_into_new_thread() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("thread-a").unwrap()))
             .await
@@ -2316,7 +2512,14 @@ mod tests {
     #[tokio::test]
     async fn live_rebind_does_not_replay_leased_event_into_new_thread() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("thread-a").unwrap()))
             .await
@@ -2372,6 +2575,10 @@ mod tests {
             crate::harness::HarnessConnection::codex(queue.clone(), binding_tx),
             Arc::new(crate::no_rly::consent::ConsentGate::new(path)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
         )
         .await;
         (server, binding_rx)
@@ -2398,7 +2605,14 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let path = temp_path(&dir);
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             let (server, binding_rx) = binding_server(&path, &queue).await;
             dispatch_binding(&server, "thread-a").await.unwrap();
             let consumer = queue.register_live_consumer().await.unwrap();
@@ -2447,7 +2661,14 @@ mod tests {
     async fn dispatch_binding_recovery_barrier_publishes_actual_binding() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-a").await.unwrap();
         let consumer = queue.register_live_consumer().await.unwrap();
@@ -2474,7 +2695,14 @@ mod tests {
     async fn dispatch_binding_concurrent_publication_matches_commit_order() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-initial").await.unwrap();
         let server = Arc::new(server);
@@ -2525,7 +2753,14 @@ mod tests {
     async fn post_rename_enqueue_keeps_memory_consistent_with_disk() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
         assert!(queue.enqueue(message("1", "committed")).await.is_err());
         let persisted: Value =
@@ -2535,7 +2770,14 @@ mod tests {
         queue.inbox.lock().await.persist_failure = None;
         assert!(queue.enqueue(message("2", "later")).await.unwrap());
         drop(queue);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert_eq!(queue.status().await.queued, 2);
         assert!(!queue.enqueue(message("1", "duplicate")).await.unwrap());
     }
@@ -2544,7 +2786,14 @@ mod tests {
     async fn uncertain_lease_does_not_hide_first_event_behind_second() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         queue.enqueue(message("1", "first")).await.unwrap();
         queue.enqueue(message("2", "second")).await.unwrap();
@@ -2576,7 +2825,14 @@ mod tests {
             first.delivery_token
         );
         drop(queue);
-        let restarted = CodexEventQueue::load(&path).unwrap();
+        let restarted = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         restarted
             .acknowledge(&consumer, &first.delivery_token)
             .await
@@ -2593,7 +2849,14 @@ mod tests {
     async fn pending_directory_sync_rejects_lease_before_mutation() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         queue.enqueue(message("1", "first")).await.unwrap();
         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
@@ -2638,7 +2901,14 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let path = temp_path(&dir);
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             let consumer = primary_consumer(&queue).await;
             queue.enqueue(message("1", "existing")).await.unwrap();
             let before = std::fs::read(path.join(INBOX_FILE_NAME)).unwrap();
@@ -2688,7 +2958,14 @@ mod tests {
                 assert_eq!(visible, before);
             }
             drop(queue);
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             assert_eq!(queue.status().await.queued, if committed { 2 } else { 1 });
             if committed {
                 queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
@@ -2704,7 +2981,14 @@ mod tests {
             );
             assert!(queue.enqueue(message("3", "later")).await.unwrap());
             drop(queue);
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             assert_eq!(queue.status().await.queued, 3);
             for id in ["1", "2", "3"] {
                 assert!(!queue.enqueue(message(id, "duplicate")).await.unwrap());
@@ -2721,7 +3005,14 @@ mod tests {
         ] {
             let dir = TempDir::new().unwrap();
             let path = temp_path(&dir);
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             let consumer = primary_consumer(&queue).await;
             queue.enqueue(message("1", "handled")).await.unwrap();
             let event = queue
@@ -2779,7 +3070,14 @@ mod tests {
                 assert_eq!(visible, before);
             }
             drop(queue);
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             assert_eq!(queue.status().await.queued, if committed { 0 } else { 1 });
             let retry = queue.acknowledge(&consumer, &event.delivery_token).await;
             if committed {
@@ -2790,7 +3088,14 @@ mod tests {
             assert!(!queue.enqueue(message("1", "duplicate")).await.unwrap());
             assert!(queue.enqueue(message("2", "later")).await.unwrap());
             drop(queue);
-            let queue = CodexEventQueue::load(&path).unwrap();
+            let queue = CodexEventQueue::load(
+                &path,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             assert_eq!(queue.status().await.queued, 1);
             assert!(!queue.enqueue(message("1", "duplicate")).await.unwrap());
         }
@@ -2799,7 +3104,14 @@ mod tests {
     #[tokio::test]
     async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert!(matches!(
             queue
                 .enqueue_live(message("1", "no resident"), teams_key("1"))
@@ -2849,7 +3161,14 @@ mod tests {
     async fn dispatch_forged_live_label_cannot_admit_or_receive_teams_event() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-a").await.unwrap();
         let forged = crate::mcp::dispatch::call_tool(
@@ -2886,7 +3205,14 @@ mod tests {
     async fn dispatch_public_poll_cannot_lease_status_disclosed_live_consumer() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-a").await.unwrap();
         let resident = queue.register_live_consumer().await.unwrap();
@@ -2928,7 +3254,14 @@ mod tests {
     async fn dispatch_public_ack_cannot_remove_resident_lease() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-a").await.unwrap();
         let resident = queue.register_live_consumer().await.unwrap();
@@ -2967,7 +3300,14 @@ mod tests {
     async fn dispatch_public_handoff_cannot_move_live_primary_or_pending_activity() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-a").await.unwrap();
         let resident = queue.register_live_consumer().await.unwrap();
@@ -3020,7 +3360,14 @@ mod tests {
     async fn dispatch_public_claim_cannot_take_expired_live_activity_after_reload() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, _binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-a").await.unwrap();
         queue.register_live_consumer().await.unwrap();
@@ -3039,7 +3386,14 @@ mod tests {
         drop(server);
         drop(queue);
 
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, _) = binding_server(&path, &reloaded).await;
         let pull = crate::mcp::dispatch::call_tool(
             &server,
@@ -3075,7 +3429,14 @@ mod tests {
     async fn dispatch_public_registration_cannot_claim_unassigned_live_activity() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let (server, _binding_rx) = binding_server(&path, &queue).await;
         dispatch_binding(&server, "thread-a").await.unwrap();
         queue.register_live_consumer().await.unwrap();
@@ -3123,7 +3484,14 @@ mod tests {
     #[tokio::test]
     async fn public_live_consumer_guard_waits_for_prior_sync_barrier() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let resident = queue.register_live_consumer().await.unwrap();
         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
         assert!(matches!(
@@ -3150,7 +3518,14 @@ mod tests {
     async fn legacy_same_label_pull_record_never_becomes_live_after_reload_or_expiry() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread = CodexThreadId::parse("thread-a").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
         drop(queue);
@@ -3169,7 +3544,14 @@ mod tests {
         }]);
         std::fs::write(&inbox_path, serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
 
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert!(matches!(
             reloaded
                 .enqueue_live(message("1", "must reject"), teams_key("activity-1"))
@@ -3187,7 +3569,14 @@ mod tests {
         }
         drop(reloaded);
 
-        let recovered = CodexEventQueue::load(&path).unwrap();
+        let recovered = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let resident = recovered.register_live_consumer().await.unwrap();
         assert_ne!(resident, ConsumerId::parse("codex-consumer-0").unwrap());
         assert!(matches!(
@@ -3207,7 +3596,14 @@ mod tests {
     #[tokio::test]
     async fn reserved_live_label_rejection_waits_for_prior_sync_barrier() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue.register_live_consumer().await.unwrap();
         queue.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
         assert!(matches!(
@@ -3248,7 +3644,14 @@ mod tests {
             PersistFailure::AfterRename,
         ] {
             let dir = TempDir::new().unwrap();
-            let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+            let queue = CodexEventQueue::load(
+                &temp_path(&dir),
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            )
+            .unwrap();
             let consumer = queue.register_live_consumer().await.unwrap();
             let thread = CodexThreadId::parse("thread-a").unwrap();
             queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -3321,7 +3724,14 @@ mod tests {
     #[tokio::test]
     async fn live_enqueue_prior_sync_barrier_rejects_this_event_before_mutation() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue.register_live_consumer().await.unwrap();
         let thread = CodexThreadId::parse("thread-a").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -3362,13 +3772,27 @@ mod tests {
     async fn live_enqueue_reloaded_inbox_clears_barrier_before_admission() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue.register_live_consumer().await.unwrap();
         let thread = CodexThreadId::parse("thread-a").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
         drop(queue);
 
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         reloaded.inbox.lock().await.persist_failure = Some(PersistFailure::AfterRename);
         let before = std::fs::read(path.join(INBOX_FILE_NAME)).unwrap();
         assert!(matches!(
@@ -3401,7 +3825,14 @@ mod tests {
     async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue.register_live_consumer().await.unwrap();
         let thread = CodexThreadId::parse("thread-a").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -3430,7 +3861,14 @@ mod tests {
         }
         assert_eq!(queue.status().await.queued, 1);
         drop(queue);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert!(matches!(
             queue
                 .enqueue_live(message("1", "replayed pending after restart"), key.clone())
@@ -3455,7 +3893,14 @@ mod tests {
         ));
         drop(queue);
 
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert!(matches!(
             reloaded
                 .enqueue_live(message("1", "after restart"), key.clone())
@@ -3497,7 +3942,14 @@ mod tests {
         let path = temp_path(&dir);
         let bytes = include_bytes!("../tests/fixtures/teams/codex-inbox-scoped-identities.json");
         std::fs::write(path.join(INBOX_FILE_NAME), bytes).unwrap();
-        let inbox = DurableInbox::load(&path).unwrap();
+        let inbox = DurableInbox::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(&inbox.state).unwrap(),
             serde_json::from_slice::<Value>(bytes).unwrap()
@@ -3523,7 +3975,14 @@ mod tests {
     async fn inbox_reload_rejects_invalid_provider_event_key_without_rewriting_state() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue.register_live_consumer().await.unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("thread-a").unwrap()))
@@ -3541,7 +4000,7 @@ mod tests {
         let bytes = serde_json::to_vec_pretty(&disk).unwrap();
         std::fs::write(&inbox_path, &bytes).unwrap();
         assert!(matches!(
-            CodexEventQueue::load(&path),
+            CodexEventQueue::load(&path, crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(crate::core::ProviderId::new("discord").unwrap(), crate::core::ModuleSlotId::new("primary").unwrap()))),
             Err(CodexQueueError::InboxDecode { source, .. }) if source.to_string().contains("invalid Teams")
         ));
         assert_eq!(std::fs::read(&inbox_path).unwrap(), bytes);
@@ -3551,7 +4010,14 @@ mod tests {
     async fn live_enqueue_replay_key_validates_identity_and_expires_after_ack_window() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue.register_live_consumer().await.unwrap();
         let thread = CodexThreadId::parse("thread-a").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -3581,7 +4047,14 @@ mod tests {
         }
         drop(queue);
 
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert!(matches!(
             reloaded
                 .enqueue_live(message("1", "fresh after expiry"), key.clone())
@@ -3597,7 +4070,14 @@ mod tests {
     async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue.register_live_consumer().await.unwrap();
         let thread = CodexThreadId::parse("thread-a").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -3635,7 +4115,14 @@ mod tests {
             Ok(LiveEnqueueReceipt::Duplicate)
         ));
         drop(queue);
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert!(matches!(
             reloaded
                 .enqueue_live(message("1", "after reload"), key)
@@ -3647,7 +4134,14 @@ mod tests {
     #[tokio::test]
     async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue.register_live_consumer().await.unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("thread-a").unwrap()))
@@ -3699,7 +4193,14 @@ mod tests {
         }
         let path = temp_path(&dir);
         drop(queue);
-        let reloaded = CodexEventQueue::load(&path).unwrap();
+        let reloaded = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert!(matches!(
             reloaded
                 .enqueue_live(message("2", "after expiry"), teams_key("activity-new"))
@@ -3718,7 +4219,14 @@ mod tests {
     async fn failed_ack_persistence_rolls_back_in_memory_state() {
         let dir = TempDir::new().unwrap();
         let path = temp_path(&dir);
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         queue.enqueue(message("1", "keep me")).await.unwrap();
         let event = queue
@@ -3750,9 +4258,251 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn durable_inbox_rejects_trailing_input_without_rewriting_bytes() {
+        let dir = TempDir::new().unwrap();
+        let root = temp_path(&dir);
+        let path = root.join(INBOX_FILE_NAME);
+        let valid = br#"{"next_id":2,"entries":[{"id":1,"payload":{"params":{"content":"literal ordinary"}}}]}"#;
+        let mut invalid = valid.to_vec();
+        invalid.extend_from_slice(b" {} ");
+        std::fs::write(&path, &invalid).unwrap();
+        let scope = LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        ));
+        assert!(matches!(
+            CodexEventQueue::load(&root, scope.clone()),
+            Err(CodexQueueError::InboxTrailing { .. })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        std::fs::write(&path, valid).unwrap();
+        let queue = CodexEventQueue::load(&root, scope).unwrap();
+        let consumer = primary_consumer(&queue).await;
+        let event = queue
+            .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event.event,
+            json!({"params":{"content":"literal ordinary"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn literal_legacy_attention_inbox_preserves_unknown_fields_and_citations() {
+        let dir = TempDir::new().unwrap();
+        let root = temp_path(&dir);
+        let path = root.join(INBOX_FILE_NAME);
+        let original = br#"{"next_id":4,"entries":[
+            {"id":1,"payload":{"params":{"content":"prompt text\n","meta":{"chat_id":"123","message_id":"101","user_id":"456","attention_record":"record-a","attention_delivery":"prompt","unknown":{"keep":true},"evidence":[{"locator":"literal"}]}}}},
+            {"id":2,"payload":{"params":{"content":"next text","meta":{"chat_id":"123","message_id":"102","user_id":"456","attention_record":"record-b","attention_delivery":"next_turn"}}}},
+            {"id":3,"payload":{"params":{"content":"ordinary edit","meta":{"chat_id":"123","message_id":"101","type":"message_edit","unknown":[1,2]}}}}
+        ]}"#;
+        std::fs::write(&path, original).unwrap();
+        let scope = LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        ));
+        let queue = CodexEventQueue::load(&root, scope).unwrap();
+        let consumer = primary_consumer(&queue).await;
+        let expected = [
+            json!({"params":{"content":"prompt text\n","meta":{"chat_id":"123","message_id":"101","user_id":"456","attention_record":"record-a","attention_delivery":"prompt","unknown":{"keep":true},"citation_locators":[{"locator":"literal"}]}}}),
+            json!({"params":{"content":"next text","meta":{"chat_id":"123","message_id":"102","user_id":"456","attention_record":"record-b","attention_delivery":"next_turn"}}}),
+            json!({"params":{"content":"ordinary edit","meta":{"chat_id":"123","message_id":"101","type":"message_edit","unknown":[1,2]}}}),
+        ];
+        for payload in expected {
+            let leased = queue
+                .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(leased.event, payload);
+            queue
+                .acknowledge(&consumer, &leased.delivery_token)
+                .await
+                .unwrap();
+        }
+        assert_eq!(queue.status().await.queued, 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_legacy_attention_is_rejected_without_rewriting_the_inbox() {
+        let valid = json!({"params":{"content":"original\n","meta":{"chat_id":"123","message_id":"101","user_id":"456","attention_record":"record-a","attention_delivery":"prompt","unknown":{"keep":true}}}});
+        let mut malformed = Vec::new();
+        for method in [
+            json!("notifications/claude/channel/permission"),
+            json!("notifications/dione/control"),
+            json!(7),
+            Value::Null,
+        ] {
+            let mut payload = valid.clone();
+            payload["method"] = method;
+            payload["params"]["request_id"] = json!("control-a");
+            payload["params"]["behavior"] = json!("allow");
+            malformed.push(payload);
+        }
+        for key in [
+            "chat_id",
+            "message_id",
+            "user_id",
+            "attention_record",
+            "attention_delivery",
+        ] {
+            let mut payload = valid.clone();
+            payload["params"]["meta"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            malformed.push(payload);
+        }
+        for (key, value) in [
+            ("chat_id", json!("0")),
+            ("message_id", json!("18446744073709551616")),
+            ("user_id", json!(7)),
+            ("attention_record", json!("   ")),
+            ("attention_record", json!("x".repeat(513))),
+            ("attention_delivery", json!("immediate")),
+            ("type", json!("message_edit")),
+            ("type", json!("message_delete")),
+            ("type", json!("reaction")),
+        ] {
+            let mut payload = valid.clone();
+            payload["params"]["meta"][key] = value;
+            malformed.push(payload);
+        }
+        let mut payload = valid.clone();
+        payload["params"]["content"] = json!(false);
+        malformed.push(payload);
+        for payload in malformed {
+            let dir = TempDir::new().unwrap();
+            let root = temp_path(&dir);
+            let path = root.join(INBOX_FILE_NAME);
+            let bytes =
+                serde_json::to_vec(&json!({"next_id":2,"entries":[{"id":1,"payload":payload}]}))
+                    .unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let scope = LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ));
+            assert!(matches!(
+                CodexEventQueue::load(&root, scope.clone()),
+                Err(CodexQueueError::LegacyAttention { .. })
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            std::fs::remove_file(&path).unwrap();
+            let queue = CodexEventQueue::load(&root, scope).unwrap();
+            assert!(matches!(
+                queue.enqueue(payload).await,
+                Err(CodexQueueError::LegacyAttention { .. })
+            ));
+            assert_eq!(queue.status().await.queued, 0);
+            assert!(queue.enqueue(valid.clone()).await.unwrap());
+            let mut channel = valid.clone();
+            channel["method"] = json!("notifications/claude/channel");
+            channel["params"]["meta"]["message_id"] = json!("102");
+            assert!(queue.enqueue(channel.clone()).await.unwrap());
+            assert_eq!(queue.status().await.queued, 2);
+            drop(queue);
+            let scope = LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ));
+            let reopened = CodexEventQueue::load(&root, scope).unwrap();
+            let consumer = primary_consumer(&reopened).await;
+            for expected in [valid.clone(), channel] {
+                let event = reopened
+                    .next_event(&consumer, Duration::ZERO, DEFAULT_LEASE)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(event.event, expected);
+                reopened
+                    .acknowledge(&consumer, &event.delivery_token)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn attention_invalidation_preserves_same_message_in_another_conversation() {
+        let dir = TempDir::new().unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut payload = managed_message("101", "record-a", "prompt", "retained source");
+        payload["params"]["meta"]["user_id"] = json!("456");
+        queue.enqueue(payload).await.unwrap();
+        let (binding, _) = tokio::sync::watch::channel(None);
+        let connection = crate::harness::HarnessConnection::codex(queue.clone(), binding);
+        connection
+            .invalidate_attention(crate::core::MessageRef::new(
+                crate::core::ConversationRef::new(
+                    queue.legacy_scope.module().clone(),
+                    crate::core::ConversationId::numeric(999.try_into().unwrap()),
+                ),
+                crate::core::MessageId::numeric(101.try_into().unwrap()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(queue.status().await.queued, 1);
+        let foreign_module = crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("secondary").unwrap(),
+        );
+        connection
+            .invalidate_attention(crate::core::MessageRef::new(
+                crate::core::ConversationRef::new(
+                    foreign_module,
+                    crate::core::ConversationId::numeric(123.try_into().unwrap()),
+                ),
+                crate::core::MessageId::numeric(101.try_into().unwrap()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(queue.status().await.queued, 1);
+        connection
+            .invalidate_attention(crate::core::MessageRef::new(
+                crate::core::ConversationRef::new(
+                    queue.legacy_scope.module().clone(),
+                    crate::core::ConversationId::numeric(123.try_into().unwrap()),
+                ),
+                crate::core::MessageId::opaque("101").unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(queue.status().await.queued, 1);
+        connection
+            .invalidate_attention(crate::core::MessageRef::new(
+                crate::core::ConversationRef::new(
+                    queue.legacy_scope.module().clone(),
+                    crate::core::ConversationId::numeric(123.try_into().unwrap()),
+                ),
+                crate::core::MessageId::numeric(101.try_into().unwrap()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(queue.status().await.queued, 0);
+    }
+
+    #[tokio::test]
     async fn malformed_attention_markers_are_rejected_at_enqueue() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         for malformed in [
             json!({ "params": { "meta": { "attention_delivery": "prompt" } } }),
             json!({ "params": { "meta": { "attention_record": "record-a" } } }),
@@ -3763,7 +4513,7 @@ mod tests {
         ] {
             assert!(matches!(
                 queue.enqueue(malformed).await,
-                Err(CodexQueueError::MalformedAttentionMetadata { .. })
+                Err(CodexQueueError::LegacyAttention { .. })
             ));
         }
         assert!(queue.enqueue(message("10", "ordinary")).await.unwrap());
@@ -3773,7 +4523,14 @@ mod tests {
     #[tokio::test]
     async fn attention_invalidation_revokes_leases_and_preserves_unrelated_queue() {
         let dir = TempDir::new().unwrap();
-        let queue = CodexEventQueue::load(&temp_path(&dir)).unwrap();
+        let queue = CodexEventQueue::load(
+            &temp_path(&dir),
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = primary_consumer(&queue).await;
         queue
             .enqueue(managed_message("101", "record-a", "prompt", "managed a"))
@@ -3792,7 +4549,9 @@ mod tests {
             .unwrap();
         assert_eq!(leased_managed.event["params"]["content"], "managed a");
         let invalidated = queue
-            .invalidate_attention(None, Some(&"record-a".into()))
+            .invalidate_attention(AttentionInvalidation::Record(
+                &RecordId::new("record-a").unwrap(),
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -3819,7 +4578,15 @@ mod tests {
             .unwrap();
         assert_eq!(ordinary.event["params"]["content"], "ordinary");
         let invalidated = queue
-            .invalidate_attention(Some(MessageId::new(103)), None)
+            .invalidate_attention(AttentionInvalidation::Source(
+                &crate::core::MessageRef::new(
+                    crate::core::ConversationRef::new(
+                        queue.legacy_scope.module().clone(),
+                        crate::core::ConversationId::numeric(123.try_into().unwrap()),
+                    ),
+                    crate::core::MessageId::numeric(103.try_into().unwrap()),
+                ),
+            ))
             .await
             .unwrap();
         assert_eq!(invalidated.removed, 1);

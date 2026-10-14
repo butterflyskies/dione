@@ -20,6 +20,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Treat a malformed successful Connector receipt as an uncertain send with consumed
   reply authority, preventing a second send through the same handle.
 
+## [0.67.0]
+
+### Changed
+
+- Check attention delivery against typed, module-scoped source evidence and the
+  recorded scheduling directive. Invalidation now matches the complete module,
+  conversation, and message identity.
+- Validate attention record identities at construction and durable loading while
+  preserving valid strings exactly. Retain concrete initialization, worker, and
+  persistence causes when recording delivery receipts.
+- Reject malformed managed Codex notifications before enqueue or reload, including
+  missing source fields and explicit control methods. Valid historical payloads,
+  unknown metadata, and citation migration retain their representation.
+- Breaking Rust API: attention guards take typed descriptors and record identities;
+  queue, runtime, server, and session constructors require an explicit authority
+  scope. Replace optional invalidation selectors with `AttentionInvalidation` and
+  update the exhaustive queue error variants.
+
+### Fixed
+
+- Preserve managed work when an invalidation references the same local message ID
+  in another conversation or configured module instance.
+
 ## [0.66.0]
 
 ### Changed
@@ -38,6 +61,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Breaking Rust API: replace `DioneServer::with_teams_reply` with fallible
   `with_module_tools(teams::mcp_tools(...))` composition and concrete startup errors.
 - Reject non-object Teams reply arguments before consuming reply authority.
+
+## [0.64.0]
+
+### Changed
+
+- Scope scheduling queues and immediate-delivery budgets by provider, configured
+  module instance, and conversation. Discord owns notification classification.
+- Breaking Rust API: the generic delivery buffer accepts adapter-owned events and
+  typed durations; Discord callers use its scoped scheduling adapter. Notification
+  event variants are exhaustive.
+- Return an unrepresentable deadline with its retained payload instead of panicking.
+
+## [0.63.1]
+
+### Fixed
+
+- Encode Claude channel metadata as strings while preserving original message
+  content and permission notifications. Structured values use compact JSON text.
+  Codex inbox records and Oh My Pi notifications retain their existing types.
 
 ## [0.63.0]
 
