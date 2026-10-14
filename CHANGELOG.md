@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.67.1]
+
+### Security
+
+- Remove the unsupported Rustls 0.22 Discord transport and update the remaining
+  Rustls dependency to 0.23.46 for RUSTSEC-2026-0346 through RUSTSEC-2026-0349.
+  Discord uses native TLS with vendored OpenSSL on Linux and system trust roots.
+  Dione's direct HTTP clients retain Rustls and bundled trust roots, while RMCP
+  retains Rustls with the platform verifier.
+- Remove four obsolete Rustls WebPKI advisory exceptions after eliminating the
+  vulnerable dependency. Preserve certificate and hostname verification.
+
 ## [0.67.0]
 
 ### Changed

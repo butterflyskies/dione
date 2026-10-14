@@ -501,6 +501,7 @@ async fn prepare_teams(
         .parse()
         .map_err(StartupErrorKind::TeamsListen)?;
     let client = reqwest::Client::builder()
+        .use_rustls_tls()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
