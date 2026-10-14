@@ -54,6 +54,10 @@ pub struct DeliveryBuffer {
 }
 
 impl DeliveryBuffer {
+    pub(crate) fn module(&self) -> &ModuleInstanceId {
+        &self.module
+    }
+
     /// Creates the adapter for the module slot supplied by composition.
     pub fn new(module: ModuleInstanceId) -> Self {
         Self {
@@ -187,7 +191,7 @@ mod tests {
 
     fn trace_event() -> NotificationEvent {
         NotificationEvent::Trace {
-            level: "info".to_string(),
+            level: tracing::Level::INFO,
             target: "test".to_string(),
             message: "trace msg".to_string(),
             fields: vec![],

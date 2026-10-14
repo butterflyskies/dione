@@ -5,7 +5,7 @@ use crate::{
         CodexEventQueue, CodexThreadId, ConsumerId, DeliveryToken, consumer_ttl, lease_duration,
         timeout_response, wait_duration,
     },
-    core::MessageRef,
+    core::{MessageRef, delivery::Delivery},
     mcp::{harness_wire::HarnessProtocol, protocol::tool},
 };
 use futures_util::future::BoxFuture;
@@ -32,10 +32,13 @@ impl HarnessDelivery for CodexAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
-    fn deliver<'a>(&'a self, value: &'a Value) -> BoxFuture<'a, Result<(), HarnessError>> {
+    fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
             self.queue
-                .enqueue(value.clone())
+                .enqueue(
+                    crate::codex::legacy_delivery::encode(value, self.queue.legacy_scope())
+                        .map_err(HarnessError::source)?,
+                )
                 .await
                 .map(|_| ())
                 .map_err(HarnessError::source)

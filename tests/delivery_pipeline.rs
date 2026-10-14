@@ -5,7 +5,6 @@
 //! integration.
 
 use dione::{
-    coalesce::{CoalesceResult, coalesce},
     config::{ChannelConfig, Config, DeliveryConfig, LoadedConfig, RateLimitTomlConfig},
     core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     delivery_buffer::BufferResult,
@@ -72,7 +71,7 @@ fn reaction_event(chat_id: ChannelId, user_id: UserId) -> NotificationEvent {
 
 fn trace_event() -> NotificationEvent {
     NotificationEvent::Trace {
-        level: "info".to_string(),
+        level: tracing::Level::INFO,
         target: "test".to_string(),
         message: "test trace".to_string(),
         fields: vec![],
@@ -853,7 +852,7 @@ fn notification_format_preserved_through_pipeline() {
     let event = result.expect("message should pass through");
 
     // Convert to notification JSON and verify.
-    let notification = test_helpers::make_notification(event);
+    let notification = test_helpers::make_notification(event).unwrap();
     assert_eq!(notification["method"], "notifications/claude/channel");
     assert_eq!(notification["params"]["content"], "hello world");
     assert_eq!(notification["params"]["meta"]["chat_id"], "1");
@@ -1617,7 +1616,7 @@ fn individual_notification_jsonrpc_structure() {
 
     let notifications: Vec<serde_json::Value> = events
         .into_iter()
-        .map(test_helpers::make_notification)
+        .map(|event| test_helpers::make_notification(event).unwrap())
         .collect();
 
     assert_eq!(notifications.len(), 3);
@@ -1676,7 +1675,7 @@ fn multi_channel_flush_preserves_chat_ids() {
 
     let notifications: Vec<serde_json::Value> = flushed
         .into_iter()
-        .map(test_helpers::make_notification)
+        .map(|event| test_helpers::make_notification(event).unwrap())
         .collect();
 
     // BTreeMap orders by channel key: "1" < "2", so ch1 events come first.
@@ -1729,11 +1728,7 @@ fn coalesced_batch_uses_standard_method_and_contains_all_messages() {
     assert_eq!(flushed.len(), 4, "all 4 messages must flush together");
 
     // Coalesce the flushed events into a single notification.
-    let result = coalesce(flushed, None);
-    let notification = match result {
-        Some(CoalesceResult::Coalesced(v)) => v,
-        other => panic!("expected Coalesced for 4 events, got {other:?}"),
-    };
+    let notification = test_helpers::make_batch(flushed, None).unwrap().unwrap();
 
     // Critical assertion: the method MUST be the standard one that Claude Code
     // recognizes. Using `notifications/claude/channel/batch` causes silent drops.

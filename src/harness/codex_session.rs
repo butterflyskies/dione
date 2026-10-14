@@ -201,7 +201,7 @@ mod tests {
             .unwrap()
             .unwrap();
         connection
-            .deliver(&json!({"params":{"content":"late binding delivery"}}))
+            .deliver(&crate::harness::test_support::text("late binding delivery"))
             .await
             .unwrap();
         assert_eq!(receive(&mut received).await["method"], "initialize");

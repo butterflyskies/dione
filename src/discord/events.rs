@@ -140,7 +140,7 @@ pub enum NotificationEvent {
         granted: bool,
     },
     Trace {
-        level: String,
+        level: tracing::Level,
         target: String,
         message: String,
         fields: Vec<(String, String)>,
@@ -2114,7 +2114,7 @@ fn build_message_event_with_coordinates(
     // under fail-open), strip ONLY the quoted content preview — the sole
     // content-leak vector a reply carries from the ignored person. The parent
     // user id/name are kept for threading (they are not the leak). Mirrors the
-    // preview-None convention in coalesce.rs.
+    // preview-None convention in host batch presentation.
     if redact_reply_preview {
         reply_to_content_preview = None;
     }
@@ -4201,7 +4201,7 @@ mod tests {
 
     #[test]
     fn represented_and_direct_messages_share_the_same_construct_envelope_shape() {
-        use crate::mcp::notifications::IntoNotification;
+        use crate::harness::test_support::FixtureNotification;
 
         let config = LoadedConfig::from_raw(Config::default());
         let direct_ledger = crate::ingress_ledger::IngressLedger::new();
@@ -4218,7 +4218,7 @@ mod tests {
             panic!("direct builder must return a message");
         };
         assert_eq!(direct_event.author_kind, SourceAuthorKind::DirectHuman);
-        let direct = NotificationEvent::Message(direct_event).into_notification();
+        let direct = NotificationEvent::Message(direct_event).fixture_notification();
 
         let represented_ledger = crate::ingress_ledger::IngressLedger::new();
         let mut represented_message = wire_message_body(201, wire_author(500, "alice"), "hello");
@@ -4268,7 +4268,7 @@ mod tests {
             SourceAuthorKind::VerifiedWebhook
         );
         assert_eq!(represented_event.user_id, UserId::new(600));
-        let represented = NotificationEvent::Message(represented_event).into_notification();
+        let represented = NotificationEvent::Message(represented_event).fixture_notification();
 
         let direct_meta = direct["params"]["meta"].as_object().expect("direct meta");
         let represented_meta = represented["params"]["meta"]

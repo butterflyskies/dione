@@ -1,7 +1,47 @@
 use super::*;
-use crate::{discord::events::AttachmentMeta, timestamp::Timestamp};
+use crate::{
+    discord::events::{AttachmentMeta, MessageEvent, NotificationEvent},
+    harness::test_support,
+    timestamp::Timestamp,
+};
+use chrono_tz::Tz;
 use serenity::model::id::{ChannelId, MessageId, UserId};
 
+struct BatchContext {
+    channel_id: ChannelId,
+    thread_id: Option<ChannelId>,
+    tz: Option<Tz>,
+}
+fn serialize_batch(
+    events: &[NotificationEvent],
+    context: &BatchContext,
+) -> Result<String, &'static str> {
+    let module = test_support::module();
+    let mut converted = Vec::new();
+    for event in events.iter().cloned() {
+        let NotificationEvent::Message(mut message) = event else {
+            return Err("message fixture required");
+        };
+        if message.chat_id != context.channel_id {
+            return Err("channel fixture mismatch");
+        }
+        message.thread_parent_id = context.thread_id;
+        converted.push(OrdinaryEvent::Message(Box::new(
+            crate::discord::delivery::message(&module, message),
+        )));
+    }
+    let Some((first, rest)) = converted.split_first() else {
+        return Err("empty fixture");
+    };
+    let rest: Vec<_> = rest.iter().collect();
+    Ok(group(
+        first.source().conversation(),
+        first,
+        &rest,
+        PresentationContext::new(context.tz, EvidenceVisibility::Enabled),
+    )
+    .content)
+}
 fn msg(message_id: u64, user: &str, user_id: u64, content: &str) -> NotificationEvent {
     NotificationEvent::Message(MessageEvent {
         chat_id: ChannelId::new(100),
@@ -298,29 +338,6 @@ fn reply_and_attachments_both_present() {
 
 // ── Error cases ──────────────────────────────────────────────────────────
 
-#[test]
-fn empty_events_returns_error() {
-    let events: Vec<NotificationEvent> = vec![];
-    let result = serialize_batch(&events, &ctx_basic());
-    assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), BatchError::Empty));
-}
-
-#[test]
-fn non_message_event_returns_error() {
-    let events = vec![NotificationEvent::Reaction {
-        chat_id: ChannelId::new(100),
-        message_id: MessageId::new(1),
-        user: "alice".to_string(),
-        user_id: UserId::new(42),
-        emoji: "thumbsup".to_string(),
-        self_react: false,
-    }];
-    let result = serialize_batch(&events, &ctx_basic());
-    assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), BatchError::NotAMessage));
-}
-
 // ── Full round-trip ──────────────────────────────────────────────────────
 
 #[test]
@@ -536,38 +553,6 @@ fn multiline_then_next_message() {
 }
 
 // ── Channel validation ──────────────────────────────────────────────────
-
-#[test]
-fn channel_mismatch_returns_error() {
-    let events = vec![NotificationEvent::Message(MessageEvent {
-        chat_id: ChannelId::new(999), // does NOT match ctx channel_id=100
-        message_id: MessageId::new(1001),
-        user: "alice".to_string(),
-        user_id: UserId::new(42),
-        author_kind: crate::attention::types::SourceAuthorKind::DirectHuman,
-        content: "wrong channel".to_string(),
-        targeting: crate::discord::events::MessageTargeting::Ambient,
-        timestamp: Timestamp::parse("2026-06-19T15:30:00+00:00").unwrap(),
-        attachments: vec![],
-        is_voice_message: false,
-        thread_parent_id: None,
-        reply_to_message_id: None,
-        reply_to_user_id: None,
-        reply_to_user: None,
-        reply_to_content_preview: None,
-        bells: None,
-        bells_status: None,
-    })];
-    let result = serialize_batch(&events, &ctx_basic());
-    assert!(result.is_err());
-    assert!(matches!(
-        result.unwrap_err(),
-        BatchError::ChannelMismatch {
-            event_channel,
-            batch_channel,
-        } if event_channel == ChannelId::new(999) && batch_channel == ChannelId::new(100)
-    ));
-}
 
 // ── Wire-contract snapshot ───────────────────────────────────────────────
 
