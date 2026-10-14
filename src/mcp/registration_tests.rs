@@ -54,8 +54,10 @@ async fn server(harness: HarnessConnection) -> (tempfile::TempDir, DioneServer) 
             crate::core::ProviderId::new("discord").unwrap(),
             crate::core::ModuleSlotId::new("primary").unwrap(),
         ),
+        None,
     )
-    .await;
+    .await
+    .expect("Discord reply registration");
     (dir, server)
 }
 fn request(name: &str, arguments: Value) -> Value {
@@ -105,7 +107,7 @@ fn names_and_collisions_are_rejected_before_serving() {
     assert!(ToolName::new(&"a".repeat(129)).is_err());
     let (_dir, codex) = test_codex_connection();
     for harness in [HarnessConnection::claude(), codex] {
-        for name in ["reply", "next_event", "set_presence"] {
+        for name in ["next_event", "set_presence"] {
             let error = ToolRegistry::new(&harness, vec![fake(name, true)])
                 .err()
                 .expect("reserved name");
@@ -310,4 +312,42 @@ async fn fake_registration_uses_seat_and_resident_request_routes() {
     drop(write);
     drop(reader);
     task.await.expect("task joins").expect("connection closes");
+}
+
+#[tokio::test]
+async fn discord_reply_default_is_registered_resident_and_cannot_be_shadowed() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    assert!(server.module_tools.find("reply").is_some());
+    assert!(resident_request_allowed(
+        &server.module_tools,
+        &request("reply", json!({}))
+    ));
+    assert!(!resident_request_allowed(
+        &server.module_tools,
+        &json!({"method":"tools/list"})
+    ));
+    let error = server
+        .clone()
+        .with_module_tools(vec![fake("reply", false)])
+        .err()
+        .expect("default reply cannot be shadowed");
+    assert!(matches!(error.kind, RegistrationErrorKind::Duplicate));
+    assert_eq!(error.name.to_string(), "reply");
+    let (mut client, connection) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(serve_resident_connection(
+        Arc::new(server),
+        connection,
+        CancellationToken::new(),
+    ));
+    client
+        .write_all(format!("{}\n", request("reply", json!({}))).as_bytes())
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["error"]["message"], "missing channel_id");
+    drop(reader);
+    task.await.unwrap().unwrap();
 }

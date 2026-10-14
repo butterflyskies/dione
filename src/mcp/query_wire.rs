@@ -1,12 +1,16 @@
 //! MCP response shapes for typed Discord query results.
 
 use crate::{
-    discord::messaging::{
-        MessagingError,
-        queries::{FetchedMessages, MessageView, NewMessages, PinnedMessages, RetrievedMessage},
+    discord::{
+        messaging::{
+            MessagingError,
+            queries::{
+                FetchedMessages, MessageView, NewMessages, PinnedMessages, RetrievedMessage,
+            },
+        },
+        messaging_wire,
     },
     evidence::project_offered_sentexes,
-    mcp::messaging_wire,
 };
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};

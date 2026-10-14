@@ -122,8 +122,10 @@ async fn make_server_with_connection(
             dione::core::ProviderId::new("discord").unwrap(),
             dione::core::ModuleSlotId::new("primary").unwrap(),
         ),
+        None,
     )
     .await
+    .expect("Discord reply registration")
 }
 
 #[derive(Default)]

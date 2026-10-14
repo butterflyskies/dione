@@ -54,8 +54,10 @@ async fn make_server(state_dir: &Utf8PathBuf) -> DioneServer {
             dione::core::ProviderId::new("discord").unwrap(),
             dione::core::ModuleSlotId::new("primary").unwrap(),
         ),
+        None,
     )
     .await
+    .expect("Discord reply registration")
 }
 
 fn config_projection(config: &LoadedConfig) -> Value {

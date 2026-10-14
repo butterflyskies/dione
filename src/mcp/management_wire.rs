@@ -1,8 +1,8 @@
 //! MCP result projection for Discord management operations.
 
-use crate::{
-    discord::management::{CreatedThread, ManagementError, ManagementErrorKind},
-    mcp::messaging_wire,
+use crate::discord::{
+    management::{CreatedThread, ManagementError, ManagementErrorKind},
+    messaging_wire,
 };
 use serde_json::{Value, json};
 

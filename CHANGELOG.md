@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.72.0]
+
+### Changed
+
+- Register the reply tool from Discord, which now owns its schema, typed
+  arguments, execution, and wire response projection.
+- Preserve current evidence settings during tool discovery and reload current
+  configuration for each reply through shared owner services.
+- Breaking Rust API: construct MCP servers with explicit reply event services
+  and handle tool-registration errors; access owner services through borrowed
+  accessors instead of replacing public service fields independently.
+
 ## [0.70.0]
 
 ### Changed

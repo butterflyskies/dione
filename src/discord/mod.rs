@@ -17,3 +17,6 @@ pub(crate) use chunker::{FenceContext, chunk_preserving_fences_with_context};
 pub use chunker::{chunk, chunk_preserving_fences};
 
 pub(crate) mod delivery;
+pub(crate) mod messaging_wire;
+pub(crate) mod reply_tool;
+pub(crate) mod tool_arguments;
