@@ -268,17 +268,17 @@ impl CodexAdapter {
         })
     }
 }
+pub(crate) const TOOL_NAMES: &[&str] = &[
+    "bind_codex_thread",
+    "next_event",
+    "ack_event",
+    "event_queue_status",
+    "register_event_consumer",
+    "handoff_event_consumer",
+    "claim_event_consumer",
+];
 pub(super) fn recognizes(name: &str) -> bool {
-    matches!(
-        name,
-        "bind_codex_thread"
-            | "next_event"
-            | "ack_event"
-            | "event_queue_status"
-            | "register_event_consumer"
-            | "handoff_event_consumer"
-            | "claim_event_consumer"
-    )
+    TOOL_NAMES.contains(&name)
 }
 #[derive(Debug, Error)]
 #[error("{0}")]

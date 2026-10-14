@@ -80,7 +80,9 @@ pub(crate) async fn call_tool(
 ) -> Result<Value, String> {
     let config = crate::config::load_config(&server.state_dir);
 
-    let result = if let Some(result) = server.harness().protocol().call(name, &args).await {
+    let result = if let Some(tool) = server.module_tools.find(name) {
+        tool.call(&args).await.map_err(|error| error.to_string())?
+    } else if let Some(result) = server.harness().protocol().call(name, &args).await {
         result.map_err(|error| error.to_string())?
     } else {
         match name {
@@ -118,9 +120,6 @@ pub(crate) async fn call_tool(
                     )
                     .await,
                 )
-            }
-            "teams_reply" => {
-                crate::teams::call_reply_tool(server.teams_reply.as_deref(), &args).await?
             }
             "no_rly" => {
                 let ctx = server.messaging_ctx(config.clone());
@@ -712,8 +711,6 @@ fn parse_enabled_sentex_handles(
     }
     Ok(SentexHandles::empty())
 }
-
-// ── Parameter parsing helpers ─────────────────────────────────────────────────
 
 pub(crate) fn parse_id(args: &Value, key: &str) -> Result<Snowflake, String> {
     // Accept both numeric and string IDs.

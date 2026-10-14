@@ -1,0 +1,309 @@
+//! Registration behavior through MCP requests and the resident socket.
+
+use super::*;
+use crate::{
+    mcp::tool_registry::{
+        McpTool, RegisteredTool, RegistrationErrorKind, ToolCallError, ToolDefinition, ToolName,
+    },
+    teams::{
+        ReplyHandle,
+        edge::LiveReplyReceipt,
+        runtime::{TeamsReplyAuthority, TeamsRuntimeError},
+    },
+};
+use futures_util::future::BoxFuture;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::io::AsyncWriteExt;
+
+struct FakeTool;
+impl McpTool for FakeTool {
+    fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move { Ok(json!({"echo": arguments["message"]})) })
+    }
+}
+fn fake(name: &str, resident: bool) -> RegisteredTool {
+    let tool = RegisteredTool::new(
+        ToolDefinition::new(
+            ToolName::new(name).expect("valid name"),
+            "Test tool",
+            json!({"type":"object"}),
+        ),
+        Arc::new(FakeTool),
+    );
+    if resident {
+        tool.with_resident_access()
+    } else {
+        tool
+    }
+}
+async fn server(harness: HarnessConnection) -> (tempfile::TempDir, DioneServer) {
+    let dir = tempfile::TempDir::new().expect("state directory");
+    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("UTF-8 path");
+    let (tx, _rx) = mpsc::channel(1);
+    let server = DioneServer::new(
+        crate::state::new_state(),
+        Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
+        Arc::new(serenity::http::Http::new("fake")),
+        path.clone(),
+        tx,
+        TraceLevelController::noop(),
+        harness,
+        Arc::new(ConsentGate::new(&path)),
+        Arc::new(crate::ingress_ledger::IngressLedger::new()),
+    )
+    .await;
+    (dir, server)
+}
+fn request(name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":name,"arguments":arguments}})
+}
+fn result_value(response: &Value) -> Value {
+    serde_json::from_str(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text result"),
+    )
+    .expect("JSON result")
+}
+struct ReplyAuthority {
+    calls: AtomicUsize,
+    consumed: AtomicBool,
+}
+impl TeamsReplyAuthority for ReplyAuthority {
+    fn reply<'a>(
+        &'a self,
+        handle: &'a ReplyHandle,
+        text: &'a str,
+    ) -> BoxFuture<'a, Result<LiveReplyReceipt, TeamsRuntimeError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if handle.as_str() != "teams-00000000-0000-4000-8000-000000000001"
+                || self.consumed.swap(true, Ordering::SeqCst)
+            {
+                return Err(TeamsRuntimeError::UnknownReplyHandle);
+            }
+            assert_eq!(text, "hello");
+            Ok(LiveReplyReceipt {
+                incoming_activity_id: "incoming".into(),
+                outgoing_activity_id: "outgoing".into(),
+                conversation_id: "conversation".into(),
+            })
+        })
+    }
+}
+#[test]
+fn names_and_collisions_are_rejected_before_serving() {
+    for invalid in ["", "white space", "slash/name"] {
+        assert!(ToolName::new(invalid).is_err());
+    }
+    assert!(ToolName::new("extension.valid-name_1").is_ok());
+    assert!(ToolName::new(&"a".repeat(128)).is_ok());
+    assert!(ToolName::new(&"a".repeat(129)).is_err());
+    let (_dir, codex) = test_codex_connection();
+    for harness in [HarnessConnection::claude(), codex] {
+        for name in ["reply", "next_event", "set_presence"] {
+            let error = ToolRegistry::new(&harness, vec![fake(name, true)])
+                .err()
+                .expect("reserved name");
+            assert_eq!(error.name.to_string(), name);
+            assert!(matches!(error.kind, RegistrationErrorKind::Reserved));
+        }
+        let error = ToolRegistry::new(
+            &harness,
+            vec![fake("extension", false), fake("extension", true)],
+        )
+        .err()
+        .expect("duplicate name");
+        assert!(matches!(error.kind, RegistrationErrorKind::Duplicate));
+    }
+}
+#[tokio::test]
+async fn teams_discovery_and_authority_cross_the_request_route() {
+    let (_queue_dir, codex) = test_codex_connection();
+    for harness in [HarnessConnection::claude(), codex] {
+        let (_dir, server) = server(harness).await;
+        let list_request = json!({"id":1,"method":"tools/list"});
+        let before = handle_request(&server, list_request.clone())
+            .await
+            .expect("response");
+        assert!(
+            !before["result"]["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|tool| tool["name"] == "teams_reply")
+        );
+        let unavailable = handle_request(&server, request("teams_reply", json!({})))
+            .await
+            .expect("response");
+        assert!(unavailable.get("error").is_some());
+        let authority = Arc::new(ReplyAuthority {
+            calls: AtomicUsize::new(0),
+            consumed: AtomicBool::new(false),
+        });
+        let server = server
+            .with_module_tools(
+                crate::teams::mcp_tools(Some(authority.clone())).expect("definition"),
+            )
+            .expect("registration");
+        let after = handle_request(&server, list_request)
+            .await
+            .expect("response");
+        assert!(
+            after["result"]["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|tool| tool["name"] == "teams_reply")
+        );
+        for arguments in [
+            json!({"reply_handle":"teams-invalid","content":"hello"}),
+            json!({"reply_handle":"","content":"hello"}),
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001"}),
+            json!({"reply_handle":1,"content":"hello"}),
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":false}),
+        ] {
+            let response = handle_request(&server, request("teams_reply", arguments))
+                .await
+                .expect("response");
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .expect("error")
+                    .contains("invalid arguments")
+            );
+        }
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 0);
+        let unknown = handle_request(
+            &server,
+            request(
+                "teams_reply",
+                json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000002","content":"hello"}),
+            ),
+        )
+        .await
+        .expect("response");
+        assert!(unknown.get("error").is_some());
+        let allowed = request(
+            "teams_reply",
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":"hello"}),
+        );
+        assert!(resident_request_allowed(&server.module_tools, &allowed));
+        let response = handle_request(&server, allowed.clone())
+            .await
+            .expect("response");
+        assert_eq!(
+            result_value(&response),
+            json!({"incoming_activity_id":"incoming","outgoing_activity_id":"outgoing","conversation_id":"conversation"})
+        );
+        let consumed = handle_request(&server, allowed).await.expect("response");
+        assert!(consumed.get("error").is_some());
+    }
+}
+#[tokio::test]
+async fn teams_reply_rejects_non_object_arguments_before_consuming_authority() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let authority = Arc::new(ReplyAuthority {
+        calls: AtomicUsize::new(0),
+        consumed: AtomicBool::new(false),
+    });
+    let server = server
+        .with_module_tools(crate::teams::mcp_tools(Some(authority.clone())).expect("definition"))
+        .expect("registration");
+    for arguments in [
+        json!(["teams-00000000-0000-4000-8000-000000000001", "hello"]),
+        Value::Null,
+        json!("private supplied text"),
+        json!(42),
+        json!(true),
+    ] {
+        let rejected = handle_request(&server, request("teams_reply", arguments))
+            .await
+            .expect("response");
+        assert_eq!(authority.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            rejected["error"],
+            json!({
+                "code": -32000,
+                "message": "tool call failed: invalid arguments: expected an object"
+            })
+        );
+    }
+    let accepted = handle_request(
+        &server,
+        request(
+            "teams_reply",
+            json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":"hello"}),
+        ),
+    )
+    .await
+    .expect("response");
+    assert_eq!(
+        result_value(&accepted),
+        json!({"incoming_activity_id":"incoming","outgoing_activity_id":"outgoing","conversation_id":"conversation"})
+    );
+    assert_eq!(authority.calls.load(Ordering::SeqCst), 1);
+}
+#[tokio::test]
+async fn fake_registration_uses_seat_and_resident_request_routes() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let mut tools = crate::teams::mcp_tools(Some(Arc::new(ReplyAuthority {
+        calls: AtomicUsize::new(0),
+        consumed: AtomicBool::new(false),
+    })))
+    .expect("Teams definition");
+    tools.extend([
+        fake("seat_extension", false),
+        fake("resident_extension", true),
+    ]);
+    let server = Arc::new(server.with_module_tools(tools).expect("registration"));
+    let seat = handle_request(
+        &server,
+        request("seat_extension", json!({"message":"seat"})),
+    )
+    .await
+    .expect("response");
+    assert_eq!(result_value(&seat), json!({"echo":"seat"}));
+    let (client, connection) = UnixStream::pair().expect("socket pair");
+    let task = tokio::spawn(serve_resident_connection(
+        server,
+        connection,
+        CancellationToken::new(),
+    ));
+    let (read, mut write) = client.into_split();
+    let mut reader = BufReader::new(read);
+    for (call, expected) in [
+        (request("seat_extension", json!({})), None),
+        (request("unknown_extension", json!({})), None),
+        (json!({"id":1,"method":"tools/list"}), None),
+        (
+            request("resident_extension", json!({"message":"resident"})),
+            Some(json!({"echo":"resident"})),
+        ),
+        (
+            request(
+                "teams_reply",
+                json!({"reply_handle":"teams-00000000-0000-4000-8000-000000000001","content":"hello"}),
+            ),
+            Some(
+                json!({"incoming_activity_id":"incoming","outgoing_activity_id":"outgoing","conversation_id":"conversation"}),
+            ),
+        ),
+    ] {
+        write
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .expect("request");
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("response");
+        let response: Value = serde_json::from_str(&line).expect("JSON response");
+        if let Some(expected) = expected {
+            assert_eq!(result_value(&response), expected);
+        } else {
+            assert_eq!(response["error"]["code"], -32601);
+        }
+    }
+    drop(write);
+    drop(reader);
+    task.await.expect("task joins").expect("connection closes");
+}

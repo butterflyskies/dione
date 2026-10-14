@@ -35,14 +35,6 @@ pub(crate) fn initialize_response(
 
 /// Build the MCP `tools/list` response.
 pub(crate) fn tools_list(harness: &HarnessConnection, evidence_markers_enabled: bool) -> Value {
-    tools_list_with_teams(harness, evidence_markers_enabled, false)
-}
-
-pub(crate) fn tools_list_with_teams(
-    harness: &HarnessConnection,
-    evidence_markers_enabled: bool,
-    teams_enabled: bool,
-) -> Value {
     let mut response = json!({
         "tools": [
             tool("attention", "Recipient-local attention controls: status/configure, authorized source review/retrieval and feedback, offline replay/fitting, held-out evaluation and explicit digest promotion/rollback. Configure replaces settings from status. No command is accepted from Discord message text; this authenticated seat supplies recipient identity.", crate::attention::control::schema()),
@@ -466,22 +458,15 @@ pub(crate) fn tools_list_with_teams(
     if let Some(tools) = response["tools"].as_array_mut() {
         tools.extend(harness.protocol().tools());
     }
-    if !evidence_markers_enabled {
-        for tool in response["tools"].as_array_mut().expect("tools is an array") {
-            if matches!(tool["name"].as_str(), Some("reply" | "send_dm")) {
-                tool["inputSchema"]["properties"]
-                    .as_object_mut()
-                    .expect("tool properties is an object")
-                    .remove("claim_handles");
-                tool["inputSchema"]["properties"]
-                    .as_object_mut()
-                    .expect("tool properties is an object")
-                    .remove("citation_handles");
+    if !evidence_markers_enabled && let Some(tools) = response["tools"].as_array_mut() {
+        for tool in tools {
+            if matches!(tool["name"].as_str(), Some("reply" | "send_dm"))
+                && let Some(properties) = tool["inputSchema"]["properties"].as_object_mut()
+            {
+                properties.remove("claim_handles");
+                properties.remove("citation_handles");
             }
         }
-    }
-    if teams_enabled && let Some(tools) = response["tools"].as_array_mut() {
-        tools.push(crate::teams::reply_tool_definition());
     }
     response
 }
@@ -524,29 +509,6 @@ mod tests {
             .find(|t| t["name"] == "fetch_messages")
             .expect("fetch_messages must be in tools list")
             .clone()
-    }
-
-    #[test]
-    fn teams_reply_is_discoverable_only_with_a_live_authority() {
-        let (_queue_dir, codex) = crate::mcp::server::test_codex_connection();
-        for harness in [HarnessConnection::claude(), codex] {
-            for enabled in [false, true] {
-                let list = tools_list_with_teams(&harness, false, enabled);
-                let advertised = list["tools"]
-                    .as_array()
-                    .expect("tools list")
-                    .iter()
-                    .any(|tool| tool["name"] == "teams_reply");
-                assert_eq!(advertised, enabled);
-            }
-        }
-        assert!(
-            !tools_list(&HarnessConnection::claude(), false)["tools"]
-                .as_array()
-                .expect("tools list")
-                .iter()
-                .any(|tool| tool["name"] == "teams_reply")
-        );
     }
 
     /// Boundary pin for the presence tools: deleting either from the

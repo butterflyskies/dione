@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "dione"
-version = "0.63.1"
+version = "0.66.0"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -959,6 +959,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "serde_yaml_ng",
  "serenity",
  "sha2",

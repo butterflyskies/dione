@@ -2,6 +2,7 @@
 use crate::{
     config::StartupConfigError,
     harness::HarnessSessionError,
+    mcp::{RegistrationError, ToolNameError},
     pre_send::PipelineError,
     teams::{edge::TeamsEdgeError, runtime::TeamsRuntimeError},
 };
@@ -32,6 +33,12 @@ impl From<HarnessSessionError> for StartupError {
 /// Exhaustive startup and offline-command failures.
 #[derive(Debug, Error)]
 pub enum StartupErrorKind {
+    /// A module supplied an invalid MCP tool definition.
+    #[error("invalid module tool definition")]
+    ModuleToolDefinition(#[source] ToolNameError),
+    /// A module tool collided with another registered or built-in tool.
+    #[error("failed to register module tools")]
+    ModuleToolRegistration(#[source] RegistrationError),
     /// The fallback CLI log filter is invalid.
     #[error("invalid log filter")]
     LogFilter(#[source] ParseError),

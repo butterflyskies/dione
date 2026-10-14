@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     attention::delivery::{AttentionDeliveryReceipt, AttentionGuardFailure},
     delivery::ProviderEventKey,
-    teams::delivery::{TeamsDeliveryReceipt, TeamsResidentEvent},
+    teams::{
+        ReplyHandle,
+        delivery::{TeamsDeliveryReceipt, TeamsResidentEvent},
+    },
     timestamp::Timestamp,
 };
 use camino::Utf8PathBuf;
@@ -163,7 +166,7 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
             user_id: "user".into(),
             bot_id: "bot".into(),
             tenant_id: "tenant".into(),
-            reply_handle: "reply".into(),
+            reply_handle: ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
             timestamp: Timestamp::now(),
         })
         .await
@@ -174,6 +177,11 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
     let third = receive(&mut received).await;
     assert_eq!(third["params"]["threadId"], "second-thread");
     assert!(third.to_string().contains("Teams after rebind"));
+    assert!(
+        third
+            .to_string()
+            .contains("teams-00000000-0000-4000-8000-000000000001")
+    );
     running.shutdown().await.unwrap();
     assert!(crate::codex::CodexEventQueue::load(&root).is_err());
     drop(connection);
