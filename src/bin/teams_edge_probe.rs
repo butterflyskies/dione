@@ -35,8 +35,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .try_init()
         .map_err(|error| format!("failed to initialize tracing: {error}"))?;
 
-    let app_id = required("TEAMS_APP_ID")?;
-    let tenant_id = required("TEAMS_TENANT_ID")?;
+    let app_id = dione::teams::ApplicationId::parse(required("TEAMS_APP_ID")?)?;
+    let tenant_id = dione::teams::TenantId::parse(required("TEAMS_TENANT_ID")?)?;
     let client_secret = SecretString::from(required("TEAMS_CLIENT_SECRET")?);
     let allowed_host = required("TEAMS_ALLOWED_SERVICE_HOST")?;
     let listen: SocketAddr = env::var("TEAMS_LISTEN_ADDR")

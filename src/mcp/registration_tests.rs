@@ -90,9 +90,9 @@ impl TeamsReplyAuthority for ReplyAuthority {
             }
             assert_eq!(text, "hello");
             Ok(LiveReplyReceipt {
-                incoming_activity_id: "incoming".into(),
-                outgoing_activity_id: "outgoing".into(),
-                conversation_id: "conversation".into(),
+                incoming_activity_id: "incoming".parse().unwrap(),
+                outgoing_activity_id: "outgoing".parse().unwrap(),
+                conversation_id: "conversation".parse().unwrap(),
             })
         })
     }

@@ -489,8 +489,12 @@ async fn prepare_teams(
     let Ok(app_id) = environment("TEAMS_APP_ID") else {
         return Ok(None);
     };
+    let app_id =
+        crate::teams::ApplicationId::parse(app_id).map_err(StartupErrorKind::TeamsIdentity)?;
     let delivery = session.teams_delivery()?;
     let tenant_id = environment("TEAMS_TENANT_ID").map_err(StartupErrorKind::TeamsTenant)?;
+    let tenant_id =
+        crate::teams::TenantId::parse(tenant_id).map_err(StartupErrorKind::TeamsIdentity)?;
     let client_secret = secrecy::SecretString::from(
         environment("TEAMS_CLIENT_SECRET")
             .map_err(|source| StartupErrorKind::TeamsSecret(source.into()))?,

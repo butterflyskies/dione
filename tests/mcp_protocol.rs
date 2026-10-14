@@ -150,9 +150,9 @@ impl TeamsReplyAuthority for CapturingTeamsReply {
                 return Err(TeamsRuntimeError::UnknownReplyHandle);
             }
             Ok(LiveReplyReceipt {
-                incoming_activity_id: "incoming".to_owned(),
-                outgoing_activity_id: "outgoing".to_owned(),
-                conversation_id: "conversation".to_owned(),
+                incoming_activity_id: "incoming".parse().unwrap(),
+                outgoing_activity_id: "outgoing".parse().unwrap(),
+                conversation_id: "conversation".parse().unwrap(),
             })
         })
     }

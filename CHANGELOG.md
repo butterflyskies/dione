@@ -36,6 +36,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and evidence parser errors to typed contracts; remove the old batch and
   coalescing interfaces with their callers.
 
+## [0.68.0]
+
+### Changed
+
+- Carry distinct Teams tenant, application, bot, actor, conversation, and activity
+  identities through authentication, reply authority, durable deduplication, and
+  resident delivery while preserving opaque spelling and serialized values.
+- Breaking Rust API: admission policies and OAuth configuration require typed
+  application and tenant IDs; reply receipts expose typed activity and conversation
+  IDs. Reject malformed coordinates before exposing stored reply authority.
+- Treat a malformed successful Connector receipt as an uncertain send with consumed
+  reply authority, preventing a second send through the same handle.
+
 ## [0.67.2]
 
 ### Fixed

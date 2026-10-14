@@ -1348,9 +1348,9 @@ mod tests {
                     release.await.expect("test releases settlement");
                     self.settled.store(true, Ordering::SeqCst);
                     Ok(crate::teams::edge::LiveReplyReceipt {
-                        incoming_activity_id: "inbound".to_owned(),
-                        outgoing_activity_id: "outbound".to_owned(),
-                        conversation_id: "conversation".to_owned(),
+                        incoming_activity_id: "inbound".parse().unwrap(),
+                        outgoing_activity_id: "outbound".parse().unwrap(),
+                        conversation_id: "conversation".parse().unwrap(),
                     })
                 })
             }
