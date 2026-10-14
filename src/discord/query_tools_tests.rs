@@ -174,6 +174,10 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         &HarnessConnection::claude(),
         registrations_with_search(
             services,
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
             search::SearchTransport::local(format!("{base}/api/v10")),
         )
         .unwrap(),
@@ -408,6 +412,10 @@ async fn wrong_observation_exchange() {
         &HarnessConnection::claude(),
         registrations_with_search(
             services,
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
             search::SearchTransport::local(format!("{base}/api/v10")),
         )
         .unwrap(),

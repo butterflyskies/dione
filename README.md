@@ -171,6 +171,34 @@ max_pending = 50
 notify_cooldown_seconds = 60
 ```
 
+### Versioned message context
+
+`get_message` and `fetch_messages` accept optional `response_version: 2`.
+Omitting it or using 1 preserves the legacy response. Other query tools keep
+their existing responses. For example:
+
+```json
+{"channel_id":"123","message_id":"456","response_version":2}
+```
+
+Version 2 returns source-qualified native message and sender identities,
+creation/edit times in UTC, reply-reference metadata, attachment metadata,
+and explicit field availability. `native` preserves Discord-specific details.
+It does not resolve represented webhook identities, fetch referenced bodies,
+or download attachments. Local content is untruncated; provider completeness
+remains unknown.
+
+History supports the existing exclusive `before` or `after` cursor and `limit`.
+The page reports the requested anchor separately from observed message bounds.
+`has_more_hint` indicates a full page, not proof of another page. Access and
+provider failures return finite error codes instead of raw provider diagnostics.
+Current access policy is checked on every invocation; the read does not grant
+later send permission.
+
+Exact reads retain the optional Vaelii receipt below. Version 2 reports receipt
+recording separately from read success. A v2 metadata validation error can
+follow an attempted receipt; it does not imply that no receipt was written.
+
 ### Explicit-read Vaelii receipts
 
 An explicit `get_message` call can record a compact provenance receipt in

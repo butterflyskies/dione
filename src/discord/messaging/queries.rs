@@ -3,6 +3,15 @@
 use super::{MessagingCtx, MessagingError, MessagingErrorKind, check_outbound};
 use crate::{
     config::LoadedConfig,
+    core::{
+        self, ModuleInstanceId,
+        context::{
+            AttachmentSummary, Availability, ContextMetadata, ContextObservation, HistoryDirection,
+            HistoryQuery, ObservationExtent, ObservationOrigin, PageMetadata, ReferenceConsistency,
+            ReferenceObservation, ReferenceRelation, ResolvedReference, SenderObservation,
+            UnavailableReason,
+        },
+    },
     evidence::{OfferedSentex, parse_offered_sentexes},
     timestamp::Timestamp,
     vaelii::{GetMessageReceipt, VaeliiError},
@@ -12,8 +21,8 @@ use chrono::Utc;
 use serenity::{
     http::MessagePagination,
     model::{
-        channel::Message,
-        id::{ChannelId, MessageId, UserId},
+        channel::{Attachment, Message, MessageReference, MessageReferenceKind, MessageType},
+        id::{ApplicationId, ChannelId, GuildId, MessageId, UserId, WebhookId},
     },
 };
 use std::io;
@@ -53,6 +62,12 @@ pub enum ObservationErrorKind {
     /// The formatted timestamp cannot be parsed.
     #[error("timestamp cannot be parsed: {0}")]
     TimestampParse(#[source] chrono::ParseError),
+    /// An edited timestamp cannot be represented as RFC 3339.
+    #[error("edited timestamp cannot be formatted as RFC 3339")]
+    EditedTimestampFormat,
+    /// A formatted edited timestamp cannot be parsed.
+    #[error("edited timestamp cannot be parsed: {0}")]
+    EditedTimestampParse(#[source] chrono::ParseError),
 }
 
 fn observation_error(message: &Message, kind: ObservationErrorKind) -> ObservationError {
@@ -143,12 +158,15 @@ pub struct MessageView {
     reply_to_message_id: Option<MessageId>,
     reply_to_user_id: Option<UserId>,
     offered_sentexes: Vec<OfferedSentex>,
+    native: DiscordNativeObservation,
+    origin: ObservationOrigin,
 }
 
 impl MessageView {
     pub(crate) fn from_discord(
         config: &LoadedConfig,
         message: &Message,
+        origin: ObservationOrigin,
     ) -> Result<Self, ObservationError> {
         let formatted = message
             .timestamp
@@ -164,6 +182,8 @@ impl MessageView {
             timestamp
         };
         Ok(Self {
+            native: DiscordNativeObservation::capture(message),
+            origin,
             id: message.id,
             author_id: message.author.id,
             author_name: message.author.name.clone(),
@@ -240,11 +260,12 @@ impl MessageView {
 fn sorted_messages(
     config: &LoadedConfig,
     mut messages: Vec<Message>,
+    origin: ObservationOrigin,
 ) -> Result<Vec<MessageView>, ObservationError> {
     messages.sort_unstable_by_key(|message| message.id);
     messages
         .iter()
-        .map(|message| MessageView::from_discord(config, message))
+        .map(|message| MessageView::from_discord(config, message, origin))
         .collect()
 }
 
@@ -253,16 +274,39 @@ fn sorted_messages(
 pub struct FetchedMessages {
     messages: Vec<MessageView>,
     limit: Option<u8>,
+    query: DiscordHistoryQuery,
 }
 impl FetchedMessages {
+    #[cfg(test)]
     fn new(
         config: &LoadedConfig,
         messages: Vec<Message>,
         limit: Option<u8>,
     ) -> Result<Self, ObservationError> {
-        Ok(Self {
-            messages: sorted_messages(config, messages)?,
+        let channel_id = messages
+            .first()
+            .map_or(ChannelId::new(1), |message| message.channel_id);
+        Self::observed(
+            config,
+            messages,
             limit,
+            DiscordHistoryQuery {
+                channel_id,
+                direction: DiscordHistoryDirection::Recent,
+                limit: limit.unwrap_or(50),
+            },
+        )
+    }
+    fn observed(
+        config: &LoadedConfig,
+        messages: Vec<Message>,
+        limit: Option<u8>,
+        query: DiscordHistoryQuery,
+    ) -> Result<Self, ObservationError> {
+        Ok(Self {
+            messages: sorted_messages(config, messages, ObservationOrigin::History)?,
+            limit,
+            query,
         })
     }
     /// Returns the messages in ascending ID order.
@@ -289,7 +333,7 @@ impl NewMessages {
         limit: u8,
     ) -> Result<Self, ObservationError> {
         Ok(Self {
-            messages: sorted_messages(config, messages)?,
+            messages: sorted_messages(config, messages, ObservationOrigin::NewSince)?,
             limit,
         })
     }
@@ -311,7 +355,7 @@ pub struct PinnedMessages {
 impl PinnedMessages {
     fn new(config: &LoadedConfig, messages: Vec<Message>) -> Result<Self, ObservationError> {
         Ok(Self {
-            messages: sorted_messages(config, messages)?,
+            messages: sorted_messages(config, messages, ObservationOrigin::Pins)?,
         })
     }
     /// Returns the messages in ascending ID order.
@@ -369,10 +413,19 @@ pub async fn fetch_messages(
     {
         Ok(messages) => {
             check_page_channel(&messages, channel_id)?;
-            Ok(FetchedMessages::new(
+            Ok(FetchedMessages::observed(
                 &ctx.config,
                 messages,
                 paginating.then_some(limit),
+                DiscordHistoryQuery {
+                    channel_id,
+                    direction: match (before, after) {
+                        (Some(id), _) => DiscordHistoryDirection::Before(id),
+                        (_, Some(id)) => DiscordHistoryDirection::After(id),
+                        _ => DiscordHistoryDirection::Recent,
+                    },
+                    limit,
+                },
             )?)
         }
         Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
@@ -579,7 +632,7 @@ pub async fn get_message(
         .await
         .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
     check_exact_target(&message, channel_id, message_id)?;
-    let message = MessageView::from_discord(&ctx.config, &message)?;
+    let message = MessageView::from_discord(&ctx.config, &message, ObservationOrigin::Exact)?;
     let receipt = if ctx.config.vaelii.is_enabled() {
         match crate::vaelii::write_get_message_receipt(
             &ctx.config.vaelii,
@@ -598,6 +651,312 @@ pub async fn get_message(
         None
     };
     Ok(RetrievedMessage { message, receipt })
+}
+
+/// Native reference coordinates and sender, without recursively retained message bodies.
+#[derive(Debug)]
+pub(crate) struct DiscordResolvedReference {
+    channel_id: ChannelId,
+    message_id: MessageId,
+    guild_id: Option<GuildId>,
+    author_id: UserId,
+}
+impl DiscordResolvedReference {
+    fn capture(message: &Message) -> Self {
+        Self {
+            channel_id: message.channel_id,
+            message_id: message.id,
+            guild_id: message.guild_id,
+            author_id: message.author.id,
+        }
+    }
+    pub(crate) fn channel_id(&self) -> ChannelId {
+        self.channel_id
+    }
+    pub(crate) fn message_id(&self) -> MessageId {
+        self.message_id
+    }
+    pub(crate) fn guild_id(&self) -> Option<GuildId> {
+        self.guild_id
+    }
+    pub(crate) fn author_id(&self) -> UserId {
+        self.author_id
+    }
+}
+
+/// Metadata captured from the SDK at the existing read boundary.
+#[derive(Debug)]
+pub(crate) struct DiscordNativeObservation {
+    message_type: MessageType,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    guild_id: Option<GuildId>,
+    author_id: UserId,
+    author_name: String,
+    author_bot: bool,
+    webhook_id: Option<WebhookId>,
+    application_id: Option<ApplicationId>,
+    reference: Option<MessageReference>,
+    resolved_reference: Option<DiscordResolvedReference>,
+    attachments: Vec<Attachment>,
+    edited_at: Option<serenity::model::Timestamp>,
+}
+impl DiscordNativeObservation {
+    fn capture(message: &Message) -> Self {
+        Self {
+            message_type: message.kind,
+            channel_id: message.channel_id,
+            message_id: message.id,
+            guild_id: message.guild_id,
+            author_id: message.author.id,
+            author_name: message.author.name.clone(),
+            author_bot: message.author.bot,
+            webhook_id: message.webhook_id,
+            application_id: message.application_id,
+            reference: message.message_reference.clone(),
+            resolved_reference: message
+                .referenced_message
+                .as_deref()
+                .map(DiscordResolvedReference::capture),
+            attachments: message.attachments.clone(),
+            edited_at: message.edited_timestamp,
+        }
+    }
+    pub(crate) fn message_type(&self) -> MessageType {
+        self.message_type
+    }
+    pub(crate) fn channel_id(&self) -> ChannelId {
+        self.channel_id
+    }
+    pub(crate) fn message_id(&self) -> MessageId {
+        self.message_id
+    }
+    pub(crate) fn guild_id(&self) -> Option<GuildId> {
+        self.guild_id
+    }
+    pub(crate) fn author_id(&self) -> UserId {
+        self.author_id
+    }
+    pub(crate) fn author_bot(&self) -> bool {
+        self.author_bot
+    }
+    pub(crate) fn webhook_id(&self) -> Option<WebhookId> {
+        self.webhook_id
+    }
+    pub(crate) fn application_id(&self) -> Option<ApplicationId> {
+        self.application_id
+    }
+    pub(crate) fn author_name(&self) -> &str {
+        &self.author_name
+    }
+    pub(crate) fn reference(&self) -> Option<&MessageReference> {
+        self.reference.as_ref()
+    }
+    pub(crate) fn resolved_reference(&self) -> Option<&DiscordResolvedReference> {
+        self.resolved_reference.as_ref()
+    }
+    pub(crate) fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+}
+
+fn conversation_ref(source: &ModuleInstanceId, channel_id: ChannelId) -> core::ConversationRef {
+    core::ConversationRef::new(
+        source.clone(),
+        core::ConversationId::numeric(channel_id.into()),
+    )
+}
+fn message_ref(
+    source: &ModuleInstanceId,
+    channel_id: ChannelId,
+    message_id: MessageId,
+) -> core::MessageRef {
+    core::MessageRef::new(
+        conversation_ref(source, channel_id),
+        core::MessageId::numeric(message_id.into()),
+    )
+}
+fn actor_ref(source: &ModuleInstanceId, user_id: UserId) -> core::ActorRef {
+    core::ActorRef::new(source.clone(), core::ActorId::numeric(user_id.into()))
+}
+
+impl DiscordNativeObservation {
+    fn relation(&self, source: &ModuleInstanceId) -> Availability<ReferenceObservation> {
+        let explicit = self.reference.as_ref();
+        let resolved = self.resolved_reference.as_ref();
+        if explicit.is_none() && resolved.is_none() {
+            return Availability::Unavailable(UnavailableReason::NotReported);
+        }
+        let kind = match explicit.map(|reference| reference.kind) {
+            Some(MessageReferenceKind::Forward) => ReferenceRelation::Forward,
+            Some(MessageReferenceKind::Default)
+                if self.message_type == MessageType::InlineReply =>
+            {
+                ReferenceRelation::Reply
+            }
+            _ => ReferenceRelation::Unknown,
+        };
+        let target = explicit
+            .and_then(|reference| {
+                reference
+                    .message_id
+                    .map(|id| message_ref(source, reference.channel_id, id))
+            })
+            .map_or(
+                Availability::Unavailable(UnavailableReason::NotReported),
+                Availability::Known,
+            );
+        let resolution = resolved
+            .map(|reference| {
+                ResolvedReference::new(
+                    message_ref(source, reference.channel_id, reference.message_id),
+                    actor_ref(source, reference.author_id),
+                )
+            })
+            .map_or(
+                Availability::Unavailable(UnavailableReason::NotResolved),
+                Availability::Known,
+            );
+        let consistency = match (explicit, resolved) {
+            (_, None) => ReferenceConsistency::NoResolvedObservation,
+            (None, Some(_)) => ReferenceConsistency::ResolvedOnly,
+            (Some(explicit), Some(resolved)) => {
+                let conflict = explicit.channel_id != resolved.channel_id
+                    || explicit
+                        .message_id
+                        .is_some_and(|id| id != resolved.message_id)
+                    || explicit
+                        .guild_id
+                        .zip(resolved.guild_id)
+                        .is_some_and(|(a, b)| a != b);
+                if conflict {
+                    ReferenceConsistency::Conflicts
+                } else if explicit.message_id.is_none() {
+                    ReferenceConsistency::InsufficientEvidence
+                } else {
+                    ReferenceConsistency::Matches
+                }
+            }
+        };
+        Availability::Known(ReferenceObservation::new(
+            kind,
+            target,
+            resolution,
+            consistency,
+        ))
+    }
+}
+
+impl MessageView {
+    pub(crate) fn native(&self) -> &DiscordNativeObservation {
+        &self.native
+    }
+
+    pub(crate) fn context(
+        &self,
+        source: &ModuleInstanceId,
+    ) -> Result<ContextObservation, ObservationError> {
+        let invalid = |kind| ObservationError {
+            channel_id: self.native.channel_id,
+            message_id: self.id,
+            kind,
+        };
+        let edited_at = self
+            .native
+            .edited_at
+            .map(|timestamp| {
+                let text = timestamp
+                    .to_rfc3339()
+                    .ok_or_else(|| invalid(ObservationErrorKind::EditedTimestampFormat))?;
+                Timestamp::parse(&text)
+                    .map(|parsed| parsed.as_datetime().with_timezone(&Utc))
+                    .map_err(|error| invalid(ObservationErrorKind::EditedTimestampParse(error)))
+            })
+            .transpose()?;
+        let workspace = self
+            .native
+            .guild_id
+            .map(|id| {
+                core::WorkspaceRef::new(source.clone(), core::WorkspaceId::numeric(id.into()))
+            })
+            .map_or(
+                Availability::Unavailable(UnavailableReason::NotReported),
+                Availability::Known,
+            );
+        let attachments = self
+            .native
+            .attachments
+            .iter()
+            .map(|attachment| {
+                AttachmentSummary::new(
+                    attachment.filename.clone(),
+                    attachment.content_type.clone().map_or(
+                        Availability::Unavailable(UnavailableReason::NotReported),
+                        Availability::Known,
+                    ),
+                    u64::from(attachment.size),
+                )
+            })
+            .collect();
+        Ok(ContextObservation::new(
+            message_ref(source, self.native.channel_id, self.id),
+            SenderObservation::new(
+                actor_ref(source, self.author_id),
+                self.author_name.clone(),
+                Availability::Known(self.native.author_bot),
+                Availability::Unavailable(UnavailableReason::NotResolved),
+            ),
+            self.content.clone(),
+            self.timestamp.as_datetime().with_timezone(&Utc),
+            ContextMetadata::new(
+                workspace,
+                Availability::Known(edited_at),
+                self.native.relation(source),
+                Availability::Known(attachments),
+                ObservationExtent::new(self.origin),
+            ),
+        ))
+    }
+}
+
+#[derive(Debug)]
+enum DiscordHistoryDirection {
+    Recent,
+    Before(MessageId),
+    After(MessageId),
+}
+#[derive(Debug)]
+struct DiscordHistoryQuery {
+    channel_id: ChannelId,
+    direction: DiscordHistoryDirection,
+    limit: u8,
+}
+impl FetchedMessages {
+    pub(crate) fn context_page(&self, source: &ModuleInstanceId) -> PageMetadata {
+        let query = &self.query;
+        let direction = match query.direction {
+            DiscordHistoryDirection::Recent => HistoryDirection::Recent,
+            DiscordHistoryDirection::Before(id) => {
+                HistoryDirection::Before(message_ref(source, query.channel_id, id))
+            }
+            DiscordHistoryDirection::After(id) => {
+                HistoryDirection::After(message_ref(source, query.channel_id, id))
+            }
+        };
+        let observed = self
+            .messages
+            .iter()
+            .map(|message| message_ref(source, message.native.channel_id, message.id))
+            .collect::<Vec<_>>();
+        PageMetadata::from_observed(
+            HistoryQuery::new(
+                conversation_ref(source, query.channel_id),
+                direction,
+                query.limit,
+            ),
+            &observed,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1202,10 +1561,17 @@ mod tests {
             json!([])
         )]));
 
-        let fetched =
-            query_wire::message(&MessageView::from_discord(&test_config(), &messages[0]).unwrap());
+        let fetched = query_wire::message(
+            &MessageView::from_discord(&test_config(), &messages[0], ObservationOrigin::Exact)
+                .unwrap(),
+        );
         let single = query_wire::retrieved(Ok(RetrievedMessage {
-            message: MessageView::from_discord(&test_config(), &messages[0]).unwrap(),
+            message: MessageView::from_discord(
+                &test_config(),
+                &messages[0],
+                ObservationOrigin::Exact,
+            )
+            .unwrap(),
             receipt: None,
         }));
         let expected_claims = json!([{
@@ -1239,8 +1605,9 @@ mod tests {
         )]));
         let disabled = LoadedConfig::from_raw(Config::default());
 
-        let projected =
-            query_wire::message(&MessageView::from_discord(&disabled, &messages[0]).unwrap());
+        let projected = query_wire::message(
+            &MessageView::from_discord(&disabled, &messages[0], ObservationOrigin::Exact).unwrap(),
+        );
         assert_eq!(projected["content"], content);
         assert!(projected.get("claim_locators").is_none());
         assert!(projected.get("citation_locators").is_none());
@@ -1435,13 +1802,17 @@ mod tests {
         let plain = wire_message(3003, "plain", "2026-06-09T12:02:00.000000+00:00", json!([]));
         let messages = from_wire(json!([reply, plain]));
 
-        let reply_json =
-            query_wire::message(&MessageView::from_discord(&test_config(), &messages[0]).unwrap());
+        let reply_json = query_wire::message(
+            &MessageView::from_discord(&test_config(), &messages[0], ObservationOrigin::Exact)
+                .unwrap(),
+        );
         assert_eq!(reply_json["reply_to_message_id"], "3001");
         assert_eq!(reply_json["reply_to_user_id"], "333333333333333333");
 
-        let plain_json =
-            query_wire::message(&MessageView::from_discord(&test_config(), &messages[1]).unwrap());
+        let plain_json = query_wire::message(
+            &MessageView::from_discord(&test_config(), &messages[1], ObservationOrigin::Exact)
+                .unwrap(),
+        );
         assert!(
             plain_json.get("reply_to_message_id").is_none()
                 && plain_json.get("reply_to_user_id").is_none(),
@@ -1517,7 +1888,12 @@ mod tests {
         ]))).unwrap();
         assert_eq!(
             query_wire::retrieved(Ok(RetrievedMessage {
-                message: MessageView::from_discord(&test_config(), &message).unwrap(),
+                message: MessageView::from_discord(
+                    &test_config(),
+                    &message,
+                    ObservationOrigin::Exact
+                )
+                .unwrap(),
                 receipt: None
             })),
             json!({
@@ -1540,7 +1916,10 @@ mod tests {
         reply["referenced_message"]["author"]["id"] = json!("99");
         let message = serde_json::from_value(reply.clone()).unwrap();
         assert_eq!(
-            query_wire::message(&MessageView::from_discord(&test_config(), &message).unwrap()),
+            query_wire::message(
+                &MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact)
+                    .unwrap()
+            ),
             json!({
                 "id":"12","author":"example-user","author_id":"210987654321098765",
                 "content":"reply","timestamp":"2026-06-09T12:01:00+00:00","attachments":[],
@@ -1550,7 +1929,10 @@ mod tests {
         reply["message_reference"] = Value::Null;
         let message = serde_json::from_value(reply.clone()).unwrap();
         assert_eq!(
-            query_wire::message(&MessageView::from_discord(&test_config(), &message).unwrap()),
+            query_wire::message(
+                &MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact)
+                    .unwrap()
+            ),
             json!({
                 "id":"12","author":"example-user","author_id":"210987654321098765",
                 "content":"reply","timestamp":"2026-06-09T12:01:00+00:00","attachments":[],
@@ -1561,7 +1943,10 @@ mod tests {
         reply["referenced_message"] = Value::Null;
         let message = serde_json::from_value(reply).unwrap();
         assert_eq!(
-            query_wire::message(&MessageView::from_discord(&test_config(), &message).unwrap()),
+            query_wire::message(
+                &MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact)
+                    .unwrap()
+            ),
             json!({
                 "id":"12","author":"example-user","author_id":"210987654321098765",
                 "content":"reply","timestamp":"2026-06-09T12:01:00+00:00","attachments":[],
@@ -1852,7 +2237,8 @@ mod observation_tests {
             json!([]),
         ))
         .unwrap();
-        let original = MessageView::from_discord(&test_config(), &message).unwrap();
+        let original =
+            MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact).unwrap();
         assert_eq!(
             original.timestamp().to_rfc3339(),
             "2026-07-15T12:34:56.123456789+05:30"
@@ -1861,7 +2247,7 @@ mod observation_tests {
             timezone: Some("UTC".into()),
             ..Default::default()
         });
-        let utc = MessageView::from_discord(&config, &message).unwrap();
+        let utc = MessageView::from_discord(&config, &message, ObservationOrigin::Exact).unwrap();
         assert_eq!(
             utc.timestamp().to_rfc3339(),
             "2026-07-15T07:04:56.123456789+00:00"
@@ -1870,7 +2256,7 @@ mod observation_tests {
             timezone: Some("America/Chicago".into()),
             ..Default::default()
         });
-        let local = MessageView::from_discord(&config, &message).unwrap();
+        let local = MessageView::from_discord(&config, &message, ObservationOrigin::Exact).unwrap();
         assert_eq!(
             local.timestamp().to_rfc3339(),
             "2026-07-15T02:04:56.123456789-05:00"
@@ -1888,7 +2274,8 @@ mod observation_tests {
         .unwrap();
         message.timestamp =
             serenity::model::Timestamp::from_unix_timestamp(-62_167_219_201).unwrap();
-        let error = MessageView::from_discord(&test_config(), &message).unwrap_err();
+        let error = MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact)
+            .unwrap_err();
         assert!(matches!(error.kind, ObservationErrorKind::TimestampFormat));
         assert_eq!(
             error.to_string(),
@@ -1897,5 +2284,137 @@ mod observation_tests {
         assert!(FetchedMessages::new(&test_config(), vec![message.clone()], None).is_err());
         assert!(NewMessages::new(&test_config(), vec![message.clone()], 20).is_err());
         assert!(PinnedMessages::new(&test_config(), vec![message]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::{
+        super::tests::{test_config, wire_message},
+        *,
+    };
+    use crate::discord::query_wire;
+    use serde_json::json;
+
+    fn source() -> ModuleInstanceId {
+        ModuleInstanceId::new(
+            core::ProviderId::new("discord").unwrap(),
+            core::ModuleSlotId::new("secondary").unwrap(),
+        )
+    }
+
+    #[test]
+    fn malformed_edit_is_rejected_only_by_context_projection() {
+        let mut message: Message = serde_json::from_value(wire_message(
+            7,
+            "observed",
+            "2026-07-15T12:00:00Z",
+            json!([]),
+        ))
+        .unwrap();
+        message.edited_timestamp =
+            Some(serenity::model::Timestamp::from_unix_timestamp(-62_167_219_201).unwrap());
+        let view =
+            MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact).unwrap();
+        assert_eq!(query_wire::message(&view)["content"], "observed");
+        assert!(matches!(
+            view.context(&source()).unwrap_err().kind,
+            ObservationErrorKind::EditedTimestampFormat
+        ));
+        let exact = query_wire::retrieved_v2(
+            Ok(RetrievedMessage {
+                message: view,
+                receipt: None,
+            }),
+            &source(),
+        );
+        assert_eq!(exact["error"]["code"], "invalid_observation");
+        assert!(exact.get("message").is_none());
+        let legacy_page =
+            FetchedMessages::new(&test_config(), vec![message.clone()], None).unwrap();
+        assert_eq!(
+            query_wire::fetched(Ok(legacy_page))["messages"][0]["content"],
+            "observed"
+        );
+        let page = FetchedMessages::new(&test_config(), vec![message], None).unwrap();
+        assert_eq!(
+            query_wire::fetched_v2(Ok(page), &source())["error"]["code"],
+            "invalid_observation"
+        );
+    }
+
+    #[test]
+    fn context_normalizes_instants_without_losing_precision_or_source_scope() {
+        let mut raw = wire_message(
+            7,
+            "unchanged",
+            "2026-07-15T12:34:56.123456789+05:30",
+            json!([]),
+        );
+        raw["edited_timestamp"] = json!("2026-07-15T12:35:57.987654321+05:30");
+        let message: Message = serde_json::from_value(raw).unwrap();
+        let context = MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact)
+            .unwrap()
+            .context(&source())
+            .unwrap();
+        assert_eq!(
+            context
+                .created_at()
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            "2026-07-15T07:04:56.123456789Z"
+        );
+        let Availability::Known(Some(edited)) = context.edited_at() else {
+            panic!("expected observed edit")
+        };
+        assert_eq!(
+            edited.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            "2026-07-15T07:05:57.987654321Z"
+        );
+        assert_eq!(context.reference().conversation().module(), &source());
+        assert_eq!(context.content(), "unchanged");
+        assert_eq!(context.attachments(), &Availability::Known(vec![]));
+        assert_eq!(
+            context.relation(),
+            &Availability::Unavailable(UnavailableReason::NotReported)
+        );
+    }
+
+    #[test]
+    fn conflicting_reference_does_not_reassign_resolved_sender() {
+        let mut raw = wire_message(7, "reply", "2026-07-15T12:00:00Z", json!([]));
+        raw["type"] = json!(19);
+        raw["message_reference"] =
+            json!({"type":0,"message_id":"3","channel_id":"100","guild_id":"500"});
+        raw["referenced_message"] = wire_message(
+            4,
+            "private reference body",
+            "2026-07-15T11:00:00Z",
+            json!([]),
+        );
+        let message: Message = serde_json::from_value(raw).unwrap();
+        let view =
+            MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact).unwrap();
+        let context = view.context(&source()).unwrap();
+        let Availability::Known(relation) = context.relation() else {
+            panic!("expected reference")
+        };
+        assert_eq!(relation.kind(), ReferenceRelation::Reply);
+        assert_eq!(relation.consistency(), ReferenceConsistency::Conflicts);
+        let Availability::Known(resolved) = relation.resolved() else {
+            panic!("expected resolved reference")
+        };
+        assert_eq!(resolved.reference().local().as_numeric().unwrap().get(), 4);
+        assert_eq!(
+            resolved.sender().local().as_numeric().unwrap().get(),
+            message.author.id.get()
+        );
+        let output = query_wire::retrieved_v2(
+            Ok(RetrievedMessage {
+                message: view,
+                receipt: None,
+            }),
+            &source(),
+        );
+        assert!(!output.to_string().contains("private reference body"));
     }
 }

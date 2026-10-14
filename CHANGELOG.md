@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.78.0]
+
+### Added
+
+- Add opt-in `response_version: 2` to `get_message` and `fetch_messages`, with
+  module-scoped identities, original timestamps, sender and reply metadata,
+  attachments, and explicit observation limits.
+- Report history direction, effective limits, observed message boundaries, and
+  a pagination hint without claiming that more history is available.
+- Return fixed, safe context error messages and separate receipt outcomes.
+  Omitted versions and version 1 retain the existing response format.
+
 ## [0.77.0]
 
 ### Changed

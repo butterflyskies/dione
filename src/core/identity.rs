@@ -8,6 +8,11 @@ use thiserror::Error;
 pub struct ProviderId(String);
 
 impl ProviderId {
+    /// Borrows the provider namespace.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Validates a provider namespace at the composition boundary.
     pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
@@ -25,6 +30,11 @@ impl ProviderId {
 pub struct ModuleSlotId(String);
 
 impl ModuleSlotId {
+    /// Borrows the configured slot.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Validates an explicit configured slot without deriving it from credentials.
     pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
@@ -45,6 +55,15 @@ pub struct ModuleInstanceId {
 }
 
 impl ModuleInstanceId {
+    /// Borrows the provider namespace.
+    pub fn provider(&self) -> &ProviderId {
+        &self.provider
+    }
+    /// Borrows the configured slot.
+    pub fn slot(&self) -> &ModuleSlotId {
+        &self.instance
+    }
+
     /// Qualifies a configured slot with its distinct provider namespace.
     pub fn new(provider: ProviderId, instance: ModuleSlotId) -> Self {
         Self { provider, instance }
@@ -62,6 +81,11 @@ enum LocalIdentity {
 }
 
 impl ConversationId {
+    /// Borrows the provider-local identity without losing its kind.
+    pub(crate) fn identity(&self) -> LocalIdentityRef<'_> {
+        self.0.identity()
+    }
+
     /// Returns opaque text without interpreting numeric-looking values.
     pub fn as_opaque(&self) -> Option<&str> {
         match &self.0 {
@@ -139,6 +163,9 @@ pub enum IdentityErrorKind {
     /// The opaque conversation identity is empty.
     #[error("conversation identity must not be empty")]
     EmptyConversation,
+    /// The opaque workspace identity is empty.
+    #[error("workspace identity must not be empty")]
+    EmptyWorkspace,
     /// The opaque actor identity is empty.
     #[error("actor identity must not be empty")]
     EmptyActor,
@@ -179,6 +206,11 @@ mod tests {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ActorId(LocalIdentity);
 impl ActorId {
+    /// Borrows the provider-local identity without losing its kind.
+    pub(crate) fn identity(&self) -> LocalIdentityRef<'_> {
+        self.0.identity()
+    }
+
     /// Returns opaque text without interpreting numeric-looking values.
     pub fn as_opaque(&self) -> Option<&str> {
         match &self.0 {
@@ -214,6 +246,11 @@ impl ActorId {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MessageId(LocalIdentity);
 impl MessageId {
+    /// Borrows the provider-local identity without losing its kind.
+    pub(crate) fn identity(&self) -> LocalIdentityRef<'_> {
+        self.0.identity()
+    }
+
     /// Returns opaque text without interpreting numeric-looking values.
     pub fn as_opaque(&self) -> Option<&str> {
         match &self.0 {
@@ -314,5 +351,117 @@ impl fmt::Display for MessageId {
             LocalIdentity::Numeric(value) => value.fmt(formatter),
             LocalIdentity::Opaque(value) => value.fmt(formatter),
         }
+    }
+}
+
+/// A provider-local identity whose numeric and opaque forms remain distinct.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct WorkspaceId(LocalIdentity);
+
+impl WorkspaceId {
+    /// Borrows the provider-local identity without losing its kind.
+    pub(crate) fn identity(&self) -> LocalIdentityRef<'_> {
+        self.0.identity()
+    }
+
+    /// Returns opaque text without interpreting numeric-looking values.
+    pub fn as_opaque(&self) -> Option<&str> {
+        match &self.0 {
+            LocalIdentity::Numeric(_) => None,
+            LocalIdentity::Opaque(value) => Some(value),
+        }
+    }
+
+    /// Returns a numeric identity without interpreting opaque text.
+    pub fn as_numeric(&self) -> Option<NonZeroU64> {
+        match self.0 {
+            LocalIdentity::Numeric(value) => Some(value),
+            LocalIdentity::Opaque(_) => None,
+        }
+    }
+
+    /// Preserves the numeric ordering of a nonzero provider identifier.
+    pub fn numeric(value: NonZeroU64) -> Self {
+        Self(LocalIdentity::Numeric(value))
+    }
+
+    /// Preserves an opaque identifier without parsing numeric-looking text.
+    pub fn opaque(value: impl Into<String>) -> Result<Self, IdentityError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(IdentityError {
+                kind: IdentityErrorKind::EmptyWorkspace,
+            });
+        }
+        Ok(Self(LocalIdentity::Opaque(value)))
+    }
+}
+
+/// A workspace qualified by its configured module instance.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct WorkspaceRef {
+    module: ModuleInstanceId,
+    local: WorkspaceId,
+}
+
+impl WorkspaceRef {
+    /// Borrows the configured module.
+    pub fn module(&self) -> &ModuleInstanceId {
+        &self.module
+    }
+    /// Borrows the provider-local workspace.
+    pub fn local(&self) -> &WorkspaceId {
+        &self.local
+    }
+
+    /// Qualifies a validated local identity with its module instance.
+    pub fn new(module: ModuleInstanceId, local: WorkspaceId) -> Self {
+        Self { module, local }
+    }
+}
+
+/// Borrowed provider-local identity preserving its numeric or opaque form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalIdentityRef<'a> {
+    Numeric(NonZeroU64),
+    Opaque(&'a str),
+}
+impl LocalIdentity {
+    fn identity(&self) -> LocalIdentityRef<'_> {
+        match self {
+            Self::Numeric(value) => LocalIdentityRef::Numeric(*value),
+            Self::Opaque(value) => LocalIdentityRef::Opaque(value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    #[test]
+    fn workspace_preserves_identity_kind_and_source_scope() {
+        assert_eq!(
+            WorkspaceId::opaque("").unwrap_err().kind,
+            IdentityErrorKind::EmptyWorkspace
+        );
+        let numeric = WorkspaceId::numeric(NonZeroU64::new(42).unwrap());
+        let opaque = WorkspaceId::opaque("42").unwrap();
+        assert_ne!(numeric, opaque);
+        assert_eq!(
+            numeric.identity(),
+            LocalIdentityRef::Numeric(NonZeroU64::new(42).unwrap())
+        );
+        assert_eq!(opaque.identity(), LocalIdentityRef::Opaque("42"));
+        let source = ModuleInstanceId::new(
+            ProviderId::new("provider/with:punctuation").unwrap(),
+            ModuleSlotId::new("secondary").unwrap(),
+        );
+        let workspace = WorkspaceRef::new(source.clone(), opaque);
+        assert_eq!(workspace.module(), &source);
+        assert_eq!(
+            workspace.module().provider().as_str(),
+            "provider/with:punctuation"
+        );
+        assert_eq!(workspace.module().slot().as_str(), "secondary");
     }
 }

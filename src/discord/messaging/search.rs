@@ -369,7 +369,11 @@ impl SearchHit {
     fn from_discord(config: &LoadedConfig, message: &Message) -> Result<Self, ObservationError> {
         Ok(Self {
             channel: message.channel_id,
-            message: MessageView::from_discord(config, message)?,
+            message: MessageView::from_discord(
+                config,
+                message,
+                crate::core::context::ObservationOrigin::Search,
+            )?,
         })
     }
     pub(crate) fn channel(&self) -> ChannelId {

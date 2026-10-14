@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     config::load_config,
+    core::ModuleInstanceId,
     mcp::{
         protocol::tool,
         tool_registry::{
@@ -62,6 +63,7 @@ impl QueryTool {
                     "type": "object",
                     "required": ["channel_id"],
                     "properties": {
+                        "response_version": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Version 2 includes source-qualified context, native metadata, and explicit availability." },
                         "channel_id": { "type": "string" },
                         "before": { "type": "string", "description": "Discord message ID (snowflake); return messages older than this ID. Mutually exclusive with after." },
                         "after": { "type": "string", "description": "Discord message ID (snowflake); return messages newer than this ID. Mutually exclusive with before." },
@@ -108,6 +110,7 @@ impl QueryTool {
                     "type": "object",
                     "required": ["channel_id", "message_id"],
                     "properties": {
+                        "response_version": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Version 2 includes source-qualified context, native metadata, and explicit availability." },
                         "channel_id": { "type": "string" },
                         "message_id": { "type": "string" }
                     }
@@ -227,6 +230,8 @@ struct QueryInputError {
 }
 #[derive(Debug, Error)]
 enum QueryInputErrorKind {
+    #[error("response_version must be the integer 1 or 2")]
+    ResponseVersion,
     #[error("{0}")]
     Argument(#[source] ArgumentError),
     #[error("{0}")]
@@ -248,8 +253,28 @@ impl From<CursorError> for QueryInputError {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResponseVersion {
+    Legacy,
+    ContextV2,
+}
+impl ResponseVersion {
+    fn parse(args: &Value) -> Result<Self, QueryInputError> {
+        match args.get("response_version") {
+            None => Ok(Self::Legacy),
+            Some(value) => match value.as_u64() {
+                Some(1) => Ok(Self::Legacy),
+                Some(2) => Ok(Self::ContextV2),
+                _ => Err(QueryInputError {
+                    kind: QueryInputErrorKind::ResponseVersion,
+                }),
+            },
+        }
+    }
+}
 enum QueryRequest {
     Messages {
+        version: ResponseVersion,
         channel: ChannelId,
         before: Option<MessageId>,
         after: Option<MessageId>,
@@ -266,6 +291,7 @@ enum QueryRequest {
         message: MessageId,
     },
     Message {
+        version: ResponseVersion,
         channel: ChannelId,
         message: MessageId,
     },
@@ -276,6 +302,7 @@ impl QueryTool {
     fn parse(self, args: &Value) -> Result<QueryRequest, QueryInputError> {
         Ok(match self {
             Self::Messages => QueryRequest::Messages {
+                version: ResponseVersion::parse(args)?,
                 channel: parse_id(args, "channel_id")?.channel(),
                 before: parse_strict_optional_id(args, "before")?.map(Snowflake::message),
                 after: parse_strict_optional_id(args, "after")?.map(Snowflake::message),
@@ -292,6 +319,7 @@ impl QueryTool {
                 message: parse_id(args, "message_id")?.message(),
             },
             Self::Message => QueryRequest::Message {
+                version: ResponseVersion::parse(args)?,
                 channel: parse_id(args, "channel_id")?.channel(),
                 message: parse_id(args, "message_id")?.message(),
             },
@@ -314,6 +342,7 @@ impl QueryTool {
     }
 }
 struct QueryHandler {
+    source: ModuleInstanceId,
     operation: QueryTool,
     services: Arc<ReplyServices>,
     search: Arc<search::SearchTransport>,
@@ -321,11 +350,13 @@ struct QueryHandler {
 /// Registers the six Discord query tools and their resident access policy.
 pub(crate) fn registrations(
     services: Arc<ReplyServices>,
+    source: ModuleInstanceId,
 ) -> Result<Vec<RegisteredTool>, ToolNameError> {
-    registrations_with_search(services, search::SearchTransport::default())
+    registrations_with_search(services, source, search::SearchTransport::default())
 }
 fn registrations_with_search(
     services: Arc<ReplyServices>,
+    source: ModuleInstanceId,
     search: search::SearchTransport,
 ) -> Result<Vec<RegisteredTool>, ToolNameError> {
     let search = Arc::new(search);
@@ -336,6 +367,7 @@ fn registrations_with_search(
             Ok(RegisteredTool::new(
                 ToolDefinition::new(ToolName::new(operation.name())?, description, schema),
                 Arc::new(QueryHandler {
+                    source: source.clone(),
                     operation,
                     services: services.clone(),
                     search: search.clone(),
@@ -359,13 +391,18 @@ impl McpTool for QueryHandler {
                 .messaging_ctx(load_config(self.services.state_dir()));
             Ok(match request {
                 QueryRequest::Messages {
+                    version,
                     channel,
                     before,
                     after,
                     limit,
-                } => query_wire::fetched(
-                    queries::fetch_messages(&ctx, channel, before, after, limit).await,
-                ),
+                } => {
+                    let result = queries::fetch_messages(&ctx, channel, before, after, limit).await;
+                    match version {
+                        ResponseVersion::Legacy => query_wire::fetched(result),
+                        ResponseVersion::ContextV2 => query_wire::fetched_v2(result, &self.source),
+                    }
+                }
                 QueryRequest::NewSince {
                     channel,
                     after,
@@ -379,8 +416,18 @@ impl McpTool for QueryHandler {
                 QueryRequest::Download { channel, message } => query_wire::downloaded(
                     queries::download_attachment(&ctx, channel, message).await,
                 ),
-                QueryRequest::Message { channel, message } => {
-                    query_wire::retrieved(queries::get_message(&ctx, channel, message).await)
+                QueryRequest::Message {
+                    version,
+                    channel,
+                    message,
+                } => {
+                    let result = queries::get_message(&ctx, channel, message).await;
+                    match version {
+                        ResponseVersion::Legacy => query_wire::retrieved(result),
+                        ResponseVersion::ContextV2 => {
+                            query_wire::retrieved_v2(result, &self.source)
+                        }
+                    }
                 }
                 QueryRequest::Search(request) => {
                     search_wire::result(self.search.search_messages(&ctx, request).await)
@@ -400,3 +447,7 @@ pub(crate) fn definitions() -> impl Iterator<Item = Value> {
 #[cfg(test)]
 #[path = "query_tools_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "query_context_tests.rs"]
+mod context_tests;

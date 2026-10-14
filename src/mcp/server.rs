@@ -177,8 +177,11 @@ impl DioneServer {
         let mut discord_tools = crate::discord::introspection_tools::registrations(discord.clone())
             .map_err(ServerConstructionError::definition)?;
         discord_tools.extend(
-            crate::discord::query_tools::registrations(discord.clone())
-                .map_err(ServerConstructionError::definition)?,
+            crate::discord::query_tools::registrations(
+                discord.clone(),
+                attention.authority_module().clone(),
+            )
+            .map_err(ServerConstructionError::definition)?,
         );
         discord_tools.push(
             crate::discord::reply_tool::registration(discord.clone())

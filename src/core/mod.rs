@@ -1,11 +1,14 @@
 //! Platform-independent scheduling identities.
 
+pub(crate) mod context;
 mod identity;
 
 pub use identity::{
     ActorId, ActorRef, ConversationId, ConversationRef, IdentityError, IdentityErrorKind,
-    MessageId, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId,
+    MessageId, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId, WorkspaceId, WorkspaceRef,
 };
 
 pub(crate) mod delivery;
 pub(crate) mod events;
+
+pub(crate) use identity::LocalIdentityRef;
