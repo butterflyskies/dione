@@ -50,6 +50,10 @@ async fn server(harness: HarnessConnection) -> (tempfile::TempDir, DioneServer) 
         harness,
         Arc::new(ConsentGate::new(&path)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        ),
     )
     .await;
     (dir, server)

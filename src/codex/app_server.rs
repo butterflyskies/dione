@@ -26,6 +26,8 @@ const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CodexDeliveryConfig {
+    /// Explicit owner of legacy attention payloads.
+    legacy_scope: super::LegacyDiscordScope,
     pub socket_path: Utf8PathBuf,
     pub request_timeout: Duration,
     pub preamble_mode: crate::config::PreambleMode,
@@ -34,7 +36,10 @@ pub struct CodexDeliveryConfig {
 }
 
 impl CodexDeliveryConfig {
-    pub fn resolve(socket_path: Option<Utf8PathBuf>) -> Result<Self, CodexDeliveryError> {
+    pub fn resolve(
+        socket_path: Option<Utf8PathBuf>,
+        legacy_scope: super::LegacyDiscordScope,
+    ) -> Result<Self, CodexDeliveryError> {
         let socket_path = socket_path
             .or_else(|| {
                 env::var("CODEX_APP_SERVER_SOCKET")
@@ -45,6 +50,7 @@ impl CodexDeliveryConfig {
             .ok_or(CodexDeliveryError::MissingHome)?;
         let defaults = crate::config::DeliveryConfig::default();
         Ok(Self {
+            legacy_scope,
             socket_path,
             request_timeout: REQUEST_TIMEOUT,
             preamble_mode: defaults.preamble_mode,
@@ -159,6 +165,7 @@ enum DeliveryOutcome {
 struct PendingAttentionReceipt {
     guard: Arc<dyn AttentionDeliveryGuard>,
     outcome: AttentionDeliveryReceipt,
+    record: crate::attention::types::RecordId,
 }
 
 struct AppServerClient {
@@ -253,6 +260,16 @@ impl AppServerClient {
         preamble: Option<&str>,
         pending_receipt: &mut Option<PendingAttentionReceipt>,
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
+        let descriptor =
+            match super::legacy_delivery::decode_attention(&event.event, &self.config.legacy_scope)
+            {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    return Ok(DeliveryOutcome::RejectedAttention {
+                        reason: error.to_string(),
+                    });
+                }
+            };
         let result = self
             .request(
                 "thread/read",
@@ -277,14 +294,14 @@ impl AppServerClient {
         );
         match status {
             Some("idle") => {
-                let guard = if event.attention.is_some() {
+                let guard = if let Some(descriptor) = descriptor.as_ref() {
                     let Some(guard) = self.config.attention_guard.as_ref() else {
                         return Ok(DeliveryOutcome::DeferredAttention);
                     };
                     // This is deliberately after thread/read and immediately
                     // before the dispatch request: asynchronous work cannot
                     // turn a stale admission into an effect.
-                    match guard.check(&event.event) {
+                    match guard.check(&descriptor.descriptor()) {
                         Ok(()) => {}
                         Err(AttentionGuardFailure::Unavailable) => {
                             return Ok(DeliveryOutcome::DeferredAttention);
@@ -295,7 +312,7 @@ impl AppServerClient {
                             });
                         }
                     }
-                    Some(Arc::clone(guard))
+                    Some((Arc::clone(guard), descriptor.descriptor().record().clone()))
                 } else {
                     None
                 };
@@ -309,7 +326,7 @@ impl AppServerClient {
                         }),
                     )
                     .await;
-                if let Some(guard) = guard {
+                if let Some((guard, record)) = guard {
                     let outcome = match &dispatch {
                         Ok(_) => Some(AttentionDeliveryReceipt::Accepted),
                         Err(AppServerRequestError::Delivery(_)) => {
@@ -320,7 +337,11 @@ impl AppServerClient {
                         Err(AppServerRequestError::Rejected { .. }) => None,
                     };
                     if let Some(outcome) = outcome {
-                        *pending_receipt = Some(PendingAttentionReceipt { guard, outcome });
+                        *pending_receipt = Some(PendingAttentionReceipt {
+                            guard,
+                            outcome,
+                            record,
+                        });
                     }
                 }
                 dispatch?;
@@ -464,17 +485,22 @@ impl AppServerClient {
 }
 
 async fn persist_attention_receipt(receipt: Option<PendingAttentionReceipt>, event: &LeasedEvent) {
-    let Some(PendingAttentionReceipt { guard, outcome }) = receipt else {
+    let Some(PendingAttentionReceipt {
+        guard,
+        outcome,
+        record,
+    }) = receipt
+    else {
         return;
     };
-    if let Err(error) = guard.receipt(&event.event, outcome).await {
+    if let Err(error) = guard.receipt(&record, outcome).await {
         // The receipt sink is metadata, not the transport. In particular, a
         // confirmed accepted turn must not be retried solely because this
         // durable update failed.
         tracing::error!(
             event_id = %event.event_id,
             ?outcome,
-            error,
+            %error,
             "failed to persist attention delivery receipt"
         );
     }
@@ -802,7 +828,9 @@ async fn run_delivery_worker_with_lease(
                     let mut uncertain_invalidation = false;
                     let invalidated = loop {
                         match queue
-                            .invalidate_attention(None, Some(&attention.record_id))
+                            .invalidate_attention(super::AttentionInvalidation::Record(
+                                &attention.record_id,
+                            ))
                             .await
                         {
                             Ok(invalidated) => break invalidated,
@@ -1003,7 +1031,14 @@ mod tests {
             }
         });
 
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert_eq!(queue.status().await.queued, 2);
         let thread = CodexThreadId::parse("thread-after-upgrade").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -1069,7 +1104,14 @@ mod tests {
         server.abort();
 
         drop(queue);
-        let reopened = CodexEventQueue::load(&state_path).unwrap();
+        let reopened = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         assert_eq!(reopened.status().await.queued, 2);
         let persisted: Value =
             serde_json::from_slice(&std::fs::read(state_path.join("codex-inbox.json")).unwrap())
@@ -1094,7 +1136,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-startup-recovery").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))
@@ -1141,7 +1190,14 @@ mod tests {
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-defer-recovery").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))
@@ -1255,7 +1311,14 @@ mod tests {
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-uncertain-defer-backoff").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))
@@ -1371,7 +1434,14 @@ mod tests {
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-invalidate-recovery").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))
@@ -1505,7 +1575,14 @@ mod tests {
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-renewal-recovery").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))
@@ -1688,6 +1765,12 @@ mod tests {
     fn test_delivery_config(socket_path: Utf8PathBuf, timeout: Duration) -> CodexDeliveryConfig {
         let defaults = crate::config::DeliveryConfig::default();
         CodexDeliveryConfig {
+            legacy_scope: crate::codex::LegacyDiscordScope::new(
+                crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                ),
+            ),
             socket_path,
             request_timeout: timeout,
             preamble_mode: defaults.preamble_mode,
@@ -1705,7 +1788,10 @@ mod tests {
     }
 
     impl AttentionDeliveryGuard for TestGuard {
-        fn check(&self, _notification: &Value) -> Result<(), AttentionGuardFailure> {
+        fn check(
+            &self,
+            _descriptor: &crate::attention::delivery::AttentionDescriptor<'_>,
+        ) -> Result<(), AttentionGuardFailure> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.rejection {
                 Some(reason) => Err(reason),
@@ -1715,13 +1801,15 @@ mod tests {
 
         fn receipt<'a>(
             self: Arc<Self>,
-            _notification: &'a Value,
+            record: &'a crate::attention::types::RecordId,
             outcome: AttentionDeliveryReceipt,
-        ) -> BoxFuture<'a, Result<(), String>> {
+        ) -> BoxFuture<'a, Result<(), crate::attention::delivery::AttentionReceiptError>> {
             Box::pin(async move {
                 self.receipts.lock().unwrap().push(outcome);
                 match self.receipt_rejection {
-                    Some(reason) => Err(reason.to_owned()),
+                    Some(reason) => Err(crate::attention::delivery::AttentionReceiptError::store(record.clone(), crate::attention::store_access::AttentionStoreAccessError {
+                        kind: crate::attention::store_access::AttentionStoreAccessErrorKind::Operation(crate::attention::store::StoreError::Invalid(reason)),
+                    })),
                     None => Ok(()),
                 }
             })
@@ -1735,12 +1823,13 @@ mod tests {
             AttentionDelivery::NextTurn => "next_turn",
         };
         event.event["params"]["meta"] = json!({
+            "chat_id": "123", "message_id": "101", "user_id": "456",
             "attention_delivery": delivery_marker,
             "attention_record": record_id,
         });
         event.attention = Some(AttentionScheduling {
             delivery,
-            record_id: record_id.into(),
+            record_id: crate::attention::types::RecordId::new(record_id).unwrap(),
         });
         event
     }
@@ -1751,7 +1840,7 @@ mod tests {
             "params": {
                 "content": format!("managed {record_id}"),
                 "meta": {
-                    "message_id": message_id,
+                    "message_id": message_id, "chat_id": "123", "user_id": "456",
                     "attention_delivery": "next_turn",
                     "attention_record": record_id,
                 }
@@ -2933,7 +3022,14 @@ mod tests {
             }
         });
 
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-direct-bypass").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))
@@ -3057,7 +3153,14 @@ mod tests {
             }
         });
 
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("thread-order").unwrap()))
             .await
@@ -3159,7 +3262,14 @@ mod tests {
             }
         });
 
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         queue
             .bind_live_thread(Some(CodexThreadId::parse("thread-reject").unwrap()))
             .await
@@ -3248,7 +3358,14 @@ mod tests {
                     .unwrap();
             }
         });
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread = CodexThreadId::parse("thread-sync-recovery").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
         let cancel = CancellationToken::new();
@@ -3315,7 +3432,14 @@ mod tests {
     async fn acknowledgement_retry_waits_for_committed_directory_sync() {
         let dir = TempDir::new().unwrap();
         let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
-        let queue = CodexEventQueue::load(&path).unwrap();
+        let queue = CodexEventQueue::load(
+            &path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let consumer = queue.register_live_consumer().await.unwrap();
         let thread = CodexThreadId::parse("thread-ack-retry").unwrap();
         queue.bind_live_thread(Some(thread.clone())).await.unwrap();
@@ -3347,7 +3471,14 @@ mod tests {
     async fn stale_acknowledgement_token_does_not_retry_forever() {
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-stale-ack").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))
@@ -3411,7 +3542,14 @@ mod tests {
         let Ok(thread_id) = env::var("DIONE_LIVE_TEST_THREAD_ID") else {
             return;
         };
-        let config = CodexDeliveryConfig::resolve(None).unwrap();
+        let config = CodexDeliveryConfig::resolve(
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let mut client =
             AppServerClient::connect(config, CodexThreadId::parse(&thread_id).unwrap())
                 .await
@@ -3653,7 +3791,14 @@ mod tests {
             }
         });
 
-        let queue = CodexEventQueue::load(&state_path).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
         let thread_id = CodexThreadId::parse("thread-reconnect-preamble").unwrap();
         queue
             .bind_live_thread(Some(thread_id.clone()))

@@ -16,14 +16,20 @@ use tokio_util::sync::CancellationToken;
 
 /// Optional CLI overrides resolved only when live delivery starts.
 pub struct CodexSessionOptions {
+    legacy_scope: crate::codex::LegacyDiscordScope,
     socket_path: Option<Utf8PathBuf>,
     initial_thread: Option<CodexThreadId>,
 }
 
 impl CodexSessionOptions {
     /// Retains overrides without reading environment or opening a socket.
-    pub fn new(socket_path: Option<Utf8PathBuf>, initial_thread: Option<CodexThreadId>) -> Self {
+    pub fn new(
+        socket_path: Option<Utf8PathBuf>,
+        initial_thread: Option<CodexThreadId>,
+        legacy_scope: crate::codex::LegacyDiscordScope,
+    ) -> Self {
         Self {
+            legacy_scope,
             socket_path,
             initial_thread,
         }
@@ -47,9 +53,12 @@ impl CodexSession {
         state_dir: &Utf8Path,
         options: CodexSessionOptions,
     ) -> Result<Self, HarnessSessionError> {
-        let queue = CodexEventQueue::load(state_dir).map_err(|source| HarnessSessionError {
-            kind: HarnessSessionErrorKind::QueueOpen(source),
-        })?;
+        let queue =
+            CodexEventQueue::load(state_dir, options.legacy_scope.clone()).map_err(|source| {
+                HarnessSessionError {
+                    kind: HarnessSessionErrorKind::QueueOpen(source),
+                }
+            })?;
         let (binding_tx, binding_rx) = watch::channel(None);
         Ok(Self {
             queue,
@@ -86,12 +95,13 @@ impl CodexSession {
         process_shutdown: CancellationToken,
         environment_thread: impl FnOnce() -> Option<String>,
     ) -> Result<RunningCodexSession, HarnessSessionError> {
-        let mut config =
-            CodexDeliveryConfig::resolve(self.options.socket_path).map_err(|source| {
-                HarnessSessionError {
-                    kind: HarnessSessionErrorKind::Configure(source),
-                }
-            })?;
+        let mut config = CodexDeliveryConfig::resolve(
+            self.options.socket_path,
+            self.options.legacy_scope.clone(),
+        )
+        .map_err(|source| HarnessSessionError {
+            kind: HarnessSessionErrorKind::Configure(source),
+        })?;
         config.preamble_mode = delivery.preamble_mode;
         config.preamble_template = delivery.preamble_template.clone();
         config.attention_guard = Some(attention);
@@ -154,8 +164,18 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
         let path = root.join("app.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        let session =
-            CodexSession::prepare(&root, CodexSessionOptions::new(Some(path), None)).unwrap();
+        let session = CodexSession::prepare(
+            &root,
+            CodexSessionOptions::new(
+                Some(path),
+                None,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            ),
+        )
+        .unwrap();
         let connection = session.connection();
         let running = session
             .start_with_thread_environment(
@@ -199,8 +219,18 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
         let path = root.join("app.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        let session =
-            CodexSession::prepare(&root, CodexSessionOptions::new(Some(path), None)).unwrap();
+        let session = CodexSession::prepare(
+            &root,
+            CodexSessionOptions::new(
+                Some(path),
+                None,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            ),
+        )
+        .unwrap();
         let error = match session
             .start_with_thread_environment(
                 &DeliveryConfig::default(),

@@ -1,7 +1,7 @@
 //! Exercises a third adapter through common MCP and notification routing.
 use super::*;
 use crate::{
-    attention::types::SourceKey,
+    core::MessageRef,
     harness::{HarnessDelivery, HarnessError},
     mcp::harness_wire::HarnessProtocol,
 };
@@ -24,12 +24,12 @@ impl HarnessDelivery for ThirdAdapter {
             Ok(())
         })
     }
-    fn invalidate_attention(&self, source: SourceKey) -> BoxFuture<'_, Result<(), HarnessError>> {
+    fn invalidate_attention(&self, source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async move {
             self.received
                 .lock()
                 .unwrap()
-                .push(json!({"invalidate": [source.channel_id.get(), source.message_id.get()]}));
+                .push(json!({"invalidate": [source.conversation().local().as_numeric().unwrap().get(), source.local().as_numeric().unwrap().get()]}));
             self.changed.notify_one();
             Ok(())
         })
@@ -80,6 +80,10 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        ),
     )
     .await;
     let initialize = dispatch(
@@ -128,6 +132,7 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         .unwrap_err(),
         "method not found: notifications/claude/channel/permission_request"
     );
+    let authority_module = server.attention.authority_module().clone();
     assert_eq!(
         run_resident_control(
             Arc::new(server),
@@ -154,10 +159,13 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         .unwrap();
         if granted {
             connection
-                .invalidate_attention(SourceKey {
-                    channel_id: ChannelId::new(10),
-                    message_id: MessageId::new(20),
-                })
+                .invalidate_attention(MessageRef::new(
+                    crate::core::ConversationRef::new(
+                        authority_module.clone(),
+                        crate::core::ConversationId::numeric(10.try_into().unwrap()),
+                    ),
+                    crate::core::MessageId::numeric(20.try_into().unwrap()),
+                ))
                 .await
                 .unwrap();
         }
@@ -196,6 +204,10 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
             connection,
             Arc::new(ConsentGate::new(&path)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
         )
         .await,
     );
@@ -278,6 +290,10 @@ async fn oh_my_pi_ordinary_mcp_tools_remain_available() {
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
+        crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        ),
     )
     .await;
     let initialized = dispatch(

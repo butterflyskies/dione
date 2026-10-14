@@ -104,7 +104,6 @@ pub struct MessageEvent {
 }
 
 /// Whether Discord ingress had explicit evidence that a message targeted this construct.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageTargeting {
     /// An accepted direct message.
@@ -123,7 +122,6 @@ impl MessageTargeting {
 }
 
 /// Events forwarded from the Discord gateway to the MCP notification stream.
-#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub enum NotificationEvent {
     Message(MessageEvent),
@@ -183,7 +181,12 @@ impl NotificationEvent {
             Self::MessageEdit { new_content, .. } => {
                 !crate::evidence::parse_sentex_locators(new_content).is_empty()
             }
-            _ => false,
+            Self::Reaction { .. }
+            | Self::PermissionResponse { .. }
+            | Self::Trace { .. }
+            | Self::MessageDelete { .. }
+            | Self::ConfigError { .. }
+            | Self::Coordination(_) => false,
         }
     }
 }
