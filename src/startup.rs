@@ -223,6 +223,9 @@ pub async fn run() -> Result<(), StartupError> {
         nameplate_service,
         ingress_ledger: ingress_ledger.clone(),
         pk_resolver,
+        observation: crate::discord::observation::ObservationIngress::disabled(
+            authority_module.clone(),
+        ),
     };
 
     let mut discord_client = crate::discord::client::build_client(&token, handler)

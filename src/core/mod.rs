@@ -2,6 +2,7 @@
 
 pub(crate) mod context;
 mod identity;
+pub(crate) mod observation;
 
 pub use identity::{
     ActorId, ActorRef, ConversationId, ConversationRef, IdentityError, IdentityErrorKind,

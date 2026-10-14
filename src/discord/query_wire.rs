@@ -254,7 +254,7 @@ fn context_message(
             "name": attachment.name(), "media_type": availability(attachment.media_type(), |media_type| json!(media_type)), "size_bytes": attachment.size_bytes(),
         })).collect::<Vec<_>>())),
         "observation": {"origin": match context.observation().origin() {
-            ObservationOrigin::Exact => "exact_read", ObservationOrigin::History => "history", ObservationOrigin::Pins => "pins", ObservationOrigin::NewSince => "new_since", ObservationOrigin::Search => "search",
+            ObservationOrigin::GatewayCreate => "gateway_create", ObservationOrigin::GatewayEdit => "gateway_edit", ObservationOrigin::Exact => "exact_read", ObservationOrigin::History => "history", ObservationOrigin::Pins => "pins", ObservationOrigin::NewSince => "new_since", ObservationOrigin::Search => "search",
         }, "local_truncation": match context.observation().local_truncation() { LocalTruncation::None => "none" },
         "provider_completeness": match context.observation().provider_completeness() { ProviderCompleteness::Unknown => "unknown" }},
         "native": native(message.native()),

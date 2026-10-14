@@ -42,6 +42,8 @@ pub(crate) enum ReferenceConsistency {
 /// Read operation that supplied the observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObservationOrigin {
+    GatewayCreate,
+    GatewayEdit,
     Exact,
     History,
     Pins,

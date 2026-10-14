@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.79.0]
+
+### Added
+
+- Add a bounded internal Discord observation path for authorized creates and
+  edits, independent of ordinary mention handling and reply authority.
+- Preserve source-qualified occurrence identities and require exact-revision
+  reads for partial or reference-ambiguous edits.
+- Apply recipient room exclusions, sender and self-loop checks, and a shared
+  preprocessing deadline. Production observation delivery remains disabled
+  until the durable Rook owner and authenticated tools are connected.
+
 ## [0.78.0]
 
 ### Added

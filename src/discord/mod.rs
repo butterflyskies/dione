@@ -8,6 +8,7 @@ pub(crate) mod introspection_tools;
 pub(crate) mod introspection_wire;
 pub(crate) mod management;
 pub mod messaging;
+pub(crate) mod observation;
 pub mod presence;
 pub(crate) mod rendering;
 pub mod scheduling;

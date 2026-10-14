@@ -1,3 +1,4 @@
+use super::observation::PreparedAdmission;
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
     bell_rings::BellStatus,
@@ -214,6 +215,7 @@ pub struct Handler {
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
     /// PluralKit identity resolver for proxy webhook messages.
     pub pk_resolver: Option<Arc<crate::pluralkit::PkResolver>>,
+    pub(crate) observation: super::observation::ObservationIngress,
 }
 
 impl Handler {
@@ -366,6 +368,8 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
+        let prepared = self.observation.create(self, &ctx.http, &msg).await;
+        prepared.outcome.record(msg.channel_id, msg.id);
         let config = crate::config::load_config(&self.state_dir);
 
         // Quick bot filter for non-webhook bots — no expensive lookups needed.
@@ -570,11 +574,17 @@ impl EventHandler for Handler {
                     resolve_webhook_action(self.pk_resolver.as_deref(), action).await
                 };
                 let Some(plan) = admit_verified_create_after_wait(
+                    prepared.admission,
                     &delivery_msg,
                     bot_user_id,
                     &self.ingress_ledger,
                     resolution,
-                    resolve_thread_parent(&ctx.http, &self.state, channel_id),
+                    async {
+                        match prepared.parent {
+                            Some(parent) => parent,
+                            None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
+                        }
+                    },
                     || crate::config::load_config(&self.state_dir),
                     |guild_id, _gate_channel_id| {
                         crate::mute_store::global()
@@ -620,7 +630,10 @@ impl EventHandler for Handler {
             }
 
             // Resolve immutable topology before taking the policy snapshot.
-            let thread_parent_id = resolve_thread_parent(&ctx.http, &self.state, channel_id).await;
+            let thread_parent_id = match prepared.parent {
+                Some(parent) => parent,
+                None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
+            };
             let config = crate::config::load_config(&self.state_dir);
             let resolved = ResolvedChannel {
                 thread_parent_id,
@@ -848,6 +861,17 @@ impl EventHandler for Handler {
         new: Option<Message>,
         event: MessageUpdateEvent,
     ) {
+        let prepared = self
+            .observation
+            .edit(
+                self,
+                &ctx.http,
+                &event,
+                old_if_available.as_ref(),
+                new.as_ref(),
+            )
+            .await;
+        prepared.outcome.record(event.channel_id, event.id);
         let Some(edited_ts) = event.edited_timestamp else {
             return;
         };
@@ -987,6 +1011,7 @@ impl EventHandler for Handler {
                 resolve_webhook_action(self.pk_resolver.as_deref(), action).await
             };
             let Some(plan) = admit_verified_edit_after_wait(
+                prepared.admission,
                 &event,
                 new.as_ref(),
                 old_if_available.as_ref(),
@@ -997,7 +1022,12 @@ impl EventHandler for Handler {
                 self.bot_user_id.load(Ordering::Relaxed),
                 &self.ingress_ledger,
                 resolution,
-                resolve_thread_parent(&ctx.http, &self.state, channel_id),
+                async {
+                    match prepared.parent {
+                        Some(parent) => parent,
+                        None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
+                    }
+                },
                 || crate::config::load_config(&self.state_dir),
                 |guild_id, _gate_channel_id| {
                     crate::mute_store::global().is_some_and(|store| store.is_guild_muted(guild_id))
@@ -1009,7 +1039,10 @@ impl EventHandler for Handler {
             };
             (plan.config, plan.admission)
         } else {
-            let thread_parent_id = resolve_thread_parent(&ctx.http, &self.state, channel_id).await;
+            let thread_parent_id = match prepared.parent {
+                Some(parent) => parent,
+                None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
+            };
             let config = crate::config::load_config(&self.state_dir);
             let gate_channel_id = select_gate_channel(&config, channel_id, thread_parent_id);
             let message_mentions = event
@@ -1552,7 +1585,12 @@ struct VerifiedEditPlan {
     config: Arc<crate::config::LoadedConfig>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared prepared verdict is separate from the existing legacy admission inputs"
+)]
 async fn admit_verified_create_after_wait<RF, TF, LF, MF>(
+    prepared: PreparedAdmission,
     msg: &Message,
     bot_user_id: u64,
     ledger: &crate::ingress_ledger::IngressLedger,
@@ -1574,7 +1612,11 @@ where
     MF: FnOnce(u64, u64) -> bool,
 {
     msg.guild_id?;
-    let action = resolved_action.await?;
+    let action = if matches!(prepared, PreparedAdmission::Unobserved) {
+        Some(resolved_action.await?)
+    } else {
+        None
+    };
     let thread_parent_id = topology.await;
     let config = load_fresh_config();
     let channel_id = msg.channel_id.get();
@@ -1598,10 +1640,15 @@ where
     if !fresh_guild_envelope_allows_with_mute(&config, gate_channel_id, mention_kind, muted) {
         return None;
     }
-    let policy = fresh_policy_snapshot(&config, gate_channel_id)?;
-    let facts = match VerifiedActionGate::evaluate(action, policy) {
-        VerifiedGateVerdict::Allow(facts) => facts,
-        VerifiedGateVerdict::Deny => return None,
+    let facts = match prepared.take(config.generation()).ok()? {
+        Some(facts) => facts,
+        None => {
+            let policy = fresh_policy_snapshot(&config, gate_channel_id)?;
+            match VerifiedActionGate::evaluate(action?, policy) {
+                VerifiedGateVerdict::Allow(facts) => facts,
+                VerifiedGateVerdict::Deny => return None,
+            }
+        }
     };
     // #369 (P1 fix): the identity-ignore blocklist applies to the RESOLVED
     // PRINCIPAL behind the proxy (the represented Discord user), never the
@@ -1649,6 +1696,7 @@ where
     reason = "verified edit orchestration keeps immutable gateway evidence explicit"
 )]
 async fn admit_verified_edit_after_wait<RF, TF, LF, MF>(
+    prepared: PreparedAdmission,
     event: &MessageUpdateEvent,
     new: Option<&Message>,
     old: Option<&Message>,
@@ -1676,7 +1724,11 @@ where
     MF: FnOnce(u64, u64) -> bool,
 {
     event.guild_id?;
-    let action = resolved_action.await?;
+    let action = if matches!(prepared, PreparedAdmission::Unobserved) {
+        Some(resolved_action.await?)
+    } else {
+        None
+    };
     let thread_parent_id = topology.await;
     let config = load_fresh_config();
     let gate_channel_id = select_gate_channel(&config, event.channel_id.get(), thread_parent_id);
@@ -1708,10 +1760,15 @@ where
     if !fresh_guild_envelope_allows_with_mute(&config, gate_channel_id, mention_kind, muted) {
         return None;
     }
-    let policy = fresh_policy_snapshot(&config, gate_channel_id)?;
-    let facts = match VerifiedActionGate::evaluate(action, policy) {
-        VerifiedGateVerdict::Allow(facts) => facts,
-        VerifiedGateVerdict::Deny => return None,
+    let facts = match prepared.take(config.generation()).ok()? {
+        Some(facts) => facts,
+        None => {
+            let policy = fresh_policy_snapshot(&config, gate_channel_id)?;
+            match VerifiedActionGate::evaluate(action?, policy) {
+                VerifiedGateVerdict::Allow(facts) => facts,
+                VerifiedGateVerdict::Deny => return None,
+            }
+        }
     };
     // #369 (P1 fix): the identity-ignore blocklist applies to the RESOLVED
     // PRINCIPAL behind the proxy, never the webhook transport id. An ignored
@@ -1746,7 +1803,7 @@ where
     Some(VerifiedEditPlan { admission, config })
 }
 
-fn select_gate_channel(
+pub(super) fn select_gate_channel(
     config: &crate::config::LoadedConfig,
     channel_id: u64,
     thread_parent_id: Option<u64>,
@@ -2150,7 +2207,7 @@ fn build_message_event_with_coordinates(
 /// First checks the in-memory cache (including negative entries for channels
 /// confirmed not to be threads), then falls back to an API call. Caches
 /// the result either way. Returns `None` if the channel is not a thread.
-async fn resolve_thread_parent(
+pub(super) async fn resolve_thread_parent(
     http: &serenity::http::Http,
     state: &crate::state::State,
     channel_id: u64,
@@ -2264,6 +2321,10 @@ fn is_direct_dm_transport(is_dm: bool, is_webhook: bool) -> bool {
 mod tests {
     use super::*;
     use crate::config::{AccessConfig, Config, DmPolicy, LoadedConfig};
+    use crate::discord::observation::{
+        DispatchOutcome, Exclusion, ObservationIngress, ObservationPolicy, RoomScope, SenderFilter,
+    };
+    use std::{collections::HashSet, num::NonZeroUsize};
 
     fn mid(raw: u64) -> MessageId {
         MessageId::new(raw)
@@ -2828,6 +2889,7 @@ mod tests {
         let order_for_mute = Arc::clone(&order);
         let snapshots_for_load = Arc::clone(&snapshots);
         let plan = admit_verified_create_after_wait(
+            PreparedAdmission::Unobserved,
             &msg,
             999,
             &crate::ingress_ledger::IngressLedger::new(),
@@ -2871,6 +2933,7 @@ mod tests {
                 std::future::ready(facts),
             );
             admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
                 &msg,
                 999,
                 &crate::ingress_ledger::IngressLedger::new(),
@@ -2932,6 +2995,7 @@ mod tests {
                 std::future::ready(Ok(represented_test_facts(42))),
             );
             admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
                 &msg,
                 999,
                 &crate::ingress_ledger::IngressLedger::new(),
@@ -3028,6 +3092,7 @@ mod tests {
             );
         assert!(
             admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
                 &create,
                 999,
                 &ledger,
@@ -3051,6 +3116,7 @@ mod tests {
         );
         assert!(
             admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
                 &event,
                 None,
                 None,
@@ -3089,6 +3155,7 @@ mod tests {
                 );
             assert!(
                 admit_verified_create_after_wait(
+                    PreparedAdmission::Unobserved,
                     &create,
                     999,
                     &ledger,
@@ -3113,6 +3180,7 @@ mod tests {
             );
             let allow_from = if restricted { &[42][..] } else { &[] };
             admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
                 &event,
                 None,
                 None,
@@ -3218,6 +3286,7 @@ mod tests {
         let ledger = crate::ingress_ledger::IngressLedger::new();
         assert!(
             admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
                 &msg,
                 999,
                 &ledger,
@@ -3246,6 +3315,7 @@ mod tests {
         );
         assert!(
             admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
                 &event,
                 None,
                 None,
@@ -3880,6 +3950,7 @@ mod tests {
             );
         assert!(
             admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
                 &parent_msg,
                 999,
                 &ledger,
@@ -4055,6 +4126,7 @@ mod tests {
             std::future::ready(Ok(represented_test_facts(42))),
         );
         let plan = admit_verified_create_after_wait(
+            PreparedAdmission::Unobserved,
             &msg,
             999,
             &crate::ingress_ledger::IngressLedger::new(),
@@ -4086,6 +4158,7 @@ mod tests {
             );
         assert!(
             admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
                 &create,
                 999,
                 &ledger,
@@ -4110,6 +4183,7 @@ mod tests {
         );
         let config = Arc::new(ignore_channel_config(20, &[42], &[42], false));
         let plan = admit_verified_edit_after_wait(
+            PreparedAdmission::Unobserved,
             &event,
             None,
             None,
@@ -4448,5 +4522,428 @@ mod tests {
                 assert_eq!(activity.state, None);
             }
         }
+    }
+    struct ObservationFixture {
+        handler: Handler,
+        observations:
+            tokio::sync::mpsc::Receiver<crate::discord::observation::DiscordMessageObservation>,
+        notifications: tokio::sync::mpsc::Receiver<NotificationEvent>,
+        policy: Arc<std::sync::RwLock<crate::discord::observation::ObservationPolicy>>,
+        _directory: tempfile::TempDir,
+    }
+
+    fn observation_fixture(capacity: usize) -> ObservationFixture {
+        let directory = tempfile::tempdir().unwrap();
+        let state_dir = camino::Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+        let policy = Arc::new(std::sync::RwLock::new(ObservationPolicy {
+            rooms: vec![RoomScope {
+                guild: GuildId::new(60),
+                channel: ChannelId::new(20),
+                include_threads: false,
+            }],
+            denied_rooms: HashSet::new(),
+            senders: SenderFilter::EveryoneInRoom,
+            own_actors: HashSet::from([UserId::new(999)]),
+            own_webhooks: HashSet::new(),
+        }));
+        let source = crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("observation-test").unwrap(),
+        );
+        let (observation, observations) = ObservationIngress::enabled(
+            source,
+            policy.clone(),
+            NonZeroUsize::new(capacity).unwrap(),
+        )
+        .unwrap();
+        let (tx, notifications) = tokio::sync::mpsc::channel(8);
+        let handler = Handler {
+            state: crate::state::new_state(),
+            queue: Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
+                &state_dir,
+            ))),
+            tx,
+            state_dir,
+            bot_user_id: AtomicU64::new(999),
+            discord_cmd_rx: tokio::sync::Mutex::new(None),
+            presence: SharedPresence::new(),
+            pronoun_service: None,
+            nameplate_service: None,
+            ingress_ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            pk_resolver: None,
+            observation,
+        };
+        ObservationFixture {
+            handler,
+            observations,
+            notifications,
+            policy,
+            _directory: directory,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enabled_observation_and_actual_legacy_continuation_share_only_legacy_authority() {
+        let mut fixture = observation_fixture(1);
+        let config = handler_policy_config(20, &[42], true, &["ping"]);
+        let mut message =
+            message_from_wire(wire_message_body(101, wire_author(42, "human"), "ambient"));
+        message.channel_id = ChannelId::new(20);
+        message.guild_id = Some(GuildId::new(60));
+        let prepared = fixture
+            .handler
+            .observation
+            .create_with(
+                &message,
+                999,
+                || config.clone(),
+                std::future::ready(None),
+                |_| std::future::ready(None),
+            )
+            .await;
+        assert_eq!(prepared.outcome, DispatchOutcome::Offered);
+        let drops = crate::drop_ledger::DropLedger::new();
+        assert!(matches!(
+            admit_direct_guild_message(
+                &drops,
+                &config,
+                message.channel_id,
+                message.id,
+                None,
+                Some(60),
+                false,
+                false,
+                42,
+                None
+            ),
+            DirectGuildAdmission::Preflight(GuildPreflight::MentionRequired)
+        ));
+        assert!(!matches!(
+            fixture
+                .handler
+                .ingress_ledger
+                .verify(message.id, message.channel_id),
+            crate::ingress_ledger::VerifyResult::Admitted { .. }
+        ));
+        assert!(fixture.notifications.try_recv().is_err());
+        for (index, expected) in [
+            (102, DispatchOutcome::Full),
+            (103, DispatchOutcome::SinkUnavailable),
+        ] {
+            if index == 103 {
+                fixture.observations.close();
+            }
+            message.id = MessageId::new(index);
+            message.content = "ping".into();
+            let prepared = fixture
+                .handler
+                .observation
+                .create_with(
+                    &message,
+                    999,
+                    || config.clone(),
+                    async { panic!("full/closed observation must skip topology") },
+                    |_| std::future::ready(None),
+                )
+                .await;
+            assert_eq!(prepared.outcome, expected);
+            let mention = MentionDetector::classify(
+                999,
+                &[],
+                &message.content,
+                None,
+                config.mention_patterns.as_ref(),
+            );
+            let DirectGuildAdmission::Deliver { targeting } = admit_direct_guild_message(
+                &drops,
+                &config,
+                message.channel_id,
+                message.id,
+                None,
+                Some(60),
+                false,
+                false,
+                42,
+                mention,
+            ) else {
+                panic!("legacy mention must remain admitted")
+            };
+            let event = build_message_event(
+                &message,
+                &config,
+                &fixture.handler.ingress_ledger,
+                None,
+                targeting,
+                None,
+                false,
+            );
+            send_gateway_admitted_message(
+                &fixture.handler.ingress_ledger,
+                &fixture.handler.tx,
+                &message,
+                None,
+                event,
+                "test-guild",
+            )
+            .await;
+            let NotificationEvent::Message(delivered) = fixture.notifications.try_recv().unwrap()
+            else {
+                panic!("ordinary message expected")
+            };
+            assert_eq!(delivered.content, "ping");
+            assert_eq!(delivered.message_id, message.id);
+            assert!(matches!(
+                fixture
+                    .handler
+                    .ingress_ledger
+                    .verify(message.id, message.channel_id),
+                crate::ingress_ledger::VerifyResult::Admitted { .. }
+            ));
+        }
+        let mut timed = observation_fixture(1);
+        message.id = MessageId::new(104);
+        let prepared = timed
+            .handler
+            .observation
+            .create_with(
+                &message,
+                999,
+                || config.clone(),
+                std::future::pending(),
+                |_| std::future::ready(None),
+            )
+            .await;
+        assert_eq!(
+            prepared.outcome,
+            DispatchOutcome::Incomplete(crate::discord::observation::ObservationFailure::Timeout)
+        );
+        assert!(matches!(prepared.admission, PreparedAdmission::Unobserved));
+        let mention = MentionDetector::classify(
+            999,
+            &[],
+            &message.content,
+            None,
+            config.mention_patterns.as_ref(),
+        );
+        let DirectGuildAdmission::Deliver { targeting } = admit_direct_guild_message(
+            &drops,
+            &config,
+            message.channel_id,
+            message.id,
+            None,
+            Some(60),
+            false,
+            false,
+            42,
+            mention,
+        ) else {
+            panic!("timeout must preserve eligible legacy admission")
+        };
+        let event = build_message_event(
+            &message,
+            &config,
+            &timed.handler.ingress_ledger,
+            None,
+            targeting,
+            None,
+            false,
+        );
+        send_gateway_admitted_message(
+            &timed.handler.ingress_ledger,
+            &timed.handler.tx,
+            &message,
+            None,
+            event,
+            "test-guild",
+        )
+        .await;
+        assert!(matches!(
+            timed.notifications.try_recv(),
+            Ok(NotificationEvent::Message(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_verified_verdict_feeds_observation_and_legacy_and_stale_verdict_cannot_admit() {
+        let mut fixture = observation_fixture(4);
+        let config = handler_policy_config(20, &[42], false, &[]);
+        let message = verified_message(201, "verified body", Some(60));
+        let resolutions = std::sync::atomic::AtomicUsize::new(0);
+        let prepared = fixture
+            .handler
+            .observation
+            .create_with(
+                &message,
+                999,
+                || config.clone(),
+                std::future::ready(None),
+                |message| async {
+                    resolutions.fetch_add(1, Ordering::Relaxed);
+                    crate::discord::verified_action_runtime::resolve_test_create_with_sources(
+                        message,
+                        std::future::ready(Some(TEST_PK_CREATOR)),
+                        std::future::ready(Ok(represented_test_facts(42))),
+                    )
+                    .await
+                },
+            )
+            .await;
+        assert_eq!(prepared.outcome, DispatchOutcome::Offered);
+        assert!(fixture.observations.try_recv().is_ok());
+        assert!(!matches!(
+            fixture
+                .handler
+                .ingress_ledger
+                .verify(message.id, message.channel_id),
+            crate::ingress_ledger::VerifyResult::Admitted { .. }
+        ));
+        let fallback = std::sync::atomic::AtomicUsize::new(0);
+        let plan = admit_verified_create_after_wait(
+            prepared.admission,
+            &message,
+            999,
+            &fixture.handler.ingress_ledger,
+            async {
+                fallback.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            std::future::ready(None),
+            || config.clone(),
+            |_, _| false,
+        )
+        .await;
+        assert!(plan.is_some());
+        assert_eq!(resolutions.load(Ordering::Relaxed), 1);
+        assert_eq!(fallback.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            fixture
+                .handler
+                .ingress_ledger
+                .verify(message.id, message.channel_id),
+            crate::ingress_ledger::VerifyResult::Admitted { .. }
+        ));
+
+        let event = verified_update_event(201, 500, Some(60), Some(40));
+        let mut current = message.clone();
+        current.content = "edited".into();
+        current.edited_timestamp = event.edited_timestamp;
+        let prepared_edit = fixture
+            .handler
+            .observation
+            .edit_with(
+                &event,
+                Some(&message),
+                Some(&current),
+                999,
+                || config.clone(),
+                std::future::ready(None),
+                std::future::ready(Ok(current.clone())),
+                |message| async {
+                    resolutions.fetch_add(1, Ordering::Relaxed);
+                    crate::discord::verified_action_runtime::resolve_test_create_with_sources(
+                        message,
+                        std::future::ready(Some(TEST_PK_CREATOR)),
+                        std::future::ready(Ok(represented_test_facts(42))),
+                    )
+                    .await
+                },
+            )
+            .await;
+        assert_eq!(prepared_edit.outcome, DispatchOutcome::Offered);
+        assert_eq!(
+            fixture
+                .observations
+                .try_recv()
+                .unwrap()
+                .common
+                .context()
+                .content(),
+            "edited"
+        );
+        let edited = admit_verified_edit_after_wait(
+            prepared_edit.admission,
+            &event,
+            Some(&current),
+            Some(&message),
+            &current.author,
+            &current.content,
+            event.edited_timestamp.unwrap(),
+            WebhookId::new(40),
+            999,
+            &fixture.handler.ingress_ledger,
+            async {
+                fallback.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            std::future::ready(None),
+            || config.clone(),
+            |_, _| false,
+        )
+        .await;
+        assert!(edited.is_some());
+        assert_eq!(resolutions.load(Ordering::Relaxed), 2);
+        assert_eq!(fallback.load(Ordering::Relaxed), 0);
+
+        fixture
+            .policy
+            .write()
+            .unwrap()
+            .own_actors
+            .insert(UserId::new(42));
+        let own = fixture
+            .handler
+            .observation
+            .create_with(
+                &message,
+                999,
+                || config.clone(),
+                std::future::ready(None),
+                |message| async {
+                    crate::discord::verified_action_runtime::resolve_test_create_with_sources(
+                        message,
+                        std::future::ready(Some(TEST_PK_CREATOR)),
+                        std::future::ready(Ok(represented_test_facts(42))),
+                    )
+                    .await
+                },
+            )
+            .await;
+        assert_eq!(
+            own.outcome,
+            DispatchOutcome::Filtered(Exclusion::SelfMessage)
+        );
+        assert!(fixture.observations.try_recv().is_err());
+        let newer = handler_policy_config(20, &[42], false, &[]);
+        let empty_legacy = crate::ingress_ledger::IngressLedger::new();
+        let stale = admit_verified_create_after_wait(
+            own.admission,
+            &message,
+            999,
+            &empty_legacy,
+            async { panic!("stale prepared facts must not repeat verification") },
+            std::future::ready(None),
+            || newer.clone(),
+            |_, _| false,
+        )
+        .await;
+        assert!(stale.is_none());
+        assert!(!matches!(
+            empty_legacy.verify(message.id, message.channel_id),
+            crate::ingress_ledger::VerifyResult::Admitted { .. }
+        ));
+        assert!(
+            admit_verified_create_after_wait(
+                PreparedAdmission::Rejected,
+                &message,
+                999,
+                &empty_legacy,
+                async { panic!("rejected prepared verdict must not repeat verification") },
+                std::future::ready(None),
+                || config.clone(),
+                |_, _| false
+            )
+            .await
+            .is_none()
+        );
     }
 }

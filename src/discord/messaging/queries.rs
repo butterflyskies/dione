@@ -848,6 +848,10 @@ impl DiscordNativeObservation {
 }
 
 impl MessageView {
+    pub(crate) fn into_native(self) -> DiscordNativeObservation {
+        self.native
+    }
+
     pub(crate) fn native(&self) -> &DiscordNativeObservation {
         &self.native
     }
