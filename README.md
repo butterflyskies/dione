@@ -21,6 +21,15 @@ Harness session telemetry and context-window metrics remain harness-side concern
 
 ## Quick start
 
+Linux builds require a C toolchain, Make, and Perl for the vendored OpenSSL used
+by Discord's native TLS transport. Install your distribution's `ca-certificates`
+package in the runtime environment. Discord HTTPS and gateway connections use
+the system certificate trust store. Dione's direct HTTP clients use Rustls with
+bundled roots; RMCP's HTTP transport uses Rustls with the platform verifier.
+Certificate and hostname verification remain enabled for all transports.
+The vendored build does not require OpenSSL development packages or a shared
+OpenSSL library in the runtime image. macOS uses its native TLS implementation.
+
 ```bash
 # Install
 cargo install dione

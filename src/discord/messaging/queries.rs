@@ -597,7 +597,13 @@ impl From<reqwest::Error> for DownloadError {
     }
 }
 async fn download_url(url: &str) -> Result<Vec<u8>, DownloadError> {
-    let resp = reqwest::get(url).await?.error_for_status()?;
+    let resp = reqwest::Client::builder()
+        .use_rustls_tls()
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
 
     if let Some(len) = resp.content_length()
         && len > MAX_ATTACHMENT_BYTES

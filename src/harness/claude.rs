@@ -109,6 +109,25 @@ mod tests {
     };
     use tokio::io::{AsyncBufReadExt, AsyncWrite, BufReader};
 
+    #[tokio::test]
+    async fn channel_metadata_uses_strings_without_changing_content() {
+        let (writer, reader) = tokio::io::duplex(4096);
+        let connection = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let content = "original text\n\"quoted\" <source> 🛰";
+        let delivery = crate::harness::test_support::text(content);
+        connection.deliver(&delivery).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let delivered: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            delivered,
+            json!({
+                "jsonrpc":"2.0","method":"notifications/claude/channel",
+                "params":{"content":content,"meta":{"level":"INFO","target":"fixture","type":"trace"}}
+            })
+        );
+    }
+
     struct FailedWriter {
         flushes: Arc<AtomicUsize>,
     }

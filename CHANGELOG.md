@@ -92,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Breaking Rust API: construct MCP servers with explicit reply event services
   and handle tool-registration errors; access owner services through borrowed
   accessors instead of replacing public service fields independently.
+
 ## [0.71.0]
 
 ### Changed
@@ -141,6 +142,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   IDs. Reject malformed coordinates before exposing stored reply authority.
 - Treat a malformed successful Connector receipt as an uncertain send with consumed
   reply authority, preventing a second send through the same handle.
+
+## [0.67.1]
+
+### Security
+
+- Remove the unsupported Rustls 0.22 Discord transport and update the remaining
+  Rustls dependency to 0.23.46 for RUSTSEC-2026-0346 through RUSTSEC-2026-0349.
+  Discord uses native TLS with vendored OpenSSL on Linux and system trust roots.
+  Dione's direct HTTP clients retain Rustls and bundled trust roots, while RMCP
+  retains Rustls with the platform verifier.
+- Remove four obsolete Rustls WebPKI advisory exceptions after eliminating the
+  vulnerable dependency. Preserve certificate and hostname verification.
+
 ## [0.67.0]
 
 ### Changed
@@ -172,6 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   authority, and durable storage while preserving historical serialized spelling.
 - Breaking Rust API: reply authority and bridge calls require `ReplyHandle` instead
   of raw strings. Reject malformed handles before authority lookup.
+
 ## [0.65.0]
 
 ### Changed
@@ -192,6 +207,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   typed durations; Discord callers use its scoped scheduling adapter. Notification
   event variants are exhaustive.
 - Return an unrepresentable deadline with its retained payload instead of panicking.
+
+## [0.63.1]
+
+### Fixed
+
+- Encode Claude channel metadata as strings while preserving original message
+  content and permission notifications. Structured values use compact JSON text.
+  Codex inbox records and Oh My Pi notifications retain their existing types.
+
 ## [0.63.0]
 
 ### Added
