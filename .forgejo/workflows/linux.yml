@@ -73,6 +73,8 @@ jobs:
     name: Tests
     runs-on: docker
     timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -88,6 +90,31 @@ jobs:
             -o /tmp/cargo-nextest.tar.gz
           echo "a098eed56f2dd88c7fdca1e554a6b99fa1ffbd2a7a1c41b865700112981f6f52  /tmp/cargo-nextest.tar.gz" | sha256sum -c -
           tar xzf /tmp/cargo-nextest.tar.gz -C /usr/local/bin
+      - name: Run compile-time contracts with live compiler output
+        run: |
+          set -eu
+          printf 'Cargo build jobs: %s\n' "$CARGO_BUILD_JOBS"
+          df -h .
+          free -h
+          for metric in memory.max memory.peak memory.events; do
+            path="/sys/fs/cgroup/$metric"
+            if [ -r "$path" ]; then
+              printf '\n%s before contracts:\n' "$metric"
+              cat "$path"
+            fi
+          done
+          status=0
+          cargo nextest run --locked --features oneshot-test-seam \
+            --test contracts_compile_fail --no-capture || status=$?
+          printf '\nCompile-time contracts exit status: %s\n' "$status"
+          for metric in memory.peak memory.events; do
+            path="/sys/fs/cgroup/$metric"
+            if [ -r "$path" ]; then
+              printf '\n%s after contracts:\n' "$metric"
+              cat "$path"
+            fi
+          done
+          exit "$status"
       - run: cargo nextest run --workspace --locked --no-fail-fast --features oneshot-test-seam
       # Production feature set: proves the endpoint-override seam is absent.
       - run: cargo nextest run --workspace --locked --no-fail-fast --test oneshot_send
