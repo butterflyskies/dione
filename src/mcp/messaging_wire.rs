@@ -8,6 +8,7 @@ use crate::{
     evidence::SentexRole,
     no_rly::{
         consent::{BounceTicket, RejectedHandle, Released, Rephrased},
+        delivery::{DeliveryProgress, PostedMessages},
         queue::HoldHandle,
     },
 };
@@ -51,16 +52,29 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
         RejectedHandle::SendFailed {
             ref handle,
             ref expires_in,
+            ref progress,
             ..
-        } => json!({
-            "error": error.to_string(),
-            "handle_still_live": handle,
-            "expires_in_secs": expires_in.as_secs(),
-        }),
+        } => {
+            let mut value = json!({
+                "error": error.to_string(),
+                "handle_still_live": handle,
+                "expires_in_secs": expires_in.as_secs(),
+            });
+            match progress {
+                DeliveryProgress::None => {}
+                DeliveryProgress::Partial(sent) => add_partial_receipt(&mut value, sent),
+            }
+            value
+        }
         RejectedHandle::Unknown(_) | RejectedHandle::Expired { .. } => {
             json!({ "error": error.to_string() })
         }
     }
+}
+
+fn add_partial_receipt(value: &mut Value, sent: &PostedMessages) {
+    value["partially_delivered"] = json!(true);
+    value["message_ids"] = json!(sent.iter().map(|id| id.get()).collect::<Vec<_>>());
 }
 
 fn receipt(delivery: DeliveryReceipt) -> Value {
@@ -152,7 +166,9 @@ pub(crate) fn reply(result: Result<Report<ReplyOutcome>, MessagingError>) -> Val
                 ReplyOutcome::Delivered(delivery) => receipt(delivery),
                 ReplyOutcome::Held(ticket) => bounce_json(&ticket),
                 ReplyOutcome::PartiallyDelivered(partial) => {
-                    json!({"error": partial.cause.to_string()})
+                    let mut value = json!({"error": partial.cause.to_string()});
+                    add_partial_receipt(&mut value, &partial.sent);
+                    value
                 }
             };
             add_auto_rewrite_lines(&mut value, &report.auto_rewrites);
@@ -178,7 +194,9 @@ pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
                 }
                 DmOutcome::Held(ticket) => bounce_json(&ticket),
                 DmOutcome::PartiallyDelivered(partial) => {
-                    json!({"error": partial.cause.to_string()})
+                    let mut value = json!({"error": partial.cause.to_string()});
+                    add_partial_receipt(&mut value, &partial.sent);
+                    value
                 }
             };
             add_auto_rewrite_lines(&mut value, &report.auto_rewrites);
@@ -231,7 +249,14 @@ pub(crate) fn unit(result: Result<(), MessagingError>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::no_rly::judge::{ReasonEntry, RejectReason};
+    use crate::{
+        discord::messaging::PartialReceipt,
+        no_rly::{
+            delivery::{DeliveryCause, DeliveryProgress, PostedMessages},
+            judge::{ReasonEntry, RejectReason},
+        },
+    };
+    use std::time::Duration;
     // ── bounce_json wire contract ────────────────────────────────────────
     //
     // The `held` bounce error is the PR's central new wire contract: the
@@ -331,12 +356,12 @@ mod tests {
                 outcome: DmOutcome::PartiallyDelivered(partial),
                 auto_rewrites: vec![]
             })),
-            json!({"error":"failed to send chunk 1: connection lost"})
+            json!({"error":"failed to send chunk 1: connection lost","partially_delivered":true,"message_ids":[101]})
         );
     }
 
     #[test]
-    fn retry_failure_projects_only_live_handle_and_expiry() {
+    fn retry_failure_preserves_partial_progress_and_live_handle() {
         let failure = RejectedHandle::SendFailed {
             handle: HoldHandle::new("nr-test-1"),
             error: crate::no_rly::delivery::DeliveryCause::ChunkSend {
@@ -350,7 +375,105 @@ mod tests {
         };
         assert_eq!(
             rejected_handle_json(failure),
-            json!({"error":"send failed: failed to send chunk 1: connection lost (handle nr-test-1 still live for 30s)","handle_still_live":"nr-test-1","expires_in_secs":30})
+            json!({"error":"send failed: failed to send chunk 1: connection lost (handle nr-test-1 still live for 30s)","handle_still_live":"nr-test-1","expires_in_secs":30,"partially_delivered":true,"message_ids":[101]})
+        );
+    }
+
+    #[test]
+    fn reply_partial_receipt_preserves_order_and_rewrites() {
+        assert_eq!(
+            reply(Ok(Report {
+                outcome: ReplyOutcome::PartiallyDelivered(PartialReceipt {
+                    sent: PostedMessages::new(MessageId::new(u64::MAX), vec![MessageId::new(101)]),
+                    cause: DeliveryCause::ChunkSend {
+                        index: 2,
+                        source: serenity::Error::Other("connection lost").into(),
+                    },
+                }),
+                auto_rewrites: vec![AutoRewrite {
+                    pattern: "easy".into(),
+                    matched: "easy".into(),
+                    replacement: "possible".into(),
+                }],
+            })),
+            json!({"error":"failed to send chunk 2: connection lost","partially_delivered":true,"message_ids":[18_446_744_073_709_551_615_u64,101],"auto_rewrites":["auto: easy → possible"]})
+        );
+    }
+
+    #[test]
+    fn release_and_rephrase_preserve_only_current_attempt_progress() {
+        for partial in [false, true] {
+            for rephrased in [false, true] {
+                let handle = HoldHandle::new("nr-test-2");
+                let failure = RejectedHandle::SendFailed {
+                    handle: handle.clone(),
+                    error: DeliveryCause::ChunkSend {
+                        index: 2,
+                        source: serenity::Error::Other("connection lost").into(),
+                    },
+                    progress: if partial {
+                        DeliveryProgress::Partial(PostedMessages::new(
+                            MessageId::new(103),
+                            vec![MessageId::new(101)],
+                        ))
+                    } else {
+                        DeliveryProgress::None
+                    },
+                    expires_in: Duration::from_secs(30),
+                };
+                let projected = if rephrased {
+                    rephrase(&handle, Err(MessagingErrorKind::Handle(failure).into()))
+                } else {
+                    release(&handle, Err(failure))
+                };
+                let expected = if partial {
+                    json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30,"partially_delivered":true,"message_ids":[103,101]})
+                } else {
+                    json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30})
+                };
+                assert_eq!(projected, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn reply_complete_held_and_rejected_do_not_claim_partial_delivery() {
+        assert_eq!(
+            reply(Ok(Report {
+                outcome: ReplyOutcome::Delivered(DeliveryReceipt {
+                    message_ids: vec![MessageId::new(101)],
+                    locators: vec![],
+                }),
+                auto_rewrites: vec![],
+            })),
+            json!({"ok":true,"message_ids":[101]})
+        );
+        assert_eq!(
+            reply(Err(MessagingErrorKind::OutboundDenied(
+                serenity::model::id::ChannelId::new(42),
+            )
+            .into())),
+            json!({"error":"channel 42 is not a permitted outbound target"})
+        );
+        assert_eq!(
+            reply(Ok(Report {
+                outcome: ReplyOutcome::Held(BounceTicket {
+                    handle: HoldHandle::new("nr-3f92-7"),
+                    reason: bounce_reason(),
+                    expires_in: Duration::from_secs(180),
+                    parent: None,
+                }),
+                auto_rewrites: vec![],
+            })),
+            json!({
+                "error":"⚠️ held by contradictionary: straightforward (nothing is ever straightforward)",
+                "held": {
+                    "handle":"nr-3f92-7",
+                    "reason":{"matches":[{"pattern":"straightforward","reason":"nothing is ever straightforward"}]},
+                    "expires_in_secs":180,
+                    "next":"no_rly(handle) sends it verbatim; rephrase(handle, content) sends a replacement (re-checked); ignoring it lets it expire"
+                }
+            })
         );
     }
 

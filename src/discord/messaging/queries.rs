@@ -412,7 +412,13 @@ async fn save_attachment(
 const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
 async fn download_url(url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    let resp = reqwest::get(url).await?.error_for_status()?;
+    let resp = reqwest::Client::builder()
+        .use_rustls_tls()
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?;
 
     if let Some(len) = resp.content_length()
         && len > MAX_ATTACHMENT_BYTES

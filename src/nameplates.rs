@@ -57,6 +57,7 @@ fn sanitize_nameplate_string(s: &str, max_len: usize) -> String {
 impl NameplateProvider {
     pub fn new(url: &str, deadline_ms: u64, cache_ttl: Duration) -> Self {
         let client = reqwest::Client::builder()
+            .use_rustls_tls()
             .user_agent("dione/0.25.1 (https://github.com/butterflyskies/dione)")
             .timeout(Duration::from_millis(deadline_ms))
             .build()

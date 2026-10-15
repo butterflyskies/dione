@@ -427,7 +427,13 @@ pub(crate) async fn search_messages(
         "https://discord.com/api/v10/guilds/{}/messages/search",
         request.guild.get()
     );
-    let http = reqwest::Client::new()
+    let http = reqwest::Client::builder()
+        .use_rustls_tls()
+        .build()
+        .map_err(|source| SearchError {
+            guild: request.guild,
+            kind: SearchErrorKind::Request(source),
+        })?
         .get(&url)
         .header("Authorization", ctx.http.token());
     execute_search(ctx, request, http).await

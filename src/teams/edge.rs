@@ -133,6 +133,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         policy: AdmissionPolicy,
     ) -> Result<Self, TeamsEdgeError> {
         let metadata_client = Client::builder()
+            .use_rustls_tls()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
@@ -456,6 +457,7 @@ mod tests {
                 .await
         });
         let client = Client::builder()
+            .use_rustls_tls()
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes())
                     .expect("parse fixture certificate"),
@@ -525,6 +527,7 @@ mod tests {
                 .await
         });
         let client = Client::builder()
+            .use_rustls_tls()
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes())
                     .expect("parse fixture certificate"),
@@ -593,6 +596,7 @@ mod tests {
         let certificate = reqwest::Certificate::from_pem(cert.pem().as_bytes())
             .expect("parse fixture certificate");
         let client = Client::builder()
+            .use_rustls_tls()
             .add_root_certificate(certificate)
             .resolve("connector.test", address)
             .resolve("login.botframework.com", address)

@@ -46,6 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "Dione Teams edge canary received this message.".to_owned());
 
     let client = Client::builder()
+        .use_rustls_tls()
         .https_only(true)
         .timeout(Duration::from_secs(15))
         .build()?;
