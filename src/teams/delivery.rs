@@ -3,6 +3,7 @@
 use super::{ActivityId, ActorId, BotId, ConversationId, ReplyHandle, TenantId};
 use crate::{delivery::ProviderEventKey, timestamp::Timestamp};
 use std::{future::Future, pin::Pin, sync::Arc};
+use thiserror::Error;
 
 pub(crate) struct TeamsResidentEvent {
     pub(crate) provider_key: ProviderEventKey,
@@ -17,17 +18,40 @@ pub(crate) struct TeamsResidentEvent {
     pub(crate) timestamp: Timestamp,
 }
 
+/// A classified resident failure retaining the adapter's original cause.
+#[derive(Debug, Error)]
+#[error("{kind}")]
+pub struct TeamsDeliveryError {
+    /// The resident failure category and source.
+    #[source]
+    pub kind: TeamsDeliveryErrorKind,
+}
+
+/// Failures at the dynamic resident-sink boundary.
+#[derive(Debug, Error)]
+pub enum TeamsDeliveryErrorKind {
+    /// No current resident route accepts this event.
+    #[error("resident route unavailable")]
+    RouteUnavailable(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Replay retention has reached its bounded capacity.
+    #[error("resident replay capacity exhausted")]
+    ReplayCapacity(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// Resident persistence failed; the receipt determines whether this event committed.
+    #[error("resident storage failed")]
+    Storage(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
 pub(crate) enum TeamsDeliveryReceipt {
     Committed,
     Duplicate,
-    CommittedDurabilityUncertain(String),
+    CommittedDurabilityUncertain(TeamsDeliveryError),
 }
 
 pub(crate) trait TeamsEventSink: Send + Sync {
     fn deliver<'a>(
         &'a self,
         event: TeamsResidentEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<TeamsDeliveryReceipt, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<TeamsDeliveryReceipt, TeamsDeliveryError>> + Send + 'a>>;
 }
 
 #[derive(Clone)]
@@ -42,7 +66,7 @@ impl TeamsDelivery {
     pub(crate) async fn deliver(
         &self,
         event: TeamsResidentEvent,
-    ) -> Result<TeamsDeliveryReceipt, String> {
+    ) -> Result<TeamsDeliveryReceipt, TeamsDeliveryError> {
         self.0.deliver(event).await
     }
 }

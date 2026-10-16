@@ -49,7 +49,9 @@ impl ClientSecretTokenProvider {
         let mut endpoint = Url::parse("https://login.microsoftonline.com/")?;
         endpoint
             .path_segments_mut()
-            .map_err(|_| TeamsEdgeError::InvalidTokenEndpoint)?
+            .map_err(|_| TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::InvalidTokenEndpoint,
+            })?
             .extend([tenant_id.as_str(), "oauth2", "v2.0", "token"]);
         Ok(Self {
             client,
@@ -189,10 +191,14 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         let jwks_uri = value
             .get("jwks_uri")
             .and_then(serde_json::Value::as_str)
-            .ok_or(TeamsEdgeError::MissingJwksUri)?;
+            .ok_or(TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::MissingJwksUri,
+            })?;
         let jwks_url = Url::parse(jwks_uri)?;
         if jwks_url.scheme() != "https" || jwks_url.host_str() != Some("login.botframework.com") {
-            return Err(TeamsEdgeError::InvalidJwksUri);
+            return Err(TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::InvalidJwksUri,
+            });
         }
         let jwks = self.read_metadata(jwks_url, MAX_JWKS_BYTES).await?;
         let metadata = parse_connector_metadata(&openid, &jwks)?;
@@ -208,25 +214,33 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
     async fn read_metadata(&self, url: Url, limit: usize) -> Result<Vec<u8>, TeamsEdgeError> {
         let response = self.metadata_client.get(url.clone()).send().await?;
         if response.status().is_redirection() {
-            return Err(TeamsEdgeError::MetadataRedirect);
+            return Err(TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::MetadataRedirect,
+            });
         }
         let mut response = response.error_for_status()?;
         if response.url().scheme() != url.scheme()
             || response.url().host_str() != url.host_str()
             || response.url().port_or_known_default() != url.port_or_known_default()
         {
-            return Err(TeamsEdgeError::MetadataRedirect);
+            return Err(TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::MetadataRedirect,
+            });
         }
         if response
             .content_length()
             .is_some_and(|size| size > limit as u64)
         {
-            return Err(TeamsEdgeError::MetadataTooLarge);
+            return Err(TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::MetadataTooLarge,
+            });
         }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if chunk.len() > limit.saturating_sub(body.len()) {
-                return Err(TeamsEdgeError::MetadataTooLarge);
+                return Err(TeamsEdgeError {
+                    kind: TeamsEdgeErrorKind::MetadataTooLarge,
+                });
             }
             body.extend_from_slice(&chunk);
         }
@@ -305,25 +319,77 @@ pub struct LiveReplyReceipt {
     pub conversation_id: ConversationId,
 }
 
+/// A failed Teams connector or credential operation.
+#[derive(Debug, Error)]
+#[error("{kind}")]
+pub struct TeamsEdgeError {
+    /// The semantic classification and retained original cause.
+    #[source]
+    pub kind: TeamsEdgeErrorKind,
+}
+
+impl From<TeamsEdgeErrorKind> for TeamsEdgeError {
+    fn from(kind: TeamsEdgeErrorKind) -> Self {
+        Self { kind }
+    }
+}
+impl From<ProbeError> for TeamsEdgeError {
+    fn from(source: ProbeError) -> Self {
+        Self {
+            kind: source.into(),
+        }
+    }
+}
+impl From<reqwest::Error> for TeamsEdgeError {
+    fn from(source: reqwest::Error) -> Self {
+        Self {
+            kind: source.into(),
+        }
+    }
+}
+impl From<url::ParseError> for TeamsEdgeError {
+    fn from(source: url::ParseError) -> Self {
+        Self {
+            kind: source.into(),
+        }
+    }
+}
+impl From<serde_json::Error> for TeamsEdgeError {
+    fn from(source: serde_json::Error) -> Self {
+        Self {
+            kind: source.into(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 /// Failure at the Teams authentication, metadata, token, or reply boundary.
-pub enum TeamsEdgeError {
+pub enum TeamsEdgeErrorKind {
+    /// Teams authentication or correlation failed.
     #[error("teams authentication or correlation failed")]
     Probe(#[from] ProbeError),
+    /// Microsoft HTTP request failed.
     #[error("microsoft HTTP request failed")]
     Http(#[from] reqwest::Error),
+    /// Microsoft URL is invalid.
     #[error("microsoft URL is invalid")]
     Url(#[from] url::ParseError),
+    /// Token endpoint cannot be constructed.
     #[error("token endpoint cannot be constructed")]
     InvalidTokenEndpoint,
+    /// OpenID metadata has no JWKS URI.
     #[error("openID metadata has no JWKS URI")]
     MissingJwksUri,
+    /// OpenID metadata supplied an untrusted JWKS URI.
     #[error("openID metadata supplied an untrusted JWKS URI")]
     InvalidJwksUri,
+    /// OpenID metadata JSON is invalid.
     #[error("openID metadata JSON is invalid")]
     MetadataJson(#[from] serde_json::Error),
+    /// Teams metadata response exceeds its size limit.
     #[error("teams metadata response exceeds its size limit")]
     MetadataTooLarge,
+    /// Teams metadata response redirected to an untrusted origin.
     #[error("teams metadata response redirected to an untrusted origin")]
     MetadataRedirect,
 }
@@ -485,7 +551,12 @@ mod tests {
                 NOW,
             )
             .await;
-        assert!(matches!(result, Err(TeamsEdgeError::MetadataTooLarge)));
+        assert!(matches!(
+            result,
+            Err(TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::MetadataTooLarge
+            })
+        ));
         server.abort();
     }
 
@@ -556,7 +627,12 @@ mod tests {
                 NOW,
             )
             .await;
-        assert!(matches!(result, Err(TeamsEdgeError::MetadataRedirect)));
+        assert!(matches!(
+            result,
+            Err(TeamsEdgeError {
+                kind: TeamsEdgeErrorKind::MetadataRedirect
+            })
+        ));
         server.abort();
     }
 
@@ -617,6 +693,7 @@ mod tests {
         );
         let edge_for_legacy = edge.clone();
         let edge_for_poison = edge.clone();
+        let edge_for_failures = edge.clone();
         let authorization = signed_authorization("https://connector.test/");
 
         let queue_dir = TempDir::new().expect("create queue directory");
@@ -646,8 +723,8 @@ mod tests {
             .expect_err("admission fails without a bound live resident");
         assert!(matches!(
             unavailable,
-            crate::teams::runtime::TeamsRuntimeError::Resident(message)
-                if message.contains("no exact live resident route")
+            crate::teams::runtime::TeamsRuntimeError { kind: crate::teams::TeamsRuntimeErrorKind::Resident(message) }
+                if matches!(message.kind, crate::teams::delivery::TeamsDeliveryErrorKind::RouteUnavailable(_))
         ));
         assert_eq!(queue.status().await.queued, 0);
 
@@ -661,8 +738,8 @@ mod tests {
             .expect_err("admission fails before the live consumer registers");
         assert!(matches!(
             unavailable,
-            crate::teams::runtime::TeamsRuntimeError::Resident(message)
-                if message.contains("no exact live resident route")
+            crate::teams::runtime::TeamsRuntimeError { kind: crate::teams::TeamsRuntimeErrorKind::Resident(message) }
+                if matches!(message.kind, crate::teams::delivery::TeamsDeliveryErrorKind::RouteUnavailable(_))
         ));
         assert_eq!(queue.status().await.queued, 0);
 
@@ -795,7 +872,9 @@ mod tests {
             .expect_err("reply handle is single-use");
         assert!(matches!(
             replay,
-            crate::teams::runtime::TeamsRuntimeError::UnknownReplyHandle
+            crate::teams::runtime::TeamsRuntimeError {
+                kind: crate::teams::TeamsRuntimeErrorKind::UnknownReplyHandle
+            }
         ));
 
         queue
@@ -839,9 +918,11 @@ mod tests {
             .expect_err("fixture Connector returns an error after recording POST");
         assert!(matches!(
             uncertain,
-            crate::teams::runtime::TeamsRuntimeError::ReplyOutcomeUncertain(TeamsEdgeError::Http(
-                _
-            ))
+            crate::teams::runtime::TeamsRuntimeError {
+                kind: crate::teams::TeamsRuntimeErrorKind::ReplyOutcomeUncertain(TeamsEdgeError {
+                    kind: TeamsEdgeErrorKind::Http(_)
+                })
+            }
         ));
         assert!(matches!(
             bridge
@@ -850,7 +931,9 @@ mod tests {
                     "must not resend"
                 )
                 .await,
-            Err(crate::teams::runtime::TeamsRuntimeError::UnknownReplyHandle)
+            Err(crate::teams::runtime::TeamsRuntimeError {
+                kind: crate::teams::TeamsRuntimeErrorKind::UnknownReplyHandle
+            })
         ));
         assert_eq!(fixture.replies.lock().expect("replies lock").len(), 2);
 
@@ -860,9 +943,13 @@ mod tests {
             .expect_err("tenant denial stops the edge");
         assert!(matches!(
             error,
-            crate::teams::runtime::TeamsRuntimeError::Edge(TeamsEdgeError::Probe(
-                ProbeError::TenantDenied
-            ))
+            crate::teams::runtime::TeamsRuntimeError {
+                kind: crate::teams::TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
+                    kind: TeamsEdgeErrorKind::Probe(ProbeError {
+                        kind: crate::teams::ProbeErrorKind::TenantDenied
+                    })
+                })
+            }
         ));
         assert_eq!(
             fixture.token_forms.lock().expect("token forms lock").len(),
@@ -933,7 +1020,9 @@ mod tests {
             .expect_err("ambiguous legacy label cannot be a resident route");
         assert!(matches!(
             denied,
-            crate::teams::runtime::TeamsRuntimeError::Resident(_)
+            crate::teams::runtime::TeamsRuntimeError {
+                kind: crate::teams::TeamsRuntimeErrorKind::Resident(_)
+            }
         ));
         assert_eq!(legacy_queue.status().await.queued, 0);
         let mut headers = HeaderMap::new();
@@ -1037,8 +1126,9 @@ mod tests {
             .expect_err("poisoned registry must return a tool error");
         assert!(matches!(
             reply_error,
-            crate::teams::runtime::TeamsRuntimeError::ReplyAuthority(message)
-                if message == "reply registry lock poisoned"
+            crate::teams::runtime::TeamsRuntimeError {
+                kind: crate::teams::TeamsRuntimeErrorKind::RegistryPoisoned
+            }
         ));
         assert_eq!(
             fixture.token_forms.lock().expect("token forms lock").len(),
@@ -1094,7 +1184,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(malformed_receipt, crate::teams::runtime::TeamsRuntimeError::ReplyOutcomeUncertain(TeamsEdgeError::Http(error)) if error.is_decode())
+            matches!(malformed_receipt, crate::teams::runtime::TeamsRuntimeError { kind: crate::teams::TeamsRuntimeErrorKind::ReplyOutcomeUncertain(TeamsEdgeError { kind: TeamsEdgeErrorKind::Http(error) }) } if error.is_decode())
         );
         assert_eq!(fixture.replies.lock().unwrap().len(), 3);
         assert_eq!(
@@ -1106,7 +1196,9 @@ mod tests {
             bridge
                 .reply(&invalid_receipt_handle, "must not retry malformed receipt")
                 .await,
-            Err(crate::teams::runtime::TeamsRuntimeError::UnknownReplyHandle)
+            Err(crate::teams::runtime::TeamsRuntimeError {
+                kind: crate::teams::TeamsRuntimeErrorKind::UnknownReplyHandle
+            })
         ));
         assert_eq!(fixture.replies.lock().unwrap().len(), 3);
         assert_eq!(fixture.token_forms.lock().unwrap().len(), 3);
@@ -1121,7 +1213,396 @@ mod tests {
                 .get(invalid_receipt_handle.as_str())
                 .is_none()
         );
+        for outcome in [
+            SinkFailure::Duplicate,
+            SinkFailure::Rejected,
+            SinkFailure::CommittedUncertain,
+            SinkFailure::CleanupFailure,
+        ] {
+            let directory = TempDir::new().unwrap();
+            let path = camino::Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+            let failed_bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
+                edge_for_failures.clone(),
+                crate::teams::delivery::TeamsDelivery::new(FailingSink {
+                    path: path.clone(),
+                    outcome,
+                }),
+                &path,
+            )
+            .await
+            .unwrap();
+            let result = failed_bridge
+                .admit(
+                    &authorization,
+                    &activity_with_id(TENANT_ID, "classified/admission"),
+                    NOW,
+                )
+                .await;
+            let state_file = path.join("teams-reply-authorities.json");
+            match outcome {
+                SinkFailure::Duplicate => {
+                    result.unwrap();
+                    let state: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(state_file).unwrap()).unwrap();
+                    assert_eq!(state["pending"].as_object().unwrap().len(), 0);
+                }
+                SinkFailure::Rejected => {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(&error.kind, crate::teams::TeamsRuntimeErrorKind::Resident(source) if matches!(&source.kind, crate::teams::delivery::TeamsDeliveryErrorKind::Storage(cause) if cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)))
+                    );
+                    assert_eq!(error.to_string(), "resident delivery failed");
+                    let state: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(state_file).unwrap()).unwrap();
+                    assert_eq!(state["pending"].as_object().unwrap().len(), 0);
+                }
+                SinkFailure::CommittedUncertain => {
+                    let error = result.unwrap_err();
+                    assert!(matches!(
+                        error.kind,
+                        crate::teams::TeamsRuntimeErrorKind::ResidentCommittedUncertain(_)
+                    ));
+                    let state: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(state_file).unwrap()).unwrap();
+                    let pending = state["pending"].as_object().unwrap();
+                    assert_eq!(pending.len(), 1);
+                    let handle =
+                        crate::teams::ReplyHandle::parse(pending.keys().next().unwrap()).unwrap();
+                    assert!(
+                        failed_bridge
+                            .reply(&handle, "retained after uncertain admission")
+                            .await
+                            .is_ok()
+                    );
+                }
+                SinkFailure::CleanupFailure => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        "resident delivery rejected and authority cleanup failed"
+                    );
+                    let crate::teams::TeamsRuntimeErrorKind::AdmissionCleanup { delivery, cleanup } =
+                        error.kind
+                    else {
+                        panic!("both independent failures must survive")
+                    };
+                    assert!(
+                        matches!(delivery.kind, crate::teams::delivery::TeamsDeliveryErrorKind::Storage(source) if source.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied))
+                    );
+                    assert!(matches!(
+                        cleanup.kind,
+                        crate::teams::runtime::AuthorityCleanupErrorKind::Rejected(
+                            crate::teams::ReplyStoreError {
+                                kind: crate::teams::ReplyStoreErrorKind::Io(_)
+                            }
+                        )
+                    ));
+                    let state: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(state_file.with_extension("before-cleanup")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(state["pending"].as_object().unwrap().len(), 1);
+                }
+            }
+        }
+        assert_authority_commit_phases(edge_for_failures, &authorization, &fixture).await;
         server.abort();
+    }
+
+    #[derive(Clone, Copy)]
+    enum SinkFailure {
+        Duplicate,
+        Rejected,
+        CommittedUncertain,
+        CleanupFailure,
+    }
+
+    struct FailingSink {
+        path: camino::Utf8PathBuf,
+        outcome: SinkFailure,
+    }
+
+    impl crate::teams::delivery::TeamsEventSink for FailingSink {
+        fn deliver<'a>(
+            &'a self,
+            _event: crate::teams::delivery::TeamsResidentEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::teams::delivery::TeamsDeliveryReceipt,
+                            crate::teams::delivery::TeamsDeliveryError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                if matches!(self.outcome, SinkFailure::Duplicate) {
+                    return Ok(crate::teams::delivery::TeamsDeliveryReceipt::Duplicate);
+                }
+                if matches!(self.outcome, SinkFailure::CleanupFailure) {
+                    let file = self.path.join("teams-reply-authorities.json");
+                    std::fs::rename(&file, file.with_extension("before-cleanup")).unwrap();
+                    std::fs::create_dir(&file).unwrap();
+                }
+                let error = crate::teams::delivery::TeamsDeliveryError {
+                    kind: crate::teams::delivery::TeamsDeliveryErrorKind::Storage(Box::new(
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "private delivery cause sentinel",
+                        ),
+                    )),
+                };
+                if matches!(self.outcome, SinkFailure::CommittedUncertain) {
+                    Ok(
+                        crate::teams::delivery::TeamsDeliveryReceipt::CommittedDurabilityUncertain(
+                            error,
+                        ),
+                    )
+                } else {
+                    Err(error)
+                }
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum StoreFaultOutcome {
+        Pass,
+        DuplicateAfterRename,
+        RejectedAfterRename,
+    }
+
+    struct StoreFaultSink {
+        store: Arc<std::sync::OnceLock<crate::teams::reply_store::AsyncTeamsReplyStore>>,
+        outcome: StoreFaultOutcome,
+        handle: Arc<std::sync::OnceLock<crate::teams::ReplyHandle>>,
+    }
+
+    impl crate::teams::delivery::TeamsEventSink for StoreFaultSink {
+        fn deliver<'a>(
+            &'a self,
+            event: crate::teams::delivery::TeamsResidentEvent,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::teams::delivery::TeamsDeliveryReceipt,
+                            crate::teams::delivery::TeamsDeliveryError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                assert!(self.handle.set(event.reply_handle).is_ok());
+                if matches!(self.outcome, StoreFaultOutcome::Pass) {
+                    return Ok(crate::teams::delivery::TeamsDeliveryReceipt::Committed);
+                }
+                self.store
+                    .get()
+                    .unwrap()
+                    .set_persist_failure_for_test(
+                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
+                        false,
+                    )
+                    .await;
+                match self.outcome {
+                    StoreFaultOutcome::Pass => unreachable!(),
+                    StoreFaultOutcome::DuplicateAfterRename => {
+                        Ok(crate::teams::delivery::TeamsDeliveryReceipt::Duplicate)
+                    }
+                    StoreFaultOutcome::RejectedAfterRename => {
+                        Err(crate::teams::delivery::TeamsDeliveryError {
+                            kind: crate::teams::delivery::TeamsDeliveryErrorKind::Storage(
+                                Box::new(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "retained admission failure",
+                                )),
+                            ),
+                        })
+                    }
+                }
+            })
+        }
+    }
+
+    async fn stored_handle(path: &camino::Utf8Path) -> crate::teams::ReplyHandle {
+        let state: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(path.join("teams-reply-authorities.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let pending = state["pending"].as_object().unwrap();
+        assert_eq!(pending.len(), 1);
+        crate::teams::ReplyHandle::parse(pending.keys().next().unwrap()).unwrap()
+    }
+
+    async fn assert_authority_commit_phases(
+        edge: TeamsEdge<ClientSecretTokenProvider>,
+        authorization: &str,
+        fixture: &FixtureState,
+    ) {
+        for prior_commit in [false, true] {
+            let directory = TempDir::new().unwrap();
+            let path = camino::Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+            let slot = Arc::new(std::sync::OnceLock::new());
+            let captured_handle = Arc::new(std::sync::OnceLock::new());
+            let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
+                edge.clone(),
+                crate::teams::delivery::TeamsDelivery::new(StoreFaultSink {
+                    store: slot.clone(),
+                    handle: captured_handle.clone(),
+                    outcome: StoreFaultOutcome::Pass,
+                }),
+                &path,
+            )
+            .await
+            .unwrap();
+            let store = bridge.authority_store_for_test();
+            assert!(slot.set(store.clone()).is_ok());
+            let before_sends = fixture.replies.lock().unwrap().len();
+            if prior_commit {
+                store
+                    .set_persist_failure_for_test(
+                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
+                        true,
+                    )
+                    .await;
+                let mint = bridge
+                    .admit(
+                        authorization,
+                        &activity_with_id(TENANT_ID, "mint/uncertain"),
+                        NOW,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(mint.kind, crate::teams::TeamsRuntimeErrorKind::AuthorityCommittedUncertain { operation: crate::teams::runtime::ReplyAuthorityOperation::Mint, source } if source.kind() == std::io::ErrorKind::Other)
+                );
+            } else {
+                bridge
+                    .admit(
+                        authorization,
+                        &activity_with_id(TENANT_ID, "take/uncertain"),
+                        NOW,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .set_persist_failure_for_test(
+                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
+                        false,
+                    )
+                    .await;
+            }
+            let handle = stored_handle(&path).await;
+            let error = bridge
+                .reply(&handle, "must not send before durable consume")
+                .await
+                .unwrap_err();
+            if prior_commit {
+                assert!(
+                    matches!(error.kind, crate::teams::TeamsRuntimeErrorKind::ReplyAuthority(crate::teams::ReplyStoreError { kind: crate::teams::ReplyStoreErrorKind::DurabilityUncertain(source) }) if source.kind() == std::io::ErrorKind::Other)
+                );
+            } else {
+                assert!(
+                    matches!(error.kind, crate::teams::TeamsRuntimeErrorKind::AuthorityCommittedUncertain { operation: crate::teams::runtime::ReplyAuthorityOperation::Consume, source } if source.kind() == std::io::ErrorKind::Other)
+                );
+            }
+            assert_eq!(fixture.replies.lock().unwrap().len(), before_sends);
+            store.set_persist_failure_for_test(None, false).await;
+            let recovered = bridge
+                .reply(&handle, "safe only after rejected consumption")
+                .await;
+            if prior_commit {
+                assert_eq!(
+                    recovered.unwrap().outgoing_activity_id.as_str(),
+                    "outgoing-activity-id"
+                );
+                assert_eq!(fixture.replies.lock().unwrap().len(), before_sends + 1);
+            } else {
+                assert!(matches!(
+                    recovered,
+                    Err(crate::teams::runtime::TeamsRuntimeError {
+                        kind: crate::teams::TeamsRuntimeErrorKind::UnknownReplyHandle
+                    })
+                ));
+                assert_eq!(fixture.replies.lock().unwrap().len(), before_sends);
+            }
+        }
+        for outcome in [
+            StoreFaultOutcome::DuplicateAfterRename,
+            StoreFaultOutcome::RejectedAfterRename,
+        ] {
+            let directory = TempDir::new().unwrap();
+            let path = camino::Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+            let slot = Arc::new(std::sync::OnceLock::new());
+            let captured_handle = Arc::new(std::sync::OnceLock::new());
+            let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
+                edge.clone(),
+                crate::teams::delivery::TeamsDelivery::new(StoreFaultSink {
+                    store: slot.clone(),
+                    handle: captured_handle.clone(),
+                    outcome,
+                }),
+                &path,
+            )
+            .await
+            .unwrap();
+            let store = bridge.authority_store_for_test();
+            assert!(slot.set(store.clone()).is_ok());
+            let before_sends = fixture.replies.lock().unwrap().len();
+            let error = bridge
+                .admit(
+                    authorization,
+                    &activity_with_id(TENANT_ID, "cleanup/uncertain"),
+                    NOW,
+                )
+                .await
+                .unwrap_err();
+            match outcome {
+                StoreFaultOutcome::DuplicateAfterRename => assert!(
+                    matches!(error.kind, crate::teams::TeamsRuntimeErrorKind::AuthorityCommittedUncertain { operation: crate::teams::runtime::ReplyAuthorityOperation::Discard, source } if source.kind() == std::io::ErrorKind::Other)
+                ),
+                StoreFaultOutcome::RejectedAfterRename => {
+                    let crate::teams::TeamsRuntimeErrorKind::AdmissionCleanup { delivery, cleanup } =
+                        error.kind
+                    else {
+                        panic!("retain both delivery and cleanup failures")
+                    };
+                    assert!(
+                        matches!(delivery.kind, crate::teams::delivery::TeamsDeliveryErrorKind::Storage(source) if source.downcast_ref::<std::io::Error>().is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied))
+                    );
+                    assert!(
+                        matches!(cleanup.kind, crate::teams::runtime::AuthorityCleanupErrorKind::CommittedDurabilityUncertain(source) if source.kind() == std::io::ErrorKind::Other)
+                    );
+                }
+                StoreFaultOutcome::Pass => unreachable!(),
+            }
+            assert_eq!(fixture.replies.lock().unwrap().len(), before_sends);
+            let state: serde_json::Value = serde_json::from_slice(
+                &tokio::fs::read(path.join("teams-reply-authorities.json"))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(state["pending"].as_object().unwrap().len(), 0);
+            store.set_persist_failure_for_test(None, false).await;
+            let reopened =
+                crate::teams::reply_store::AsyncTeamsReplyStore::load(&path, fixture_policy())
+                    .await
+                    .unwrap();
+            let handle = captured_handle.get().unwrap().clone();
+            assert!(matches!(
+                reopened.get(handle, chrono::Utc::now()).await,
+                Err(crate::teams::ReplyStoreError {
+                    kind: crate::teams::ReplyStoreErrorKind::UnknownHandle
+                })
+            ));
+        }
     }
 
     fn fixture_policy() -> AdmissionPolicy {
