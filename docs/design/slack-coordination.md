@@ -67,4 +67,4 @@ Umbrella [566](https://forgejo.svc.echoes/lacuna/dione/issues/566) tracks the co
 - [V09. Serve managed installations through shared-app HTTP ingress](https://forgejo.svc.echoes/lacuna/dione/issues/575). Branch `slack-v09-http-ingress` targets `slack-v08-managed-workspaces`.
 - [V10. Install and maintain the shared app through OAuth](https://forgejo.svc.echoes/lacuna/dione/issues/576). Branch `slack-v10-oauth` targets `slack-v09-http-ingress`.
 
-The root planning PR will be linked here after publication. Its merge must not close these implementation cards.
+Root planning [PR #577](https://forgejo.svc.echoes/lacuna/dione/pulls/577) targets `main` from `slack`. It contains planning documentation and must not close the implementation cards. The initial publication head was `635a2761b9e63158f508ab7e4d46d6067c0e1497`; read the PR for its current head before adopting work.
