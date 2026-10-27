@@ -15,7 +15,7 @@ Tests alone are not sufficient verification. A PR is verified only when its unit
 
 Read the archived [architecture](../docs/design/slack-integration.md) for context and the [canonical live coordination index](../docs/design/slack-coordination.md) for verified issue links, adoption, custody, and status. Keep implementation issues in backlog until actual adoption and implementation. A documentation PR does not close an implementation issue.
 
-The operator plans to ask Syne to open a Lacuna lane. Record its URL and the designated integration coordinator on the umbrella when available. Stable construct/team identity is separate from its replaceable session. Every team follows the same issue adoption and handoff protocol. No team may infer exclusive custody or topology authority from a label or shared forge account.
+Syne opened [Trundle coordination lane #59](https://forgejo.svc.echoes/lacuna/trundle/issues/59), linked both ways with Dione #566. It is queued and reuses the ten existing implementation cards. Source plan approval, integration coordinator designation, and gated V01 adoption remain pending. Stable construct/team identity is separate from its replaceable session. Every team follows the same issue adoption and handoff protocol. No team may infer exclusive custody or topology authority from a label or shared forge account.
 
 ## Program checklist
 

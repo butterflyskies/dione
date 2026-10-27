@@ -18,7 +18,7 @@ Dione uses the `slack` project label with the same `status/backlog` and `status/
 
 ## Coordinate across construct teams
 
-The operator intends to ask Syne to open a Lacuna lane for these issues and PRs. The lane has not been created or linked by this publication. Once it exists, record its canonical URL on the umbrella and link the umbrella from the lane. Issue state and evidence remain in Forgejo; lane discussion does not silently replace the accepted scope.
+Syne opened [Trundle coordination lane #59](https://forgejo.svc.echoes/lacuna/trundle/issues/59), linked both ways with [Dione umbrella #566](https://forgejo.svc.echoes/lacuna/dione/issues/566). The lane reuses implementation cards #567-576. At this update it is queued, with no integration coordinator or implementation adopter assigned. Source plan approval, coordinator designation, and V01 adoption after its gates remain pending. Issue state and evidence remain in Forgejo; lane discussion does not silently replace the accepted scope. This lane does not change Iris's four-row Manual Trundle report or establish Rust-admitted execution.
 
 Name a stable construct or team identity in every adoption, separately from its replaceable session or thread. Record the designated integration coordinator on the umbrella. Do not assume this Codex session owns the program or that Syne is the integration coordinator merely because she opens a lane.
 
