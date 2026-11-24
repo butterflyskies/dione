@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- Update Tokio to 1.53.3 to address the Unix `AsyncFd` I/O-safety advisory
+  RUSTSEC-2026-0386.
+
+### Changed
+
+- Reorganize the README around first-time setup, move detailed configuration
+  and delivery contracts to the operator reference, and use locked dependencies
+  in the source-install quick start.
+
+## [0.87.0]
+
+### Added
+
+- Pin outbound evidence locators per seat with `[delivery] evidence_marker_version`
+  (`"v2"` or `"v3"`). Omission remains concretely V3; reading older formats and
+  the independent evidence enable switch are unchanged.
+
+## [0.86.1]
+
+### Added
+
+- Log Teams ingress rejection categories, remediation and validated IIS request
+  correlation IDs without credentials, Activity content or raw error values.
+- Pin the Teams SDK v2.1.1 compatibility target and a synthetic personal-message
+  fixture that protects the current scoped authentication and reply contract.
+
+## [0.86.0]
+
+### Added
+
+- Add `channel_effective_audience` to enumerate a bounded observed channel
+  audience using the existing permission evaluator. Return viewer identities,
+  unresolved permissions, census completeness, and observation times without
+  treating partial member reads or private-thread uncertainty as denial.
+
+## [0.85.1]
+
+### Fixed
+
+- Wait for owned binding publication and completion in the cancellation test
+  instead of imposing two-second disk I/O deadlines.
+
 ## [0.85.0]
 
 ### Changed
