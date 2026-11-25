@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Limit the published crate to `src/` and the README with an explicit
+  `include` list. Tests, fixtures, docs, audit logs and CI scripts are no
+  longer packaged; the crate drops from 436 files to 215.
+
+## [0.87.2]
+
+### Changed
+
+- Use an invented construct name and invented Discord IDs in test fixtures and
+  configuration examples instead of real ones.
+
 ## [0.87.1]
 
 ### Security
