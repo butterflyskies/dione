@@ -453,6 +453,23 @@ before claiming that the server enforces these requirements.
 For pre-PR review, consult the group's pinned design principles and review
 lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
 
+### Integration branches and versions
+
+A large feature lands through an integration branch named after it, such as
+`slack` or `teams`. Each slice opens a PR into that branch, and the branch
+reaches `main` through one PR. To give slice PRs CI, add the branch to the
+`pull_request` branch lists in `.forgejo/workflows/linux.yml` and
+`.forgejo/workflows/release-hygiene.yml`, and to the matching assertion in
+`tests/public_package.rs`.
+
+A version number is not stable until it lands on `main`, because another PR
+can take it first. Until then, use a SemVer pre-release of the next `main`
+version that ends in the branch name and a counter, for example
+`0.87.4-teams.1`. Release hygiene still applies inside the branch: each slice
+that changes `src/` raises the counter above its base branch's version, and
+its `CHANGELOG.md` heading uses the same pre-release version. The PR that
+merges the integration branch into `main` sets the next stable version.
+
 ---
 
 ## Task completion checklist
