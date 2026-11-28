@@ -5,12 +5,15 @@ name: Forgejo Linux CI
 # This mirrors the Linux build from GitHub CI, but omits GitHub's macOS runner,
 # release creation, and package publishing. The main-only tag job follows the
 # eight checks and checks the version and changelog bump before tagging.
+# Pushes to the slack integration branch build release binaries and upload
+# them as a run artifact so peers can try the branch before it reaches main.
 on:
   push:
-    branches: [main]
+    branches: [main, slack]
   pull_request:
     branches:
       - main
+      - slack
       - refactor/vertical-slices
       - refactor/teams-identities-publication
       - fix/reply-secure-publication
@@ -192,6 +195,16 @@ jobs:
       - name: Check release binary
         if: ${{ forgejo.event_name != 'pull_request' }}
         run: ./target/release/dione --version
+      - name: Upload integration-branch binaries
+        if: ${{ forgejo.event_name == 'push' && forgejo.ref == 'refs/heads/slack' }}
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: dione-slack-${{ forgejo.sha }}-linux-x86_64
+          path: |
+            target/release/dione
+            target/release/dione-send
+          if-no-files-found: error
+          retention-days: 30
 
   audit:
     name: Dependency audit
