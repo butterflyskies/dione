@@ -5,7 +5,7 @@ name: Release Hygiene
 # code beyond this fixed metadata check.
 on:
   push:
-    branches: [main, slack]
+    branches: [main]
   pull_request:
     branches:
       - main
