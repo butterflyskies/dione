@@ -285,7 +285,7 @@ async fn harness_session_errors_preserve_sources_and_teams_capability() {
     };
     assert_eq!(
         error.to_string(),
-        "resident Teams ingress requires a prepared Codex or OMP session"
+        "resident Teams or Slack ingress requires a prepared Codex or OMP session"
     );
     assert!(matches!(
         error.kind,
@@ -406,7 +406,7 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
     ));
     assert_eq!(
         error.to_string(),
-        "resident Teams ingress requires a prepared Codex or OMP session"
+        "resident Teams or Slack ingress requires a prepared Codex or OMP session"
     );
     let process = CancellationToken::new();
     let running = session

@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use super::SecretEnvironmentError;
-use super::{StartupErrorKind, drain_shutdown, prepare_teams, validate_teams_control};
+use super::{
+    StartupErrorKind, drain_shutdown, prepare_slack, prepare_teams, validate_teams_control,
+};
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
     HarnessSessionErrorKind,
@@ -65,6 +67,7 @@ async fn assert_shutdown_drains(fail: bool) {
     };
     let mut drain = tokio::spawn(drain_shutdown(
         Some(teams),
+        None,
         Some(resident),
         mcp,
         replies,
@@ -201,7 +204,7 @@ async fn startup_teams_capability_precedes_required_environment() {
     assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
     assert_eq!(
         error.to_string(),
-        "resident Teams ingress requires a prepared Codex or OMP session"
+        "resident Teams or Slack ingress requires a prepared Codex or OMP session"
     );
 }
 
@@ -413,4 +416,73 @@ fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
         )
         .is_ok()
     );
+}
+
+#[tokio::test]
+async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident_harness() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+    let config = crate::config::SlackConfig::default();
+    let absent = prepare_slack(&HarnessSession::claude(), &state, &config, |key| {
+        assert_eq!(key, "SLACK_APP_TOKEN");
+        Err(VarError::NotPresent)
+    })
+    .await
+    .unwrap();
+    assert!(absent.is_none());
+    let values = BTreeMap::from([("SLACK_APP_TOKEN", "xapp-test")]);
+    let missing = prepare_slack(&HarnessSession::claude(), &state, &config, |key| {
+        environment(&values, key)
+    })
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(missing.kind, StartupErrorKind::SlackBotToken(_)));
+    let values = BTreeMap::from([
+        ("SLACK_APP_TOKEN", "xapp-test"),
+        ("SLACK_BOT_TOKEN", "xoxb-test"),
+    ]);
+    let unsupported = prepare_slack(&HarnessSession::claude(), &state, &config, |key| {
+        environment(&values, key)
+    })
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(unsupported.kind, StartupErrorKind::Harness(_)));
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+}
+
+#[test]
+fn slack_config_keeps_native_ids_and_rejects_other_shapes() {
+    let config: crate::config::Config = toml::from_str(
+        "[slack]\nallowed_channels = ['C0123ABCD']\nallowed_users = ['U0123ABCD']\nadmins = ['W0456EFGH']",
+    )
+    .unwrap();
+    let policy = config.slack.policy();
+    assert_eq!(
+        policy.allowed_channels.iter().next().unwrap().as_str(),
+        "C0123ABCD"
+    );
+    assert_eq!(
+        policy.allowed_users.iter().next().unwrap().as_str(),
+        "U0123ABCD"
+    );
+    assert_eq!(policy.admins.iter().next().unwrap().as_str(), "W0456EFGH");
+    assert!(
+        crate::config::Config::default()
+            .slack
+            .policy()
+            .allowed_users
+            .is_empty()
+    );
+    for invalid in [
+        "[slack]\nallowed_channels = ['general']",
+        "[slack]\nallowed_users = [42]",
+        "[slack]\nallowed_user = ['U1']",
+    ] {
+        assert!(
+            toml::from_str::<crate::config::Config>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
 }

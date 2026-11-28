@@ -2,7 +2,9 @@
 use super::*;
 use crate::{
     durable::{PersistFailure, QueueCodec},
-    teams::{ActivityId, BotId, ConversationId, ReplyHandle, TenantId},
+    teams::{
+        ActivityId, BotId, ConversationId, ReplyHandle, TenantId, delivery::TeamsResidentEvent,
+    },
     timestamp::Timestamp,
 };
 use camino::Utf8PathBuf;
@@ -13,12 +15,12 @@ use tokio::{
     time::timeout,
 };
 
-fn event(activity: &str) -> TeamsResidentEvent {
+fn event(activity: &str) -> ResidentEvent {
     let tenant_id: TenantId = "tenant".parse().unwrap();
     let bot_id: BotId = "bot".parse().unwrap();
     let conversation_id: ConversationId = "19:conversation@thread.v2".parse().unwrap();
     let message_id: ActivityId = activity.parse().unwrap();
-    TeamsResidentEvent {
+    ResidentEvent::Teams(TeamsResidentEvent {
         provider_key: ProviderEventKey::teams(
             tenant_id.clone(),
             bot_id.clone(),
@@ -34,7 +36,7 @@ fn event(activity: &str) -> TeamsResidentEvent {
         bot_id,
         reply_handle: ReplyHandle::generate(),
         timestamp: Timestamp::now(),
-    }
+    })
 }
 fn path(directory: &TempDir) -> Utf8PathBuf {
     Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap()
@@ -630,7 +632,7 @@ fn codec_rejects_public_records_and_mismatched_native_replay_identity() {
     snapshot.entries[0].visibility = crate::durable::EntryVisibility::ResidentOnly;
     let valid = OmpCodec.encode(&snapshot).unwrap();
     assert_eq!(OmpCodec.decode(&valid).unwrap().entries.len(), 1);
-    snapshot.entries[0].replay_keys = vec![event("different").provider_key];
+    snapshot.entries[0].replay_keys = vec![event("different").provider_key()];
     assert!(OmpCodec.encode(&snapshot).is_err());
 }
 
@@ -909,4 +911,70 @@ fn fenced_recovery_wire_has_exact_private_discriminants_and_no_bound_field() {
         serde_json::to_value(BindingRecovery::Unavailable).unwrap(),
         json!({"state":"unavailable"})
     );
+}
+
+#[test]
+fn slack_events_persist_and_project_with_their_reply_handle() {
+    let message = crate::slack::SlackMessage {
+        team_id: "T1".parse().unwrap(),
+        channel_id: "D1".parse().unwrap(),
+        user_id: "U1".parse().unwrap(),
+        surface: crate::slack::SlackSurface::DirectMessage,
+        message_ts: "1700000000.000100".parse().unwrap(),
+        thread_ts: "1700000000.000100".parse().unwrap(),
+        revision: crate::slack::SlackRevision::Posted,
+        text: "hello from Slack".into(),
+        is_admin: true,
+    };
+    let reply_handle = crate::slack::SlackReplyHandle::parse("slack-e30.AA").unwrap();
+    let payload = OmpPayload::from_event(ResidentEvent::Slack(
+        crate::slack::delivery::SlackResidentEvent {
+            message: message.clone(),
+            reply_handle,
+            timestamp: Timestamp::now(),
+        },
+    ))
+    .unwrap();
+    assert_eq!(payload.key(), message.key());
+    let mut snapshot = crate::durable::QueueSnapshot::default();
+    snapshot.entries.push_back(crate::durable::state::Entry {
+        id: crate::durable::EventId::new(0),
+        replay_keys: vec![payload.key()],
+        payload: payload.clone(),
+        consumer_id: Some(crate::durable::ConsumerId::parse("omp-1").unwrap()),
+        endpoint: Some(crate::durable::EndpointId::new("saved-one").unwrap()),
+        visibility: crate::durable::EntryVisibility::ResidentOnly,
+        deferrable: false,
+        deferred_until: None,
+        lease: None,
+    });
+    let restored = OmpCodec
+        .decode(&OmpCodec.encode(&snapshot).unwrap())
+        .unwrap();
+    assert_eq!(restored.entries[0].payload.key(), message.key());
+    let frame = Frame {
+        binding: OmpBinding {
+            session_id: SavedSessionId::parse("saved-one").unwrap(),
+            binding_id: BindingId::generate(),
+        },
+        event: LeasedEvent {
+            event_id: crate::durable::EventId::new(7),
+            delivery_token: DeliveryToken::parse("lease").unwrap(),
+            lease_expires_at: Utc::now(),
+            consumer_id: crate::durable::ConsumerId::parse("omp-1").unwrap(),
+            payload,
+        },
+    };
+    let wire = notification(frame);
+    assert_eq!(wire["params"]["content"], "hello from Slack");
+    let meta = &wire["params"]["meta"];
+    assert_eq!(meta["provider"], "slack");
+    assert_eq!(meta["channel_id"], "D1");
+    assert_eq!(meta["surface"], "direct_message");
+    assert_eq!(meta["thread_ts"], "1700000000.000100");
+    assert_eq!(meta["reply_handle"], "slack-e30.AA");
+    assert_eq!(meta["is_admin"], true);
+    assert_eq!(meta["event_id"], "7");
+    assert_eq!(meta["delivery_token"], "lease");
+    assert_eq!(meta["mcp_session_id"], "saved-one");
 }

@@ -2,6 +2,7 @@
 
 use crate::{
     codex::{CodexEventQueue, LiveAdmissionOutcome, LiveQueueErrorKind},
+    delivery::ResidentEvent,
     durable::{AdmissionOutcome, QueueErrorKind},
     harness::omp_session::{OmpAdmission, OmpSessionError, OmpSessionErrorKind},
     teams::delivery::{
@@ -36,7 +37,7 @@ impl TeamsEventSink for OmpTeamsAdmission {
     ) -> Pin<Box<dyn Future<Output = Result<TeamsAdmissionOutcome, TeamsDeliveryError>> + Send + 'a>>
     {
         Box::pin(async move {
-            match self.admission.enqueue(event).await {
+            match self.admission.enqueue(ResidentEvent::Teams(event)).await {
                 Ok(AdmissionOutcome::Committed) => Ok(TeamsAdmissionOutcome::Committed),
                 Ok(AdmissionOutcome::Duplicate) => Ok(TeamsAdmissionOutcome::Duplicate),
                 Ok(AdmissionOutcome::CommittedDurabilityUncertain(source)) => Ok(

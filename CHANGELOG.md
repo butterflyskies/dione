@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.1]
+
+### Added
+
+- Slack provider over Socket Mode (#785). Setting `SLACK_APP_TOKEN` and
+  `SLACK_BOT_TOKEN` connects one workspace. Dione answers mentions in
+  `[slack] allowed_channels` and DMs from `allowed_users` and `admins`, and
+  denies unknown senders, other workspaces, Slack Connect channels and
+  senders, and bot messages. Admitted events enter the Codex or OMP durable
+  inbox before their envelope is acknowledged. Edits and deletions arrive as
+  separate revisions of the same message.
+- `slack_reply` posts in the event's thread through a sealed reply handle that
+  fixes its destination, and `slack_read_thread` reads that thread. Both
+  recheck the current policy on each call. See [Slack](docs/slack.md).
+
+### Changed
+
+- Dione starts without a Discord token when Teams or Slack is enabled, and
+  then removes the Discord tools.
+
 ## [0.88.0]
 
 ### Removed

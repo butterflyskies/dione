@@ -194,7 +194,7 @@ pub enum HarnessSessionErrorKind {
     #[error("failed to persist initial Codex thread binding")]
     InitialBinding(#[source] CodexQueueError),
     /// This session does not support resident Teams ingress.
-    #[error("resident Teams ingress requires a prepared Codex or OMP session")]
+    #[error("resident Teams or Slack ingress requires a prepared Codex or OMP session")]
     TeamsUnavailable,
     /// The owned worker could not be joined during shutdown.
     #[error("Codex delivery worker panicked during drain")]
