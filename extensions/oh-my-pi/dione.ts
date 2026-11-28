@@ -55,7 +55,9 @@ export default function dione(pi: ExtensionAPI): void {
 		if (event.server !== "dione" || event.method !== "notifications/dione/event") return;
 		// OMP 18.10.0 can throw while formatting validation errors for non-JSON input.
 		if (!isJsonValue(event.params)) return;
-		if (isJsonObject(event.params) && isJsonObject(event.params.meta) && event.params.meta.provider === "teams") return;
+		// Teams and Slack events go through the saved-session receipt bridge in teams.ts.
+		if (isJsonObject(event.params) && isJsonObject(event.params.meta)
+			&& (event.params.meta.provider === "teams" || event.params.meta.provider === "slack")) return;
 		const parsed = schema.safeParse(event.params);
 		if (!parsed.success) return;
 		pi.sendMessage({

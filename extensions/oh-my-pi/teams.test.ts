@@ -656,3 +656,57 @@ test("late inactive recovery remains owned through stop and lost cleanup respons
 		} finally { release(); await bridge.stop(); await f.manager.close(); }
 	}
 });
+
+function slackEvent(f: Awaited<ReturnType<typeof fixture>>, meta: Record<string, unknown> = {}) {
+	return { version: 1, content: "synthetic Slack DM", meta: { provider: "slack", team_id: "T1", channel_id: "D1", user_id: "U1",
+		surface: "direct_message", message_ts: "1700000000.000100", thread_ts: "1700000000.000100", revision: "posted",
+		is_admin: false, timestamp: "2026-11-28T10:00:00Z", reply_handle: "slack-e30.AA", mcp_session_id: f.manager.getSessionId(),
+		binding_id: "binding-1", event_id: "12", delivery_token: "slack-token-1", ...meta } };
+}
+
+test("Slack events submit once, name slack_reply, and ACK only after their saved receipt", async () => {
+	const f = await fixture();
+	try {
+		await f.bridge.start(f.ctx);
+		const event = slackEvent(f);
+		f.bridge.receive({ ...f.notice, params: event });
+		await f.bridge.pump();
+		expect(f.sent).toHaveLength(1);
+		const [message] = f.sent;
+		if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("expected object submission");
+		expect(message.content).toContain("Use slack_reply");
+		expect(message.content).toContain("synthetic Slack DM");
+		expect(message.content).toContain("slack-e30.AA");
+		expect(JSON.stringify(message)).not.toContain("slack-token-1");
+		expect(message.details).toEqual(receiptFor(teamsSchemas(zod).event.parse(event)));
+		expect(f.controls.filter(request => request.name === "teams_ack_event")).toEqual([]);
+		f.manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details, "agent");
+		await f.manager.flush();
+		await f.bridge.pump();
+		expect(f.controls.filter(request => request.name === "teams_ack_event")).toEqual([
+			{ name: "teams_ack_event", arguments: { binding_id: "binding-1", delivery_token: "slack-token-1" } },
+		]);
+	} finally { await f.bridge.stop(); await f.manager.close(); }
+});
+
+test("Slack edits are distinct occurrences and malformed Slack metadata is dropped", async () => {
+	const f = await fixture();
+	try {
+		const schemas = teamsSchemas(zod);
+		const posted = receiptFor(schemas.event.parse(slackEvent(f)));
+		const edited = receiptFor(schemas.event.parse(slackEvent(f, { revision: "edited", edited_ts: "1700000005.000000" })));
+		expect(edited.native).toEqual({ team_id: "T1", channel_id: "D1", message_ts: "1700000000.000100", revision: "edited:1700000005.000000" });
+		expect(edited.key).not.toBe(posted.key);
+		expect(schemas.receipt.parse(edited)).toEqual(edited);
+		await f.bridge.start(f.ctx);
+		for (const patch of [{ revision: "edited" }, { edited_ts: "1700000005.000000" }, { channel_id: "d1" },
+			{ message_ts: "1.7e9" }, { surface: "panel" }, { is_admin: "yes" }, { extra: true }]) {
+			f.bridge.receive({ ...f.notice, params: slackEvent(f, patch) });
+		}
+		await f.bridge.pump();
+		expect(f.sent).toEqual([]);
+		f.bridge.receive({ ...f.notice, params: slackEvent(f) });
+		await f.bridge.pump();
+		expect(f.sent).toHaveLength(1);
+	} finally { await f.bridge.stop(); await f.manager.close(); }
+});

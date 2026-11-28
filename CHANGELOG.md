@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `slack_reply` posts in the event's thread through a sealed reply handle that
   fixes its destination, and `slack_read_thread` reads that thread. Both
   recheck the current policy on each call. See [Slack](docs/slack.md).
+- The OMP extension delivers and acknowledges Slack events through the same
+  saved-session receipts as Teams. Teams receipt keys are unchanged.
 
 ### Changed
 

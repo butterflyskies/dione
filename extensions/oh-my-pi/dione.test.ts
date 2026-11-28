@@ -96,10 +96,11 @@ test("exact server and method reject unrelated and permission frames", async () 
 	expect(current.errors).toEqual([]);
 });
 
-test("Teams envelopes never fall through to the generic notification handler", async () => {
+test("Teams and Slack envelopes never fall through to the generic notification handler", async () => {
 	const current = await session();
 	current.initialize();
 	await current.runner.emitMcpNotification({ ...notice, params: { ...notice.params, meta: { provider: "teams" } } });
+	await current.runner.emitMcpNotification({ ...notice, params: { ...notice.params, meta: { provider: "slack" } } });
 	expect(current.sent).toEqual([]);
 	await current.runner.emitMcpNotification(notice);
 	assertHello(current.sent);
