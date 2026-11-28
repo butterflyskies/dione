@@ -36,6 +36,7 @@ pub mod rate_limiter;
 )]
 pub(crate) mod receipt_gate;
 pub mod rook;
+pub mod slack;
 pub mod state;
 pub(crate) mod status_lint;
 pub mod teams;

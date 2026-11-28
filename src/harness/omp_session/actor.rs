@@ -9,13 +9,12 @@ use super::{
 #[cfg(test)]
 use crate::durable::PersistFailure;
 use crate::{
-    delivery::ProviderEventKey,
+    delivery::{ProviderEventKey, ResidentEvent},
     durable::{
         AdmissionOutcome, BindingController, DeliveryToken, DurableQueue, LeasedEvent,
         QueueErrorKind, QueueOptions, ReplayClass, ResidentHandle,
     },
     harness::ProtocolOutput,
-    teams::delivery::TeamsResidentEvent,
 };
 use camino::Utf8Path;
 use serde_json::{Value, json};
@@ -45,10 +44,10 @@ enum Command {
     Check(SavedSessionId, BindingId, Reply<BindingStatus>),
     Recover(SavedSessionId, BindingId, Reply<BindingRecovery>),
     Disconnect(Option<BindingId>, Reply<()>),
-    Admit(Box<TeamsResidentEvent>, Reply<AdmissionOutcome>),
+    Admit(Box<ResidentEvent>, Reply<AdmissionOutcome>),
     Ack(BindingId, DeliveryToken, Reply<bool>),
     #[cfg(test)]
-    PausedAdmit(Box<TeamsResidentEvent>, Reply<AdmissionOutcome>, Pause),
+    PausedAdmit(Box<ResidentEvent>, Reply<AdmissionOutcome>, Pause),
     #[cfg(test)]
     PausedBind(SavedSessionId, Reply<OmpBinding>, Pause),
     #[cfg(test)]
@@ -89,7 +88,7 @@ async fn request<T>(
 impl OmpAdmission {
     pub(crate) async fn enqueue(
         &self,
-        event: TeamsResidentEvent,
+        event: ResidentEvent,
     ) -> Result<AdmissionOutcome, OmpSessionError> {
         request(&self.sender, |reply| Command::Admit(Box::new(event), reply)).await
     }
@@ -413,15 +412,12 @@ impl Owner {
         self.publish(State::Bound(binding.clone()));
         Ok(BindingRecovery::Active(binding))
     }
-    async fn admit(
-        &mut self,
-        event: TeamsResidentEvent,
-    ) -> Result<AdmissionOutcome, OmpSessionError> {
+    async fn admit(&mut self, event: ResidentEvent) -> Result<AdmissionOutcome, OmpSessionError> {
         if self.state.binding().is_some() {
             self.renew().await?;
         }
         let bound = self.state.binding().is_some();
-        let key = event.provider_key.clone();
+        let key = event.provider_key();
         #[cfg(test)]
         if let Some(pause) = self.admission_pause.take() {
             let controls = self.queue.test_pause_owned_completion(pause.lose_response);
@@ -631,25 +627,43 @@ impl Owner {
 }
 
 fn notification(frame: Frame) -> Value {
-    let OmpPayload::Teams {
-        content,
-        message_id,
-        conversation_id,
-        channel_id,
-        user_id,
-        bot_id,
-        tenant_id,
-        reply_handle,
-        timestamp,
-    } = frame.event.payload;
-    json!({ "jsonrpc": "2.0", "method": "notifications/dione/event", "params": {
-        "version": 1, "content": content, "meta": {
-            "provider": "teams", "message_id": message_id, "conversation_id": conversation_id,
-            "channel_id": channel_id, "user_id": user_id, "bot_id": bot_id, "tenant_id": tenant_id,
-            "reply_handle": reply_handle, "timestamp": timestamp,
-            "mcp_session_id": frame.binding.session_id, "binding_id": frame.binding.binding_id,
-            "event_id": frame.event.event_id.to_string(), "delivery_token": frame.event.delivery_token,
+    let lifecycle = json!({
+        "mcp_session_id": frame.binding.session_id, "binding_id": frame.binding.binding_id,
+        "event_id": frame.event.event_id.to_string(), "delivery_token": frame.event.delivery_token,
+    });
+    let (content, mut meta) = match frame.event.payload {
+        OmpPayload::Teams {
+            content,
+            message_id,
+            conversation_id,
+            channel_id,
+            user_id,
+            bot_id,
+            tenant_id,
+            reply_handle,
+            timestamp,
+        } => (
+            content,
+            json!({
+                "provider": "teams", "message_id": message_id, "conversation_id": conversation_id,
+                "channel_id": channel_id, "user_id": user_id, "bot_id": bot_id, "tenant_id": tenant_id,
+                "reply_handle": reply_handle, "timestamp": timestamp,
+            }),
+        ),
+        OmpPayload::Slack {
+            message,
+            reply_handle,
+            timestamp,
+        } => {
+            let meta = crate::slack::notification_meta(&message, &reply_handle, &timestamp);
+            (message.text, meta)
         }
+    };
+    if let (Some(meta), Value::Object(lifecycle)) = (meta.as_object_mut(), lifecycle) {
+        meta.extend(lifecycle);
+    }
+    json!({ "jsonrpc": "2.0", "method": "notifications/dione/event", "params": {
+        "version": 1, "content": content, "meta": meta,
     }})
 }
 async fn forward(

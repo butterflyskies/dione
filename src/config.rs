@@ -6,6 +6,7 @@ use crate::{
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
     pre_send::ConstructId,
+    slack::{SlackChannelId, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
 };
@@ -106,6 +107,31 @@ pub struct TeamsConfig {
     pub allowed_conversations: BTreeSet<ConversationId>,
 }
 
+/// Slack access policy; tokens remain in the environment.
+///
+/// Every list starts empty, which denies every Slack sender.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlackConfig {
+    /// Channels where a mention of the bot is answered.
+    pub allowed_channels: BTreeSet<SlackChannelId>,
+    /// Users whose mentions and DMs are answered.
+    pub allowed_users: BTreeSet<SlackUserId>,
+    /// Users answered wherever allowed users are, marked as admins to the host.
+    pub admins: BTreeSet<SlackUserId>,
+}
+
+impl SlackConfig {
+    /// The admission policy this configuration describes.
+    pub fn policy(&self) -> SlackPolicy {
+        SlackPolicy {
+            allowed_channels: self.allowed_channels.clone(),
+            allowed_users: self.allowed_users.clone(),
+            admins: self.admins.clone(),
+        }
+    }
+}
+
 /// Top-level configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -117,6 +143,8 @@ pub struct Config {
     pub timezone: Option<String>,
     /// Teams conversation admission, applied at startup.
     pub teams: TeamsConfig,
+    /// Slack access policy, applied at startup.
+    pub slack: SlackConfig,
     pub access: AccessConfig,
     pub channels: Vec<ChannelConfig>,
     pub mentions: MentionConfig,

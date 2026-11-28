@@ -360,7 +360,10 @@ fn omp_lifecycle_child_entry() {
                 };
                 tokio::time::timeout(Duration::from_secs(8), async {
                     loop {
-                        match admission.enqueue(make_event()).await {
+                        match admission
+                            .enqueue(crate::delivery::ResidentEvent::Teams(make_event()))
+                            .await
+                        {
                             Ok(_) => break,
                             Err(error)
                                 if matches!(

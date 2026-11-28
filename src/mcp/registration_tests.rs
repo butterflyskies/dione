@@ -605,6 +605,9 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
 #[path = "teams_omp_tests.rs"]
 mod teams_omp_tests;
 
+#[path = "slack_omp_tests.rs"]
+mod slack_omp_tests;
+
 #[tokio::test]
 async fn discord_introspection_registration_preserves_discovery_and_resident_authority() {
     let (_dir, server) = server(HarnessConnection::claude()).await;

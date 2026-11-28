@@ -1,11 +1,9 @@
-//! Exact OMP lifecycle identities and immutable Teams event payloads.
+//! Exact OMP lifecycle identities and immutable provider event payloads.
 use crate::{
-    delivery::ProviderEventKey,
+    delivery::{ProviderEventKey, ResidentEvent},
     durable::{EndpointId, QueueError},
-    teams::{
-        ActivityId, ActorId, BotId, ConversationId, ReplyHandle, TenantId,
-        delivery::TeamsResidentEvent,
-    },
+    slack::{SlackMessage, SlackReplyHandle},
+    teams::{ActivityId, ActorId, BotId, ConversationId, ReplyHandle, TenantId},
     timestamp::Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -118,14 +116,22 @@ pub(super) enum OmpPayload {
         reply_handle: ReplyHandle,
         timestamp: Timestamp,
     },
+    Slack {
+        message: SlackMessage,
+        reply_handle: SlackReplyHandle,
+        timestamp: Timestamp,
+    },
 }
 impl OmpPayload {
     pub(super) fn validate(&self) -> Result<(), OmpSessionError> {
-        let Self::Teams {
-            content,
-            channel_id,
-            ..
-        } = self;
+        let (content, channel_id) = match self {
+            Self::Teams {
+                content,
+                channel_id,
+                ..
+            } => (content, channel_id.as_str()),
+            Self::Slack { message, .. } => (&message.text, message.channel_id.as_str()),
+        };
         if content.len() > 262_144
             || channel_id.is_empty()
             || channel_id.len() > 512
@@ -149,21 +155,30 @@ impl OmpPayload {
                 conversation_id.clone(),
                 message_id.clone(),
             ),
+            Self::Slack { message, .. } => message.key(),
         }
     }
-    pub(super) fn from_event(event: TeamsResidentEvent) -> Result<Self, OmpSessionError> {
-        let payload = Self::Teams {
-            content: event.content,
-            message_id: event.message_id,
-            conversation_id: event.conversation_id,
-            channel_id: event.channel_id,
-            user_id: event.user_id,
-            bot_id: event.bot_id,
-            tenant_id: event.tenant_id,
-            reply_handle: event.reply_handle,
-            timestamp: event.timestamp,
+    pub(super) fn from_event(event: ResidentEvent) -> Result<Self, OmpSessionError> {
+        let expected = event.provider_key();
+        let payload = match event {
+            ResidentEvent::Teams(event) => Self::Teams {
+                content: event.content,
+                message_id: event.message_id,
+                conversation_id: event.conversation_id,
+                channel_id: event.channel_id,
+                user_id: event.user_id,
+                bot_id: event.bot_id,
+                tenant_id: event.tenant_id,
+                reply_handle: event.reply_handle,
+                timestamp: event.timestamp,
+            },
+            ResidentEvent::Slack(event) => Self::Slack {
+                message: event.message,
+                reply_handle: event.reply_handle,
+                timestamp: event.timestamp,
+            },
         };
-        if payload.key() != event.provider_key {
+        if payload.key() != expected {
             return Err(OmpSessionErrorKind::EventIdentity.into());
         }
         payload.validate()?;

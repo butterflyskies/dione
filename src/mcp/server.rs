@@ -214,6 +214,13 @@ impl DioneServer {
 
     /// Replaces optional module tools while retaining the Discord registrations.
     /// The resulting registrations remain immutable while serving requests.
+    /// Drops the Discord tools for a process started without Discord.
+    /// Takes effect at the next [`Self::with_module_tools`].
+    pub fn without_discord_tools(mut self) -> Self {
+        self.discord_tools.clear();
+        self
+    }
+
     pub fn with_module_tools(
         mut self,
         mut tools: Vec<RegisteredTool>,

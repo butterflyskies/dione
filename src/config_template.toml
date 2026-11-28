@@ -9,6 +9,14 @@
 # Admission changes require restarting Dione; an empty list denies startup.
 allowed_conversations = []
 
+[slack]
+# Used when SLACK_APP_TOKEN enables Slack; SLACK_BOT_TOKEN is also required.
+# Native IDs such as C0123ABCD and U0123ABCD are preserved exactly. Empty lists
+# deny every sender. Changes require restarting Dione.
+allowed_channels = []
+allowed_users = []
+admins = []
+
 # GAIE archive jobs are explicit one-shot commands and never run in the daemon.
 [archive]
 enabled = false

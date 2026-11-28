@@ -1,6 +1,9 @@
 //! Provider-qualified event identities shared by platforms and resident delivery.
 
-use crate::teams::{ActivityId, BotId, ConversationId, TenantId};
+use crate::{
+    slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs, delivery::SlackResidentEvent},
+    teams::{ActivityId, BotId, ConversationId, TenantId, delivery::TeamsResidentEvent},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -11,6 +14,13 @@ pub(crate) enum ProviderEventKey {
         bot_id: BotId,
         conversation_id: ConversationId,
         activity_id: ActivityId,
+    },
+    /// One revision of one Slack message. Distinct channels may reuse a `ts`.
+    Slack {
+        team_id: SlackTeamId,
+        channel_id: SlackChannelId,
+        message_ts: SlackTs,
+        revision: SlackRevision,
     },
 }
 
@@ -26,6 +36,21 @@ impl ProviderEventKey {
             bot_id,
             conversation_id,
             activity_id,
+        }
+    }
+}
+
+/// An event from any resident provider on its way to the host's durable inbox.
+pub(crate) enum ResidentEvent {
+    Teams(TeamsResidentEvent),
+    Slack(SlackResidentEvent),
+}
+
+impl ResidentEvent {
+    pub(crate) fn provider_key(&self) -> ProviderEventKey {
+        match self {
+            Self::Teams(event) => event.provider_key.clone(),
+            Self::Slack(event) => event.message.key(),
         }
     }
 }
@@ -73,5 +98,41 @@ mod tests {
             serde_json::from_value::<ProviderEventKey>(extended).unwrap(),
             key
         );
+    }
+
+    #[test]
+    fn slack_keys_round_trip_and_separate_channels_and_revisions() {
+        let key = |channel: &str, revision: SlackRevision| ProviderEventKey::Slack {
+            team_id: "T1".parse().unwrap(),
+            channel_id: channel.parse().unwrap(),
+            message_ts: "1700000000.000100".parse().unwrap(),
+            revision,
+        };
+        let edited = key(
+            "C1",
+            SlackRevision::Edited {
+                edited_ts: "1700000009.000000".parse().unwrap(),
+            },
+        );
+        let wire = json!({
+            "provider": "slack",
+            "id": {
+                "team_id": "T1", "channel_id": "C1", "message_ts": "1700000000.000100",
+                "revision": { "kind": "edited", "edited_ts": "1700000009.000000" }
+            }
+        });
+        assert_eq!(serde_json::to_value(&edited).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ProviderEventKey>(wire).unwrap(),
+            edited
+        );
+        assert_ne!(
+            key("C1", SlackRevision::Posted),
+            key("C2", SlackRevision::Posted)
+        );
+        assert_ne!(key("C1", SlackRevision::Posted), edited);
+        let mut float = serde_json::to_value(key("C1", SlackRevision::Posted)).unwrap();
+        float["id"]["message_ts"] = json!(1700000000.0001);
+        assert!(serde_json::from_value::<ProviderEventKey>(float).is_err());
     }
 }

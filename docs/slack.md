@@ -1,0 +1,136 @@
+# Slack
+
+Dione connects to one Slack workspace over Socket Mode. It answers `@` mentions
+in allowed channels and direct messages from allowed users, and it replies in
+the message's thread. Codex and Oh My Pi (OMP) receive Slack events through the
+same durable inbox that Teams uses. Claude Code mode does not support Slack.
+
+Slack can run without Discord. If no Discord token is configured, Dione starts
+without the Discord client and removes the Discord tools.
+
+## Create the Slack app
+
+Create an internal app for the sandbox workspace from this manifest, install it
+to the workspace, and invite the bot to each channel it should answer in.
+
+```yaml
+display_information:
+  name: Dione
+features:
+  bot_user:
+    display_name: Dione
+    always_online: true
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - im:history
+      - channels:history
+      - groups:history
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.im
+      - message.channels
+      - message.groups
+  socket_mode_enabled: true
+  org_deploy_enabled: false
+  token_rotation_enabled: false
+```
+
+`app_mention` and `message.im` carry new mentions and DMs. `message.channels`
+and `message.groups` carry edits and deletions of channel mentions, and
+`channels:history` and `groups:history` let `slack_read_thread` read channel
+threads. Drop them to run with mentions and DMs only.
+
+Create an app-level token with the `connections:write` scope. It starts with
+`xapp-`. The bot token from the installation starts with `xoxb-`.
+
+## Configure Dione
+
+Set the tokens in the environment of the Dione process. Never put them in the
+config file.
+
+| Variable | Value |
+|----------|-------|
+| `SLACK_APP_TOKEN` | The `xapp-` app-level token. Setting it enables Slack. |
+| `SLACK_BOT_TOKEN` | The `xoxb-` bot token. Required when Slack is enabled. |
+
+Then list who Dione answers in `config.toml`. Every list starts empty, which
+denies every sender. Use Slack's native IDs, such as `C0123ABCD` for a channel
+and `U0123ABCD` for a user. Changes take effect when Dione restarts.
+
+```toml
+[slack]
+allowed_channels = ["C0123ABCD"]
+allowed_users = ["U0123ABCD"]
+admins = ["U0456EFGH"]
+```
+
+Admins are answered wherever allowed users are, and each event tells the host
+whether its sender is an admin.
+
+## Policy
+
+Dione admits an event only when all of these hold:
+
+- It comes from the workspace the bot token belongs to.
+- The channel is not shared with another organization through Slack Connect,
+  and the sender belongs to the same workspace.
+- No bot wrote it, including Dione itself.
+- It is a DM, or a mention in a channel listed in `allowed_channels`.
+- The sender is in `allowed_users` or `admins`.
+
+Dione acknowledges every Socket Mode envelope it denies, without storing the
+message. It acknowledges an admitted event only after the host inbox has
+accepted it. Otherwise Slack redelivers the event, and the inbox deduplicates
+it by workspace, channel, message timestamp, and revision.
+
+A message edit or deletion reaches the host as its own event with the same
+`message_ts` and a `revision` of `edited` or `deleted`. It does not change an
+event the host has already received.
+
+## Event metadata
+
+Each event's `meta` holds `provider: "slack"`, `team_id`, `channel_id`,
+`user_id`, `surface` (`mention` or `direct_message`), `message_ts`,
+`thread_ts`, `revision`, `edited_ts` for an edit, `is_admin`, `timestamp`, and
+`reply_handle`. The message text is the event content.
+
+## Tools
+
+| Tool | Does |
+|------|------|
+| `slack_reply` | Posts `text` in the thread the `reply_handle` came from. |
+| `slack_read_thread` | Returns up to `limit` (1 to 100, default 20) messages of that thread. |
+
+The reply handle fixes the workspace, channel, thread, and original sender. The
+host cannot point it at another conversation. A handle stays valid for 24
+hours and can be used for several replies. Before each use, Dione checks the
+current policy again, so removing a channel or user from the config stops
+replies after the next restart.
+
+Handles are sealed with a key in `slack-reply.key` in the Dione state
+directory, so they survive restarts. Deleting the file invalidates every
+outstanding handle.
+
+## Run with Codex or OMP
+
+Codex: start Dione with `--mode codex` as for Teams. Slack events go to the
+bound Codex thread.
+
+OMP: start Dione with `--mode oh-my-pi --resident-control-socket <path>` and
+load the bundled extension with `DIONE_TEAMS_CONTROL_SOCKET` and
+`DIONE_TEAMS_SESSION_STORAGE=file` set, as in
+[saved-session Teams delivery](../extensions/oh-my-pi/README.md#saved-session-teams-delivery).
+The saved-session controls are named `teams_*` but carry Slack events too.
+
+## Not supported yet
+
+Several workspaces in one process, HTTP event ingress, OAuth installation, the
+Slack agent panel, files, reactions, and search.

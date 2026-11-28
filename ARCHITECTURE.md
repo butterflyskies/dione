@@ -59,6 +59,12 @@ direct attention policy and exposes ordinary tools without Claude permission
 relay. Generic Discord notifications have no durable inbox, acknowledgment,
 or replay guarantee.
 
+Optional [Slack ingress](src/slack/runtime.rs) holds one Socket Mode
+connection, applies the [default-deny policy](src/slack/event.rs), and admits
+events through [Slack admission](src/composition/slack_admission.rs) into the
+same Codex or OMP inbox as Teams. Its reply handles are sealed with a
+state-directory key and carry their destination; see [Slack](docs/slack.md).
+
 Optional Teams ingress uses the [OMP session owner](src/harness/omp_session.rs)
 with a durable inbox and private Unix controls. The
 [Teams extension bridge](extensions/oh-my-pi/teams.ts) binds an exact saved main
