@@ -2,9 +2,6 @@
 name: Work card
 about: One vertical outcome that a peer can take
 title: "area: outcome"
-labels:
-  - status/backlog
-  - trundle/hold
 ---
 
 <!-- trundle-pickup-v2 -->
