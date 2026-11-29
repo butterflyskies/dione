@@ -1,7 +1,7 @@
 <!-- design-meta
 status: draft
 last-updated: 2026-11-29
-card: #795 (epic #566, outcome #794)
+card: #795 (epic #566, outcome #794); private-context rule #807
 -->
 
 # Resident inbox
@@ -324,12 +324,13 @@ activity.
   session that opens it receives every pending event, even when that session
   belongs to another project. This is the intended behavior. `docs/slack.md`
   tells operators to set `DIONE_STATE_DIR` once for each seat that should
-  receive Slack. `docs/design/slack-integration.md:45` forbids funnelling
-  private conversations into one thread, so a seat, and its state directory,
-  must be one trust domain. A new endpoint per process would avoid that, but
-  it drops the backlog that #797 must replay. Replay that follows one specific conversation would need a
-  stable binding identity, which Claude Code does not give. That design is out
-  of scope.
+  receive Slack. The state directory is one host context, so it may hold at
+  most one user's private conversations. [Private
+  conversations](#private-conversations-807) states that rule and how startup
+  enforces it. A new endpoint per process would not change that, and it drops
+  the backlog that #797 must replay. Replay that follows one specific
+  conversation would need a stable binding identity, which Claude Code does
+  not give.
 - **Admission and restart.** Resident admission needs a primary resident
   consumer and a bound endpoint (`src/durable/engine.rs:221-240`). At prepare
   time, while Dione holds the store lock, call
@@ -402,6 +403,46 @@ activity.
   today. Document it in `docs/slack.md`. Dione negotiates at most protocol
   `2025-11-25` (`src/mcp/protocol.rs:13`), so the 2026-07-28 revision that stops
   channel registration does not apply.
+
+## Private conversations (#807)
+
+`docs/design/slack-integration.md:45` governs: "Do not funnel private
+conversations into one thread. If the host exposes only one usable context,
+reject a configuration that requires isolation instead of claiming support."
+A seat is not a trust domain that can absorb several users' DMs. Each private
+conversation needs its own host context.
+
+Every host gives one Dione process exactly one context today:
+
+| Host | The one context | Why a second one is not available |
+|------|-----------------|-----------------------------------|
+| Codex | The bound thread | The queue state holds one `endpoint` (`src/durable/state.rs:50`, set at `src/durable/engine.rs:412`). One delivery worker reads and steers that thread. A second Dione on the state directory fails on `codex-inbox.lock`. |
+| OMP | The resident saved session | One control socket and one `omp-inbox.json`, locked by `omp-inbox.lock`. |
+| Claude Code | The stdio session | One `claude-inbox.json` bound to the fixed `claude` endpoint. |
+
+So the rule is the same for every host. Slack admits DMs from at most one
+user per process, `slack.direct_message_users`. It defaults to every allowed
+user and admin, so an old config with two users stops at startup with
+`StartupErrorKind::SlackSharedDirectMessages`, which names the users and the
+fix. The check runs in `prepare_slack`, not at config parse, so a
+last-known-good config cannot hide it. `SlackPolicy` holds
+`direct_message_user: Option<SlackUserId>`, so a running policy cannot admit
+two DM users. Reply handles recheck it, so moving the DM user to another seat
+stops the old seat's DM replies after restart.
+
+Channel mentions are not private. Several users can share one seat's context
+through them. Operators who need DMs from several users run one seat per
+user, each with its own Slack app, host session, and `DIONE_STATE_DIR`
+(`docs/slack.md`, Private conversations).
+
+A host that can own several contexts in one process would lift this. Codex
+could, if Dione started threads itself and the queue bound one endpoint per
+conversation key (installation and DM channel). That needs per-endpoint
+routing in the durable engine and one delivery worker per thread. It is not
+built.
+
+Teams has the same exposure: a seat admits every allowed conversation,
+personal chats included, into one context. #807 does not change Teams.
 
 ## Discord on the same contract
 

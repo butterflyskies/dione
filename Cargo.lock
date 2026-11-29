@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "dione"
-version = "0.88.1-slack.6"
+version = "0.88.1-slack.7"
 dependencies = [
  "aho-corasick",
  "arc-swap",
