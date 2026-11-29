@@ -608,6 +608,9 @@ mod teams_omp_tests;
 #[path = "slack_omp_tests.rs"]
 mod slack_omp_tests;
 
+#[path = "slack_claude_tests.rs"]
+mod slack_claude_tests;
+
 #[path = "slack_codex_tests.rs"]
 mod slack_codex_tests;
 

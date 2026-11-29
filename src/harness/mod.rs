@@ -1,6 +1,7 @@
 //! Harness delivery and protocol boundaries.
 
 mod claude;
+pub(crate) mod claude_inbox;
 mod codex;
 mod codex_session;
 mod connection;

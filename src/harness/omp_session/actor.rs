@@ -104,38 +104,13 @@ impl ResidentInbox for OmpAdmission {
 /// Maps one OMP admission onto the shared facts, keeping the cause.
 fn admission(result: Result<AdmissionOutcome, OmpSessionError>) -> Result<Admission, InboxError> {
     match result {
-        Ok(AdmissionOutcome::Committed) => Ok(Admission::Committed),
-        Ok(AdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
-        Ok(AdmissionOutcome::CommittedDurabilityUncertain(error)) => {
-            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
-        }
-        Ok(AdmissionOutcome::CompletionUnknown(error)) => {
-            Ok(Admission::CompletionUnknown(Box::new(error)))
-        }
+        Ok(outcome) => Ok(outcome.into()),
         Err(error) => {
             let kind = match &error.kind {
                 OmpSessionErrorKind::CompletionUnknown(_) => {
                     return Ok(Admission::CompletionUnknown(Box::new(error)));
                 }
-                OmpSessionErrorKind::Queue(queue) => match queue.kind {
-                    QueueErrorKind::ReplayCapacity => InboxErrorKind::ReplayCapacity,
-                    QueueErrorKind::ResidentUnavailable
-                    | QueueErrorKind::UnknownConsumer
-                    | QueueErrorKind::NotPrimaryConsumer
-                    | QueueErrorKind::PrimaryConsumerExists => InboxErrorKind::Unavailable,
-                    QueueErrorKind::InvalidStorageLayout
-                    | QueueErrorKind::Io(_)
-                    | QueueErrorKind::Locked(_)
-                    | QueueErrorKind::Codec(_)
-                    | QueueErrorKind::PriorSync(_)
-                    | QueueErrorKind::DurabilityUncertain(_)
-                    | QueueErrorKind::CompletionUnknown(_)
-                    | QueueErrorKind::Identity(_)
-                    | QueueErrorKind::Integrity(_)
-                    | QueueErrorKind::AllocationExhausted { .. }
-                    | QueueErrorKind::UnknownDeliveryToken
-                    | QueueErrorKind::NotDeferrable => InboxErrorKind::Storage,
-                },
+                OmpSessionErrorKind::Queue(queue) => InboxErrorKind::from(&queue.kind),
                 OmpSessionErrorKind::Unavailable
                 | OmpSessionErrorKind::StaleBinding
                 | OmpSessionErrorKind::InvalidSession

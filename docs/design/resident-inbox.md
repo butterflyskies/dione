@@ -516,3 +516,24 @@ them.
 - **No meta readers yet.** `InboxMeta` has no `get` or `iter`, because both
   hosts serialize it whole. #797 renders `Flag` values as strings, so it adds
   an iterator.
+
+## What #797 built differently
+
+- **Every pump storage failure is fatal.** The plan names a failed
+  acknowledgement. The pump also stops the process when renewing the
+  resident or taking a lease fails. One rule keeps the order guarantee
+  simple, and the next process replays whatever is left.
+- **Admission does not renew the resident.** `rebind_resident` at open
+  registers it for 24 hours, and the pump renews it before each lease.
+  Events that arrive before `notifications/initialized` wait in the store.
+- **Shared outcome mapping.** `From<AdmissionOutcome> for Admission` and
+  `From<&QueueErrorKind> for InboxErrorKind` live in `src/delivery.rs`. OMP
+  and Claude both use them, so the queue rows of the OMP mapping no longer
+  repeat in each host.
+- **`ResidentUnavailable` keeps its text.** It still says "Codex or OMP".
+  Startup can no longer reach it. Claude mode opens its inbox when Slack or
+  Teams is enabled, and plain OMP with either one fails
+  `validate_teams_control` first.
+- **New error variant.** `HarnessSessionErrorKind::Claude` carries the inbox
+  failure as a boxed source. That variant is a public library API
+  addition.

@@ -84,7 +84,12 @@ initial binding, the queue, and the existing reconnect worker. Its delivery
 cancellation remains independent while process ingress and replies drain.
 Shutdown joins the worker before releasing the retained connection.
 
-In Claude Code mode, accepted events become channel notifications on stdout.
+In Claude Code mode, accepted Discord events become channel notifications on
+stdout. With Slack or Teams enabled, the
+[Claude inbox](src/harness/claude_inbox.rs) stores their events in
+`claude-inbox.json` and writes them to stdout after `notifications/initialized`.
+It settles each event once the write succeeds, because Claude Code does not
+acknowledge channel notifications.
 In Codex mode, the notification sink writes events to the local inbox.
 [app_server.rs](src/codex/app_server.rs) leases events and sends them to an
 explicit thread through a WebSocket over the local app-server Unix socket.

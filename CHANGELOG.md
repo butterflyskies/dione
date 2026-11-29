@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.4]
+
+### Added
+
+- Claude Code mode accepts Slack and Teams events (#797). With either one
+  enabled, Dione stores admitted events in `claude-inbox.json` and writes them
+  to Claude Code as `notifications/claude/channel` after
+  `notifications/initialized`, oldest first, with string `meta` values. An
+  event is settled once its stdout write succeeds. After a restart, the next
+  process on the same state directory replays what is left, and a Slack retry
+  of a stored event is a duplicate. A second Dione on the same state
+  directory fails at startup. `docs/slack.md` covers backlog ownership,
+  reply-handle expiry on replay, and silent drops when channels are off.
+- Library API: `HarnessSessionErrorKind::Claude` reports a Claude inbox that
+  could not open or whose delivery failed.
+
 ## [0.88.1-slack.3]
 
 ### Changed

@@ -2,8 +2,8 @@
 
 Dione connects to one Slack workspace over Socket Mode. It answers `@` mentions
 in allowed channels and direct messages from allowed users, and it replies in
-the message's thread. Codex and Oh My Pi (OMP) receive Slack events through the
-same durable inbox that Teams uses. Claude Code mode does not support Slack.
+the message's thread. Claude Code, Codex, and Oh My Pi (OMP) receive Slack
+events through the same durable inbox contract that Teams uses.
 
 Slack can run without Discord. If no Discord token is configured, Dione starts
 without the Discord client and removes the Discord tools.
@@ -118,6 +118,45 @@ replies after the next restart.
 Handles are sealed with a key in `slack-reply.key` in the Dione state
 directory, so they survive restarts. Deleting the file invalidates every
 outstanding handle.
+
+## Run with Claude Code
+
+Start Dione in the default `claude-code` mode with the Slack tokens set, and
+enable it as a channel as the [README](../README.md#4-run-with-claude-code)
+describes. Dione stores each admitted Slack or Teams event in
+`claude-inbox.json` in its state directory before Slack gets its
+acknowledgement. When Claude Code sends `notifications/initialized`, Dione
+writes the stored events to it as `notifications/claude/channel`, oldest first.
+Every `meta` value is a string, so `is_admin` arrives as `"true"` or `"false"`.
+
+Claude Code does not acknowledge channel notifications. Dione counts an event
+as delivered when its stdout write succeeds, and then removes it from the
+inbox. Plan for these consequences:
+
+- **The state directory owns the backlog.** If Dione or Claude Code stops, the
+  next Claude Code session that starts Dione on the same state directory
+  receives every pending event, even when that session belongs to another
+  project. The default state directory, `~/.claude/channels/dione`, is shared
+  by every session of the user. Give each seat that should receive Slack its
+  own `DIONE_STATE_DIR`, and treat one state directory as one trust domain.
+- **One process per state directory.** Dione holds a lock on the inbox for its
+  whole life. A second Dione on the same state directory fails at startup, so
+  two sessions never split one workspace's events.
+- **Replayed events can outlive their reply handle.** An event replayed after
+  a restart still reaches Claude Code, but a Slack reply handle expires 24
+  hours after admission, and a Teams handle after 15 minutes. `slack_reply` or
+  `teams_reply` then refuses it.
+- **An event can arrive twice.** If Dione stops between the write and the
+  removal, the next process sends that event again. The `team_id`,
+  `channel_id`, `message_ts`, and `revision` keys together identify a message
+  revision. `message_ts` alone is not unique across channels or edits.
+- **Claude Code drops events when channels are off.** If the session was not
+  started with Dione enabled as a channel, or an organization policy blocks
+  channels, Claude Code discards each notification without an error. Dione
+  cannot detect this and counts those events as delivered.
+- **A storage failure stops Dione.** If Dione cannot update the inbox, it
+  stops delivery and exits, and Slack redelivers what it has not
+  acknowledged. Pending events stay in the inbox for the next process.
 
 ## Run with Codex or OMP
 
