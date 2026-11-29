@@ -8,6 +8,7 @@ use crate::{
             ProviderCompleteness, ReferenceConsistency, ReferenceObservation, ReferenceRelation,
             UnavailableReason,
         },
+        events::{ObservedEmbed, RichEmbeds},
     },
     discord::{
         messaging::{
@@ -362,6 +363,35 @@ pub(crate) fn retrieved(result: Result<RetrievedMessage, MessagingError>) -> Val
     projected
 }
 
+/// Projects shown embeds, omitting the parts a sender left out.
+fn embed_list(embeds: &RichEmbeds) -> Value {
+    json!(embeds.embeds().iter().map(embed).collect::<Vec<_>>())
+}
+
+fn embed(embed: &ObservedEmbed) -> Value {
+    let mut projected = json!({});
+    for (key, text) in [
+        ("title", embed.title()),
+        ("description", embed.description()),
+        ("footer", embed.footer()),
+        ("url", embed.url()),
+    ] {
+        if let Some(text) = text {
+            projected[key] = json!(text);
+        }
+    }
+    if !embed.fields().is_empty() {
+        projected["fields"] = json!(
+            embed
+                .fields()
+                .iter()
+                .map(|field| json!({"name": field.name(), "value": field.value()}))
+                .collect::<Vec<_>>()
+        );
+    }
+    projected
+}
+
 enum AttachmentProjection {
     Summary,
     Details,
@@ -394,6 +424,13 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
     }
     if let Some(id) = message.reply_to_user_id() {
         projected["reply_to_user_id"] = json!(id.get().to_string());
+    }
+    // Absent for messages without shown embeds, so their v1 output is unchanged.
+    if !message.embeds().is_empty() {
+        projected["embeds"] = embed_list(message.embeds());
+        if message.embeds().is_truncated() {
+            projected["embeds_truncated"] = json!(true);
+        }
     }
     project_offered_sentexes(&mut projected, message.offered_sentexes());
     projected
