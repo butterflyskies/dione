@@ -22,6 +22,12 @@ pub enum DeliveryCause {
         #[source]
         source: Box<serenity::Error>,
     },
+    /// A Slack message was held, and this process has no Slack bridge to send it.
+    #[error("Slack is not connected")]
+    SlackUnavailable,
+    /// The Slack bridge refused or failed the reply.
+    #[error("Slack reply failed: {}", .0.kind)]
+    Slack(#[source] Box<crate::slack::SlackRuntimeError>),
 }
 
 /// At least one message published by an attempt.

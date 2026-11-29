@@ -36,9 +36,10 @@ async fn slack_dm_reaches_bound_omp_session_and_replies_in_thread() {
     let stop = CancellationToken::new();
     let running = session.start(output, stop.clone());
     let (_server_dir, assembled) = server(harness).await;
+    let gate = assembled.no_rly().clone();
     let assembled = assembled
         .without_discord_tools()
-        .with_module_tools(crate::slack::mcp_tools(Some(bridge.clone())).unwrap())
+        .with_module_tools(crate::slack::mcp_tools(Some(bridge.clone()), gate, &path).unwrap())
         .unwrap();
     let listed = handle_request(&assembled, json!({"id":1,"method":"tools/list"}))
         .await

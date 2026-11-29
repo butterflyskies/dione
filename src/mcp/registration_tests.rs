@@ -614,6 +614,9 @@ mod slack_claude_tests;
 #[path = "slack_codex_tests.rs"]
 mod slack_codex_tests;
 
+#[path = "slack_consent_tests.rs"]
+mod slack_consent_tests;
+
 #[tokio::test]
 async fn discord_introspection_registration_preserves_discovery_and_resident_authority() {
     let (_dir, server) = server(HarnessConnection::claude()).await;

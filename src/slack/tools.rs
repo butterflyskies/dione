@@ -1,10 +1,19 @@
 //! Slack MCP tools that act only through a sealed reply handle.
 
-use super::{SlackReplyHandle, runtime::SlackBridge};
-use crate::mcp::tool_registry::{
-    McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
-    ToolNameError,
+use super::{
+    SlackReplyHandle,
+    outbound::{SlackOutbound, SlackOutboundError, SlackReplyOutcome},
+    runtime::SlackBridge,
 };
+use crate::{
+    discord::messaging_wire::{add_auto_rewrite_lines, bounce_json},
+    mcp::tool_registry::{
+        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
+        ToolNameError,
+    },
+    no_rly::ConsentGate,
+};
+use camino::Utf8Path;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -12,7 +21,14 @@ use std::sync::Arc;
 use thiserror::Error;
 
 /// Builds the Slack reply and thread-read tools. An absent bridge contributes none.
-pub fn mcp_tools(bridge: Option<Arc<SlackBridge>>) -> Result<Vec<RegisteredTool>, ToolNameError> {
+///
+/// `slack_reply` runs the configured consent and pre-send checks first, and
+/// holds a bounced reply in `gate` for `no_rly` or `rephrase`.
+pub fn mcp_tools(
+    bridge: Option<Arc<SlackBridge>>,
+    gate: Arc<ConsentGate>,
+    state_dir: &Utf8Path,
+) -> Result<Vec<RegisteredTool>, ToolNameError> {
     let Some(bridge) = bridge else {
         return Ok(Vec::new());
     };
@@ -20,7 +36,7 @@ pub fn mcp_tools(bridge: Option<Arc<SlackBridge>>) -> Result<Vec<RegisteredTool>
         json!({ "type": "string", "description": "Reply handle from a Slack inbound event" });
     let reply = ToolDefinition::new(
         ToolName::new("slack_reply")?,
-        "Post a threaded reply to the Slack conversation a reply handle came from. The handle fixes the channel and thread; it can be reused for later replies in the same thread until it expires.",
+        "Post a threaded reply to the Slack conversation a reply handle came from. The handle fixes the channel and thread; it can be reused for later replies in the same thread until it expires. A contradictionary block-tier match does not send: the reply is held under a single-use handle and the error names the matched pattern(s) plus the handle. Act on it with no_rly (send verbatim), rephrase (replacement, re-checked), or ignore it to let it expire. An auto-tier match is rewritten to its replacement and sent; the result lists each rewrite under auto_rewrites.",
         json!({
             "type": "object",
             "required": ["reply_handle", "text"],
@@ -46,7 +62,7 @@ pub fn mcp_tools(bridge: Option<Arc<SlackBridge>>) -> Result<Vec<RegisteredTool>
         RegisteredTool::new(
             reply,
             Arc::new(SlackReplyTool {
-                bridge: bridge.clone(),
+                outbound: SlackOutbound::new(bridge.clone(), gate, state_dir),
             }),
         )
         .with_resident_access(),
@@ -76,7 +92,7 @@ fn execution(error: impl std::error::Error + Send + Sync + 'static) -> ToolCallE
 }
 
 struct SlackReplyTool {
-    bridge: Arc<SlackBridge>,
+    outbound: SlackOutbound,
 }
 
 #[derive(Deserialize)]
@@ -90,16 +106,27 @@ impl McpTool for SlackReplyTool {
     fn call<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move {
             let request: ReplyArguments = arguments(args)?;
-            let receipt = self
-                .bridge
+            let report = match self
+                .outbound
                 .reply(&request.reply_handle, &request.text)
                 .await
-                .map_err(execution)?;
-            Ok(json!({
-                "channel_id": receipt.channel_id,
-                "thread_ts": receipt.thread_ts,
-                "message_ts": receipt.message_ts,
-            }))
+            {
+                Ok(report) => report,
+                Err(SlackOutboundError::HookHalted { reason, feedback }) => {
+                    return Ok(json!({"error": reason, "pre_send_feedback": feedback}));
+                }
+                Err(error) => return Err(execution(error)),
+            };
+            let mut value = match report.outcome {
+                SlackReplyOutcome::Sent(receipt) => json!({
+                    "channel_id": receipt.channel_id,
+                    "thread_ts": receipt.thread_ts,
+                    "message_ts": receipt.message_ts,
+                }),
+                SlackReplyOutcome::Held(ticket) => bounce_json(&ticket),
+            };
+            add_auto_rewrite_lines(&mut value, &report.auto_rewrites);
+            Ok(value)
         })
     }
 }

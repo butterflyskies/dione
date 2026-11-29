@@ -25,8 +25,8 @@ pub mod judge;
 pub mod queue;
 
 pub use consent::{
-    BounceTicket, ConsentGate, DeliverReply, RejectedHandle, Released, Rephrased, Replacement,
-    ReplyRequest,
+    BounceTicket, ConsentGate, DeliverReply, Delivered, HeldReply, RejectedHandle, Released,
+    Rephrased, Replacement, ReplyRequest, SlackReplyRequest,
 };
 pub use journal::{BounceRecord, Journal, JournalRecord, Outcome, SummaryRecord};
 pub use judge::{OutboundJudge, ReasonEntry, RejectReason, Verdict};

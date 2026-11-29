@@ -178,6 +178,18 @@ Handles are sealed with a key in `slack-reply.key` in the Dione state
 directory, so they survive restarts. Deleting the file invalidates every
 outstanding handle.
 
+`slack_reply` runs the same outbound checks as the Discord `reply` tool, in the
+same order, before anything reaches Slack:
+
+1. The contradictionary's `auto` entries rewrite the text, and the result lists
+   each rewrite under `auto_rewrites`.
+2. When `[pre_send] enabled` is true, the pre-send hooks run with
+   `platform: "slack"` and the Slack channel and thread in their metadata. In
+   the default observe mode they only record findings.
+3. A contradictionary block-tier match holds the reply under a single-use
+   handle and posts nothing. `no_rly` posts the held text to the same thread,
+   `rephrase` posts a re-checked replacement, and an ignored handle expires.
+
 ## Run with Claude Code
 
 Start Dione in the default `claude-code` mode with the Slack tokens set, and
