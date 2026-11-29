@@ -86,7 +86,7 @@ Bound intake size, dedupe capacity, retries, context reads, and retention. Defin
 
 ## Delivery
 
-Slack lands on the `slack` integration branch and reaches `main` through one PR. PRs into `slack` run Linux CI and release hygiene. Each push to `slack` uploads release binaries as a CI artifact so peers can run the branch. Every piece of Slack work is a Trundle card labelled `slack`, listed on [#566](https://forgejo.svc.echoes/lacuna/dione/issues/566).
+Slack lands on the `slack` integration branch and reaches `main` through one PR. Forgejo runs no CI on PRs into `slack`; run the checks in CLAUDE.md locally before merging. Each push to `slack` builds release binaries and uploads them as a run artifact (`.forgejo/workflows/slack-binaries.yml`) so peers can run the branch. Every piece of Slack work is a Trundle card labelled `slack`, listed on [#566](https://forgejo.svc.echoes/lacuna/dione/issues/566).
 
 The first card delivers mentions, DMs, allowed channels and threaded replies on Codex and OMP, which already reach Teams through the shared harness. The native panel, several workspaces, HTTP ingress, OAuth, files, reactions and search get cards only when real use calls for them. The domain records, policy defaults and acknowledgment rules above still apply to that later work.
 
