@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::{
+    codex::{CodexEventQueue, CodexThreadId, LegacyDiscordScope, PersistFailure},
+    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox},
     slack::{
         SlackEndpoints, SlackReplyHandleErrorKind,
@@ -145,6 +147,71 @@ async fn unconfirmed_admission_is_left_for_slack_to_redeliver() {
         .unwrap();
     assert_eq!(next_ack(&mut socket).await, "denied");
     assert_eq!(meta(&events.recv().await.unwrap(), "user_id"), "UALLOWED");
+    cancel.cancel();
+    runner.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn uncertain_durability_is_not_acked_and_the_redelivery_is_admitted_once() {
+    let slack = FakeSlack::start().await;
+    let ws = slack.socket_listener().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let queue = CodexEventQueue::load(
+        state(&temp),
+        LegacyDiscordScope::new(ModuleInstanceId::new(
+            ProviderId::new("discord").unwrap(),
+            ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap();
+    queue
+        .register_live_consumer()
+        .await
+        .unwrap()
+        .bind_live_thread(Some(CodexThreadId::parse("resident").unwrap()))
+        .await
+        .unwrap();
+    queue
+        .test_set_persist_failure(Some(PersistFailure::AfterRename))
+        .await;
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        policy(),
+        state(&temp),
+        Inbox::new(queue.clone()),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let runner = tokio::spawn(run_socket_mode(Arc::new(bridge), cancel.clone()));
+    let mut socket = accept(&ws).await;
+
+    socket
+        .send(envelope("uncertain", mention("UALLOWED")))
+        .await
+        .unwrap();
+    socket
+        .send(envelope("denied", mention("USTRANGER")))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_ack(&mut socket).await,
+        "denied",
+        "an event not confirmed durable must not be acked"
+    );
+    assert_eq!(queue.status().await.queued, 1);
+
+    queue.test_set_persist_failure(None).await;
+    socket
+        .send(envelope("redelivered", mention("UALLOWED")))
+        .await
+        .unwrap();
+    assert_eq!(next_ack(&mut socket).await, "redelivered");
+    assert_eq!(
+        queue.status().await.queued,
+        1,
+        "the redelivery must not admit a second copy"
+    );
     cancel.cancel();
     runner.await.unwrap().unwrap();
 }
