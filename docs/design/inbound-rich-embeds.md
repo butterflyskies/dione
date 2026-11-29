@@ -27,25 +27,27 @@ targeting, the attention provider, or the contradictionary.
 | R-01 | Every inbound Discord output path (live delivery single and batch, `fetch_messages`, `get_message`, `fetch_new_since`, `fetch_pins`, `search_messages`, v2 context) shows the text of each embed whose `type` is `rich`. |
 | R-02 | Embeds of any other type (`link`, `article`, `image`, `video`, `gifv`, `poll_result`, absent or unknown) are not shown. The filter is on embed type, never on message author. |
 | R-03 | Shown fields: `title`, `description`, each field's `name` and `value`, `footer.text`, `url`. Not shown: `author`, `provider`, `image`, `thumbnail`, `video`, `color`, `timestamp`. |
-| R-04 | One conversion function builds the shown form from serenity's `Embed` list; every output path calls it. |
-| R-05 | Size limits match Discord's documented embed limits and are enforced on read: at most 10 embeds, title 256 chars, description 4096, 25 fields, field name 256, field value 1024, footer 2048, url 2048, and 6000 chars total per message. Text past a limit is cut on a char boundary and the result carries `truncated: true`. |
+| R-04 | One conversion function, `RichEmbeds::from_discord`, builds the shown form from serenity's `Embed` list, and every output path calls it. The type filter and field selection live in `src/discord/embeds.rs`; the caps live in the platform-independent `RichEmbeds::capped` in `src/core/events.rs`. |
+| R-05 | Size limits match Discord's documented embed limits and are enforced on read: at most 10 embeds, title 256 chars, description 4096, 25 fields, field name 256, field value 1024, footer 2048, url 2048, and 6000 chars total per message, counting `url` (Discord's own total does not). Text past a limit is cut on a char boundary and the result carries a truncated flag, written as `embeds_truncated: true` in v1, v2 and live meta only when text was cut. |
 | R-06 | Embed text never reaches mention classification, bell recall queries, sentex locator parsing, or the attention provider. A message carrying shown embeds is refused for the attention provider the same way a message with attachments is. |
 | R-07 | v1 JSON carries an `embeds` array only when the message has at least one shown embed, so existing v1 output is byte-identical for every message without one. |
-| R-08 | v2 context carries `embeds` as `Availability`: `known` with the list (possibly empty) for Discord-observed messages, `unavailable` with reason `unsupported` for sources without embeds. |
+| R-08 | v2 context carries `embeds` as `Availability<RichEmbeds>`: `known` with the list (possibly empty) for Discord-observed messages, `unavailable` with reason `unsupported` for sources without embeds. Rook's stored observation format records no embeds. |
 | R-09 | Live delivery appends embed text to the notification body under a fixed `[embed]` label and sets meta `embed_count`. Embed text is never placed in a meta attribute. |
 
 ## Architecture
 
-- `src/core/events.rs` gains `ObservedEmbed { title, description, fields, footer, url }`
-  and a `RichEmbeds { embeds, truncated }` value with a single constructor
-  `RichEmbeds::from_discord(&[serenity::Embed])`. R-02, R-03 and R-05 live in that
-  constructor only.
+- `src/core/events.rs` gains `ObservedEmbed { title, description, fields, footer, url }`,
+  an `EmbedText` input with no slot for author, provider or media, and
+  `RichEmbeds { embeds, truncated }` built by `RichEmbeds::capped(EmbedText)` (R-05).
+  `src/core` has no serenity imports.
+- `src/discord/embeds.rs` holds `RichEmbeds::from_discord(&[serenity::Embed])`, which
+  applies R-02 and R-03 and then `capped`.
 - `MessageEvent` and `MessageCreated` carry `RichEmbeds`. `harness/presentation.rs`
   renders it after the content in single, managed and batch projections.
 - `MessageView` carries `RichEmbeds`; `query_wire::project_message` writes it (R-07),
   which also covers `search_messages`.
-- `ContextMetadata` gains `embeds: Availability<Vec<ObservedEmbed>>`; the Rook
-  constructors pass `Unavailable(Unsupported)`.
+- `ContextMetadata` gains `embeds: Availability<RichEmbeds>`, so the truncated flag
+  survives; Rook contexts pass `Unavailable(Unsupported)`.
 - `attention/source.rs` and `attention/admission.rs` treat shown embeds like
   attachments (R-06).
 
