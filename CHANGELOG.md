@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.89.0]
+
+### Added
+
+- Show the text of inbound `rich` embeds, such as Alertmanager webhook alerts
+  (#787). Live and batch delivery append each embed's title, description,
+  fields, footer and URL to the body under an `[embed]` label and set
+  `embed_count`; v1 reads carry an `embeds` array only when one is shown, and
+  v2 context reports `embeds` with explicit availability. Text past Discord's
+  embed limits is cut and marked `embeds_truncated`. Link unfurls and other
+  Discord-generated embed types, embed authors, providers and media are not
+  shown.
+- Breaking Rust API: `MessageEvent` gains a public `embeds` field.
+
+### Changed
+
+- Embed text never affects mention targeting, bell recall queries or evidence
+  locators. A message with a shown embed is not sent to the attention provider,
+  as for attachments.
+
 ## [0.88.1]
 
 ### Removed
