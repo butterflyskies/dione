@@ -62,10 +62,10 @@ type Binding = Schemas["bound"]["_output"];
 type Generation = Pick<Binding, "session_id" | "binding_id">;
 type Receipt = Schemas["receipt"]["_output"];
 type Session = { id: string; file: string; cwd: string };
-type Request = { name: "teams_bind_session"; arguments: { session_id: string } }
-	| { name: "teams_check_session" | "teams_recover_session"; arguments: Generation }
-	| { name: "teams_unbind_session"; arguments: { binding_id: string } }
-	| { name: "teams_ack_event"; arguments: { binding_id: string; delivery_token: string } };
+type Request = { name: "resident_bind_session"; arguments: { session_id: string } }
+	| { name: "resident_check_session" | "resident_recover_session"; arguments: Generation }
+	| { name: "resident_unbind_session"; arguments: { binding_id: string } }
+	| { name: "resident_ack_event"; arguments: { binding_id: string; delivery_token: string } };
 export type Control = (request: Request) => Promise<unknown>;
 
 function owned(stat: Awaited<ReturnType<typeof lstat>>): boolean {
@@ -255,7 +255,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 	}
 	async function revoke(binding: Binding): Promise<void> {
 		try {
-			schemas.unbound.parse(await call({ name: "teams_unbind_session", arguments: { binding_id: binding.binding_id } }));
+			schemas.unbound.parse(await call({ name: "resident_unbind_session", arguments: { binding_id: binding.binding_id } }));
 			issued.delete(binding.binding_id);
 		} catch (error) {
 			// Retry only this identity; never replace another controller to clean up.
@@ -267,7 +267,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 	}
 	async function recover(ctx: BridgeContext, session: Session, predecessor: Generation) {
 		bindingOutcome = { kind: "recovery", ctx, session, predecessor };
-		const result = schemas.recovery.parse(await call({ name: "teams_recover_session", arguments: predecessor }));
+		const result = schemas.recovery.parse(await call({ name: "resident_recover_session", arguments: predecessor }));
 		if ("session_id" in result) {
 			if (result.session_id !== session.id) throw new Error("recovery returned a different session");
 			if (result.state === "active") {
@@ -305,13 +305,13 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 			if (!sameSession(session, identity(ctx))) throw new Error("inactive fence requires the original saved session");
 			// Preserve the exact cleanup identity before awaiting a possibly lost reply.
 			bindingOutcome = { kind: "recovery", ctx, session, predecessor };
-			schemas.unbound.parse(await call({ name: "teams_unbind_session", arguments: { binding_id: predecessor.binding_id } }));
+			schemas.unbound.parse(await call({ name: "resident_unbind_session", arguments: { binding_id: predecessor.binding_id } }));
 			bindingOutcome = { kind: "settled" };
 		}
 		if (bindingOutcome.kind === "uncertain") {
 			const { ctx, session } = bindingOutcome;
 			if (!sameSession(session, identity(ctx))) throw new Error("unknown binding requires the original saved session or child shutdown");
-			const binding = schemas.bound.parse(await call({ name: "teams_bind_session", arguments: { session_id: session.id } }));
+			const binding = schemas.bound.parse(await call({ name: "resident_bind_session", arguments: { session_id: session.id } }));
 			if (binding.session_id !== session.id) throw new Error("binding recovery returned a different session");
 			// A confirmed bind replaces the actor's sole active generation.
 			issued.clear();
@@ -347,7 +347,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 			const initialBind = state.kind === "awaiting";
 			if (state.kind === "awaiting") {
 				bindingOutcome = { kind: "uncertain", ctx, session };
-				const binding = schemas.bound.parse(await call({ name: "teams_bind_session", arguments: { session_id: session.id } }));
+				const binding = schemas.bound.parse(await call({ name: "resident_bind_session", arguments: { session_id: session.id } }));
 				if (binding.session_id === session.id) issued.clear();
 				issued.set(binding.binding_id, { ctx, session, binding });
 				if (binding.session_id === session.id) bindingOutcome = { kind: "settled" };
@@ -359,7 +359,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 			}
 			if (state.kind === "bound" && !initialBind) {
 				const binding = state.binding;
-				const health = schemas.status.parse(await call({ name: "teams_check_session", arguments: {
+				const health = schemas.status.parse(await call({ name: "resident_check_session", arguments: {
 					session_id: session.id, binding_id: binding.binding_id } }));
 				if (!current(generation, session, ctx)) return;
 				if (health.state === "unavailable") return;
@@ -398,7 +398,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 				if (!current(generation, session, ctx)) return;
 				if (item.meta.binding_id !== binding.binding_id) continue;
 				if (receipts.some(receipt => sameReceipt(receipt, receiptFor(item)))) {
-					const result = schemas.acked.parse(await call({ name: "teams_ack_event", arguments: {
+					const result = schemas.acked.parse(await call({ name: "resident_ack_event", arguments: {
 						binding_id: binding.binding_id, delivery_token: item.meta.delivery_token } }));
 					if (!current(generation, session, ctx)) return;
 					if (result.acknowledged && pending.get(key) === item) pending.delete(key);
@@ -425,7 +425,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 					session_id: state.session.id, binding_id: state.binding.binding_id } };
 			}
 			status(ctx, fileStorage ? "Teams delivery paused. Save the session and check its transcript and private Dione control socket; unacknowledged events remain in Dione."
-				: "Teams delivery paused. FileSessionStorage requires DIONE_TEAMS_SESSION_STORAGE=file; other storage backends are unsupported.");
+				: "Teams delivery paused. FileSessionStorage requires DIONE_RESIDENT_SESSION_STORAGE=file; other storage backends are unsupported.");
 		}
 	}
 	function pump(): Promise<void> {
@@ -466,10 +466,10 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 }
 
 export function registerTeams(pi: ExtensionAPI): void {
-	const socketPath = process.env.DIONE_TEAMS_CONTROL_SOCKET;
+	const socketPath = process.env.DIONE_RESIDENT_CONTROL_SOCKET;
 	if (!socketPath) return;
 	const schemas = teamsSchemas(pi.zod);
-	const bridge = createTeamsBridge(pi, request => control(socketPath, request, schemas), process.env.DIONE_TEAMS_SESSION_STORAGE === "file");
+	const bridge = createTeamsBridge(pi, request => control(socketPath, request, schemas), process.env.DIONE_RESIDENT_SESSION_STORAGE === "file");
 	let timer: { ctx: ExtensionContext; value: ReturnType<ExtensionContext["setInterval"]> } | undefined;
 	async function start(_event: unknown, ctx: ExtensionContext): Promise<void> {
 		if (timer) timer.ctx.clearTimer(timer.value);

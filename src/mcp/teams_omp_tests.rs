@@ -94,7 +94,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     handle_request(&assembled, json!({"method":"notifications/initialized"})).await;
     let binding = control(
         &assembled,
-        "teams_bind_session",
+        "resident_bind_session",
         json!({"session_id":"saved-main-session"}),
     )
     .await;
@@ -161,7 +161,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
             .unwrap()
             .contains("Discord still works")
     );
-    let forged = handle_request(&assembled, request("teams_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]}))).await.unwrap();
+    let forged = handle_request(&assembled, request("resident_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]}))).await.unwrap();
     assert!(forged.get("error").is_some());
     assembled
         .harness
@@ -197,7 +197,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     handle_request(&assembled, json!({"method":"notifications/initialized"})).await;
     let binding = control(
         &assembled,
-        "teams_bind_session",
+        "resident_bind_session",
         json!({"session_id":"saved-main-session"}),
     )
     .await;
@@ -213,9 +213,9 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
         first["meta"]["delivery_token"]
     );
     assert_ne!(replay["meta"]["binding_id"], first["meta"]["binding_id"]);
-    let stale = handle_request_from(&assembled, request("teams_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]})), RequestOrigin::ResidentControl).await.unwrap();
+    let stale = handle_request_from(&assembled, request("resident_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]})), RequestOrigin::ResidentControl).await.unwrap();
     assert!(stale.get("error").is_some(), "{stale}");
-    let acknowledged = control(&assembled, "teams_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":replay["meta"]["delivery_token"]})).await;
+    let acknowledged = control(&assembled, "resident_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":replay["meta"]["delivery_token"]})).await;
     assert_eq!(acknowledged["acknowledged"], true);
     let reply_request = request(
         "teams_reply",
@@ -613,7 +613,7 @@ async fn actual_child_stdin_close_stops_socket_releases_lock_and_preserves_backl
                 format!(
                     "{}\n",
                     request(
-                        "teams_bind_session",
+                        "resident_bind_session",
                         json!({"session_id":"actual-child-main"})
                     )
                 )

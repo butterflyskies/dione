@@ -3,11 +3,11 @@ use crate::harness::HarnessError;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 pub(crate) const PRIVATE_CONTROL_TOOLS: &[&str] = &[
-    "teams_bind_session",
-    "teams_check_session",
-    "teams_recover_session",
-    "teams_unbind_session",
-    "teams_ack_event",
+    "resident_bind_session",
+    "resident_check_session",
+    "resident_recover_session",
+    "resident_unbind_session",
+    "resident_ack_event",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -57,7 +57,7 @@ async fn slack_dm_reaches_bound_omp_session_and_replies_in_thread() {
     let binding = handle_request_from(
         &assembled,
         request(
-            "teams_bind_session",
+            "resident_bind_session",
             json!({"session_id":"saved-slack-session"}),
         ),
         RequestOrigin::ResidentControl,
@@ -133,7 +133,7 @@ async fn slack_dm_reaches_bound_omp_session_and_replies_in_thread() {
     let acknowledged = handle_request_from(
         &assembled,
         request(
-            "teams_ack_event",
+            "resident_ack_event",
             json!({"binding_id": binding["binding_id"], "delivery_token": event["meta"]["delivery_token"]}),
         ),
         RequestOrigin::ResidentControl,
