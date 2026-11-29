@@ -38,19 +38,34 @@ one module that both platforms and hosts import.
 ```rust
 // src/delivery.rs
 
-/// One admitted platform event, ready for any host.
+/// One admitted platform event, ready for any host. Fields are private.
+/// `new` and deserialization both run the same checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawInboxEvent")]
 pub(crate) struct InboxEvent {
 	/// Dedupe identity. The host compares it and stores it, never reads it.
-	pub(crate) key: ProviderEventKey,
-	/// Message body. At most 262_144 bytes, checked in `InboxEvent::new`.
-	pub(crate) content: String,
+	key: ProviderEventKey,
+	/// Message body. At most 262_144 bytes.
+	content: String,
 	/// Platform metadata, including `provider`, `reply_handle`, and `timestamp`.
-	pub(crate) meta: InboxMeta,
+	meta: InboxMeta,
 }
 
-/// Sorted so that every host serializes the same bytes.
+impl InboxEvent {
+	pub(crate) fn new(
+		key: ProviderEventKey,
+		content: String,
+		meta: InboxMeta,
+	) -> Result<Self, InboxEventError>;
+	pub(crate) fn key(&self) -> &ProviderEventKey;
+	pub(crate) fn content(&self) -> &str;
+	pub(crate) fn meta(&self) -> &InboxMeta;
+}
+
+/// Sorted so that every host serializes the same bytes. Rejects the
+/// host-reserved keys on `insert` and on deserialization.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "BTreeMap<MetaKey, MetaValue>")]
 pub(crate) struct InboxMeta(BTreeMap<MetaKey, MetaValue>);
 
 /// ASCII letters, digits, and underscores, 1 to 64 bytes. Claude Code drops
@@ -117,8 +132,20 @@ impl Inbox {
 
 Hosts add their own lifecycle keys to `meta` when they render. OMP adds
 `mcp_session_id`, `binding_id`, `event_id`, and `delivery_token`
-(`src/harness/omp_session/actor.rs:630-633`). `InboxMeta::insert` rejects those
-four names, so a platform cannot spoof them.
+(`src/harness/omp_session/actor.rs:630-633`). `InboxMeta` rejects those four
+names, so a platform cannot spoof them.
+
+The checks move from the host to the platform. Today OMP validates content
+length and `channel_id` inside the inbox (`types.rs:126-143`), after its
+dedupe check (`actor.rs:415-433`, `src/durable/queue.rs:266-271`). After the
+change, `InboxEvent::new` checks content length, and Teams checks its raw
+`channel_id` string before it builds the event. Slack's channel ID is already
+a parsed type. A platform treats a failed `InboxEvent::new` as it treats a
+malformed payload today. Slack acknowledges it without admission
+(`src/slack/runtime.rs:94-99`). Teams returns `503`, as it does now for OMP's
+`EventShape`. One consequence: an invalid replay of a stored key is rejected,
+where OMP used to return `Duplicate`. The same platform input gives the same
+result on both tries, so no valid event changes outcome.
 
 The reply handle stays a `meta` entry, not its own field. No host reads it. The
 model copies it from the notification into `slack_reply` or the Teams reply
@@ -169,10 +196,18 @@ composition modules become empty, so #796 deletes `src/composition/`.
   (`teams_admission.rs:129`). Teams on OMP writes it as `timestamp`
   (`actor.rs:650`), and Slack uses `timestamp` on both hosts. One envelope
   means one key. The Teams envelope uses `timestamp`. This rename is the only
-  change a Codex user can see, and no test asserts the old `ts` key.
+  change a Codex user can see, and no test asserts the old `ts` key. Frames
+  already queued in `codex-inbox.json` keep `ts`, so a Codex inbox can hold
+  both spellings for one upgrade. #796 pins the rendered frames for both hosts
+  with fixtures.
+- **Teams cleanup.** Teams discards a reply handle it minted when admission
+  returns `Duplicate` or `Err` (`src/teams/runtime.rs:151-192`). That cleanup
+  stays in Teams and keys off the new `Admission` and `InboxError`.
 
 `ResidentEvent` and `ResidentEvent::provider_key` (`src/delivery.rs:44-56`) go
-away.
+away. `pub mod composition` (`src/lib.rs:54`) and the public
+`SlackDeliveryError` and `TeamsDeliveryError` types leave the library API. #796
+names that break in its PR.
 
 ## Host side
 
@@ -217,12 +252,19 @@ treats each `Err` the same way, so Slack's behavior does not change.
 `main`, so version 1 files can exist on disk. The codec writes version 2 with
 `InboxEvent` payloads and reads version 1 by converting each entry. The
 conversion is the old `OmpPayload` to meta projection, moved from `actor.rs`
-into `codec.rs`. It is the one host-side code path that names a platform. Delete
-it one release after #796 ships. By then, the 7-day retention has expired every
-version 1 entry (`actor.rs:169-172`).
+into `codec.rs`. It keeps today's load checks: payload key equals replay key,
+endpoint parses as a saved session, and leases validate (`codec.rs:99-120`).
+It is the one host-side code path that names a platform.
 
-Write the version 2 codec generic over the endpoint type, so that #797 can
-reuse it for Claude.
+Keep the version 1 reader until version 1 is explicitly outside the supported
+upgrade path. The 7-day retention ages acknowledged replay receipts only.
+The retention filter at `src/durable/engine.rs:201-204` reads only `acknowledged`, so pending entries never expire by age. An
+installation can skip the release that first writes version 2.
+
+In version 2, the envelope carries the key, so the entry stores it once.
+Write the codec generic over an endpoint validator. OMP keeps its
+`SavedSessionId` check, and #797 passes a validator for the fixed Claude
+endpoint.
 
 ## Claude Code host (#797)
 
@@ -245,40 +287,70 @@ The store must therefore treat a completed stdout write as delivery.
   (`selection.rs:36`) opens the inbox only when Slack or Teams is enabled, which
   is the same `resident_enabled` flag that selects resident OMP. A Claude user
   with only Discord gets no new file and no new lock.
-- **Admission.** Resident admission needs a primary resident consumer and a
-  bound endpoint (`src/durable/engine.rs:221-240`). At prepare time, call
-  `register_resident` and bind one fixed endpoint, `claude`. Admission then
-  succeeds from process start. Events that arrive before Claude Code sends
-  `notifications/initialized` wait in the store.
+- **Who inherits the backlog.** The store belongs to a state directory, not
+  to one conversation. The default state directory is user-wide,
+  `~/.claude/channels/dione/` (`src/config.rs:1576-1582`). The next Claude
+  session that opens it receives every pending event, even when that session
+  belongs to another project. This is the intended behavior. `docs/slack.md`
+  tells operators to set `DIONE_STATE_DIR` once for each seat that should
+  receive Slack. Replay that follows one specific conversation would need a
+  stable binding identity, which Claude Code does not give. That design is out
+  of scope.
+- **Admission and restart.** Resident admission needs a primary resident
+  consumer and a bound endpoint (`src/durable/engine.rs:221-240`). At prepare
+  time, while Dione holds the store lock, call
+  `BindingController::rebind_resident` (`src/durable/queue.rs:711`) with one
+  fixed endpoint, `claude`. One call registers or renews the resident, binds the
+  endpoint, gives orphaned entries for that endpoint to the resident
+  (`engine.rs:378-393`), and clears the old process's leases
+  (`engine.rs:397-413`). Admission succeeds from process start. Events that
+  arrive before Claude Code sends `notifications/initialized` wait in the
+  store. After a restart, the first lease is the oldest entry, so replay keeps
+  admission order. Plain `register_resident` does not clear leases, so the
+  lease scan can skip a leased older entry and send a newer one first.
 - **Acknowledging the platform.** The platform rules above do not change. Slack
-  and Teams acknowledge once `admit` returns `Committed`, which happens before
-  Claude Code sees the event. The fsync is what makes that early
-  acknowledgement safe.
+  and Teams acknowledge when `admit` reports a commit, which happens before
+  Claude Code sees the event. For `Committed`, the fsync makes that early
+  acknowledgement safe. Slack also acknowledges `CommittedDurabilityUncertain`
+  (`src/slack/runtime.rs:143-146`). A crash in that window can lose the event,
+  as it can on Codex and OMP today.
 - **Delivery.** Add `RunningLifecycle::Claude(Option<RunningClaudeInbox>)`. It
   runs one pump task. The pump starts on `HarnessProtocol::stdio_initialized`
   (`src/mcp/harness_wire.rs:20`, dispatched at `src/mcp/server.rs:971-980`). It
-  stops on `stdio_disconnected` and on process shutdown. Each cycle does four
-  things in order:
+  stops on `stdio_disconnected` and on process shutdown. A second
+  `notifications/initialized` does not start a second pump. Each cycle does
+  four things in order:
   1. Renew the resident consumer.
   2. Lease the next event.
   3. Write `notifications/claude/channel` to the shared `ProtocolOutput`.
-  4. Acknowledge the lease token after the write returns `Ok`.
+  4. Settle the lease with `ack_checked` and the captured `claude` endpoint
+     (`src/durable/queue.rs:617`) after the write returns `Ok`.
 
   The frame uses only string `meta` values. `Flag` renders as `"true"` or
   `"false"`, the same way `claude.rs:21-27` renders Discord flags today.
+- **Pump failure.** A failed stdout write poisons `ProtocolOutput`
+  (`src/harness/output.rs:77-100`), and the process shuts down. The entry stays
+  leased, and the next process replays it. A failed acknowledgement can be
+  visible on disk without a confirmed sync. In that case the pump leases
+  nothing more and requests process shutdown, because the next lease could
+  resend the same entry or pass it. When the pump has stopped, `admit` returns
+  `Unavailable`, so Slack and Teams do not acknowledge new events.
 - **Ordering.** The pump holds at most one lease and acknowledges it before it
   leases the next one. Claude Code therefore sees events in admission order.
   The Discord path writes to the same `ProtocolOutput`, and the two streams are
   not ordered against each other. They never were.
-- **Replay after restart.** Unacknowledged entries survive in
-  `claude-inbox.json`. `register_resident` in the new process gets back the
-  same persisted resident consumer, because its label matches
-  (`engine.rs:566-581`). Entries that were never leased are sent after
-  `notifications/initialized`. An entry that the dead process leased returns
-  when its lease expires. Keep the lease short, because a restart waits for it.
-  OMP uses 120 seconds (`actor.rs:36`). A crash between the write and
-  the acknowledgement sends that one event twice. Delivery is at least once,
-  and `message_ts` in `meta` identifies the repeat.
+- **Delivery guarantee.** Dione retries each event until one stdout write and
+  flush succeed. A crash between the write and the acknowledgement sends that
+  event twice. Claude Code can still drop a written event without telling
+  Dione, as the last item explains. The model can spot a repeat by the full
+  key in `meta`: `team_id`, `channel_id`, `message_ts`, and `revision` for
+  Slack. `message_ts` alone is not unique across channels or edits.
+- **Replay and reply expiry.** Queue retention and reply-handle lifetime are
+  separate clocks. A Slack handle expires after 24 hours
+  (`src/slack/runtime.rs:34`), and a Teams handle after 15 minutes
+  (`src/teams/runtime.rs:122-127`). An event replayed after its handle expires
+  still reaches Claude Code, but `slack_reply` or the Teams reply tool refuses
+  it. `docs/slack.md` says so.
 - **Dedupe.** The durable queue checks `ProviderEventKey` before it inserts
   (`src/durable/queue.rs:254-277`). It keeps acknowledged keys for the
   retention window (`engine.rs:201-204`). A Slack redelivery after a Dione
@@ -301,8 +373,8 @@ The store must therefore treat a completed stdout write as delivery.
 Recommendation: not now. Revisit after #794 ships.
 
 Discord's Claude path writes straight to stdout through `ClaudeAdapter`
-(`src/harness/claude.rs:56-78`), after the in-memory scheduler in
-`src/discord/scheduling.rs:51` batches events in `deliver_flushed`
+(`src/harness/claude.rs:56-78`). Before that, the in-memory scheduler batches
+events (`src/discord/scheduling.rs:121-130`), and `deliver_flushed` sends them
 (`src/mcp/server.rs:1103-1150`). That path carries four things the envelope
 has no slot for: batching, attention policy, edits, and permission relay. On
 Codex, Discord uses the legacy public queue with
@@ -321,18 +393,21 @@ The split into #796 and #797 is right. #796 is a refactor that ends with two
 hosts on the trait. #797 adds the third host. Each card ends in a state that
 CI can verify. Four corrections:
 
-- **#796** gains two items its card does not name. First, the
-  `omp-inbox.json` version 2 format with a version 1 reader. The 7-day
-  retention makes deleting the reader a follow-up, and the version 2 codec is
-  generic over its endpoint for #797. Second, the Teams-on-Codex `ts` to
-  `timestamp` meta rename. "No change in what Codex or OMP users see" becomes
-  "no change except the Teams-on-Codex `ts` key". `src/composition/` goes away
-  in #796.
+- **#796** gains three items its card does not name. First, the
+  `omp-inbox.json` version 2 format with a kept version 1 reader, and a
+  version 2 codec generic over its endpoint validator for #797. Second, the
+  Teams-on-Codex `ts` to `timestamp` meta rename, pinned by frame fixtures.
+  "No change in what Codex or OMP users see" becomes "no change except the
+  Teams-on-Codex `ts` key". Third, `src/composition/` and the public delivery
+  error types leave the library API.
 - **#796** acceptance "no host module names a platform" excludes the version 1
-  reader in `omp_session/codec.rs` until it is deleted.
-- **#797** gains three items. The store opens only when a resident platform is
-  enabled. A held store lock is a startup error. The silent drop when channels
-  are disabled is documented.
+  reader in `omp_session/codec.rs`.
+- **#797** gains five items. The store opens only when a resident platform is
+  enabled. Prepare calls `rebind_resident`. A held store lock is a startup
+  error. A failed acknowledgement stops the pump and the process. The docs
+  cover the backlog owner (`DIONE_STATE_DIR` per seat), reply-handle expiry on
+  replay, and the silent drop when channels are disabled. Its tests add a
+  restart with a leased entry, which must replay first.
 - **#794**'s step "register `slack_reply` and `slack_read_thread` in Claude
   mode" is likely already done. `startup.rs:294-298` adds the Slack tools in
   every mode once `prepare_slack` succeeds. This is inferred from the code, not
