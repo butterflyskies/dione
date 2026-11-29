@@ -11,12 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Show the text of inbound `rich` embeds, such as Alertmanager webhook alerts
   (#787). Live and batch delivery append each embed's title, description,
-  fields, footer and URL to the body under an `[embed]` label and set
-  `embed_count`; v1 reads carry an `embeds` array only when one is shown, and
-  v2 context reports `embeds` with explicit availability. Text past Discord's
-  embed limits is cut and marked `embeds_truncated`. Link unfurls and other
-  Discord-generated embed types, embed authors, providers and media are not
-  shown.
+  fields, footer and URL to the body under an `[embed]` label, and single live
+  delivery sets `embed_count`; v1 reads carry an `embeds` array only when one
+  is shown, and v2 context reports `embeds` with explicit availability. Text
+  past Discord's embed limits is cut and marked `embeds_truncated`. Link
+  unfurls and other Discord-generated embed types, embed authors, providers
+  and media are not shown.
 - Breaking Rust API: `MessageEvent` gains a public `embeds` field.
 
 ### Changed
