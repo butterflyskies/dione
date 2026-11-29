@@ -14,6 +14,7 @@ fn policy() -> SlackPolicy {
         free_response_channels: ["CFREE".parse().unwrap()].into(),
         allowed_users: ["UALLOWED".parse().unwrap()].into(),
         admins: ["UADMIN".parse().unwrap()].into(),
+        direct_message_user: Some("UALLOWED".parse().unwrap()),
     }
 }
 
@@ -186,6 +187,22 @@ fn destinations_are_rechecked_against_current_policy() {
     assert!(revoked.admits_destination(&dm));
     revoked.allowed_users.clear();
     assert!(!revoked.admits_destination(&dm));
+    let mut moved = policy();
+    moved.direct_message_user = Some("UADMIN".parse().unwrap());
+    assert!(!moved.admits_destination(&dm));
+    assert!(moved.admits_destination(&mention));
+}
+
+#[test]
+fn only_the_direct_message_user_is_admitted_in_dms() {
+    assert_eq!(run(direct("UADMIN")), Err(Skip::UnknownSender));
+    assert!(run(mention("UADMIN", "C1")).unwrap().is_admin);
+    let mut none = policy();
+    none.direct_message_user = None;
+    assert_eq!(
+        classify(&installation(), &none, &callback(direct("UALLOWED"))),
+        Err(Skip::UnknownSender)
+    );
 }
 
 fn plain(user: &str, channel: &str, text: &str) -> Value {

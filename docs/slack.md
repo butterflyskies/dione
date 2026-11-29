@@ -71,8 +71,9 @@ and `U0123ABCD` for a user. Changes take effect when Dione restarts.
 [slack]
 allowed_channels = ["C0123ABCD", "C0789IJKL"]
 free_response_channels = ["C0789IJKL"]
-allowed_users = ["U0123ABCD"]
+allowed_users = ["U0123ABCD", "U0789IJKL"]
 admins = ["U0456EFGH"]
+direct_message_users = ["U0123ABCD"]
 ```
 
 In a channel listed in `free_response_channels`, Dione admits every new,
@@ -84,6 +85,52 @@ Dione refuses to load the config. Other allowed channels answer mentions only.
 Admins are answered wherever allowed users are, and each event tells the host
 whether its sender is an admin.
 
+`direct_message_users` names the one allowed user or admin whose DMs Dione
+answers. Leave it out and it means every allowed user and admin. An entry
+that is in neither list fails to load the config. An empty list turns DMs
+off. If it names more than one user, Slack refuses to start, as
+[Private conversations](#private-conversations) explains.
+
+## Private conversations
+
+A Dione process gives the host one context: one bound Codex thread, one OMP
+saved session, or one Claude Code session. Every admitted event goes into
+that context. Mentions in allowed channels are visible to everyone in the
+channel, so several users can share it. A DM is private, and the design
+forbids putting two users' private conversations into one context.
+
+Dione therefore admits DMs from at most one user per process. If the config
+admits DMs from two or more users, Dione exits at startup with an error that
+names them:
+
+```text
+Slack DMs from U0123ABCD, U0789IJKL would share this Dione process's one host
+context; set slack.direct_message_users to at most one user and run a separate
+Dione, with its own DIONE_STATE_DIR, for each other user
+```
+
+The check is the same for every host. No host today lets one Dione process
+own several contexts: the durable inbox in a state directory binds one
+endpoint, and a second Dione on the same state directory fails at startup.
+
+To give several users private DMs, run one seat per user:
+
+1. Create one Slack app for each DM user, as in
+   [Create the Slack app](#create-the-slack-app). Each user DMs their own app.
+2. Give each app a separate Dione process with that app's tokens, its own
+   host session, and its own `DIONE_STATE_DIR`.
+3. In each seat's `config.toml`, set `direct_message_users` to that one user.
+4. List a channel in a seat's `allowed_channels` only if that seat's bot
+   should answer mentions there.
+
+Do not run two seats on one app. Slack spreads one app's Socket Mode events
+across all of its open connections. A seat that receives another user's DM
+denies it and acknowledges it, so that DM is lost.
+
+The DM user's context also holds the channel mentions that seat admits. The
+host can draw on that user's DMs when it answers in a channel. If that
+matters, give the channels to a seat that admits no DMs.
+
 ## Policy
 
 Dione admits an event only when all of these hold:
@@ -94,7 +141,8 @@ Dione admits an event only when all of these hold:
 - No bot wrote it, including Dione itself.
 - It is a DM, a mention in a channel listed in `allowed_channels`, or any
   message in a channel listed in `free_response_channels`.
-- The sender is in `allowed_users` or `admins`.
+- The sender is in `allowed_users` or `admins`. A DM's sender must also be
+  the `direct_message_users` entry.
 
 Dione acknowledges every Socket Mode envelope it denies, without storing the
 message. It acknowledges an admitted event only after the host inbox has
@@ -161,7 +209,9 @@ inbox. Plan for these consequences:
   receives every pending event, even when that session belongs to another
   project. The default state directory, `~/.claude/channels/dione`, is shared
   by every session of the user. Give each seat that should receive Slack its
-  own `DIONE_STATE_DIR`, and treat one state directory as one trust domain.
+  own `DIONE_STATE_DIR`. The state directory holds one host context, so it
+  holds at most one user's DMs, as
+  [Private conversations](#private-conversations) describes.
 - **One process per state directory.** Dione holds a lock on the inbox for its
   whole life. A second Dione on the same state directory fails at startup, so
   two sessions never split one workspace's events.

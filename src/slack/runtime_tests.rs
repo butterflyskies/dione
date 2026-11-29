@@ -7,7 +7,7 @@ use crate::{
     delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox},
     slack::{
         SlackEndpoints, SlackReplyHandleErrorKind,
-        test_support::{FakeSlack, accept, envelope, hello, mention, next_ack, policy},
+        test_support::{FakeSlack, accept, direct, envelope, hello, mention, next_ack, policy},
     },
 };
 use futures_util::future::BoxFuture;
@@ -120,6 +120,40 @@ async fn socket_mode_admits_allowed_mentions_acks_denials_and_reconnects_on_refr
             "apps.connections.open Bearer xapp-test",
         ]
     );
+}
+
+#[tokio::test]
+async fn a_second_users_dms_never_reach_the_host_context() {
+    let slack = FakeSlack::start().await;
+    let ws = slack.socket_listener().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut policy = policy();
+    policy.allowed_users.insert("UOTHER".parse().unwrap());
+    let (bridge, mut events) = bridge(&slack, state(&temp), policy, committed).await;
+    let cancel = CancellationToken::new();
+    let runner = tokio::spawn(run_socket_mode(bridge, cancel.clone()));
+    let mut socket = accept(&ws).await;
+    for (id, event) in [
+        ("other-dm", direct("UOTHER")),
+        ("own-dm", direct("UALLOWED")),
+        ("other-mention", mention("UOTHER")),
+    ] {
+        socket.send(envelope(id, event)).await.unwrap();
+        assert_eq!(next_ack(&mut socket).await, id);
+    }
+    let own = events.recv().await.unwrap();
+    assert_eq!(
+        (meta(&own, "user_id"), meta(&own, "surface")),
+        ("UALLOWED".to_owned(), "direct_message".to_owned())
+    );
+    let shared = events.recv().await.unwrap();
+    assert_eq!(
+        (meta(&shared, "user_id"), meta(&shared, "surface")),
+        ("UOTHER".to_owned(), "mention".to_owned())
+    );
+    assert!(events.try_recv().is_err());
+    cancel.cancel();
+    runner.await.unwrap().unwrap();
 }
 
 #[tokio::test]

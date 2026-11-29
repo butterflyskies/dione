@@ -134,6 +134,7 @@ pub(crate) fn policy() -> SlackPolicy {
         free_response_channels: Default::default(),
         allowed_users: ["UALLOWED".parse().unwrap()].into(),
         admins: Default::default(),
+        direct_message_user: Some("UALLOWED".parse().unwrap()),
     }
 }
 

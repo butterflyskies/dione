@@ -121,9 +121,11 @@ pub struct SlackConfig {
     pub allowed_users: BTreeSet<SlackUserId>,
     /// Users answered wherever allowed users are, marked as admins to the host.
     pub admins: BTreeSet<SlackUserId>,
+    /// Allowed users and admins whose DMs are answered. Unset, every one of them.
+    pub direct_message_users: Option<BTreeSet<SlackUserId>>,
 }
 
-/// `[slack]` as written, before the free-response subset check.
+/// `[slack]` as written, before the subset checks.
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct RawSlackConfig {
@@ -131,6 +133,7 @@ struct RawSlackConfig {
     free_response_channels: BTreeSet<SlackChannelId>,
     allowed_users: BTreeSet<SlackUserId>,
     admins: BTreeSet<SlackUserId>,
+    direct_message_users: Option<BTreeSet<SlackUserId>>,
 }
 
 impl TryFrom<RawSlackConfig> for SlackConfig {
@@ -146,25 +149,57 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
                 "slack.free_response_channels lists {channel}, which is not in slack.allowed_channels"
             ));
         }
+        if let Some(user) = raw
+            .direct_message_users
+            .iter()
+            .flatten()
+            .find(|user| !raw.allowed_users.contains(*user) && !raw.admins.contains(*user))
+        {
+            return Err(format!(
+                "slack.direct_message_users lists {user}, which is not in slack.allowed_users or slack.admins"
+            ));
+        }
         Ok(Self {
             allowed_channels: raw.allowed_channels,
             free_response_channels: raw.free_response_channels,
             allowed_users: raw.allowed_users,
             admins: raw.admins,
+            direct_message_users: raw.direct_message_users,
         })
     }
 }
 
 impl SlackConfig {
     /// The admission policy this configuration describes.
-    pub fn policy(&self) -> SlackPolicy {
-        SlackPolicy {
+    ///
+    /// Every host gives one Dione process one context, so DMs from two users
+    /// would share it. That configuration is refused.
+    pub fn policy(&self) -> Result<SlackPolicy, SharedDirectMessages> {
+        let mut users = match &self.direct_message_users {
+            Some(users) => users.clone(),
+            None => self.allowed_users.union(&self.admins).cloned().collect(),
+        };
+        if users.len() > 1 {
+            return Err(SharedDirectMessages { users });
+        }
+        Ok(SlackPolicy {
             allowed_channels: self.allowed_channels.clone(),
             free_response_channels: self.free_response_channels.clone(),
             allowed_users: self.allowed_users.clone(),
             admins: self.admins.clone(),
-        }
+            direct_message_user: users.pop_first(),
+        })
     }
+}
+
+/// A Slack configuration that admits DMs from more than one user.
+#[derive(Debug, Error)]
+#[error(
+    "Slack DMs from {} would share this Dione process's one host context; set slack.direct_message_users to at most one user and run a separate Dione, with its own DIONE_STATE_DIR, for each other user",
+    users.iter().map(SlackUserId::as_str).collect::<Vec<_>>().join(", ")
+)]
+pub struct SharedDirectMessages {
+    users: BTreeSet<SlackUserId>,
 }
 
 /// Top-level configuration loaded from `config.toml`.

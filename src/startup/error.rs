@@ -1,6 +1,6 @@
 //! Typed failures from process composition and offline commands.
 use crate::{
-    config::StartupConfigError,
+    config::{SharedDirectMessages, StartupConfigError},
     harness::HarnessSessionError,
     mcp::{RegistrationError, ToolNameError, server::ServerConstructionError},
     pre_send::PipelineError,
@@ -117,6 +117,9 @@ pub enum StartupErrorKind {
     /// Slack was enabled without its bot token.
     #[error("SLACK_BOT_TOKEN is required when SLACK_APP_TOKEN is set")]
     SlackBotToken(#[source] VarError),
+    /// Slack would admit DMs from several users into one host context.
+    #[error(transparent)]
+    SlackSharedDirectMessages(SharedDirectMessages),
     /// The built-in Slack endpoint could not be parsed.
     #[error("invalid Slack API endpoint")]
     SlackEndpoint(#[source] url::ParseError),
