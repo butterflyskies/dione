@@ -196,13 +196,13 @@ composition modules become empty, so #796 deletes `src/composition/`.
 - **Slack.** `notification_meta` (`src/slack/projection.rs:7-31`) becomes
   `SlackMessage::inbox_event(&self, &SlackReplyHandle, &Timestamp) -> InboxEvent`.
   `SlackBridge` holds `Inbox` in place of `SlackDelivery`. The admission match at
-  `src/slack/runtime.rs:134-155` keeps the same acknowledgement rule. Slack
-  acknowledges `Committed`, `Duplicate`, and `CommittedDurabilityUncertain`. It
-  leaves `CompletionUnknown` and every `Err` for Slack to redeliver.
+  `src/slack/runtime.rs:134-155` acknowledges only `Committed` and `Duplicate`.
+  It leaves `CommittedDurabilityUncertain`, `CompletionUnknown`, and every `Err`
+  for Slack to redeliver, as Teams does (#809).
   `SlackResidentEvent`, `SlackAdmission`, `SlackEventSink`, `SlackDelivery`, and
   `SlackDeliveryError` go away (`src/slack/delivery.rs`).
 - **Teams.** `resident_event` in `src/teams/runtime.rs` returns `InboxEvent`.
-  `TeamsResidentBridge` holds `Inbox`. Teams keeps its stricter rule
+  `TeamsResidentBridge` holds `Inbox`. Teams keeps the same rule
   (`src/teams/runtime.rs:141-195`). Only `Committed` and `Duplicate` return
   `202`, and everything else returns `503` (`runtime.rs:399-419`).
   `TeamsResidentEvent`, `TeamsEventSink`, `TeamsDelivery`, and
@@ -345,9 +345,9 @@ activity.
 - **Acknowledging the platform.** The platform rules above do not change. Slack
   and Teams acknowledge when `admit` reports a commit, which happens before
   Claude Code sees the event. For `Committed`, the fsync makes that early
-  acknowledgement safe. Slack also acknowledges `CommittedDurabilityUncertain`
-  (`src/slack/runtime.rs:143-146`). A crash in that window can lose the event,
-  as it can on Codex and OMP today.
+  acknowledgement safe. Neither acknowledges `CommittedDurabilityUncertain`, so
+  the platform redelivers it and the inbox returns `Duplicate` for the visible
+  copy (#809).
 - **Delivery.** Add `RunningLifecycle::Claude(Option<RunningClaudeInbox>)`. It
   runs one pump task. The pump starts on `HarnessProtocol::stdio_initialized`
   (`src/mcp/harness_wire.rs:20`, dispatched at `src/mcp/server.rs:971-980`). It
