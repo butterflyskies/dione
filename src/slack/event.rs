@@ -22,6 +22,8 @@ pub struct SlackInstallation {
 pub struct SlackPolicy {
     /// Channels where a mention of the bot is admitted.
     pub allowed_channels: BTreeSet<SlackChannelId>,
+    /// Allowed channels where every message is admitted, mentioned or not.
+    pub free_response_channels: BTreeSet<SlackChannelId>,
     /// Users whose mentions and DMs are admitted.
     pub allowed_users: BTreeSet<SlackUserId>,
     /// Users admitted everywhere senders are, and marked as admins to the host.
@@ -47,7 +49,8 @@ impl SlackPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlackSurface {
-    /// An `@` mention in an allowed channel.
+    /// A message in an allowed channel: an `@` mention, or any message in a
+    /// free-response channel.
     Mention,
     /// A direct message to the bot.
     DirectMessage,
@@ -156,6 +159,9 @@ pub(crate) enum Skip {
     UnknownSender,
     /// A channel message that does not mention the bot.
     NotDirected,
+    /// An `app_mention` in a free-response channel, which admits the same post
+    /// from its `message` event instead.
+    DuplicateMention,
     /// A change that is not a user edit, such as a link unfurl.
     NotEdited,
     /// The event is larger than the resident notification contract allows.
@@ -189,6 +195,7 @@ pub(crate) fn classify(
         SlackChannelId::parse(event.channel.as_deref().ok_or(Skip::Malformed)?.to_owned())
             .map_err(|_| Skip::Malformed)?;
     let direct = event.channel_type.as_deref() == Some("im");
+    let free_response = !direct && policy.free_response_channels.contains(&channel_id);
     let mention = format!("<@{}>", installation.bot_user_id);
     let mentions_bot = |message: &WireMessage| {
         message
@@ -198,6 +205,7 @@ pub(crate) fn classify(
     };
     let (message, message_ts, revision, text) =
         match (event.kind.as_str(), event.subtype.as_deref()) {
+            ("app_mention", _) if free_response => return Err(Skip::DuplicateMention),
             ("app_mention", None | Some("thread_broadcast" | "file_share")) if !direct => {
                 let ts = parse_ts(event.message.ts.as_deref())?;
                 (
@@ -207,7 +215,9 @@ pub(crate) fn classify(
                     text_of(&event.message),
                 )
             }
-            ("message", None | Some("thread_broadcast" | "file_share")) if direct => {
+            ("message", None | Some("thread_broadcast" | "file_share"))
+                if direct || free_response =>
+            {
                 let ts = parse_ts(event.message.ts.as_deref())?;
                 (
                     &event.message,
@@ -219,6 +229,7 @@ pub(crate) fn classify(
             ("message", Some("message_changed")) => {
                 let current = event.changed.as_deref().ok_or(Skip::Malformed)?;
                 if !direct
+                    && !free_response
                     && !mentions_bot(current)
                     && !event.previous.as_deref().is_some_and(mentions_bot)
                 {
@@ -239,7 +250,7 @@ pub(crate) fn classify(
             }
             ("message", Some("message_deleted")) => {
                 let previous = event.previous.as_deref().ok_or(Skip::Malformed)?;
-                if !direct && !mentions_bot(previous) {
+                if !direct && !free_response && !mentions_bot(previous) {
                     return Err(Skip::NotDirected);
                 }
                 let ts = parse_ts(event.deleted_ts.as_deref())?;

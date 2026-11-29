@@ -10,7 +10,8 @@ fn installation() -> SlackInstallation {
 
 fn policy() -> SlackPolicy {
     SlackPolicy {
-        allowed_channels: ["C1".parse().unwrap()].into(),
+        allowed_channels: ["C1".parse().unwrap(), "CFREE".parse().unwrap()].into(),
+        free_response_channels: ["CFREE".parse().unwrap()].into(),
         allowed_users: ["UALLOWED".parse().unwrap()].into(),
         admins: ["UADMIN".parse().unwrap()].into(),
     }
@@ -185,4 +186,61 @@ fn destinations_are_rechecked_against_current_policy() {
     assert!(revoked.admits_destination(&dm));
     revoked.allowed_users.clear();
     assert!(!revoked.admits_destination(&dm));
+}
+
+fn plain(user: &str, channel: &str, text: &str) -> Value {
+    json!({"type":"message","channel_type":"channel","user":user,"text":text,"ts":"1700000002.000300","channel":channel})
+}
+
+#[test]
+fn free_response_channels_admit_unmentioned_messages_and_mention_only_channels_do_not() {
+    let admitted = run(plain("UALLOWED", "CFREE", "hi")).unwrap();
+    assert_eq!(admitted.channel_id.as_str(), "CFREE");
+    assert_eq!(admitted.revision, SlackRevision::Posted);
+    assert_eq!(admitted.text, "hi");
+    assert_eq!(run(plain("UALLOWED", "C1", "hi")), Err(Skip::NotDirected));
+    assert_eq!(
+        run(plain("USTRANGER", "CFREE", "hi")),
+        Err(Skip::UnknownSender)
+    );
+    let mut bot = plain("UALLOWED", "CFREE", "hi");
+    bot["bot_id"] = json!("B1");
+    assert_eq!(run(bot), Err(Skip::BotMessage));
+    assert_eq!(run(plain("UBOT", "CFREE", "hi")), Err(Skip::OwnMessage));
+
+    let edit = run(json!({
+        "type":"message","subtype":"message_changed","channel":"CFREE","channel_type":"channel",
+        "message":{"user":"UALLOWED","text":"hi again","ts":"1.1","edited":{"ts":"2.2"}},
+        "previous_message":{"user":"UALLOWED","text":"hi","ts":"1.1"}
+    }))
+    .unwrap();
+    assert_eq!(
+        edit.revision,
+        SlackRevision::Edited {
+            edited_ts: "2.2".parse().unwrap()
+        }
+    );
+    let deleted = run(json!({
+        "type":"message","subtype":"message_deleted","channel":"CFREE","channel_type":"channel",
+        "deleted_ts":"1.1","previous_message":{"user":"UALLOWED","text":"hi","ts":"1.1"}
+    }))
+    .unwrap();
+    assert_eq!(deleted.revision, SlackRevision::Deleted);
+}
+
+#[test]
+fn a_mention_in_a_free_response_channel_is_admitted_once() {
+    let text = "<@UBOT> hello";
+    let mut app_mention = mention("UALLOWED", "CFREE");
+    app_mention["ts"] = json!("1700000002.000300");
+    let admitted: Vec<_> = [app_mention, plain("UALLOWED", "CFREE", text)]
+        .into_iter()
+        .filter_map(|event| run(event).ok())
+        .collect();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].text, text);
+    assert_eq!(
+        run(mention("UALLOWED", "CFREE")),
+        Err(Skip::DuplicateMention)
+    );
 }

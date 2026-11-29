@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.5]
+
+### Added
+
+- `[slack] free_response_channels` (#806). In a listed channel, Dione admits
+  every new, edited or deleted message from an allowed user without a mention,
+  and admits a mention once, from its `message` event. Every entry must also
+  be in `allowed_channels`, or the config fails to load. Other channels stay
+  mention-only, and DMs are unchanged.
+
 ## [0.88.1-slack.4]
 
 ### Added

@@ -131,6 +131,7 @@ impl FakeSlack {
 pub(crate) fn policy() -> SlackPolicy {
     SlackPolicy {
         allowed_channels: ["C1".parse().unwrap()].into(),
+        free_response_channels: Default::default(),
         allowed_users: ["UALLOWED".parse().unwrap()].into(),
         admins: Default::default(),
     }
