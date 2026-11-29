@@ -18,7 +18,6 @@ pub use identities::{
     SlackBotId, SlackChannelId, SlackId, SlackIdKind, SlackIdentityError, SlackIdentityKind,
     SlackTeamId, SlackTs, SlackUserId,
 };
-pub(crate) use projection::notification_meta;
 pub use reply_handle::{SlackReplyHandle, SlackReplyHandleError, SlackReplyHandleErrorKind};
 pub use runtime::{SlackBridge, SlackRuntimeError, SlackRuntimeErrorKind};
 pub use tools::mcp_tools;

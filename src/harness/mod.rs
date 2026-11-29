@@ -4,6 +4,7 @@ mod claude;
 mod codex;
 mod codex_session;
 mod connection;
+mod inbox_codec;
 mod oh_my_pi;
 pub(crate) mod omp_session;
 mod output;

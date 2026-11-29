@@ -2,9 +2,8 @@
 
 use crate::{
     codex::CodexEventQueue,
-    delivery::{Admission, Inbox, ResidentEvent},
-    durable::AdmissionOutcome,
-    harness::omp_session::{OmpAdmission, OmpSessionError, OmpSessionErrorKind},
+    delivery::{Admission, Inbox},
+    harness::omp_session::OmpAdmission,
     slack::delivery::{
         SlackAdmission, SlackDelivery, SlackDeliveryError, SlackEventSink, SlackResidentEvent,
     },
@@ -19,7 +18,9 @@ pub fn from_codex(queue: CodexEventQueue) -> SlackDelivery {
 }
 
 pub(crate) fn from_omp(admission: OmpAdmission) -> SlackDelivery {
-    SlackDelivery::new(OmpSlackAdmission { admission })
+    SlackDelivery::new(InboxSlackAdmission {
+        inbox: Inbox::new(admission),
+    })
 }
 
 struct InboxSlackAdmission {
@@ -50,47 +51,6 @@ impl SlackEventSink for InboxSlackAdmission {
                 Err(error) => Err(SlackDeliveryError {
                     source: Box::new(error),
                 }),
-            }
-        })
-    }
-}
-
-struct OmpSlackAdmission {
-    admission: OmpAdmission,
-}
-
-impl SlackEventSink for OmpSlackAdmission {
-    fn deliver(
-        &self,
-        event: SlackResidentEvent,
-    ) -> BoxFuture<'_, Result<SlackAdmission, SlackDeliveryError>> {
-        Box::pin(async move {
-            match self.admission.enqueue(ResidentEvent::Slack(event)).await {
-                Ok(AdmissionOutcome::Committed) => Ok(SlackAdmission::Committed),
-                Ok(AdmissionOutcome::Duplicate) => Ok(SlackAdmission::Duplicate),
-                Ok(AdmissionOutcome::CommittedDurabilityUncertain(error)) => Ok(
-                    SlackAdmission::CommittedDurabilityUncertain(Box::new(error)),
-                ),
-                Ok(AdmissionOutcome::CompletionUnknown(error)) => {
-                    Ok(SlackAdmission::CompletionUnknown(Box::new(error)))
-                }
-                Err(error) => match error.kind {
-                    OmpSessionErrorKind::CompletionUnknown(source) => {
-                        Ok(SlackAdmission::CompletionUnknown(Box::new(source)))
-                    }
-                    kind @ (OmpSessionErrorKind::Unavailable
-                    | OmpSessionErrorKind::StaleBinding
-                    | OmpSessionErrorKind::InvalidSession
-                    | OmpSessionErrorKind::InvalidBinding
-                    | OmpSessionErrorKind::EventIdentity
-                    | OmpSessionErrorKind::EventShape
-                    | OmpSessionErrorKind::Output(_)
-                    | OmpSessionErrorKind::OutputUnavailable
-                    | OmpSessionErrorKind::Worker(_)
-                    | OmpSessionErrorKind::Queue(_)) => Err(SlackDeliveryError {
-                        source: Box::new(OmpSessionError { kind }),
-                    }),
-                },
             }
         })
     }

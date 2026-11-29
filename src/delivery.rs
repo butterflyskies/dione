@@ -5,8 +5,8 @@
 //! wire format. Neither side names the other.
 
 use crate::{
-    slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs, delivery::SlackResidentEvent},
-    teams::{ActivityId, BotId, ConversationId, TenantId, delivery::TeamsResidentEvent},
+    slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs},
+    teams::{ActivityId, BotId, ConversationId, TenantId},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -274,21 +274,6 @@ impl ProviderEventKey {
             bot_id,
             conversation_id,
             activity_id,
-        }
-    }
-}
-
-/// An event from any resident provider on its way to the host's durable inbox.
-pub(crate) enum ResidentEvent {
-    Teams(TeamsResidentEvent),
-    Slack(SlackResidentEvent),
-}
-
-impl ResidentEvent {
-    pub(crate) fn provider_key(&self) -> ProviderEventKey {
-        match self {
-            Self::Teams(event) => event.provider_key.clone(),
-            Self::Slack(event) => event.message.key(),
         }
     }
 }

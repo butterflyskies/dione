@@ -1,11 +1,8 @@
 //! Lifecycle regressions exercise the retained command owner and persisted inbox.
 use super::*;
 use crate::{
+    delivery::{InboxMeta, MetaValue},
     durable::{PersistFailure, QueueCodec},
-    teams::{
-        ActivityId, BotId, ConversationId, ReplyHandle, TenantId, delivery::TeamsResidentEvent,
-    },
-    timestamp::Timestamp,
 };
 use camino::Utf8PathBuf;
 use chrono::Utc;
@@ -15,28 +12,28 @@ use tokio::{
     time::timeout,
 };
 
-fn event(activity: &str) -> ResidentEvent {
-    let tenant_id: TenantId = "tenant".parse().unwrap();
-    let bot_id: BotId = "bot".parse().unwrap();
-    let conversation_id: ConversationId = "19:conversation@thread.v2".parse().unwrap();
-    let message_id: ActivityId = activity.parse().unwrap();
-    ResidentEvent::Teams(TeamsResidentEvent {
-        provider_key: ProviderEventKey::teams(
-            tenant_id.clone(),
-            bot_id.clone(),
-            conversation_id.clone(),
-            message_id.clone(),
-        ),
-        content: "external conversation".into(),
-        message_id,
-        conversation_id,
-        channel_id: "msteams".into(),
-        user_id: "29:participant".parse().unwrap(),
-        tenant_id,
-        bot_id,
-        reply_handle: ReplyHandle::generate(),
-        timestamp: Timestamp::now(),
-    })
+fn event(activity: &str) -> InboxEvent {
+    let conversation = "19:conversation@thread.v2";
+    let key = ProviderEventKey::teams(
+        "tenant".parse().unwrap(),
+        "bot".parse().unwrap(),
+        conversation.parse().unwrap(),
+        activity.parse().unwrap(),
+    );
+    let meta = InboxMeta::new([
+        ("provider", MetaValue::from("teams")),
+        ("message_id", activity.into()),
+        ("conversation_id", conversation.into()),
+    ])
+    .unwrap();
+    InboxEvent::new(key, "external conversation".into(), meta).unwrap()
+}
+fn fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/resident-inbox/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 fn path(directory: &TempDir) -> Utf8PathBuf {
     Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap()
@@ -221,7 +218,7 @@ async fn cancelled_admission_finishes_before_rebind_and_keeps_original_endpoint(
     );
     ready(&control, "saved-one").await;
     let (request, release) = paused_admission(admission).await;
-    let committed = OmpCodec
+    let committed = OmpCodec::new()
         .decode(
             &tokio::fs::read(path(&directory).join("omp-inbox.json"))
                 .await
@@ -382,7 +379,7 @@ async fn uncertain_rebind_revokes_admission_until_explicit_rebind() {
         matches!(&error.kind, OmpSessionErrorKind::Queue(error) if matches!(error.kind, QueueErrorKind::DurabilityUncertain(_))),
         "rebind must fail after its own rename: {error:?}"
     );
-    let persisted = OmpCodec
+    let persisted = OmpCodec::new()
         .decode(
             &tokio::fs::read(path(&directory).join("omp-inbox.json"))
                 .await
@@ -453,7 +450,7 @@ async fn pump_uncertainty_makes_later_rebind_report_prior_sync() {
         matches!(&error.kind, OmpSessionErrorKind::Queue(error) if matches!(error.kind, QueueErrorKind::PriorSync(_))),
         "earlier pump uncertainty must stop rebind at prior sync: {error:?}"
     );
-    let persisted = OmpCodec.decode(&persisted.unwrap()).unwrap();
+    let persisted = OmpCodec::new().decode(&persisted.unwrap()).unwrap();
     assert_eq!(persisted.endpoint.unwrap().as_str(), "saved-one");
     let error = unavailable.unwrap_err();
     assert!(
@@ -587,7 +584,7 @@ async fn expired_lease_is_rejected_and_resident_renews_after_long_idle() {
 
 #[test]
 fn notification_keeps_native_ids_and_large_event_id_as_decimal_string() {
-    let payload = OmpPayload::from_event(event("activity/with-native-spelling")).unwrap();
+    let payload = event("activity/with-native-spelling");
     let frame = Frame {
         binding: OmpBinding {
             session_id: SavedSessionId::parse("saved-one").unwrap(),
@@ -616,10 +613,10 @@ fn notification_keeps_native_ids_and_large_event_id_as_decimal_string() {
 #[test]
 fn codec_rejects_public_records_and_mismatched_native_replay_identity() {
     let mut snapshot = crate::durable::QueueSnapshot::default();
-    let payload = OmpPayload::from_event(event("one")).unwrap();
+    let payload = event("one");
     snapshot.entries.push_back(crate::durable::state::Entry {
         id: crate::durable::EventId::new(0),
-        replay_keys: vec![payload.key()],
+        replay_keys: vec![payload.key().clone()],
         payload,
         consumer_id: Some(crate::durable::ConsumerId::parse("omp-1").unwrap()),
         endpoint: Some(crate::durable::EndpointId::new("saved-one").unwrap()),
@@ -628,12 +625,12 @@ fn codec_rejects_public_records_and_mismatched_native_replay_identity() {
         deferred_until: None,
         lease: None,
     });
-    assert!(OmpCodec.encode(&snapshot).is_err());
+    assert!(OmpCodec::new().encode(&snapshot).is_err());
     snapshot.entries[0].visibility = crate::durable::EntryVisibility::ResidentOnly;
-    let valid = OmpCodec.encode(&snapshot).unwrap();
-    assert_eq!(OmpCodec.decode(&valid).unwrap().entries.len(), 1);
-    snapshot.entries[0].replay_keys = vec![event("different").provider_key()];
-    assert!(OmpCodec.encode(&snapshot).is_err());
+    let valid = OmpCodec::new().encode(&snapshot).unwrap();
+    assert_eq!(OmpCodec::new().decode(&valid).unwrap().entries.len(), 1);
+    snapshot.entries[0].replay_keys = vec![event("different").key().clone()];
+    assert!(OmpCodec::new().encode(&snapshot).is_err());
 }
 
 #[tokio::test]
@@ -913,68 +910,100 @@ fn fenced_recovery_wire_has_exact_private_discriminants_and_no_bound_field() {
     );
 }
 
-#[test]
-fn slack_events_persist_and_project_with_their_reply_handle() {
-    let message = crate::slack::SlackMessage {
-        team_id: "T1".parse().unwrap(),
-        channel_id: "D1".parse().unwrap(),
-        user_id: "U1".parse().unwrap(),
-        surface: crate::slack::SlackSurface::DirectMessage,
-        message_ts: "1700000000.000100".parse().unwrap(),
-        thread_ts: "1700000000.000100".parse().unwrap(),
-        revision: crate::slack::SlackRevision::Posted,
-        text: "hello from Slack".into(),
-        is_admin: true,
-    };
-    let reply_handle = crate::slack::SlackReplyHandle::parse("slack-e30.AA").unwrap();
-    let payload = OmpPayload::from_event(ResidentEvent::Slack(
-        crate::slack::delivery::SlackResidentEvent {
-            message: message.clone(),
-            reply_handle,
-            timestamp: Timestamp::now(),
-        },
-    ))
-    .unwrap();
-    assert_eq!(payload.key(), message.key());
-    let mut snapshot = crate::durable::QueueSnapshot::default();
-    snapshot.entries.push_back(crate::durable::state::Entry {
-        id: crate::durable::EventId::new(0),
-        replay_keys: vec![payload.key()],
-        payload: payload.clone(),
+fn entry(event: InboxEvent) -> crate::durable::state::Entry<InboxEvent, ProviderEventKey> {
+    crate::durable::state::Entry {
+        id: crate::durable::EventId::new(7),
+        replay_keys: vec![event.key().clone()],
+        payload: event,
         consumer_id: Some(crate::durable::ConsumerId::parse("omp-1").unwrap()),
         endpoint: Some(crate::durable::EndpointId::new("saved-one").unwrap()),
         visibility: crate::durable::EntryVisibility::ResidentOnly,
         deferrable: false,
         deferred_until: None,
         lease: None,
-    });
-    let restored = OmpCodec
-        .decode(&OmpCodec.encode(&snapshot).unwrap())
-        .unwrap();
-    assert_eq!(restored.entries[0].payload.key(), message.key());
-    let frame = Frame {
-        binding: OmpBinding {
-            session_id: SavedSessionId::parse("saved-one").unwrap(),
-            binding_id: BindingId::generate(),
-        },
-        event: LeasedEvent {
-            event_id: crate::durable::EventId::new(7),
-            delivery_token: DeliveryToken::parse("lease").unwrap(),
-            lease_expires_at: Utc::now(),
-            consumer_id: crate::durable::ConsumerId::parse("omp-1").unwrap(),
-            payload,
-        },
-    };
-    let wire = notification(frame);
-    assert_eq!(wire["params"]["content"], "hello from Slack");
-    let meta = &wire["params"]["meta"];
-    assert_eq!(meta["provider"], "slack");
-    assert_eq!(meta["channel_id"], "D1");
-    assert_eq!(meta["surface"], "direct_message");
-    assert_eq!(meta["thread_ts"], "1700000000.000100");
-    assert_eq!(meta["reply_handle"], "slack-e30.AA");
-    assert_eq!(meta["is_admin"], true);
-    assert_eq!(meta["event_id"], "7");
-    assert_eq!(meta["delivery_token"], "lease");
-    assert_eq!(meta["mcp_session_id"], "saved-one");
+    }
+}
+
+#[test]
+fn every_platform_event_persists_and_renders_its_pinned_omp_frame() {
+    for platform in ["slack", "teams"] {
+        let event: InboxEvent =
+            serde_json::from_value(fixture(&format!("{platform}-event.json"))).unwrap();
+        let mut snapshot = crate::durable::QueueSnapshot::default();
+        snapshot.entries.push_back(entry(event.clone()));
+        let bytes = OmpCodec::new().encode(&snapshot).unwrap();
+        let stored: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(stored["version"], 2);
+        assert_eq!(
+            stored["entries"][0]["event"],
+            fixture(&format!("{platform}-event.json"))
+        );
+        let restored = OmpCodec::new().decode(&bytes).unwrap();
+        assert_eq!(restored.entries[0].payload, event);
+        assert_eq!(restored.entries[0].replay_keys, [event.key().clone()]);
+        let frame = Frame {
+            binding: OmpBinding {
+                session_id: SavedSessionId::parse("saved-one").unwrap(),
+                binding_id: BindingId::parse("00000000-0000-4000-8000-0000000000b1").unwrap(),
+            },
+            event: LeasedEvent {
+                event_id: crate::durable::EventId::new(7),
+                delivery_token: DeliveryToken::parse("lease").unwrap(),
+                lease_expires_at: Utc::now(),
+                consumer_id: crate::durable::ConsumerId::parse("omp-1").unwrap(),
+                payload: restored.entries[0].payload.clone(),
+            },
+        };
+        assert_eq!(
+            notification(frame),
+            fixture(&format!("{platform}-omp-frame.json")),
+            "{platform}"
+        );
+    }
+}
+
+#[test]
+fn version_one_inbox_loads_as_the_events_platforms_build_today() {
+    let bytes = std::fs::read(format!(
+        "{}/tests/fixtures/resident-inbox/omp-inbox-v1.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let restored = OmpCodec::new().decode(&bytes).unwrap();
+    let events: Vec<_> = restored
+        .entries
+        .iter()
+        .map(|entry| &entry.payload)
+        .collect();
+    for (event, platform) in events.iter().zip(["slack", "teams"]) {
+        let expected: InboxEvent =
+            serde_json::from_value(fixture(&format!("{platform}-event.json"))).unwrap();
+        assert_eq!(**event, expected, "{platform}");
+    }
+    assert_eq!(events.len(), 2);
+    assert!(restored.entries[1].lease.is_some());
+    assert_eq!(restored.acknowledged.len(), 1);
+    let rewritten: Value =
+        serde_json::from_slice(&OmpCodec::new().encode(&restored).unwrap()).unwrap();
+    assert_eq!(rewritten["version"], 2);
+    assert_eq!(
+        rewritten["entries"][1]["event"],
+        fixture("teams-event.json")
+    );
+
+    let mut mismatched: Value = serde_json::from_slice(&bytes).unwrap();
+    mismatched["entries"][0]["replay_key"] = mismatched["entries"][1]["replay_key"].clone();
+    let mismatched = serde_json::to_vec(&mismatched).unwrap();
+    assert!(OmpCodec::new().decode(&mismatched).is_err());
+    let mut wrong_endpoint: Value = serde_json::from_slice(&bytes).unwrap();
+    wrong_endpoint["entries"][0]["endpoint"] = json!("not a saved session");
+    let wrong_endpoint = serde_json::to_vec(&wrong_endpoint).unwrap();
+    assert!(OmpCodec::new().decode(&wrong_endpoint).is_err());
+    let mut future: Value = serde_json::from_slice(&bytes).unwrap();
+    future["version"] = json!(3);
+    assert!(
+        OmpCodec::new()
+            .decode(&serde_json::to_vec(&future).unwrap())
+            .is_err()
+    );
 }

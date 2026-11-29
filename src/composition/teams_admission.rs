@@ -2,9 +2,8 @@
 
 use crate::{
     codex::CodexEventQueue,
-    delivery::{Admission, Inbox, InboxError, InboxErrorKind, ResidentEvent},
-    durable::{AdmissionOutcome, QueueErrorKind},
-    harness::omp_session::{OmpAdmission, OmpSessionError, OmpSessionErrorKind},
+    delivery::{Admission, Inbox, InboxError, InboxErrorKind},
+    harness::omp_session::OmpAdmission,
     teams::delivery::{
         TeamsAdmissionOutcome, TeamsDelivery, TeamsDeliveryError, TeamsDeliveryErrorKind,
         TeamsEventSink, TeamsResidentEvent,
@@ -24,7 +23,9 @@ pub fn from_codex(queue: CodexEventQueue) -> TeamsDelivery {
 }
 
 pub(crate) fn from_omp(admission: OmpAdmission) -> TeamsDelivery {
-    TeamsDelivery::new(OmpTeamsAdmission { admission })
+    TeamsDelivery::new(InboxTeamsAdmission {
+        inbox: Inbox::new(admission),
+    })
 }
 
 impl TeamsEventSink for InboxTeamsAdmission {
@@ -61,85 +62,6 @@ impl TeamsEventSink for InboxTeamsAdmission {
                         InboxErrorKind::Storage => TeamsDeliveryErrorKind::Storage(source),
                     },
                 }),
-            }
-        })
-    }
-}
-
-struct OmpTeamsAdmission {
-    admission: OmpAdmission,
-}
-
-impl TeamsEventSink for OmpTeamsAdmission {
-    fn deliver<'a>(
-        &'a self,
-        event: TeamsResidentEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<TeamsAdmissionOutcome, TeamsDeliveryError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            match self.admission.enqueue(ResidentEvent::Teams(event)).await {
-                Ok(AdmissionOutcome::Committed) => Ok(TeamsAdmissionOutcome::Committed),
-                Ok(AdmissionOutcome::Duplicate) => Ok(TeamsAdmissionOutcome::Duplicate),
-                Ok(AdmissionOutcome::CommittedDurabilityUncertain(source)) => Ok(
-                    TeamsAdmissionOutcome::CommittedDurabilityUncertain(TeamsDeliveryError {
-                        kind: TeamsDeliveryErrorKind::Storage(Box::new(source)),
-                    }),
-                ),
-                Ok(AdmissionOutcome::CompletionUnknown(source)) => Ok(
-                    TeamsAdmissionOutcome::CompletionUnknown(TeamsDeliveryError {
-                        kind: TeamsDeliveryErrorKind::CompletionUnknown(Box::new(source)),
-                    }),
-                ),
-                Err(error) => {
-                    let kind = match error.kind {
-                        kind @ (OmpSessionErrorKind::Unavailable
-                        | OmpSessionErrorKind::StaleBinding
-                        | OmpSessionErrorKind::InvalidSession
-                        | OmpSessionErrorKind::InvalidBinding
-                        | OmpSessionErrorKind::EventIdentity
-                        | OmpSessionErrorKind::EventShape
-                        | OmpSessionErrorKind::Output(_)
-                        | OmpSessionErrorKind::OutputUnavailable
-                        | OmpSessionErrorKind::Worker(_)) => {
-                            TeamsDeliveryErrorKind::RouteUnavailable(Box::new(OmpSessionError {
-                                kind,
-                            }))
-                        }
-                        OmpSessionErrorKind::Queue(source) => match &source.kind {
-                            QueueErrorKind::ReplayCapacity => {
-                                TeamsDeliveryErrorKind::ReplayCapacity(Box::new(source))
-                            }
-                            QueueErrorKind::ResidentUnavailable
-                            | QueueErrorKind::UnknownConsumer
-                            | QueueErrorKind::NotPrimaryConsumer
-                            | QueueErrorKind::PrimaryConsumerExists => {
-                                TeamsDeliveryErrorKind::RouteUnavailable(Box::new(source))
-                            }
-                            QueueErrorKind::InvalidStorageLayout
-                            | QueueErrorKind::Io(_)
-                            | QueueErrorKind::Locked(_)
-                            | QueueErrorKind::Codec(_)
-                            | QueueErrorKind::PriorSync(_)
-                            | QueueErrorKind::DurabilityUncertain(_)
-                            | QueueErrorKind::CompletionUnknown(_)
-                            | QueueErrorKind::Identity(_)
-                            | QueueErrorKind::Integrity(_)
-                            | QueueErrorKind::AllocationExhausted { .. }
-                            | QueueErrorKind::UnknownDeliveryToken
-                            | QueueErrorKind::NotDeferrable => {
-                                TeamsDeliveryErrorKind::Storage(Box::new(source))
-                            }
-                        },
-                        OmpSessionErrorKind::CompletionUnknown(source) => {
-                            return Ok(TeamsAdmissionOutcome::CompletionUnknown(
-                                TeamsDeliveryError {
-                                    kind: TeamsDeliveryErrorKind::ResponseLost(source),
-                                },
-                            ));
-                        }
-                    };
-                    Err(TeamsDeliveryError { kind })
-                }
             }
         })
     }
