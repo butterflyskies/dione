@@ -47,7 +47,9 @@ targeting, the attention provider, or the contradictionary.
 - `MessageView` carries `RichEmbeds`; `query_wire::project_message` writes it (R-07),
   which also covers `search_messages`.
 - `ContextMetadata` gains `embeds: Availability<RichEmbeds>`, so the truncated flag
-  survives; Rook contexts pass `Unavailable(Unsupported)`.
+  survives. Contexts built without a Discord message, such as Rook test fixtures,
+  pass `Unavailable(Unsupported)`; Rook's own context and stored formats have no
+  embeds field, so a Rook read of an embed-only message shows no embed text.
 - `attention/source.rs` and `attention/admission.rs` treat shown embeds like
   attachments (R-06).
 
@@ -75,7 +77,7 @@ The `url` value is text only; dione never fetches it.
 |------|-----|------|-------------|
 | TC-01 | R-01, R-09 | unit | An Alertmanager-shaped message (empty `content`, one `rich` embed with title, description and color) delivered live renders the title and description in the body and `embed_count=1` in meta. Red on main. |
 | TC-02 | R-01, R-07 | unit | `fetch_messages` v1 on the same message has `embeds[0].title` and `.description`; a message without embeds has no `embeds` key. |
-| TC-03 | R-08 | unit | v2 context shows `embeds` as `known` with the list; a Rook context shows `unavailable`/`unsupported`. |
+| TC-03 | R-08 | unit | v2 context shows `embeds` as `known` with the list; a context without an embed source projects `unavailable`/`unsupported`. |
 | TC-04 | R-02 | unit | `link`, `image`, `video`, `gifv`, `article`, missing and unknown types are dropped; `rich` is kept, also when the author is a normal user. |
 | TC-05 | R-03 | unit | `author`, `provider`, `image`, `thumbnail` values never appear in any output. |
 | TC-06 | R-05 | unit | Each per-field limit and the 6000-char total cut on a char boundary with multi-byte text, and set `truncated`; an 11th embed is dropped. |

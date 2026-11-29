@@ -118,8 +118,8 @@ their existing responses.
 ```
 
 Version 2 returns source-qualified message and sender identities, creation and
-edit times in UTC, reply-reference metadata, attachment metadata, and explicit
-field availability. `native` preserves Discord-specific details. It does not
+edit times in UTC, reply-reference metadata, attachment metadata, shown embed
+text, and explicit field availability. `native` preserves Discord-specific details. It does not
 resolve represented webhook identities, fetch referenced message bodies, or
 download attachments. Local content is untruncated; whether the provider
 returned everything is unknown.
