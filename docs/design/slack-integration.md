@@ -1,8 +1,7 @@
 # Slack integration design
 
-Status: draft for discussion. Date: 2026-10-26. Branch: `slack`.
-Code baseline: `5df6e644cdd394873c107955fc767e2861e09f0f`.
-This document preserves the researched architecture and product scope. Use the vertical PR execution plan for delivery order and the Forgejo issues for current adoption. No Slack runtime has been implemented or installed.
+Date: 2026-10-26, delivery updated 2026-11-28. Branch: `slack`.
+This document preserves the researched architecture and product scope. Delivery is tracked on Forgejo: umbrella [#566](https://forgejo.svc.echoes/lacuna/dione/issues/566) lists every Slack card. The first Slack provider landed on `slack` in [#786](https://forgejo.svc.echoes/lacuna/dione/pulls/786); operator setup is in [docs/slack.md](../slack.md).
 
 ## Outcome and confirmed scope
 
@@ -12,7 +11,7 @@ The agent host continues to own inference, personality, and conversation state. 
 
 The first release includes directed channel traffic and policy-approved channel participation, threaded text replies, bounded authorized context reads, native session status, and actual stop handling. File transfer, reactions, administration, workspace-wide search, ambient attention, and both MCP integration directions are separate extensions. Channel support does not mean automatic access to every channel or automatic ambient ingestion.
 
-Sources and alternatives are in [Slack research](slack-research.md). The vertical PR plan is [tasks/plan.md](../../tasks/plan.md). Current adoption and handoff state belongs to [the Forgejo issue index](slack-coordination.md).
+Sources and alternatives are in [Slack research](slack-research.md). Current cards, adoption and handoff state live on [#566](https://forgejo.svc.echoes/lacuna/dione/issues/566).
 
 ## What exists today
 
@@ -85,16 +84,11 @@ Keep separate evidence for Slack receipt, durable local intake, host transport a
 
 Bound intake size, dedupe capacity, retries, context reads, and retention. Define exhaustion and replay behavior before enabling acknowledgment. Honor `Retry-After` and apply per-installation, per-method, and per-channel scheduling. [Events API](https://docs.slack.dev/apis/events-api/), [rate limits](https://docs.slack.dev/apis/web-api/rate-limits/)
 
-## Delivery milestones
+## Delivery
 
-1. Prove host binding, completion, and stop behavior. Validate the current Slack agent APIs in an approved sandbox. Select the first supported host from evidence, with Codex as the initial candidate.
-2. Deliver one Slack-only managed installation end to end. Prove durable duplicate handling and an event-bound reply without Discord credentials.
-3. Complete channels, mentions, DMs, authorized thread reads, and the native panel. Verify output policy and host cancellation.
-4. Prove two managed workspaces concurrently, with isolated host contexts, credentials, persistence, revocation, and shutdown. This is the first-release gate.
-5. Add shared-app HTTP ingress and self-service OAuth using the same installation runtime. Handle state validation, reinstall, refresh when rotation is enabled, uninstall, and revocation.
-6. Consider streaming, files, reactions, search, Slack approval relay, ambient attention, and MCP capabilities as separately reviewed extensions.
+Slack lands on the `slack` integration branch and reaches `main` through one PR. PRs into `slack` run Linux CI and release hygiene. Each push to `slack` uploads release binaries as a CI artifact so peers can run the branch. Every piece of Slack work is a Trundle card labelled `slack`, listed on [#566](https://forgejo.svc.echoes/lacuna/dione/issues/566).
 
-The vertical slices in [the execution plan](../../tasks/plan.md) have dependencies and behavioral checks. Provider codecs and host ownership changes are sequential. Slack API decoding and manifest documentation can proceed independently once their contracts are fixed. Each implementation task targets at most five files. Split a task again if the actual dependency changes exceed that scope.
+The first card delivers mentions, DMs, allowed channels and threaded replies on Codex and OMP, which already reach Teams through the shared harness. The native panel, several workspaces, HTTP ingress, OAuth, files, reactions and search get cards only when real use calls for them. The domain records, policy defaults and acknowledgment rules above still apply to that later work.
 
 ## Verification and release gates
 
