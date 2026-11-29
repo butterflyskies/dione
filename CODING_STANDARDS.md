@@ -457,10 +457,12 @@ lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
 
 A large feature lands through an integration branch named after it, such as
 `slack` or `teams`. Each slice opens a PR into that branch, and the branch
-reaches `main` through one PR. To give slice PRs CI, add the branch to the
-`pull_request` branch lists in `.forgejo/workflows/linux.yml` and
-`.forgejo/workflows/release-hygiene.yml`, and to the matching assertion in
-`tests/public_package.rs`.
+reaches `main` through one PR. Forgejo runs no CI on integration branches or
+on PRs into them, so keep them out of the `pull_request` branch lists in
+`.forgejo/workflows/linux.yml` and `.forgejo/workflows/release-hygiene.yml`.
+Run the task-completion checklist locally before merging a slice. A branch
+that peers need to run can add a push-only workflow that builds and uploads its
+binaries, as `slack` does with `.forgejo/workflows/slack-binaries.yml`.
 
 A version number is not stable until it lands on `main`, because another PR
 can take it first. Until then, use a SemVer pre-release of the next `main`
