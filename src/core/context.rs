@@ -1,6 +1,6 @@
 //! Provider-independent observations returned by context reads.
 
-use super::{ActorRef, ConversationRef, MessageRef, WorkspaceRef};
+use super::{ActorRef, ConversationRef, MessageRef, WorkspaceRef, events::RichEmbeds};
 use chrono::{DateTime, Utc};
 
 /// Whether the provider observation supplies a value.
@@ -207,6 +207,7 @@ pub(crate) struct ContextMetadata {
     edited_at: Availability<Option<DateTime<Utc>>>,
     relation: Availability<ReferenceObservation>,
     attachments: Availability<Vec<AttachmentSummary>>,
+    embeds: Availability<RichEmbeds>,
     observation: ObservationExtent,
 }
 impl ContextMetadata {
@@ -215,6 +216,7 @@ impl ContextMetadata {
         edited_at: Availability<Option<DateTime<Utc>>>,
         relation: Availability<ReferenceObservation>,
         attachments: Availability<Vec<AttachmentSummary>>,
+        embeds: Availability<RichEmbeds>,
         observation: ObservationExtent,
     ) -> Self {
         Self {
@@ -222,6 +224,7 @@ impl ContextMetadata {
             edited_at,
             relation,
             attachments,
+            embeds,
             observation,
         }
     }
@@ -236,6 +239,9 @@ impl ContextMetadata {
     }
     pub(crate) fn attachments(&self) -> &Availability<Vec<AttachmentSummary>> {
         &self.attachments
+    }
+    pub(crate) fn embeds(&self) -> &Availability<RichEmbeds> {
+        &self.embeds
     }
     pub(crate) fn observation(&self) -> &ObservationExtent {
         &self.observation
@@ -291,6 +297,9 @@ impl ContextObservation {
     }
     pub(crate) fn attachments(&self) -> &Availability<Vec<AttachmentSummary>> {
         self.metadata.attachments()
+    }
+    pub(crate) fn embeds(&self) -> &Availability<RichEmbeds> {
+        self.metadata.embeds()
     }
     pub(crate) fn observation(&self) -> &ObservationExtent {
         self.metadata.observation()

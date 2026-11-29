@@ -933,6 +933,7 @@ impl MessageView {
                 Availability::Known(edited_at),
                 self.native.relation(source),
                 Availability::Known(attachments),
+                Availability::Known(self.embeds.clone()),
                 ObservationExtent::new(self.origin),
             ),
         ))

@@ -241,7 +241,7 @@ fn context_message(
 ) -> Result<Value, crate::discord::messaging::queries::ObservationError> {
     let context = message.context(source)?;
     let sender = context.sender();
-    Ok(json!({
+    let mut projected = json!({
         "reference": message_reference(context.reference()),
         "workspace": availability(context.workspace(), workspace_reference),
         "sender": {"reference": actor_reference(sender.reference()), "name": sender.name(),
@@ -254,12 +254,19 @@ fn context_message(
         "attachments": availability(context.attachments(), |attachments| json!(attachments.iter().map(|attachment| json!({
             "name": attachment.name(), "media_type": availability(attachment.media_type(), |media_type| json!(media_type)), "size_bytes": attachment.size_bytes(),
         })).collect::<Vec<_>>())),
+        "embeds": availability(context.embeds(), embed_list),
         "observation": {"origin": match context.observation().origin() {
             ObservationOrigin::GatewayCreate => "gateway_create", ObservationOrigin::GatewayEdit => "gateway_edit", ObservationOrigin::Exact => "exact_read", ObservationOrigin::History => "history", ObservationOrigin::Pins => "pins", ObservationOrigin::NewSince => "new_since", ObservationOrigin::Search => "search",
         }, "local_truncation": match context.observation().local_truncation() { LocalTruncation::None => "none" },
         "provider_completeness": match context.observation().provider_completeness() { ProviderCompleteness::Unknown => "unknown" }},
         "native": native(message.native()),
-    }))
+    });
+    if let Availability::Known(embeds) = context.embeds()
+        && embeds.is_truncated()
+    {
+        projected["embeds_truncated"] = json!(true);
+    }
+    Ok(projected)
 }
 
 fn page(page: &PageMetadata) -> Value {
@@ -470,6 +477,22 @@ mod context_tests {
         assert_eq!(
             message_reference(&opaque)["message"],
             json!({"kind": "opaque", "value": "1002"})
+        );
+    }
+
+    /// TC-03: sources without embeds, such as Rook contexts, report them as unsupported.
+    #[test]
+    fn context_embeds_without_a_source_report_unsupported() {
+        assert_eq!(
+            availability(
+                &Availability::Unavailable(UnavailableReason::Unsupported),
+                embed_list
+            ),
+            json!({"status": "unavailable", "reason": "unsupported"})
+        );
+        assert_eq!(
+            availability(&Availability::Known(RichEmbeds::default()), embed_list),
+            json!({"status": "known", "value": []})
         );
     }
 

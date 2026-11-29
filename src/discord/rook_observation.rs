@@ -250,6 +250,7 @@ mod tests {
                 context.edited_at().clone(),
                 context.relation().clone(),
                 context.attachments().clone(),
+                context.embeds().clone(),
                 context.observation().clone(),
             ),
         );

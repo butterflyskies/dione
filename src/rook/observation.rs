@@ -937,6 +937,7 @@ mod tests {
                     Availability::Unavailable(UnavailableReason::NotReported),
                     u64::MAX,
                 )]),
+                Availability::Unavailable(UnavailableReason::Unsupported),
                 ObservationExtent::new(if edited {
                     ObservationOrigin::GatewayEdit
                 } else {

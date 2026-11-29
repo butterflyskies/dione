@@ -160,6 +160,41 @@ async fn context_exact_registered_read_matches_frozen_metadata_contract() {
     );
 }
 
+/// TC-03: v2 reads report Discord embeds as known, listing the shown ones.
+#[tokio::test]
+async fn context_reads_report_shown_embeds_as_known() {
+    let mut raw = message();
+    raw["content"] = json!("");
+    raw["embeds"] = json!([
+        {"type":"rich","title":"[FIRING:1] NodeDiskPressure warning",
+            "fields":[{"name":"severity","value":"warning"}],"footer":{"text":"alertmanager"}},
+        {"type":"link","title":"Hidden unfurl"},
+    ]);
+    let fixture = Fixture::new(
+        vec![(200, raw.to_string()), (200, json!([raw]).to_string())],
+        "primary",
+    )
+    .await;
+    let expected = json!({"status":"known","value":[{"title":"[FIRING:1] NodeDiskPressure warning",
+        "fields":[{"name":"severity","value":"warning"}],"footer":"alertmanager"}]});
+    let exact = fixture
+        .call(
+            "get_message",
+            &json!({"channel_id":"100","message_id":"1002","response_version":2}),
+        )
+        .await;
+    assert_eq!(exact["message"]["embeds"], expected);
+    assert!(exact["message"].get("embeds_truncated").is_none());
+    let page = fixture
+        .call(
+            "fetch_messages",
+            &json!({"channel_id":"100","response_version":2}),
+        )
+        .await;
+    assert_eq!(page["messages"][0]["embeds"], expected);
+    assert!(!page.to_string().contains("Hidden"));
+}
+
 #[tokio::test]
 async fn context_versions_reject_before_provider_io() {
     let fixture = Fixture::new(vec![], "primary").await;
