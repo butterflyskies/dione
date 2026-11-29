@@ -73,7 +73,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     let bridge = Arc::new(
         TeamsResidentBridge::new_durable(
             fixture.edge.clone(),
-            crate::composition::teams_admission::from_omp(session.admission()),
+            crate::delivery::Inbox::new(session.admission()),
             &path,
         )
         .await
@@ -183,7 +183,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     let bridge = Arc::new(
         TeamsResidentBridge::new_durable(
             fixture.edge.clone(),
-            crate::composition::teams_admission::from_omp(session.admission()),
+            crate::delivery::Inbox::new(session.admission()),
             &path,
         )
         .await
@@ -340,27 +340,27 @@ fn omp_lifecycle_child_entry() {
                     let bot = "bot".parse().unwrap();
                     let conversation = "19:child/conversation".parse().unwrap();
                     let activity = "child/activity".parse().unwrap();
-                    crate::teams::delivery::TeamsResidentEvent {
-                        provider_key: crate::delivery::ProviderEventKey::teams(
+                    crate::delivery::InboxEvent::new(
+                        crate::delivery::ProviderEventKey::teams(
                             tenant,
                             bot,
                             conversation,
                             activity,
                         ),
-                        content: "retained across actual process exit".into(),
-                        message_id: "child/activity".parse().unwrap(),
-                        conversation_id: "19:child/conversation".parse().unwrap(),
-                        channel_id: "msteams".into(),
-                        user_id: "participant".parse().unwrap(),
-                        bot_id: "bot".parse().unwrap(),
-                        tenant_id: "tenant".parse().unwrap(),
-                        reply_handle: ReplyHandle::generate(),
-                        timestamp: crate::timestamp::Timestamp::now(),
-                    }
+                        "retained across actual process exit".into(),
+                        crate::delivery::InboxMeta::new([
+                            ("provider", crate::delivery::MetaValue::from("teams")),
+                            ("message_id", "child/activity".into()),
+                            ("conversation_id", "19:child/conversation".into()),
+                            ("reply_handle", ReplyHandle::generate().as_str().into()),
+                        ])
+                        .unwrap(),
+                    )
+                    .unwrap()
                 };
                 tokio::time::timeout(Duration::from_secs(8), async {
                     loop {
-                        match admission.enqueue(make_event().inbox_event().unwrap()).await {
+                        match admission.enqueue(make_event()).await {
                             Ok(_) => break,
                             Err(error)
                                 if matches!(

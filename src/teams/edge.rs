@@ -662,7 +662,7 @@ pub(crate) mod tests {
             crate::codex::CodexThreadId::parse("thread-erin").expect("parse resident thread");
         let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge.clone(),
-            crate::composition::teams_admission::from_codex(queue.clone()),
+            crate::delivery::Inbox::new(queue.clone()),
             &queue_path,
         )
         .await
@@ -675,7 +675,7 @@ pub(crate) mod tests {
         assert!(matches!(
             unavailable,
             crate::teams::runtime::TeamsRuntimeError { kind: crate::teams::TeamsRuntimeErrorKind::Resident(message) }
-                if matches!(message.kind, crate::teams::delivery::TeamsDeliveryErrorKind::RouteUnavailable(_))
+                if message.kind == crate::delivery::InboxErrorKind::Unavailable
         ));
         assert_eq!(queue.status().await.queued, 0);
 
@@ -691,7 +691,7 @@ pub(crate) mod tests {
         assert!(matches!(
             unavailable,
             crate::teams::runtime::TeamsRuntimeError { kind: crate::teams::TeamsRuntimeErrorKind::Resident(message) }
-                if matches!(message.kind, crate::teams::delivery::TeamsDeliveryErrorKind::RouteUnavailable(_))
+                if message.kind == crate::delivery::InboxErrorKind::Unavailable
         ));
         assert_eq!(queue.status().await.queued, 0);
 
@@ -748,7 +748,7 @@ pub(crate) mod tests {
         drop(bridge);
         let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge,
-            crate::composition::teams_admission::from_codex(queue.clone()),
+            crate::delivery::Inbox::new(queue.clone()),
             &queue_path,
         )
         .await
@@ -963,7 +963,7 @@ pub(crate) mod tests {
         .expect("reload pre-kind fixture");
         let legacy_bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge_for_legacy.clone(),
-            crate::composition::teams_admission::from_codex(legacy_queue.clone()),
+            crate::delivery::Inbox::new(legacy_queue.clone()),
             &legacy_path,
         )
         .await
@@ -1047,7 +1047,7 @@ pub(crate) mod tests {
             .expect("register genuine live resident");
         let recovered_bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
             edge_for_legacy,
-            crate::composition::teams_admission::from_codex(recovered_queue.clone()),
+            crate::delivery::Inbox::new(recovered_queue.clone()),
             &legacy_path,
         )
         .await
@@ -1072,7 +1072,7 @@ pub(crate) mod tests {
 
         let poisoned = crate::teams::runtime::TeamsResidentBridge::new(
             edge_for_poison,
-            crate::composition::teams_admission::from_codex(queue.clone()),
+            crate::delivery::Inbox::new(queue.clone()),
         );
         poisoned.poison_pending_for_test();
         let token_count = fixture.token_forms.lock().expect("token forms lock").len();
@@ -1175,7 +1175,7 @@ pub(crate) mod tests {
             let path = camino::Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
             let failed_bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
                 edge_for_failures.clone(),
-                crate::teams::delivery::TeamsDelivery::new(FailingSink {
+                crate::delivery::Inbox::new(FailingSink {
                     path: path.clone(),
                     outcome,
                 }),
@@ -1201,7 +1201,7 @@ pub(crate) mod tests {
                 SinkFailure::Rejected => {
                     let error = result.unwrap_err();
                     assert!(
-                        matches!(&error.kind, crate::teams::TeamsRuntimeErrorKind::Resident(source) if matches!(&source.kind, crate::teams::delivery::TeamsDeliveryErrorKind::Storage(cause) if cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)))
+                        matches!(&error.kind, crate::teams::TeamsRuntimeErrorKind::Resident(source) if source.kind == crate::delivery::InboxErrorKind::Storage && source.source.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied))
                     );
                     assert_eq!(error.to_string(), "resident delivery failed");
                     let state: serde_json::Value =
@@ -1239,7 +1239,7 @@ pub(crate) mod tests {
                         panic!("both independent failures must survive")
                     };
                     assert!(
-                        matches!(delivery.kind, crate::teams::delivery::TeamsDeliveryErrorKind::Storage(source) if source.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied))
+                        delivery.kind == crate::delivery::InboxErrorKind::Storage && delivery.source.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
                     );
                     assert!(matches!(
                         cleanup.kind,
@@ -1288,7 +1288,7 @@ pub(crate) mod tests {
             let bridge = Arc::new(
                 crate::teams::runtime::TeamsResidentBridge::new_durable(
                     edge.clone(),
-                    crate::composition::teams_admission::from_codex(queue.clone()),
+                    crate::delivery::Inbox::new(queue.clone()),
                     &path,
                 )
                 .await
@@ -1314,11 +1314,8 @@ pub(crate) mod tests {
                 release.send(()).unwrap();
                 let error = admission.await.unwrap().unwrap_err();
                 assert!(matches!(error.kind,
-                    crate::teams::TeamsRuntimeErrorKind::ResidentCompletionUnknown(
-                        crate::teams::delivery::TeamsDeliveryError {
-                            kind: crate::teams::delivery::TeamsDeliveryErrorKind::CompletionUnknown(source)
-                        }
-                    ) if source.downcast_ref::<tokio::task::JoinError>().is_some_and(tokio::task::JoinError::is_panic)));
+                    crate::teams::TeamsRuntimeErrorKind::ResidentCompletionUnknown(source)
+                        if source.downcast_ref::<tokio::task::JoinError>().is_some_and(tokio::task::JoinError::is_panic)));
             } else {
                 admission.abort();
                 assert!(admission.await.unwrap_err().is_cancelled());
@@ -1335,7 +1332,7 @@ pub(crate) mod tests {
             assert_eq!(consumer.consumer_id(), &consumer_id);
             let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
                 edge.clone(),
-                crate::composition::teams_admission::from_codex(queue.clone()),
+                crate::delivery::Inbox::new(queue.clone()),
                 &path,
             )
             .await
@@ -1387,46 +1384,36 @@ pub(crate) mod tests {
         outcome: SinkFailure,
     }
 
-    impl crate::teams::delivery::TeamsEventSink for FailingSink {
-        fn deliver<'a>(
-            &'a self,
-            _event: crate::teams::delivery::TeamsResidentEvent,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<
-                            crate::teams::delivery::TeamsAdmissionOutcome,
-                            crate::teams::delivery::TeamsDeliveryError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
+    impl crate::delivery::ResidentInbox for FailingSink {
+        fn admit(
+            &self,
+            _event: crate::delivery::InboxEvent,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<crate::delivery::Admission, crate::delivery::InboxError>,
         > {
             Box::pin(async move {
                 if matches!(self.outcome, SinkFailure::Duplicate) {
-                    return Ok(crate::teams::delivery::TeamsAdmissionOutcome::Duplicate);
+                    return Ok(crate::delivery::Admission::Duplicate);
                 }
                 if matches!(self.outcome, SinkFailure::CleanupFailure) {
                     let file = self.path.join("teams-reply-authorities.json");
                     std::fs::rename(&file, file.with_extension("before-cleanup")).unwrap();
                     std::fs::create_dir(&file).unwrap();
                 }
-                let error = crate::teams::delivery::TeamsDeliveryError {
-                    kind: crate::teams::delivery::TeamsDeliveryErrorKind::Storage(Box::new(
-                        std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "private delivery cause sentinel",
-                        ),
-                    )),
-                };
+                let cause = std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "private delivery cause sentinel",
+                );
                 if matches!(self.outcome, SinkFailure::CommittedUncertain) {
-                    Ok(
-                        crate::teams::delivery::TeamsAdmissionOutcome::CommittedDurabilityUncertain(
-                            error,
-                        ),
-                    )
+                    Ok(crate::delivery::Admission::CommittedDurabilityUncertain(
+                        Box::new(cause),
+                    ))
                 } else {
-                    Err(error)
+                    Err(crate::delivery::InboxError::new(
+                        crate::delivery::InboxErrorKind::Storage,
+                        cause,
+                    ))
                 }
             })
         }
@@ -1445,25 +1432,22 @@ pub(crate) mod tests {
         handle: Arc<std::sync::OnceLock<crate::teams::ReplyHandle>>,
     }
 
-    impl crate::teams::delivery::TeamsEventSink for StoreFaultSink {
-        fn deliver<'a>(
-            &'a self,
-            event: crate::teams::delivery::TeamsResidentEvent,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<
-                            crate::teams::delivery::TeamsAdmissionOutcome,
-                            crate::teams::delivery::TeamsDeliveryError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
+    impl crate::delivery::ResidentInbox for StoreFaultSink {
+        fn admit(
+            &self,
+            event: crate::delivery::InboxEvent,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<crate::delivery::Admission, crate::delivery::InboxError>,
         > {
             Box::pin(async move {
-                assert!(self.handle.set(event.reply_handle).is_ok());
+                let meta = serde_json::to_value(event.meta()).unwrap();
+                let handle =
+                    crate::teams::ReplyHandle::parse(meta["reply_handle"].as_str().unwrap())
+                        .unwrap();
+                assert!(self.handle.set(handle).is_ok());
                 if matches!(self.outcome, StoreFaultOutcome::Pass) {
-                    return Ok(crate::teams::delivery::TeamsAdmissionOutcome::Committed);
+                    return Ok(crate::delivery::Admission::Committed);
                 }
                 self.store
                     .get()
@@ -1476,17 +1460,16 @@ pub(crate) mod tests {
                 match self.outcome {
                     StoreFaultOutcome::Pass => unreachable!(),
                     StoreFaultOutcome::DuplicateAfterRename => {
-                        Ok(crate::teams::delivery::TeamsAdmissionOutcome::Duplicate)
+                        Ok(crate::delivery::Admission::Duplicate)
                     }
                     StoreFaultOutcome::RejectedAfterRename => {
-                        Err(crate::teams::delivery::TeamsDeliveryError {
-                            kind: crate::teams::delivery::TeamsDeliveryErrorKind::Storage(
-                                Box::new(std::io::Error::new(
-                                    std::io::ErrorKind::PermissionDenied,
-                                    "retained admission failure",
-                                )),
+                        Err(crate::delivery::InboxError::new(
+                            crate::delivery::InboxErrorKind::Storage,
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "retained admission failure",
                             ),
-                        })
+                        ))
                     }
                 }
             })
@@ -1517,7 +1500,7 @@ pub(crate) mod tests {
             let captured_handle = Arc::new(std::sync::OnceLock::new());
             let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
                 edge.clone(),
-                crate::teams::delivery::TeamsDelivery::new(StoreFaultSink {
+                crate::delivery::Inbox::new(StoreFaultSink {
                     store: slot.clone(),
                     handle: captured_handle.clone(),
                     outcome: StoreFaultOutcome::Pass,
@@ -1608,7 +1591,7 @@ pub(crate) mod tests {
             let captured_handle = Arc::new(std::sync::OnceLock::new());
             let bridge = crate::teams::runtime::TeamsResidentBridge::new_durable(
                 edge.clone(),
-                crate::teams::delivery::TeamsDelivery::new(StoreFaultSink {
+                crate::delivery::Inbox::new(StoreFaultSink {
                     store: slot.clone(),
                     handle: captured_handle.clone(),
                     outcome,
@@ -1639,7 +1622,13 @@ pub(crate) mod tests {
                         panic!("retain both delivery and cleanup failures")
                     };
                     assert!(
-                        matches!(delivery.kind, crate::teams::delivery::TeamsDeliveryErrorKind::Storage(source) if source.downcast_ref::<std::io::Error>().is_some_and(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied))
+                        delivery.kind == crate::delivery::InboxErrorKind::Storage
+                            && delivery
+                                .source
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(
+                                    |cause| cause.kind() == std::io::ErrorKind::PermissionDenied
+                                )
                     );
                     assert!(
                         matches!(cleanup.kind, crate::teams::runtime::AuthorityCleanupErrorKind::CommittedDurabilityUncertain(source) if source.kind() == std::io::ErrorKind::Other)

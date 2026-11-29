@@ -13,7 +13,6 @@ pub use codex_session::CodexSessionOptions;
 pub use connection::{AttentionPolicy, HarnessConnection};
 pub(crate) use connection::{HarnessDelivery, HarnessError};
 pub(crate) use output::ProtocolOutput;
-pub(crate) use session::ResidentAdmission;
 pub use session::{
     HarnessSession, HarnessSessionError, HarnessSessionErrorKind, RunningHarnessSession,
 };

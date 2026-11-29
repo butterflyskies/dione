@@ -1,7 +1,6 @@
 //! Slack Socket Mode intake, default-deny policy, and handle-bound replies.
 
 mod api;
-pub mod delivery;
 mod event;
 mod identities;
 mod projection;

@@ -60,10 +60,13 @@ relay. Generic Discord notifications have no durable inbox, acknowledgment,
 or replay guarantee.
 
 Optional [Slack ingress](src/slack/runtime.rs) holds one Socket Mode
-connection, applies the [default-deny policy](src/slack/event.rs), and admits
-events through [Slack admission](src/composition/slack_admission.rs) into the
-same Codex or OMP inbox as Teams. Its reply handles are sealed with a
-state-directory key and carry their destination; see [Slack](docs/slack.md).
+connection, applies the [default-deny policy](src/slack/event.rs), and hands
+each admitted message to the same Codex or OMP inbox as Teams. Slack and Teams
+build one shared event and hosts store it, through the
+[resident inbox](src/delivery.rs) contract; neither side names the other. See
+the [resident inbox design](docs/design/resident-inbox.md). Slack reply handles
+are sealed with a state-directory key and carry their destination; see
+[Slack](docs/slack.md).
 
 Optional Teams ingress uses the [OMP session owner](src/harness/omp_session.rs)
 with a durable inbox and private Unix controls. The

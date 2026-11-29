@@ -59,7 +59,7 @@ async fn assert_shutdown_drains(fail: bool) {
         session_gate.await.unwrap();
         if fail {
             Err(HarnessSessionError {
-                kind: HarnessSessionErrorKind::TeamsUnavailable,
+                kind: HarnessSessionErrorKind::ResidentUnavailable,
             })
         } else {
             Ok(())

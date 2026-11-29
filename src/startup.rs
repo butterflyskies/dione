@@ -611,14 +611,7 @@ async fn prepare_teams(
     if teams_config.allowed_conversations.is_empty() {
         return Err(StartupErrorKind::TeamsConversationsRequired.into());
     }
-    let delivery = match session.resident_admission()? {
-        crate::harness::ResidentAdmission::Codex(queue) => {
-            crate::composition::teams_admission::from_codex(queue)
-        }
-        crate::harness::ResidentAdmission::Omp(admission) => {
-            crate::composition::teams_admission::from_omp(admission)
-        }
-    };
+    let inbox = session.resident_inbox()?;
     let tenant_id = environment("TEAMS_TENANT_ID").map_err(StartupErrorKind::TeamsTenant)?;
     let tenant_id =
         crate::teams::TenantId::parse(tenant_id).map_err(StartupErrorKind::TeamsIdentity)?;
@@ -660,7 +653,7 @@ async fn prepare_teams(
     )
     .map_err(StartupErrorKind::TeamsEdge)?;
     let bridge = Arc::new(
-        TeamsResidentBridge::new_durable(edge, delivery, state_dir)
+        TeamsResidentBridge::new_durable(edge, inbox, state_dir)
             .await
             .map_err(StartupErrorKind::TeamsRestore)?,
     );
@@ -678,14 +671,7 @@ async fn prepare_slack(
         return Ok(None);
     };
     let bot_token = environment("SLACK_BOT_TOKEN").map_err(StartupErrorKind::SlackBotToken)?;
-    let delivery = match session.resident_admission()? {
-        crate::harness::ResidentAdmission::Codex(queue) => {
-            crate::composition::slack_admission::from_codex(queue)
-        }
-        crate::harness::ResidentAdmission::Omp(admission) => {
-            crate::composition::slack_admission::from_omp(admission)
-        }
-    };
+    let inbox = session.resident_inbox()?;
     if slack_config.allowed_users.is_empty() && slack_config.admins.is_empty() {
         tracing::warn!(
             "slack.allowed_users and slack.admins are empty; every Slack sender is denied"
@@ -697,7 +683,7 @@ async fn prepare_slack(
         secrecy::SecretString::from(bot_token),
     )
     .map_err(StartupErrorKind::SlackApi)?;
-    let bridge = SlackBridge::connect(api, slack_config.policy(), state_dir, delivery)
+    let bridge = SlackBridge::connect(api, slack_config.policy(), state_dir, inbox)
         .await
         .map_err(StartupErrorKind::Slack)?;
     Ok(Some(Arc::new(bridge)))

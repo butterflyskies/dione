@@ -51,7 +51,5 @@ pub mod harness;
 /// Process composition and offline operator commands.
 pub mod startup;
 
-/// Explicit application composition adapters.
-pub mod composition;
 /// Generic durable queue ownership and adapter-selected storage.
 pub(crate) mod durable;

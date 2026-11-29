@@ -3,7 +3,7 @@ mod actor;
 mod codec;
 mod types;
 
-pub(crate) use actor::{OmpAdmission, OmpControl, OmpSession, RunningOmpSession};
+pub(crate) use actor::{OmpControl, OmpSession, RunningOmpSession};
 #[cfg(test)]
 pub(crate) use types::OmpSessionErrorKind;
 pub(crate) use types::{BindingId, SavedSessionId};

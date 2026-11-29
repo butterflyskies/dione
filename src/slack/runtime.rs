@@ -3,12 +3,14 @@
 use super::{
     SlackInstallation, SlackPolicy, SlackReplyHandle, SlackTs,
     api::{SlackApi, SlackApiError, ThreadMessage},
-    delivery::{SlackAdmission, SlackDelivery, SlackResidentEvent},
     event::{SlackDestination, classify},
     reply_handle::{SlackReplyHandleError, SlackReplyKey},
     wire::{EventCallback, Frame},
 };
-use crate::timestamp::Timestamp;
+use crate::{
+    delivery::{Admission, Inbox},
+    timestamp::Timestamp,
+};
 use camino::Utf8Path;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -52,7 +54,7 @@ pub struct SlackBridge {
     installation: SlackInstallation,
     policy: SlackPolicy,
     key: SlackReplyKey,
-    delivery: SlackDelivery,
+    inbox: Inbox,
     sends: TaskTracker,
 }
 
@@ -62,7 +64,7 @@ impl SlackBridge {
         api: SlackApi,
         policy: SlackPolicy,
         state_dir: &Utf8Path,
-        delivery: SlackDelivery,
+        inbox: Inbox,
     ) -> Result<Self, SlackRuntimeError> {
         let installation = api.auth_test().await?;
         let key = SlackReplyKey::load_or_create(state_dir)?;
@@ -79,7 +81,7 @@ impl SlackBridge {
             installation,
             policy,
             key,
-            delivery,
+            inbox,
             sends: TaskTracker::new(),
         })
     }
@@ -126,25 +128,27 @@ impl SlackBridge {
             message.message_ts.clone(),
             message.revision.label(),
         );
-        let event = SlackResidentEvent {
-            message,
-            reply_handle,
-            timestamp: Timestamp::now(),
+        let event = match message.inbox_event(&reply_handle, &Timestamp::now()) {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::warn!(%error, %channel_id, %message_ts, "Slack event acknowledged without admission");
+                return true;
+            }
         };
-        match self.delivery.deliver(event).await {
-            Ok(SlackAdmission::Committed) => {
+        match self.inbox.admit(event).await {
+            Ok(Admission::Committed) => {
                 tracing::info!(%channel_id, %message_ts, revision, "Slack event admitted");
                 true
             }
-            Ok(SlackAdmission::Duplicate) => {
+            Ok(Admission::Duplicate) => {
                 tracing::debug!(%channel_id, %message_ts, revision, "Slack event already admitted");
                 true
             }
-            Ok(SlackAdmission::CommittedDurabilityUncertain(error)) => {
+            Ok(Admission::CommittedDurabilityUncertain(error)) => {
                 tracing::warn!(%error, %channel_id, %message_ts, "Slack event visible but not confirmed durable");
                 true
             }
-            Ok(SlackAdmission::CompletionUnknown(error)) => {
+            Ok(Admission::CompletionUnknown(error)) => {
                 tracing::warn!(%error, %channel_id, %message_ts, "Slack admission outcome unknown; left for redelivery");
                 false
             }

@@ -172,7 +172,7 @@ impl From<bool> for MetaValue {
 
 /// A platform built an event that no host may store.
 #[derive(Debug, Error)]
-pub(crate) enum InboxEventError {
+pub enum InboxEventError {
     #[error("event content exceeds {MAX_CONTENT_BYTES} bytes")]
     ContentTooLong,
     #[error("inbox meta keys are 1 to 64 ASCII letters, digits, or underscores")]
@@ -198,7 +198,7 @@ pub(crate) enum Admission {
 /// The inbox refused the event before committing it.
 #[derive(Debug, Error)]
 #[error("resident inbox refused the event: {kind}")]
-pub(crate) struct InboxError {
+pub struct InboxError {
     pub(crate) kind: InboxErrorKind,
     #[source]
     pub(crate) source: BoxError,
@@ -214,7 +214,7 @@ impl InboxError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub(crate) enum InboxErrorKind {
+pub enum InboxErrorKind {
     /// No bound consumer accepts events now. A later retry can succeed.
     #[error("no resident route is ready")]
     Unavailable,
