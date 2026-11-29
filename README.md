@@ -48,12 +48,14 @@ Choose the harness with `--mode`. The default is `claude-code`.
 
 | `--mode` | Harness | Discord delivery | Teams and Slack | Permission relay |
 |----------|---------|------------------|-------|------------------|
-| `claude-code` | Claude Code | Channel notifications on the MCP connection; buffered in memory, not durable | No | Yes |
+| `claude-code` | Claude Code | Channel notifications on the MCP connection; buffered in memory, not durable | Yes, through a durable inbox | Yes |
 | `codex` | Codex | Written to a durable inbox, then injected into one bound thread through the Codex app-server | Yes | No |
 | `oh-my-pi` | Oh My Pi | Custom notifications handled by the bundled extension; no inbox, acknowledgement or replay | Yes, with `--resident-control-socket` | No |
 
 Teams and Slack need a durable inbox, so Dione refuses to start either in
-`claude-code` mode or in `oh-my-pi` mode without `--resident-control-socket`.
+`oh-my-pi` mode without `--resident-control-socket`. In `claude-code` mode, give
+each session that receives Slack or Teams its own `DIONE_STATE_DIR`; see
+[Slack on Claude Code](docs/slack.md#run-with-claude-code).
 
 Dione uses Unix sockets and Unix signal handling, so it does not build for
 native Windows. CI builds and tests it on Linux.

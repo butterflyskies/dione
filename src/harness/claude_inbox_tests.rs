@@ -128,7 +128,11 @@ async fn restart_replays_a_written_but_unacknowledged_event_first() {
     let crashed = ClaudeInbox::open(&path(&directory)).await.unwrap();
     for activity in ["written", "queued"] {
         assert!(matches!(
-            crashed.admission().admit(event(activity, false)).await.unwrap(),
+            crashed
+                .admission()
+                .admit(event(activity, false))
+                .await
+                .unwrap(),
             Admission::Committed
         ));
     }
@@ -304,12 +308,9 @@ async fn a_storage_failure_stops_the_process_and_the_next_one_replays() {
         .test_set_persist_failure(Some(PersistFailure::BeforeWrite))
         .await;
     failing.link.initialized();
-    timeout(
-        Duration::from_secs(5),
-        failing.process_shutdown.cancelled(),
-    )
-    .await
-    .unwrap();
+    timeout(Duration::from_secs(5), failing.process_shutdown.cancelled())
+        .await
+        .unwrap();
     failing.assert_quiet().await;
     let refused = failing.admit("late").await.unwrap_err();
     assert_eq!(refused.kind, InboxErrorKind::Unavailable);

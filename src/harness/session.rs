@@ -97,9 +97,11 @@ impl HarnessSession {
             PreparedLifecycle::Codex(session) => Ok(Inbox::new(session.codex_admission())),
             PreparedLifecycle::OmpResident(session) => Ok(Inbox::new(session.admission())),
             PreparedLifecycle::Claude(Some(inbox)) => Ok(Inbox::new(inbox.admission())),
-            PreparedLifecycle::Claude(None) | PreparedLifecycle::OhMyPi => Err(HarnessSessionError {
-                kind: HarnessSessionErrorKind::ResidentUnavailable,
-            }),
+            PreparedLifecycle::Claude(None) | PreparedLifecycle::OhMyPi => {
+                Err(HarnessSessionError {
+                    kind: HarnessSessionErrorKind::ResidentUnavailable,
+                })
+            }
         }
     }
 
@@ -152,9 +154,12 @@ impl RunningHarnessSession {
         let result = match self.lifecycle {
             RunningLifecycle::Claude(None) | RunningLifecycle::OhMyPi => Ok(()),
             RunningLifecycle::Claude(Some(inbox)) => {
-                inbox.shutdown().await.map_err(|source| HarnessSessionError {
-                    kind: HarnessSessionErrorKind::Claude(Box::new(source)),
-                })
+                inbox
+                    .shutdown()
+                    .await
+                    .map_err(|source| HarnessSessionError {
+                        kind: HarnessSessionErrorKind::Claude(Box::new(source)),
+                    })
             }
             RunningLifecycle::OmpResident(session) => {
                 session
