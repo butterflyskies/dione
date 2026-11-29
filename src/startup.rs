@@ -671,6 +671,9 @@ async fn prepare_slack(
         return Ok(None);
     };
     let bot_token = environment("SLACK_BOT_TOKEN").map_err(StartupErrorKind::SlackBotToken)?;
+    let policy = slack_config
+        .policy()
+        .map_err(StartupErrorKind::SlackSharedDirectMessages)?;
     let inbox = session.resident_inbox()?;
     if slack_config.allowed_users.is_empty() && slack_config.admins.is_empty() {
         tracing::warn!(
@@ -683,7 +686,7 @@ async fn prepare_slack(
         secrecy::SecretString::from(bot_token),
     )
     .map_err(StartupErrorKind::SlackApi)?;
-    let bridge = SlackBridge::connect(api, slack_config.policy(), state_dir, inbox)
+    let bridge = SlackBridge::connect(api, policy, state_dir, inbox)
         .await
         .map_err(StartupErrorKind::Slack)?;
     Ok(Some(Arc::new(bridge)))

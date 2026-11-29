@@ -28,16 +28,23 @@ pub struct SlackPolicy {
     pub allowed_users: BTreeSet<SlackUserId>,
     /// Users admitted everywhere senders are, and marked as admins to the host.
     pub admins: BTreeSet<SlackUserId>,
+    /// The one allowed user or admin whose DMs are admitted. A DM is private,
+    /// and this process has one host context, so it serves at most one DM user.
+    pub direct_message_user: Option<SlackUserId>,
 }
 
 impl SlackPolicy {
-    fn admits_sender(&self, user: &SlackUserId) -> bool {
-        self.allowed_users.contains(user) || self.admins.contains(user)
+    fn admits_sender(&self, user: &SlackUserId, surface: SlackSurface) -> bool {
+        (self.allowed_users.contains(user) || self.admins.contains(user))
+            && match surface {
+                SlackSurface::Mention => true,
+                SlackSurface::DirectMessage => self.direct_message_user.as_ref() == Some(user),
+            }
     }
 
     /// Rechecks a destination before Dione sends or reads on a handle's behalf.
     pub(crate) fn admits_destination(&self, destination: &SlackDestination) -> bool {
-        self.admits_sender(&destination.recipient)
+        self.admits_sender(&destination.recipient, destination.surface)
             && match destination.surface {
                 SlackSurface::Mention => self.allowed_channels.contains(&destination.channel_id),
                 SlackSurface::DirectMessage => true,
@@ -284,7 +291,7 @@ pub(crate) fn classify(
         }
         SlackSurface::Mention
     };
-    if !policy.admits_sender(&user_id) {
+    if !policy.admits_sender(&user_id, surface) {
         return Err(Skip::UnknownSender);
     }
     if text.len() > MAX_TEXT_BYTES {

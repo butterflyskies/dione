@@ -458,7 +458,7 @@ fn slack_free_response_channels_must_be_allowed_channels() {
         toml::from_str("[slack]\nallowed_channels = ['C1', 'C2']\nfree_response_channels = ['C2']")
             .unwrap();
     assert_eq!(
-        config.slack.policy().free_response_channels,
+        config.slack.policy().unwrap().free_response_channels,
         ["C2".parse().unwrap()].into()
     );
     let error = toml::from_str::<crate::config::Config>(
@@ -469,13 +469,94 @@ fn slack_free_response_channels_must_be_allowed_channels() {
     assert!(error.contains("C9"), "{error}");
 }
 
+#[tokio::test]
+async fn startup_refuses_slack_dms_from_two_users_into_one_host_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+    let values = BTreeMap::from([
+        ("SLACK_APP_TOKEN", "xapp-test"),
+        ("SLACK_BOT_TOKEN", "xoxb-test"),
+    ]);
+    for shared in [
+        "[slack]
+allowed_users = ['U1']
+admins = ['U2']",
+        "[slack]
+allowed_users = ['U1', 'U2']
+direct_message_users = ['U1', 'U2']",
+    ] {
+        let config: crate::config::Config = toml::from_str(shared).unwrap();
+        let error = prepare_slack(&HarnessSession::claude(), &state, &config.slack, |key| {
+            environment(&values, key)
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error.kind, StartupErrorKind::SlackSharedDirectMessages(_)),
+            "{shared}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("U1, U2"), "{message}");
+        assert!(message.contains("slack.direct_message_users"), "{message}");
+    }
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+}
+
+#[test]
+fn slack_direct_message_users_pick_the_one_dm_user_among_allowed_senders() {
+    let policy = |text: &str| {
+        toml::from_str::<crate::config::Config>(text)
+            .unwrap()
+            .slack
+            .policy()
+            .unwrap()
+            .direct_message_user
+            .map(|user| user.as_str().to_owned())
+    };
+    assert_eq!(
+        policy(
+            "[slack]
+admins = ['U2']"
+        )
+        .as_deref(),
+        Some("U2")
+    );
+    assert_eq!(
+        policy(
+            "[slack]
+allowed_users = ['U1']
+admins = ['U2']
+direct_message_users = ['U2']"
+        )
+        .as_deref(),
+        Some("U2")
+    );
+    assert_eq!(
+        policy(
+            "[slack]
+allowed_users = ['U1', 'U2']
+direct_message_users = []"
+        ),
+        None
+    );
+    let error = toml::from_str::<crate::config::Config>(
+        "[slack]
+allowed_users = ['U1']
+direct_message_users = ['U9']",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("U9"), "{error}");
+}
+
 #[test]
 fn slack_config_keeps_native_ids_and_rejects_other_shapes() {
     let config: crate::config::Config = toml::from_str(
-        "[slack]\nallowed_channels = ['C0123ABCD']\nallowed_users = ['U0123ABCD']\nadmins = ['W0456EFGH']",
+        "[slack]\nallowed_channels = ['C0123ABCD']\nallowed_users = ['U0123ABCD']\nadmins = ['W0456EFGH']\ndirect_message_users = ['W0456EFGH']",
     )
     .unwrap();
-    let policy = config.slack.policy();
+    let policy = config.slack.policy().unwrap();
     assert_eq!(
         policy.allowed_channels.iter().next().unwrap().as_str(),
         "C0123ABCD"
@@ -489,6 +570,7 @@ fn slack_config_keeps_native_ids_and_rejects_other_shapes() {
         crate::config::Config::default()
             .slack
             .policy()
+            .unwrap()
             .allowed_users
             .is_empty()
     );

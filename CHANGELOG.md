@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.6]
+
+### Changed
+
+- Slack admits DMs from at most one user per Dione process (#807). Every host
+  gives a process one context, and the design forbids putting two users'
+  private conversations into it. The new `[slack] direct_message_users` names
+  that user and defaults to every allowed user and admin. If it covers more
+  than one user, Slack refuses to start with an error that names them, so a
+  config with two allowed users must now set it. An empty list turns DMs off.
+  Reply handles for a DM recheck the DM user. Channel mentions are unchanged.
+  `docs/slack.md` describes running one seat per DM user.
+
 ## [0.88.1-slack.5]
 
 ### Added
