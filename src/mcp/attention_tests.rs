@@ -1047,6 +1047,49 @@ fn shown_embeds_are_refused_for_the_attention_provider() {
     });
 }
 
+/// R-06: a reply ancestor with a shown embed is refused like an attached one.
+#[test]
+fn shown_embed_on_a_reply_ancestor_stops_the_provider_chain() {
+    scenario(|| async {
+        let mut fixture = Fixture::new(AttentionMode::On).await;
+        for (parent, child, kind) in [(520, 521, "rich"), (522, 523, "link")] {
+            fixture
+                .network
+                .insert(100, parent, &format!("ancestor words {kind}"), None);
+            fixture
+                .network
+                .state
+                .lock()
+                .messages
+                .get_mut(&(100, parent))
+                .unwrap()["embeds"] = json!([{"type": kind, "title": "embed-only evidence"}]);
+            fixture
+                .network
+                .insert(100, child, "prompt reply to embed", Some((100, parent)));
+        }
+        let record = fixture
+            .dispatch(fixture.event(100, 521).await)
+            .await
+            .unwrap();
+        assert_eq!(record.hypothetical, Admission::Unknown);
+        assert!(
+            !json!(fixture.network.provider_requests())
+                .to_string()
+                .contains("ancestor words rich")
+        );
+
+        // A link unfurl on the ancestor is not a shown embed, so the chain is judged.
+        let record = fixture
+            .dispatch(fixture.event(100, 523).await)
+            .await
+            .unwrap();
+        assert_ne!(record.hypothetical, Admission::Unknown);
+        let requests = json!(fixture.network.provider_requests()).to_string();
+        assert!(requests.contains("ancestor words link"), "{requests}");
+        assert!(!requests.contains("embed-only evidence"));
+    });
+}
+
 #[test]
 fn missing_evidence_media_and_untrusted_controls_never_become_enforcement() {
     scenario(|| async {
