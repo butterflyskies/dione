@@ -26,6 +26,10 @@ neither side names the other.
 #793 is the precedent. It put platform-neutral embed types in `src/core`, and
 only `src/discord/embeds.rs` knows Discord's shape.
 
+The inbox sits after each platform's admission policy. Slack's `bot_id` skip
+(`src/slack/event.rs:242-244`, #798) and the outbound reply tools are out of
+scope.
+
 ## Data shape
 
 The contract lives in `src/delivery.rs`. That module already owns
@@ -147,6 +151,10 @@ malformed payload today. Slack acknowledges it without admission
 where OMP used to return `Duplicate`. The same platform input gives the same
 result on both tries, so no valid event changes outcome.
 
+The content limit does not newly reject events on Codex. Slack skips text over
+262_144 bytes when it parses the event (`src/slack/event.rs:159`, `:269`), and
+Teams caps the whole request body at 256 KiB (`src/teams/runtime.rs:355`).
+
 The reply handle stays a `meta` entry, not its own field. No host reads it. The
 model copies it from the notification into `slack_reply` or the Teams reply
 tool, and the platform opens it there.
@@ -167,6 +175,16 @@ the hosts build today with `json!`, because `serde_json` is built without
   persists platform types, as `OmpPayload` does now
   (`src/harness/omp_session/types.rs:107-124`). Each new platform changes
   every host's codec.
+- **Trait in `src/core/inbox.rs`, key left in `src/delivery.rs`.** Rejected.
+  `src/core` imports nothing outside core except `crate::attention`. A core
+  trait that names `ProviderEventKey` would pull Slack and Teams types into it.
+- **`provider` derived from the key and reserved for hosts.** Rejected. Each
+  platform writes it once in its one constructor, and the frame fixtures pin
+  it. Deriving it adds a render step to every host for a value no host reads.
+- **Platform-specific outcome types kept and converted from the core ones.**
+  Rejected. `SlackAdmission` and `TeamsAdmissionOutcome` are `Admission` under
+  other names. Split `JoinError` and `RecvError` variants are not needed
+  either, because a test that needs the tokio error downcasts the boxed source.
 - **Typed envelope.** Chosen. Each platform builds one value, and each host
   renders it once.
 
@@ -216,7 +234,9 @@ replaces `resident_admission`. `ResidentAdmission` goes away.
 `HarnessSession::codex_admission` (`session.rs:115-124`) has only test
 callers in `src/harness/session_tests.rs`, so it can go too. Rename `TeamsUnavailable` to
 `ResidentUnavailable`. After #797, only plain OMP mode, which has no control
-socket, returns it.
+socket, returns it. `HarnessSessionErrorKind` is `pub` (`src/lib.rs:49`,
+`session.rs:180`), so the rename joins the library API break that #796 names.
+Its uses are `session_tests.rs:292`, `:405`, and `src/startup/tests.rs:62`.
 
 ### Codex
 
@@ -230,6 +250,11 @@ and `Queue` to `Storage`. That mapping already exists once, in
 `teams_admission.rs:150-163`. The stored payload is still the rendered JSON, so
 `codex-inbox.json` does not change.
 
+The `ReplayCapacity` text says "teams replay-identity capacity is full" for any
+provider (`src/codex/error.rs:54`, `:95`). Slack reaches it too, so reword it
+to name no provider, and update the test that asserts it
+(`src/teams/runtime.rs:908`).
+
 ### OMP
 
 `impl ResidentInbox for OmpAdmission` in `src/harness/omp_session/actor.rs`.
@@ -242,8 +267,9 @@ the envelope carries its key and nothing can disagree with it. `notification`
 The error mapping is the Teams one (`teams_admission.rs:53-102`). A lost
 `oneshot` reply becomes `Ok(Admission::CompletionUnknown)`.
 `Queue(ReplayCapacity)` becomes `ReplayCapacity`. The four resident-route queue
-kinds and every binding failure become `Unavailable`. All other queue kinds
-become `Storage`. Slack on OMP gains this classification. Today Slack on OMP
+kinds become `Unavailable`, and so does every other `OmpSessionErrorKind`:
+the binding and session kinds, `EventShape`, `Output`, `OutputUnavailable`, and
+`Worker` (`teams_admission.rs:55-77`). All other queue kinds become `Storage`. Slack on OMP gains this classification. Today Slack on OMP
 boxes every error without a kind (`slack_admission.rs:82-98`), and Slack
 treats each `Err` the same way, so Slack's behavior does not change.
 
@@ -254,7 +280,9 @@ treats each `Err` the same way, so Slack's behavior does not change.
 conversion is the old `OmpPayload` to meta projection, moved from `actor.rs`
 into `codec.rs`. It keeps today's load checks: payload key equals replay key,
 endpoint parses as a saved session, and leases validate (`codec.rs:99-120`).
-It is the one host-side code path that names a platform.
+It is the one host-side code path that names a platform. Moving it into
+`src/composition/` would keep that module alive for one reader after #796
+empties it.
 
 Keep the version 1 reader until version 1 is explicitly outside the supported
 upgrade path. The 7-day retention ages acknowledged replay receipts only.
@@ -274,7 +302,10 @@ that a new Dione process opens the same state directory. Claude Code does not
 acknowledge `notifications/claude/channel`. Its reference says that "the await
 ... resolves when the message is written to the transport"
 ([channels reference](https://code.claude.com/docs/en/channels-reference.md)).
-The store must therefore treat a completed stdout write as delivery.
+The store must therefore treat a completed stdout write as delivery. An
+acknowledgement tool would make delivery depend on the model calling it every
+time. Settling on the next tool call would infer delivery from unrelated
+activity.
 
 - **Owner.** Add `ClaudeInbox` in `src/harness/claude_inbox.rs`. It holds a
   `DurableQueue<InboxEvent, ProviderEventKey>` with `file_name:
@@ -293,7 +324,10 @@ The store must therefore treat a completed stdout write as delivery.
   session that opens it receives every pending event, even when that session
   belongs to another project. This is the intended behavior. `docs/slack.md`
   tells operators to set `DIONE_STATE_DIR` once for each seat that should
-  receive Slack. Replay that follows one specific conversation would need a
+  receive Slack. `docs/design/slack-integration.md:45` forbids funnelling
+  private conversations into one thread, so a seat, and its state directory,
+  must be one trust domain. A new endpoint per process would avoid that, but
+  it drops the backlog that #797 must replay. Replay that follows one specific conversation would need a
   stable binding identity, which Claude Code does not give. That design is out
   of scope.
 - **Admission and restart.** Resident admission needs a primary resident
@@ -341,7 +375,8 @@ The store must therefore treat a completed stdout write as delivery.
   not ordered against each other. They never were.
 - **Delivery guarantee.** Dione retries each event until one stdout write and
   flush succeed. A crash between the write and the acknowledgement sends that
-  event twice. Claude Code can still drop a written event without telling
+  event twice. So does a write that fails after it started, because its bytes
+  may have reached Claude Code (`src/harness/output.rs:29-34`). Claude Code can still drop a written event without telling
   Dione, as the last item explains. The model can spot a repeat by the full
   key in `meta`: `team_id`, `channel_id`, `message_ts`, and `revision` for
   Slack. `message_ts` alone is not unique across channels or edits.
@@ -372,6 +407,11 @@ The store must therefore treat a completed stdout write as delivery.
 
 Recommendation: not now. Revisit after #794 ships.
 
+Discord already reaches all three hosts through one trait, `HarnessDelivery`
+(`src/harness/connection.rs:59-63`), which `claude.rs:56`, `codex.rs:38`, and
+`oh_my_pi.rs:112` implement, so it is not one integration per platform and
+host pair today.
+
 Discord's Claude path writes straight to stdout through `ClaudeAdapter`
 (`src/harness/claude.rs:56-78`). Before that, the in-memory scheduler batches
 events (`src/discord/scheduling.rs:121-130`), and `deliver_flushed` sends them
@@ -393,22 +433,48 @@ The split into #796 and #797 is right. #796 is a refactor that ends with two
 hosts on the trait. #797 adds the third host. Each card ends in a state that
 CI can verify. Four corrections:
 
-- **#796** gains three items its card does not name. First, the
+- **#796** gains four items its card does not name. First, the
   `omp-inbox.json` version 2 format with a kept version 1 reader, and a
   version 2 codec generic over its endpoint validator for #797. Second, the
   Teams-on-Codex `ts` to `timestamp` meta rename, pinned by frame fixtures.
   "No change in what Codex or OMP users see" becomes "no change except the
   Teams-on-Codex `ts` key". Third, `src/composition/` and the public delivery
-  error types leave the library API.
-- **#796** acceptance "no host module names a platform" excludes the version 1
-  reader in `omp_session/codec.rs`.
+  error types leave the library API, and the public `TeamsUnavailable` is
+  renamed. Fourth, the Codex `ReplayCapacity` text names no provider.
+- **#796** acceptance "no host module names a platform" becomes a check that
+  can fail. No non-test file under `src/codex/` or `src/harness/` imports
+  `crate::slack` or `crate::teams`, or names `ProviderEventKey::Slack` or
+  `::Teams`, except the version 1 reader in `omp_session/codec.rs`. No
+  non-test file under `src/slack/` or `src/teams/` imports `crate::codex` or
+  `crate::harness`. The check covers Slack and Teams only. Host modules still
+  name Discord through `LegacyDiscordScope`, which this note leaves alone.
 - **#797** gains five items. The store opens only when a resident platform is
   enabled. Prepare calls `rebind_resident`. A held store lock is a startup
   error. A failed acknowledgement stops the pump and the process. The docs
   cover the backlog owner (`DIONE_STATE_DIR` per seat), reply-handle expiry on
-  replay, and the silent drop when channels are disabled. Its tests add a
-  restart with a leased entry, which must replay first.
+  replay, and the silent drop when channels are disabled. "The same `meta`
+  Codex and OMP receive" means the same keys with string values.
 - **#794**'s step "register `slack_reply` and `slack_read_thread` in Claude
   mode" is likely already done. `startup.rs:294-298` adds the Slack tools in
   every mode once `prepare_slack` succeeds. This is inferred from the code, not
   run. #797's live start shows it.
+
+## Verification
+
+- **#796.** One test for each row of the Codex and OMP error mappings that a
+  test can provoke. Each asserts the `Admission` or `InboxErrorKind` and that
+  the host error is still reachable by downcast. An `omp-inbox.json` version 1
+  file with one queued Slack entry and one queued Teams entry opens and
+  delivers after the upgrade. `MetaKey` rejects a reserved, a hyphenated, and
+  an empty name, and accepts `edited_ts`. Existing Slack and Teams runtime and
+  edge tests assert the same facts under the new type names.
+- **#797.** Against a fake Claude MCP client, with an allowed case beside each
+  refused one, as `CODING_STANDARDS.md` requires:
+  - An event admitted before `notifications/initialized` arrives after it, in
+    admission order.
+  - An event written but not acknowledged, then a restart, is delivered again
+    and first.
+  - An event never written, then a restart, is delivered once.
+  - A Slack retry of a committed event returns `Duplicate` and writes nothing.
+  - `is_admin` arrives as `"true"` or `"false"`.
+  - A second process on the same state directory fails at startup.
