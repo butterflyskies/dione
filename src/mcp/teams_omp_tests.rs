@@ -141,6 +141,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
             targeting: crate::discord::events::MessageTargeting::DirectMessage,
             timestamp: crate::timestamp::Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: None,

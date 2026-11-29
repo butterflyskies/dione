@@ -92,6 +92,7 @@ pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> Message
             .collect(),
         event.is_voice_message,
     )
+    .with_embeds(event.embeds)
     .with_context(
         event.thread_parent_id.map(|id| conversation(module, id)),
         reply,

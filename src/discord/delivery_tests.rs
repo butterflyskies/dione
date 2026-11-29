@@ -25,6 +25,7 @@ fn fixture() -> MessageEvent {
                 size,
             })
             .collect(),
+        embeds: Default::default(),
         is_voice_message: true,
         thread_parent_id: Some(ChannelId::new(9)),
         reply_to_message_id: Some(DiscordMessageId::new(19)),

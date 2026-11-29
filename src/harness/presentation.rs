@@ -7,14 +7,17 @@ use crate::{
         delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
         events::{
             ControlEvent, CoordinationNotice, MessageCreated, ObservedText, OrdinaryEvent,
-            PermissionDecision,
+            PermissionDecision, RichEmbeds,
         },
     },
     evidence::locators::SentexRole,
     timestamp::format_compact,
 };
 use serde::{Serialize, Serializer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 #[derive(Debug)]
 pub(crate) enum Presentation {
@@ -142,7 +145,9 @@ fn message_projection(
     message: &MessageCreated,
     evidence: EvidenceVisibility,
 ) -> ChannelPresentation {
-    let mut result = ChannelPresentation::new(message.content().text().to_owned());
+    let mut result = ChannelPresentation::new(
+        with_embeds(message.content().text(), message.embeds()).into_owned(),
+    );
     result.source(message.source());
     result.actor(message.author().actor(), message.author().name());
     result.text("ts", message.occurred_at());
@@ -180,6 +185,10 @@ fn message_projection(
                 .join("; "),
         );
     }
+    if !message.embeds().is_empty() {
+        result.text("embed_count", message.embeds().len());
+        result.flag("embeds_truncated", message.embeds().is_truncated());
+    }
     if let Some(text) = message.bells().text() {
         result.text("bells", text);
     }
@@ -188,6 +197,43 @@ fn message_projection(
     }
     result.evidence(message.content(), message.author().actor(), evidence);
     result
+}
+/// Fixed label opening each rendered embed. Embed text is sender-controlled,
+/// so it goes only in the body after this label, never in a meta attribute.
+const EMBED_LABEL: &str = "[embed]";
+
+/// Appends one labelled block per shown embed after the message text.
+fn with_embeds<'a>(text: &'a str, embeds: &RichEmbeds) -> Cow<'a, str> {
+    if embeds.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut body = text.to_owned();
+    for embed in embeds.embeds() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(EMBED_LABEL);
+        let fields = embed
+            .fields()
+            .iter()
+            .map(|field| Cow::Owned(format!("{}: {}", field.name(), field.value())));
+        for line in [embed.title(), embed.description()]
+            .into_iter()
+            .flatten()
+            .map(Cow::Borrowed)
+            .chain(fields)
+            .chain(
+                [embed.footer(), embed.url()]
+                    .into_iter()
+                    .flatten()
+                    .map(Cow::Borrowed),
+            )
+        {
+            body.push('\n');
+            body.push_str(&line);
+        }
+    }
+    Cow::Owned(body)
 }
 fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresentation {
     match event {
@@ -404,7 +450,11 @@ fn group(
         }
         match event {
             OrdinaryEvent::Message(message) => {
-                let text = message.content().text().trim_end_matches('\n');
+                let body = with_embeds(
+                    message.content().text().trim_end_matches('\n'),
+                    message.embeds(),
+                );
+                let text = body.trim_end_matches('\n');
                 content.push_str(&format!(
                     "{}|{}|{}|L={}",
                     message.source().local(),
@@ -597,6 +647,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: None,
@@ -623,6 +674,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(600)),
             reply_to_message_id: None,
@@ -651,6 +703,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
@@ -677,6 +730,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: None,
@@ -703,6 +757,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
@@ -731,6 +786,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: None,
@@ -759,6 +815,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
@@ -788,6 +845,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: None,
@@ -818,6 +876,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: None,
@@ -844,6 +903,7 @@ mod single_tests {
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
@@ -906,6 +966,7 @@ mod single_tests {
             targeting: MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             reply_to_message_id: None,

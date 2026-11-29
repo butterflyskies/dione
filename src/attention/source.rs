@@ -378,6 +378,7 @@ impl SourceResolver {
                     size: u64::from(attachment.size),
                 })
                 .collect(),
+            embeds: crate::discord::events::RichEmbeds::default(),
             is_voice_message: message.flags.is_some_and(|flags| {
                 flags.contains(serenity::model::channel::MessageFlags::IS_VOICE_MESSAGE)
             }),
