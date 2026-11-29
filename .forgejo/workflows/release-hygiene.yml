@@ -9,7 +9,6 @@ on:
   pull_request:
     branches:
       - main
-      - slack
       - refactor/vertical-slices
       - refactor/teams-identities-publication
       - fix/reply-secure-publication
