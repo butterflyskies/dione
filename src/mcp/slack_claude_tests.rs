@@ -37,9 +37,10 @@ async fn slack_dm_reaches_claude_after_initialized_and_a_retry_writes_nothing() 
     let process_shutdown = CancellationToken::new();
     let running = inbox.start(output, process_shutdown.clone());
     let (_server_dir, assembled) = server(harness).await;
+    let gate = assembled.no_rly().clone();
     let assembled = assembled
         .without_discord_tools()
-        .with_module_tools(crate::slack::mcp_tools(Some(bridge.clone())).unwrap())
+        .with_module_tools(crate::slack::mcp_tools(Some(bridge.clone()), gate, &path).unwrap())
         .unwrap();
 
     let cancel = CancellationToken::new();

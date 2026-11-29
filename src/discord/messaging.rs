@@ -21,7 +21,7 @@ use crate::{
     no_rly::{
         consent::{
             ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
-            Released, Rephrased, Replacement, ReplyRequest,
+            Released, Rephrased, Replacement, ReplyRequest, SlackReplyRequest,
         },
         judge::{AlwaysClear, OutboundJudge, Verdict},
         queue::HoldHandle,
@@ -374,6 +374,8 @@ pub struct MessagingCtx {
     pub no_rly: Arc<ConsentGate>,
     pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
     pub ingress_ledger: Arc<IngressLedger>,
+    /// Sends Slack replies the consent gate held, on release or rephrase.
+    slack: Option<Arc<crate::slack::SlackBridge>>,
 }
 
 impl MessagingCtx {
@@ -401,7 +403,14 @@ impl MessagingCtx {
             no_rly,
             event_tx: None,
             ingress_ledger,
+            slack: None,
         }
+    }
+
+    /// Lets release and rephrase send Slack replies the consent gate held.
+    pub(crate) fn with_slack(mut self, slack: Option<Arc<crate::slack::SlackBridge>>) -> Self {
+        self.slack = slack;
+        self
     }
 
     #[cfg(test)]
@@ -1442,6 +1451,19 @@ async fn deliver_reply(
 impl DeliverReply for MessagingCtx {
     async fn deliver(&self, request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
         deliver_reply(self, request).await
+    }
+
+    async fn deliver_slack(
+        &self,
+        request: &SlackReplyRequest,
+    ) -> Result<crate::slack::runtime::SlackReplyReceipt, DeliveryCause> {
+        let Some(slack) = &self.slack else {
+            return Err(DeliveryCause::SlackUnavailable);
+        };
+        slack
+            .reply(&request.handle, &request.content)
+            .await
+            .map_err(|error| DeliveryCause::Slack(Box::new(error)))
     }
 }
 
@@ -4677,7 +4699,7 @@ mod tests {
         let context = captured.lock().unwrap().clone().unwrap();
         assert_eq!(
             context.destination(),
-            OutboundDestination::DmRecipient(UserId::new(77))
+            Some(OutboundDestination::DmRecipient(UserId::new(77)))
         );
         assert_eq!(context.channel_id(), None);
         assert_eq!(context.dm_recipient_id(), Some(UserId::new(77)));

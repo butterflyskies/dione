@@ -282,7 +282,8 @@ pub async fn run() -> Result<(), StartupError> {
     )
     .await
     .map_err(StartupErrorKind::McpServer)?
-    .with_presence(server_presence);
+    .with_presence(server_presence)
+    .with_slack(slack.clone());
 
     let running_session = session
         .start(&config.delivery, server.attention.clone(), cancel.clone())
@@ -294,7 +295,8 @@ pub async fn run() -> Result<(), StartupError> {
     let mut tools =
         crate::teams::mcp_tools(teams_reply).map_err(StartupErrorKind::ModuleToolDefinition)?;
     tools.extend(
-        crate::slack::mcp_tools(slack.clone()).map_err(StartupErrorKind::ModuleToolDefinition)?,
+        crate::slack::mcp_tools(slack.clone(), server.no_rly().clone(), &state_dir)
+            .map_err(StartupErrorKind::ModuleToolDefinition)?,
     );
     let server = if discord_client.is_some() {
         server

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.7]
+
+### Fixed
+
+- `slack_reply` runs the contradictionary and the pre-send hooks before it
+  posts (#808), as the Discord `reply` tool does. A block-tier match holds the
+  reply in the shared consent gate and posts nothing until `no_rly` or
+  `rephrase` sends it to the same thread. A halting hook posts nothing.
+  `auto` rewrites apply before the send.
+
 ## [0.88.1-slack.6]
 
 ### Fixed

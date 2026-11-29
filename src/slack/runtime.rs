@@ -170,6 +170,22 @@ impl SlackBridge {
         Ok(destination)
     }
 
+    /// Checks that `text` could post to the destination sealed in `handle`
+    /// now, without sending anything.
+    pub(crate) fn check_reply(
+        &self,
+        handle: &SlackReplyHandle,
+        text: &str,
+    ) -> Result<SlackDestination, SlackRuntimeError> {
+        if text.trim().is_empty() {
+            return Err(SlackRuntimeErrorKind::EmptyReply.into());
+        }
+        if text.chars().count() > MAX_REPLY_CHARS {
+            return Err(SlackRuntimeErrorKind::ReplyTooLong.into());
+        }
+        self.authorize(handle)
+    }
+
     /// Posts a threaded reply to the destination sealed in `handle`.
     ///
     /// The send runs to completion even if the caller goes away. A transport
@@ -179,13 +195,7 @@ impl SlackBridge {
         handle: &SlackReplyHandle,
         text: &str,
     ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
-        if text.trim().is_empty() {
-            return Err(SlackRuntimeErrorKind::EmptyReply.into());
-        }
-        if text.chars().count() > MAX_REPLY_CHARS {
-            return Err(SlackRuntimeErrorKind::ReplyTooLong.into());
-        }
-        let destination = self.authorize(handle)?;
+        let destination = self.check_reply(handle, text)?;
         let api = self.api.clone();
         let text = text.to_owned();
         let task = self.sends.spawn(async move {
