@@ -3540,6 +3540,57 @@ mod tests {
         serde_json::from_value(payload).expect("valid Message JSON")
     }
 
+    const ALERT_TITLE: &str = "[FIRING:1] NodeDiskPressure warning";
+    const ALERT_DESCRIPTION: &str = "Node example-node-01 has reported disk pressure for five \
+        minutes. Available space on the data volume is below ten percent. See the storage \
+        runbook for cleanup steps before paging.";
+
+    /// The shape an Alertmanager webhook posts: empty content, one rich embed.
+    fn alertmanager_message() -> Message {
+        let mut author = wire_author(7, "Alertmanager");
+        author["bot"] = serde_json::json!(true);
+        let mut payload = wire_message_body(11, author, "");
+        payload["webhook_id"] = serde_json::json!("40");
+        payload["embeds"] = serde_json::json!([{
+            "type": "rich",
+            "title": ALERT_TITLE,
+            "description": ALERT_DESCRIPTION,
+            "color": 15_158_332,
+        }]);
+        message_from_wire(payload)
+    }
+
+    /// TC-01: a live delivery of an embed-only message shows the embed text.
+    #[test]
+    fn live_delivery_renders_rich_embed_text_for_empty_content() {
+        let config = LoadedConfig::from_raw(Config::default());
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        let event = build_message_event(
+            &alertmanager_message(),
+            &config,
+            &ledger,
+            None,
+            MessageTargeting::Ambient,
+            None,
+            false,
+        );
+        let delivery = crate::harness::test_support::delivery(event);
+        let crate::harness::presentation::Presentation::Channel(projected) =
+            crate::harness::presentation::project(&delivery)
+        else {
+            panic!("channel presentation");
+        };
+        assert_eq!(
+            projected.content,
+            format!("[embed]\n{ALERT_TITLE}\n{ALERT_DESCRIPTION}"),
+            "embed text must be rendered in the body"
+        );
+        assert_eq!(
+            serde_json::to_value(&projected.meta).unwrap()["embed_count"],
+            serde_json::json!("1")
+        );
+    }
+
     #[test]
     fn verified_delivery_rejects_raw_coordinate_mismatch() {
         let mut payload = wire_message_body(11, wire_author(7, "proxy"), "hello");
