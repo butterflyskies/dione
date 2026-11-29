@@ -5,6 +5,7 @@
 //! wire format. Neither side names the other.
 
 use crate::{
+    durable::{AdmissionOutcome, QueueErrorKind},
     slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs},
     teams::{ActivityId, BotId, ConversationId, TenantId},
 };
@@ -115,6 +116,11 @@ impl InboxMeta {
         self.0.insert(key, value.into());
         Ok(())
     }
+
+    /// Visits each entry in key order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &MetaValue)> {
+        self.0.iter().map(|(key, value)| (key.0.as_str(), value))
+    }
 }
 
 /// ASCII letters, digits, and underscores, 1 to 64 bytes. Claude Code drops
@@ -195,6 +201,19 @@ pub(crate) enum Admission {
     CompletionUnknown(BoxError),
 }
 
+impl From<AdmissionOutcome> for Admission {
+    fn from(outcome: AdmissionOutcome) -> Self {
+        match outcome {
+            AdmissionOutcome::Committed => Self::Committed,
+            AdmissionOutcome::Duplicate => Self::Duplicate,
+            AdmissionOutcome::CommittedDurabilityUncertain(error) => {
+                Self::CommittedDurabilityUncertain(Box::new(error))
+            }
+            AdmissionOutcome::CompletionUnknown(error) => Self::CompletionUnknown(Box::new(error)),
+        }
+    }
+}
+
 /// The inbox refused the event before committing it.
 #[derive(Debug, Error)]
 #[error("resident inbox refused the event: {kind}")]
@@ -224,6 +243,31 @@ pub enum InboxErrorKind {
     /// Persistence failed before the commit.
     #[error("resident storage failed")]
     Storage,
+}
+
+impl From<&QueueErrorKind> for InboxErrorKind {
+    /// Classifies a durable queue failure the same way for every host.
+    fn from(kind: &QueueErrorKind) -> Self {
+        match kind {
+            QueueErrorKind::ReplayCapacity => Self::ReplayCapacity,
+            QueueErrorKind::ResidentUnavailable
+            | QueueErrorKind::UnknownConsumer
+            | QueueErrorKind::NotPrimaryConsumer
+            | QueueErrorKind::PrimaryConsumerExists => Self::Unavailable,
+            QueueErrorKind::InvalidStorageLayout
+            | QueueErrorKind::Io(_)
+            | QueueErrorKind::Locked(_)
+            | QueueErrorKind::Codec(_)
+            | QueueErrorKind::PriorSync(_)
+            | QueueErrorKind::DurabilityUncertain(_)
+            | QueueErrorKind::CompletionUnknown(_)
+            | QueueErrorKind::Identity(_)
+            | QueueErrorKind::Integrity(_)
+            | QueueErrorKind::AllocationExhausted { .. }
+            | QueueErrorKind::UnknownDeliveryToken
+            | QueueErrorKind::NotDeferrable => Self::Storage,
+        }
+    }
 }
 
 pub(crate) trait ResidentInbox: Send + Sync {

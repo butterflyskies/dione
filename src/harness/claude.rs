@@ -1,6 +1,7 @@
 //! Claude channel delivery over the shared MCP writer.
 use super::{
     AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
+    claude_inbox::ClaudeLink,
     codex::{ToolArgumentError, recognizes},
 };
 use crate::{
@@ -38,6 +39,7 @@ pub(crate) fn notification(delivery: &Delivery) -> Value {
 
 struct ClaudeAdapter {
     output: ProtocolOutput,
+    inbox: Option<ClaudeLink>,
 }
 impl HarnessConnection {
     /// Connects Claude channel notifications and responses to one stdout writer.
@@ -45,9 +47,20 @@ impl HarnessConnection {
         Self::claude_with_output(ProtocolOutput::new(tokio::io::stdout()))
     }
     pub(crate) fn claude_with_output(output: ProtocolOutput) -> Self {
+        Self::claude_with_inbox_and_output(None, output)
+    }
+    /// Also tells the resident inbox when Claude Code is ready and when it leaves.
+    pub(crate) fn claude_with_inbox(inbox: ClaudeLink) -> Self {
+        Self::claude_with_inbox_and_output(Some(inbox), ProtocolOutput::new(tokio::io::stdout()))
+    }
+    pub(crate) fn claude_with_inbox_and_output(
+        inbox: Option<ClaudeLink>,
+        output: ProtocolOutput,
+    ) -> Self {
         Self::from_adapter(
             ClaudeAdapter {
                 output: output.clone(),
+                inbox,
             },
             output,
         )
@@ -77,6 +90,18 @@ impl HarnessDelivery for ClaudeAdapter {
     }
 }
 impl HarnessProtocol for ClaudeAdapter {
+    fn stdio_initialized(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
+        if let Some(inbox) = &self.inbox {
+            inbox.initialized();
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn stdio_disconnected(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
+        if let Some(inbox) = &self.inbox {
+            inbox.disconnected();
+        }
+        Box::pin(async { Ok(()) })
+    }
     fn capabilities(&self) -> Value {
         json!({"tools": {}, "experimental": {"claude/channel": {}, "claude/channel/permission": {}}})
     }
