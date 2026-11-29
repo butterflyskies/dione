@@ -111,14 +111,48 @@ pub struct TeamsConfig {
 ///
 /// Every list starts empty, which denies every Slack sender.
 #[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, try_from = "RawSlackConfig")]
 pub struct SlackConfig {
     /// Channels where a mention of the bot is answered.
     pub allowed_channels: BTreeSet<SlackChannelId>,
+    /// Allowed channels where every message from an allowed user is answered, mentioned or not.
+    pub free_response_channels: BTreeSet<SlackChannelId>,
     /// Users whose mentions and DMs are answered.
     pub allowed_users: BTreeSet<SlackUserId>,
     /// Users answered wherever allowed users are, marked as admins to the host.
     pub admins: BTreeSet<SlackUserId>,
+}
+
+/// `[slack]` as written, before the free-response subset check.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawSlackConfig {
+    allowed_channels: BTreeSet<SlackChannelId>,
+    free_response_channels: BTreeSet<SlackChannelId>,
+    allowed_users: BTreeSet<SlackUserId>,
+    admins: BTreeSet<SlackUserId>,
+}
+
+impl TryFrom<RawSlackConfig> for SlackConfig {
+    type Error = String;
+
+    fn try_from(raw: RawSlackConfig) -> Result<Self, String> {
+        if let Some(channel) = raw
+            .free_response_channels
+            .difference(&raw.allowed_channels)
+            .next()
+        {
+            return Err(format!(
+                "slack.free_response_channels lists {channel}, which is not in slack.allowed_channels"
+            ));
+        }
+        Ok(Self {
+            allowed_channels: raw.allowed_channels,
+            free_response_channels: raw.free_response_channels,
+            allowed_users: raw.allowed_users,
+            admins: raw.admins,
+        })
+    }
 }
 
 impl SlackConfig {
@@ -126,6 +160,7 @@ impl SlackConfig {
     pub fn policy(&self) -> SlackPolicy {
         SlackPolicy {
             allowed_channels: self.allowed_channels.clone(),
+            free_response_channels: self.free_response_channels.clone(),
             allowed_users: self.allowed_users.clone(),
             admins: self.admins.clone(),
         }

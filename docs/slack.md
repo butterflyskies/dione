@@ -44,9 +44,11 @@ settings:
 ```
 
 `app_mention` and `message.im` carry new mentions and DMs. `message.channels`
-and `message.groups` carry edits and deletions of channel mentions, and
-`channels:history` and `groups:history` let `slack_read_thread` read channel
-threads. Drop them to run with mentions and DMs only.
+and `message.groups` carry edits and deletions of channel mentions, and every
+message in a free-response channel. `channels:history` and `groups:history`
+let Slack send those events and let `slack_read_thread` read channel threads.
+Drop them to run with mentions and DMs only; free response then admits
+nothing.
 
 Create an app-level token with the `connections:write` scope. It starts with
 `xapp-`. The bot token from the installation starts with `xoxb-`.
@@ -67,10 +69,17 @@ and `U0123ABCD` for a user. Changes take effect when Dione restarts.
 
 ```toml
 [slack]
-allowed_channels = ["C0123ABCD"]
+allowed_channels = ["C0123ABCD", "C0789IJKL"]
+free_response_channels = ["C0789IJKL"]
 allowed_users = ["U0123ABCD"]
 admins = ["U0456EFGH"]
 ```
+
+In a channel listed in `free_response_channels`, Dione admits every new,
+edited or deleted message from an allowed user, with or without a mention. A
+mention there is admitted once, from its `message` event; Dione drops the
+matching `app_mention`. Every entry must also be in `allowed_channels`, or
+Dione refuses to load the config. Other allowed channels answer mentions only.
 
 Admins are answered wherever allowed users are, and each event tells the host
 whether its sender is an admin.
@@ -83,7 +92,8 @@ Dione admits an event only when all of these hold:
 - The channel is not shared with another organization through Slack Connect,
   and the sender belongs to the same workspace.
 - No bot wrote it, including Dione itself.
-- It is a DM, or a mention in a channel listed in `allowed_channels`.
+- It is a DM, a mention in a channel listed in `allowed_channels`, or any
+  message in a channel listed in `free_response_channels`.
 - The sender is in `allowed_users` or `admins`.
 
 Dione acknowledges every Socket Mode envelope it denies, without storing the

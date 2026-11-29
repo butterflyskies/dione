@@ -453,6 +453,23 @@ async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident
 }
 
 #[test]
+fn slack_free_response_channels_must_be_allowed_channels() {
+    let config: crate::config::Config =
+        toml::from_str("[slack]\nallowed_channels = ['C1', 'C2']\nfree_response_channels = ['C2']")
+            .unwrap();
+    assert_eq!(
+        config.slack.policy().free_response_channels,
+        ["C2".parse().unwrap()].into()
+    );
+    let error = toml::from_str::<crate::config::Config>(
+        "[slack]\nallowed_channels = ['C1']\nfree_response_channels = ['C9']",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("C9"), "{error}");
+}
+
+#[test]
 fn slack_config_keeps_native_ids_and_rejects_other_shapes() {
     let config: crate::config::Config = toml::from_str(
         "[slack]\nallowed_channels = ['C0123ABCD']\nallowed_users = ['U0123ABCD']\nadmins = ['W0456EFGH']",
@@ -479,6 +496,7 @@ fn slack_config_keeps_native_ids_and_rejects_other_shapes() {
         "[slack]\nallowed_channels = ['general']",
         "[slack]\nallowed_users = [42]",
         "[slack]\nallowed_user = ['U1']",
+        "[slack]\nallowed_channels = ['C1']\nfree_response_channels = ['C2']",
     ] {
         assert!(
             toml::from_str::<crate::config::Config>(invalid).is_err(),
