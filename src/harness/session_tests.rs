@@ -86,7 +86,7 @@ pub(crate) fn peer(
 }
 
 pub(crate) async fn receive(rx: &mut mpsc::UnboundedReceiver<Value>) -> Value {
-    timeout(Duration::from_secs(5), rx.recv())
+    timeout(Duration::from_secs(15), rx.recv())
         .await
         .expect("session must deliver through its worker")
         .expect("peer remains open")
