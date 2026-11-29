@@ -212,6 +212,11 @@ async fn context_reads_mark_cut_embed_text() {
         json!({"status":"known","value":[{"title":"é".repeat(256)}]})
     );
     assert_eq!(exact["message"]["embeds_truncated"], json!(true));
+    // Embed cuts are reported beside the list, not as a content truncation.
+    assert_eq!(
+        exact["message"]["observation"]["local_truncation"],
+        json!("none")
+    );
 }
 
 #[tokio::test]
