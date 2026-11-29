@@ -3649,6 +3649,51 @@ mod tests {
         assert_eq!(meta, serde_json::to_value(&without_embed.meta).unwrap());
     }
 
+    /// TC-07: a mention or configured pattern inside an embed leaves the message ambient.
+    #[test]
+    fn embed_text_never_makes_a_message_directed() {
+        let directed_text = "<@999> construct-name please look";
+        let mut raw = Config::default();
+        raw.mentions.patterns = vec!["construct-name".to_owned()];
+        let config = LoadedConfig::from_raw(raw);
+        let mut payload = wire_message_body(11, wire_author(7, "Alertmanager"), "");
+        payload["embeds"] = serde_json::json!([{"type": "rich", "description": directed_text}]);
+        let msg = message_from_wire(payload);
+        let classify = |content: &str| {
+            let mentions = msg
+                .mentions
+                .iter()
+                .map(|user| user.id.get())
+                .collect::<Vec<_>>();
+            MentionDetector::classify(
+                999,
+                &mentions,
+                content,
+                None,
+                config.mention_patterns.as_ref(),
+            )
+        };
+        assert_eq!(classify(&msg.content), None);
+        // The same text as content is directed, so the check is not vacuous.
+        assert_eq!(
+            classify(directed_text),
+            Some(MentionKind::ConfiguredPattern)
+        );
+        let NotificationEvent::Message(event) = build_message_event(
+            &msg,
+            &config,
+            &crate::ingress_ledger::IngressLedger::new(),
+            None,
+            MessageTargeting::Ambient,
+            None,
+            false,
+        ) else {
+            panic!("message event");
+        };
+        assert_eq!(event.content, "");
+        assert_eq!(event.embeds.len(), 1);
+    }
+
     /// TC-10: batch delivery shows embed text for an embed-only message, and a
     /// normal user's rich embed is shown the same way as a webhook's.
     #[test]

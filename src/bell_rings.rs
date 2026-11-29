@@ -841,6 +841,31 @@ mod tests {
         assert_eq!(requests[0].limit, 3);
     }
 
+    /// TC-07: embed text neither rings an ambient message nor joins the recall query.
+    #[tokio::test]
+    async fn recall_query_never_includes_embed_text() {
+        let provider = MockProvider::value(envelope(vec![]));
+        let mut event = message(MessageTargeting::DirectMessage);
+        event.embeds = crate::discord::events::RichEmbeds::from_discord(
+            &serde_json::from_value::<Vec<serenity::model::channel::Embed>>(json!([
+                {"type": "rich", "title": "embed-only words"}
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(event.embeds.len(), 1);
+        let mut ambient = event.clone();
+        ambient.targeting = MessageTargeting::Ambient;
+        assert_eq!(
+            evaluate_message(&ambient, &config(), &provider).await,
+            BellOutcome::Skipped
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        evaluate_message(&event, &config(), &provider).await;
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].query, "query text");
+    }
+
     #[tokio::test]
     async fn disabled_undirected_and_missing_provider_make_zero_calls() {
         let provider = MockProvider::value(envelope(vec![]));

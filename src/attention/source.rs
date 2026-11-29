@@ -6,7 +6,10 @@ use super::{
 };
 use crate::{
     config::load_config,
-    discord::{events::MessageTargeting, verified_action::LifecycleContext},
+    discord::{
+        events::{MessageTargeting, RichEmbeds},
+        verified_action::LifecycleContext,
+    },
     gate::{GateDecision, InboundGate, OutboundGate},
     ingress_ledger::IngressLedger,
     state::State,
@@ -178,7 +181,11 @@ impl SourceResolver {
         if message.id != key.message_id || message.channel_id != key.channel_id {
             return Err(SourceFailure::Unknown);
         }
-        if for_provider && !message.attachments.is_empty() {
+        // Attachments and shown embeds are evidence the provider request cannot carry.
+        if for_provider
+            && (!message.attachments.is_empty()
+                || !RichEmbeds::from_discord(&message.embeds).is_empty())
+        {
             return Err(SourceFailure::Unknown);
         }
         let hash = content_hash(&message.content);
@@ -378,7 +385,7 @@ impl SourceResolver {
                     size: u64::from(attachment.size),
                 })
                 .collect(),
-            embeds: crate::discord::events::RichEmbeds::default(),
+            embeds: RichEmbeds::from_discord(&message.embeds),
             is_voice_message: message.flags.is_some_and(|flags| {
                 flags.contains(serenity::model::channel::MessageFlags::IS_VOICE_MESSAGE)
             }),
