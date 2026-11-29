@@ -1318,7 +1318,7 @@ pub(crate) mod tests {
                         crate::teams::delivery::TeamsDeliveryError {
                             kind: crate::teams::delivery::TeamsDeliveryErrorKind::CompletionUnknown(source)
                         }
-                    ) if source.is_panic()));
+                    ) if source.downcast_ref::<tokio::task::JoinError>().is_some_and(tokio::task::JoinError::is_panic)));
             } else {
                 admission.abort();
                 assert!(admission.await.unwrap_err().is_cancelled());

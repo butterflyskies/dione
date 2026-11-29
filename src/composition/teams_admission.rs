@@ -1,8 +1,8 @@
 //! Explicit Teams admission composition for resident harness owners.
 
 use crate::{
-    codex::{CodexEventQueue, LiveAdmissionOutcome, LiveQueueErrorKind},
-    delivery::ResidentEvent,
+    codex::CodexEventQueue,
+    delivery::{Admission, Inbox, InboxError, InboxErrorKind, ResidentEvent},
     durable::{AdmissionOutcome, QueueErrorKind},
     harness::omp_session::{OmpAdmission, OmpSessionError, OmpSessionErrorKind},
     teams::delivery::{
@@ -10,20 +10,60 @@ use crate::{
         TeamsEventSink, TeamsResidentEvent,
     },
 };
-use serde_json::json;
 use std::{future::Future, pin::Pin};
 
-struct CodexTeamsAdmission {
-    queue: CodexEventQueue,
+struct InboxTeamsAdmission {
+    inbox: Inbox,
 }
 
 /// Assembles Teams delivery over a prepared Codex admission queue.
 pub fn from_codex(queue: CodexEventQueue) -> TeamsDelivery {
-    TeamsDelivery::new(CodexTeamsAdmission { queue })
+    TeamsDelivery::new(InboxTeamsAdmission {
+        inbox: Inbox::new(queue),
+    })
 }
 
 pub(crate) fn from_omp(admission: OmpAdmission) -> TeamsDelivery {
     TeamsDelivery::new(OmpTeamsAdmission { admission })
+}
+
+impl TeamsEventSink for InboxTeamsAdmission {
+    fn deliver<'a>(
+        &'a self,
+        event: TeamsResidentEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<TeamsAdmissionOutcome, TeamsDeliveryError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let event = event.inbox_event().map_err(|error| TeamsDeliveryError {
+                kind: TeamsDeliveryErrorKind::Storage(Box::new(error)),
+            })?;
+            match self.inbox.admit(event).await {
+                Ok(Admission::Committed) => Ok(TeamsAdmissionOutcome::Committed),
+                Ok(Admission::Duplicate) => Ok(TeamsAdmissionOutcome::Duplicate),
+                Ok(Admission::CommittedDurabilityUncertain(source)) => Ok(
+                    TeamsAdmissionOutcome::CommittedDurabilityUncertain(TeamsDeliveryError {
+                        kind: TeamsDeliveryErrorKind::Storage(source),
+                    }),
+                ),
+                Ok(Admission::CompletionUnknown(source)) => Ok(
+                    TeamsAdmissionOutcome::CompletionUnknown(TeamsDeliveryError {
+                        kind: TeamsDeliveryErrorKind::CompletionUnknown(source),
+                    }),
+                ),
+                Err(InboxError { kind, source }) => Err(TeamsDeliveryError {
+                    kind: match kind {
+                        InboxErrorKind::Unavailable => {
+                            TeamsDeliveryErrorKind::RouteUnavailable(source)
+                        }
+                        InboxErrorKind::ReplayCapacity => {
+                            TeamsDeliveryErrorKind::ReplayCapacity(source)
+                        }
+                        InboxErrorKind::Storage => TeamsDeliveryErrorKind::Storage(source),
+                    },
+                }),
+            }
+        })
+    }
 }
 
 struct OmpTeamsAdmission {
@@ -47,7 +87,7 @@ impl TeamsEventSink for OmpTeamsAdmission {
                 ),
                 Ok(AdmissionOutcome::CompletionUnknown(source)) => Ok(
                     TeamsAdmissionOutcome::CompletionUnknown(TeamsDeliveryError {
-                        kind: TeamsDeliveryErrorKind::CompletionUnknown(source),
+                        kind: TeamsDeliveryErrorKind::CompletionUnknown(Box::new(source)),
                     }),
                 ),
                 Err(error) => {
@@ -105,74 +145,13 @@ impl TeamsEventSink for OmpTeamsAdmission {
     }
 }
 
-impl TeamsEventSink for CodexTeamsAdmission {
-    fn deliver<'a>(
-        &'a self,
-        event: TeamsResidentEvent,
-    ) -> Pin<Box<dyn Future<Output = Result<TeamsAdmissionOutcome, TeamsDeliveryError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let notification = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/claude/channel",
-                "params": {
-                    "content": event.content,
-                    "meta": {
-                        "provider": "teams",
-                        "message_id": event.message_id,
-                        "conversation_id": event.conversation_id,
-                        "channel_id": event.channel_id,
-                        "user_id": event.user_id,
-                        "bot_id": event.bot_id,
-                        "tenant_id": event.tenant_id,
-                        "reply_handle": event.reply_handle,
-                        "ts": event.timestamp,
-                    }
-                }
-            });
-            match self
-                .queue
-                .enqueue_live(notification, event.provider_key)
-                .await
-            {
-                Ok(LiveAdmissionOutcome::Committed) => Ok(TeamsAdmissionOutcome::Committed),
-                Ok(LiveAdmissionOutcome::CompletionUnknown(source)) => Ok(
-                    TeamsAdmissionOutcome::CompletionUnknown(TeamsDeliveryError {
-                        kind: TeamsDeliveryErrorKind::CompletionUnknown(source),
-                    }),
-                ),
-                Ok(LiveAdmissionOutcome::Duplicate) => Ok(TeamsAdmissionOutcome::Duplicate),
-                Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(error)) => Ok(
-                    TeamsAdmissionOutcome::CommittedDurabilityUncertain(TeamsDeliveryError {
-                        kind: TeamsDeliveryErrorKind::Storage(Box::new(error)),
-                    }),
-                ),
-                Err(error) => {
-                    let kind = match &error.kind {
-                        LiveQueueErrorKind::ResidentUnavailable(_) => {
-                            TeamsDeliveryErrorKind::RouteUnavailable(Box::new(error))
-                        }
-                        LiveQueueErrorKind::ReplayCapacity(_) => {
-                            TeamsDeliveryErrorKind::ReplayCapacity(Box::new(error))
-                        }
-                        LiveQueueErrorKind::Queue(_) => {
-                            TeamsDeliveryErrorKind::Storage(Box::new(error))
-                        }
-                    };
-                    Err(TeamsDeliveryError { kind })
-                }
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         codex::{
             CodexQueueError, CodexQueueErrorKind, CodexThreadId, LegacyReplayIdentity,
-            LiveQueueError,
+            LiveQueueError, LiveQueueErrorKind,
         },
         delivery::ProviderEventKey,
         durable::{PersistFailure, QueueError, QueueErrorKind, state::ReplayReceipt},

@@ -1,56 +1,51 @@
 //! Slack admission composition over the Codex and OMP resident inboxes.
 
 use crate::{
-    codex::{CodexEventQueue, LiveAdmissionOutcome},
-    delivery::ResidentEvent,
+    codex::CodexEventQueue,
+    delivery::{Admission, Inbox, ResidentEvent},
     durable::AdmissionOutcome,
     harness::omp_session::{OmpAdmission, OmpSessionError, OmpSessionErrorKind},
-    slack::{
-        delivery::{
-            SlackAdmission, SlackDelivery, SlackDeliveryError, SlackEventSink, SlackResidentEvent,
-        },
-        notification_meta,
+    slack::delivery::{
+        SlackAdmission, SlackDelivery, SlackDeliveryError, SlackEventSink, SlackResidentEvent,
     },
 };
 use futures_util::future::BoxFuture;
-use serde_json::json;
 
 /// Assembles Slack delivery over a prepared Codex admission queue.
 pub fn from_codex(queue: CodexEventQueue) -> SlackDelivery {
-    SlackDelivery::new(CodexSlackAdmission { queue })
+    SlackDelivery::new(InboxSlackAdmission {
+        inbox: Inbox::new(queue),
+    })
 }
 
 pub(crate) fn from_omp(admission: OmpAdmission) -> SlackDelivery {
     SlackDelivery::new(OmpSlackAdmission { admission })
 }
 
-struct CodexSlackAdmission {
-    queue: CodexEventQueue,
+struct InboxSlackAdmission {
+    inbox: Inbox,
 }
 
-impl SlackEventSink for CodexSlackAdmission {
+impl SlackEventSink for InboxSlackAdmission {
     fn deliver(
         &self,
         event: SlackResidentEvent,
     ) -> BoxFuture<'_, Result<SlackAdmission, SlackDeliveryError>> {
         Box::pin(async move {
-            let key = event.message.key();
-            let notification = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/claude/channel",
-                "params": {
-                    "content": event.message.text,
-                    "meta": notification_meta(&event.message, &event.reply_handle, &event.timestamp),
+            let event = event
+                .message
+                .inbox_event(&event.reply_handle, &event.timestamp)
+                .map_err(|error| SlackDeliveryError {
+                    source: Box::new(error),
+                })?;
+            match self.inbox.admit(event).await {
+                Ok(Admission::Committed) => Ok(SlackAdmission::Committed),
+                Ok(Admission::Duplicate) => Ok(SlackAdmission::Duplicate),
+                Ok(Admission::CommittedDurabilityUncertain(error)) => {
+                    Ok(SlackAdmission::CommittedDurabilityUncertain(error))
                 }
-            });
-            match self.queue.enqueue_live(notification, key).await {
-                Ok(LiveAdmissionOutcome::Committed) => Ok(SlackAdmission::Committed),
-                Ok(LiveAdmissionOutcome::Duplicate) => Ok(SlackAdmission::Duplicate),
-                Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(error)) => Ok(
-                    SlackAdmission::CommittedDurabilityUncertain(Box::new(error)),
-                ),
-                Ok(LiveAdmissionOutcome::CompletionUnknown(error)) => {
-                    Ok(SlackAdmission::CompletionUnknown(Box::new(error)))
+                Ok(Admission::CompletionUnknown(error)) => {
+                    Ok(SlackAdmission::CompletionUnknown(error))
                 }
                 Err(error) => Err(SlackDeliveryError {
                     source: Box::new(error),

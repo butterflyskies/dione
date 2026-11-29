@@ -9,6 +9,8 @@ pub(crate) use crate::durable::PersistFailure;
 #[cfg(test)]
 pub(crate) use queue_codec::LegacyReplayIdentity;
 #[cfg(test)]
+mod inbox_tests;
+#[cfg(test)]
 mod legacy_tests;
 #[cfg(test)]
 mod owned_tests;
@@ -30,7 +32,9 @@ pub(crate) use error::{LiveQueueError, LiveQueueErrorKind};
 pub(crate) use legacy_delivery::decode_attention as decode_legacy_attention_for_test;
 pub use legacy_delivery::{LegacyDeliveryError, LegacyDiscordScope};
 pub use queue::CodexEventQueue;
-pub(crate) use queue::{CodexBindingController, CodexResidentHandle, LiveAdmissionOutcome};
+#[cfg(test)]
+pub(crate) use queue::LiveAdmissionOutcome;
+pub(crate) use queue::{CodexBindingController, CodexResidentHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fmt, str::FromStr, time::Duration};
