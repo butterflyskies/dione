@@ -2,12 +2,13 @@
 use super::{
     HarnessConnection,
     codex_session::{CodexSession, CodexSessionOptions, RunningCodexSession},
-    omp_session::{OmpAdmission, OmpSession, RunningOmpSession},
+    omp_session::{OmpSession, RunningOmpSession},
 };
 use crate::{
     attention::delivery::AttentionDeliveryGuard,
     codex::{CodexDeliveryError, CodexQueueError},
     config::DeliveryConfig,
+    delivery::Inbox,
 };
 use camino::Utf8Path;
 use std::{error::Error, sync::Arc};
@@ -43,11 +44,6 @@ enum RunningLifecycle {
     Codex(RunningCodexSession),
 }
 
-pub(crate) enum ResidentAdmission {
-    Codex(crate::codex::CodexEventQueue),
-    Omp(OmpAdmission),
-}
-
 impl HarnessSession {
     /// Prepares Claude notifications on the shared MCP writer.
     pub fn claude() -> Self {
@@ -80,16 +76,13 @@ impl HarnessSession {
         })
     }
 
-    pub(crate) fn resident_admission(&self) -> Result<ResidentAdmission, HarnessSessionError> {
+    /// Returns the durable inbox that resident platforms hand their events to.
+    pub(crate) fn resident_inbox(&self) -> Result<Inbox, HarnessSessionError> {
         match &self.lifecycle {
-            PreparedLifecycle::Codex(session) => {
-                Ok(ResidentAdmission::Codex(session.codex_admission()))
-            }
-            PreparedLifecycle::OmpResident(session) => {
-                Ok(ResidentAdmission::Omp(session.admission()))
-            }
+            PreparedLifecycle::Codex(session) => Ok(Inbox::new(session.codex_admission())),
+            PreparedLifecycle::OmpResident(session) => Ok(Inbox::new(session.admission())),
             PreparedLifecycle::Claude | PreparedLifecycle::OhMyPi => Err(HarnessSessionError {
-                kind: HarnessSessionErrorKind::TeamsUnavailable,
+                kind: HarnessSessionErrorKind::ResidentUnavailable,
             }),
         }
     }
@@ -109,18 +102,6 @@ impl HarnessSession {
     /// Returns the same complete connection retained by this session.
     pub fn connection(&self) -> HarnessConnection {
         self.connection.clone()
-    }
-
-    /// Returns the prepared Codex admission queue for explicit provider composition.
-    pub fn codex_admission(&self) -> Result<crate::codex::CodexEventQueue, HarnessSessionError> {
-        match &self.lifecycle {
-            PreparedLifecycle::Claude
-            | PreparedLifecycle::OhMyPi
-            | PreparedLifecycle::OmpResident(_) => Err(HarnessSessionError {
-                kind: HarnessSessionErrorKind::TeamsUnavailable,
-            }),
-            PreparedLifecycle::Codex(session) => Ok(session.codex_admission()),
-        }
     }
 
     /// Starts delivery after the shared attention authority has been created.
@@ -193,9 +174,9 @@ pub enum HarnessSessionErrorKind {
     /// The initial thread binding could not be durably committed.
     #[error("failed to persist initial Codex thread binding")]
     InitialBinding(#[source] CodexQueueError),
-    /// This session does not support resident Teams ingress.
+    /// This session has no durable inbox for resident platforms.
     #[error("resident Teams or Slack ingress requires a prepared Codex or OMP session")]
-    TeamsUnavailable,
+    ResidentUnavailable,
     /// The owned worker could not be joined during shutdown.
     #[error("Codex delivery worker panicked during drain")]
     Join(#[source] JoinError),

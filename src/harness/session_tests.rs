@@ -1,12 +1,7 @@
 use super::*;
 use crate::{
     attention::delivery::{AttentionDeliveryReceipt, AttentionGuardFailure},
-    delivery::ProviderEventKey,
-    teams::{
-        ReplyHandle,
-        delivery::{TeamsAdmissionOutcome, TeamsResidentEvent},
-    },
-    timestamp::Timestamp,
+    delivery::{Admission, InboxEvent, InboxMeta, MetaValue, ProviderEventKey},
 };
 use camino::Utf8PathBuf;
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
@@ -112,7 +107,7 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
     .await
     .unwrap();
     let connection = session.connection();
-    let teams = crate::composition::teams_admission::from_codex(session.codex_admission().unwrap());
+    let teams = session.resident_inbox().unwrap();
     connection.deliver(&event("before start")).await.unwrap();
     assert!(
         timeout(Duration::from_millis(50), listener.accept())
@@ -167,26 +162,29 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
         .unwrap();
     assert_eq!(bound, json!({"bound":true,"thread_id":"second-thread"}));
     let receipt = teams
-        .deliver(TeamsResidentEvent {
-            provider_key: ProviderEventKey::teams(
-                "tenant".parse().unwrap(),
-                "bot".parse().unwrap(),
-                "conversation".parse().unwrap(),
-                "activity".parse().unwrap(),
-            ),
-            content: "Teams after rebind".into(),
-            message_id: "activity".parse().unwrap(),
-            conversation_id: "conversation".parse().unwrap(),
-            channel_id: "channel".into(),
-            user_id: "user".parse().unwrap(),
-            bot_id: "bot".parse().unwrap(),
-            tenant_id: "tenant".parse().unwrap(),
-            reply_handle: ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
-            timestamp: Timestamp::now(),
-        })
+        .admit(
+            InboxEvent::new(
+                ProviderEventKey::teams(
+                    "tenant".parse().unwrap(),
+                    "bot".parse().unwrap(),
+                    "conversation".parse().unwrap(),
+                    "activity".parse().unwrap(),
+                ),
+                "Teams after rebind".into(),
+                InboxMeta::new([
+                    ("provider", MetaValue::from("teams")),
+                    (
+                        "reply_handle",
+                        "teams-00000000-0000-4000-8000-000000000001".into(),
+                    ),
+                ])
+                .unwrap(),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
-    assert!(matches!(receipt, TeamsAdmissionOutcome::Committed));
+    assert!(matches!(receipt, Admission::Committed));
     assert_eq!(receive(&mut received).await["method"], "initialize");
     barrier.notify_one();
     let third = receive(&mut received).await;
@@ -279,7 +277,7 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
 #[tokio::test]
 async fn harness_session_errors_preserve_sources_and_teams_capability() {
     let session = HarnessSession::claude();
-    let error = match session.codex_admission() {
+    let error = match session.resident_inbox() {
         Ok(_) => panic!("Claude has no resident Teams delivery"),
         Err(error) => error,
     };
@@ -289,7 +287,7 @@ async fn harness_session_errors_preserve_sources_and_teams_capability() {
     );
     assert!(matches!(
         error.kind,
-        HarnessSessionErrorKind::TeamsUnavailable
+        HarnessSessionErrorKind::ResidentUnavailable
     ));
     assert!(
         error.source().is_none(),
@@ -399,10 +397,10 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
         session.connection().attention_policy(),
         crate::harness::AttentionPolicy::Direct
     );
-    let error = session.codex_admission().err().unwrap();
+    let error = session.resident_inbox().err().unwrap();
     assert!(matches!(
         error.kind,
-        HarnessSessionErrorKind::TeamsUnavailable
+        HarnessSessionErrorKind::ResidentUnavailable
     ));
     assert_eq!(
         error.to_string(),
@@ -429,6 +427,6 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
     )
     .await
     .unwrap();
-    assert!(codex.codex_admission().is_ok());
+    assert!(codex.resident_inbox().is_ok());
     assert!(state.exists());
 }

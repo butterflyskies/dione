@@ -1,46 +1,54 @@
 //! Socket Mode and Web API behavior against local fake Slack peers.
 
 use super::*;
-use crate::slack::{
-    SlackEndpoints, SlackReplyHandleErrorKind,
-    delivery::{SlackDeliveryError, SlackEventSink},
-    test_support::{FakeSlack, accept, envelope, hello, mention, next_ack, policy},
+use crate::{
+    delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox},
+    slack::{
+        SlackEndpoints, SlackReplyHandleErrorKind,
+        test_support::{FakeSlack, accept, envelope, hello, mention, next_ack, policy},
+    },
 };
 use futures_util::future::BoxFuture;
 use tokio::sync::mpsc;
 
 struct RecordingSink {
-    events: mpsc::UnboundedSender<SlackResidentEvent>,
-    outcome: fn() -> Result<SlackAdmission, SlackDeliveryError>,
+    events: mpsc::UnboundedSender<InboxEvent>,
+    outcome: fn() -> Result<Admission, InboxError>,
 }
 
-impl SlackEventSink for RecordingSink {
-    fn deliver(
-        &self,
-        event: SlackResidentEvent,
-    ) -> BoxFuture<'_, Result<SlackAdmission, SlackDeliveryError>> {
+impl ResidentInbox for RecordingSink {
+    fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>> {
         let _ = self.events.send(event);
         let outcome = (self.outcome)();
         Box::pin(async move { outcome })
     }
 }
 
-fn committed() -> Result<SlackAdmission, SlackDeliveryError> {
-    Ok(SlackAdmission::Committed)
+fn committed() -> Result<Admission, InboxError> {
+    Ok(Admission::Committed)
+}
+
+/// One text value from the event's platform metadata.
+fn meta(event: &InboxEvent, key: &str) -> String {
+    serde_json::to_value(event.meta()).unwrap()[key]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn reply_handle(event: &InboxEvent) -> SlackReplyHandle {
+    SlackReplyHandle::parse(meta(event, "reply_handle")).unwrap()
 }
 
 async fn bridge(
     slack: &FakeSlack,
     state_dir: &Utf8Path,
     policy: SlackPolicy,
-    outcome: fn() -> Result<SlackAdmission, SlackDeliveryError>,
-) -> (
-    Arc<SlackBridge>,
-    mpsc::UnboundedReceiver<SlackResidentEvent>,
-) {
+    outcome: fn() -> Result<Admission, InboxError>,
+) -> (Arc<SlackBridge>, mpsc::UnboundedReceiver<InboxEvent>) {
     let (events, received) = mpsc::unbounded_channel();
-    let delivery = SlackDelivery::new(RecordingSink { events, outcome });
-    let bridge = SlackBridge::connect(slack.api(), policy, state_dir, delivery)
+    let inbox = Inbox::new(RecordingSink { events, outcome });
+    let bridge = SlackBridge::connect(slack.api(), policy, state_dir, inbox)
         .await
         .unwrap();
     (Arc::new(bridge), received)
@@ -76,8 +84,8 @@ async fn socket_mode_admits_allowed_mentions_acks_denials_and_reconnects_on_refr
         events.try_recv().is_err(),
         "the denied sender must not reach the host"
     );
-    assert_eq!(event.message.user_id.as_str(), "UALLOWED");
-    assert_eq!(event.message.channel_id.as_str(), "C1");
+    assert_eq!(meta(&event, "user_id"), "UALLOWED");
+    assert_eq!(meta(&event, "channel_id"), "C1");
     socket
         .send(Message::Text(
             json!({"type":"slash_commands","envelope_id":"cmd"}).to_string(),
@@ -98,10 +106,7 @@ async fn socket_mode_admits_allowed_mentions_acks_denials_and_reconnects_on_refr
         .await
         .unwrap();
     assert_eq!(next_ack(&mut second).await, "again");
-    assert_eq!(
-        events.recv().await.unwrap().message.key(),
-        event.message.key()
-    );
+    assert_eq!(events.recv().await.unwrap().key(), event.key());
 
     cancel.cancel();
     runner.await.unwrap().unwrap();
@@ -121,9 +126,10 @@ async fn unconfirmed_admission_is_left_for_slack_to_redeliver() {
     let ws = slack.socket_listener().await;
     let temp = tempfile::TempDir::new().unwrap();
     let (bridge, mut events) = bridge(&slack, state(&temp), policy(), || {
-        Err(SlackDeliveryError {
-            source: Box::new(io::Error::other("no resident bound")),
-        })
+        Err(InboxError::new(
+            InboxErrorKind::Unavailable,
+            io::Error::other("no resident bound"),
+        ))
     })
     .await;
     let cancel = CancellationToken::new();
@@ -138,10 +144,7 @@ async fn unconfirmed_admission_is_left_for_slack_to_redeliver() {
         .await
         .unwrap();
     assert_eq!(next_ack(&mut socket).await, "denied");
-    assert_eq!(
-        events.recv().await.unwrap().message.user_id.as_str(),
-        "UALLOWED"
-    );
+    assert_eq!(meta(&events.recv().await.unwrap(), "user_id"), "UALLOWED");
     cancel.cancel();
     runner.await.unwrap().unwrap();
 }
@@ -160,7 +163,8 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
     );
     let event = events.recv().await.unwrap();
 
-    let receipt = bridge_a.reply(&event.reply_handle, "on it").await.unwrap();
+    let handle = reply_handle(&event);
+    let receipt = bridge_a.reply(&handle, "on it").await.unwrap();
     assert_eq!(receipt.message_ts.as_str(), "1700000099.000900");
     assert_eq!(receipt.thread_ts.as_str(), "1600000000.000001");
     assert_eq!(
@@ -170,10 +174,7 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
             json!({"channel": "C1", "thread_ts": "1600000000.000001", "text": "on it"})
         )]
     );
-    let thread = bridge_a
-        .read_thread(&event.reply_handle, 500)
-        .await
-        .unwrap();
+    let thread = bridge_a.read_thread(&handle, 500).await.unwrap();
     assert_eq!(thread.len(), 2);
     assert_eq!(thread[0].user.as_ref().unwrap().as_str(), "UALLOWED");
     assert!(
@@ -183,11 +184,7 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
         )
     );
     assert!(matches!(
-        bridge_a
-            .reply(&event.reply_handle, "  ")
-            .await
-            .unwrap_err()
-            .kind,
+        bridge_a.reply(&handle, "  ").await.unwrap_err().kind,
         SlackRuntimeErrorKind::EmptyReply
     ));
 
@@ -195,21 +192,13 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
     revoked.allowed_channels.clear();
     let (bridge_b, _) = bridge(&slack, state(&temp), revoked, committed).await;
     assert!(matches!(
-        bridge_b
-            .reply(&event.reply_handle, "late")
-            .await
-            .unwrap_err()
-            .kind,
+        bridge_b.reply(&handle, "late").await.unwrap_err().kind,
         SlackRuntimeErrorKind::Revoked
     ));
     let other = tempfile::TempDir::new().unwrap();
     let (bridge_c, _) = bridge(&slack, state(&other), policy(), committed).await;
     assert!(matches!(
-        bridge_c
-            .reply(&event.reply_handle, "forged")
-            .await
-            .unwrap_err()
-            .kind,
+        bridge_c.reply(&handle, "forged").await.unwrap_err().kind,
         SlackRuntimeErrorKind::Handle(SlackReplyHandleError {
             kind: SlackReplyHandleErrorKind::Forged
         })
@@ -242,7 +231,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
         },
         policy: policy(),
         key: SlackReplyKey::load_or_create(state(&temp)).unwrap(),
-        delivery: SlackDelivery::new(RecordingSink {
+        inbox: Inbox::new(RecordingSink {
             events,
             outcome: committed,
         }),

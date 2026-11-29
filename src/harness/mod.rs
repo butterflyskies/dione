@@ -4,6 +4,7 @@ mod claude;
 mod codex;
 mod codex_session;
 mod connection;
+mod inbox_codec;
 mod oh_my_pi;
 pub(crate) mod omp_session;
 mod output;
@@ -12,7 +13,6 @@ pub use codex_session::CodexSessionOptions;
 pub use connection::{AttentionPolicy, HarnessConnection};
 pub(crate) use connection::{HarnessDelivery, HarnessError};
 pub(crate) use output::ProtocolOutput;
-pub(crate) use session::ResidentAdmission;
 pub use session::{
     HarnessSession, HarnessSessionError, HarnessSessionErrorKind, RunningHarnessSession,
 };

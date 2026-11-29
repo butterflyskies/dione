@@ -2,14 +2,16 @@
 use super::{
     codec::OmpCodec,
     types::{
-        BindingId, BindingRecovery, BindingStatus, OmpBinding, OmpPayload, OmpSessionError,
+        BindingId, BindingRecovery, BindingStatus, OmpBinding, OmpSessionError,
         OmpSessionErrorKind, SavedSessionId,
     },
 };
 #[cfg(test)]
 use crate::durable::PersistFailure;
 use crate::{
-    delivery::{ProviderEventKey, ResidentEvent},
+    delivery::{
+        Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
+    },
     durable::{
         AdmissionOutcome, BindingController, DeliveryToken, DurableQueue, LeasedEvent,
         QueueErrorKind, QueueOptions, ReplayClass, ResidentHandle,
@@ -17,6 +19,7 @@ use crate::{
     harness::ProtocolOutput,
 };
 use camino::Utf8Path;
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,7 +38,7 @@ const COMMAND_CAPACITY: usize = 64;
 const FRAME_CAPACITY: usize = 1;
 const LEASE_DURATION: Duration = Duration::from_secs(120);
 const PUMP_INTERVAL: Duration = Duration::from_secs(1);
-type Inbox = DurableQueue<OmpPayload, ProviderEventKey>;
+type Inbox = DurableQueue<InboxEvent, ProviderEventKey>;
 type Reply<T> = oneshot::Sender<Result<T, OmpSessionError>>;
 
 enum Command {
@@ -44,10 +47,10 @@ enum Command {
     Check(SavedSessionId, BindingId, Reply<BindingStatus>),
     Recover(SavedSessionId, BindingId, Reply<BindingRecovery>),
     Disconnect(Option<BindingId>, Reply<()>),
-    Admit(Box<ResidentEvent>, Reply<AdmissionOutcome>),
+    Admit(Box<InboxEvent>, Reply<AdmissionOutcome>),
     Ack(BindingId, DeliveryToken, Reply<bool>),
     #[cfg(test)]
-    PausedAdmit(Box<ResidentEvent>, Reply<AdmissionOutcome>, Pause),
+    PausedAdmit(Box<InboxEvent>, Reply<AdmissionOutcome>, Pause),
     #[cfg(test)]
     PausedBind(SavedSessionId, Reply<OmpBinding>, Pause),
     #[cfg(test)]
@@ -88,9 +91,61 @@ async fn request<T>(
 impl OmpAdmission {
     pub(crate) async fn enqueue(
         &self,
-        event: ResidentEvent,
+        event: InboxEvent,
     ) -> Result<AdmissionOutcome, OmpSessionError> {
         request(&self.sender, |reply| Command::Admit(Box::new(event), reply)).await
+    }
+}
+impl ResidentInbox for OmpAdmission {
+    fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>> {
+        Box::pin(async move { admission(self.enqueue(event).await) })
+    }
+}
+/// Maps one OMP admission onto the shared facts, keeping the cause.
+fn admission(result: Result<AdmissionOutcome, OmpSessionError>) -> Result<Admission, InboxError> {
+    match result {
+        Ok(AdmissionOutcome::Committed) => Ok(Admission::Committed),
+        Ok(AdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
+        Ok(AdmissionOutcome::CommittedDurabilityUncertain(error)) => {
+            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
+        }
+        Ok(AdmissionOutcome::CompletionUnknown(error)) => {
+            Ok(Admission::CompletionUnknown(Box::new(error)))
+        }
+        Err(error) => {
+            let kind = match &error.kind {
+                OmpSessionErrorKind::CompletionUnknown(_) => {
+                    return Ok(Admission::CompletionUnknown(Box::new(error)));
+                }
+                OmpSessionErrorKind::Queue(queue) => match queue.kind {
+                    QueueErrorKind::ReplayCapacity => InboxErrorKind::ReplayCapacity,
+                    QueueErrorKind::ResidentUnavailable
+                    | QueueErrorKind::UnknownConsumer
+                    | QueueErrorKind::NotPrimaryConsumer
+                    | QueueErrorKind::PrimaryConsumerExists => InboxErrorKind::Unavailable,
+                    QueueErrorKind::InvalidStorageLayout
+                    | QueueErrorKind::Io(_)
+                    | QueueErrorKind::Locked(_)
+                    | QueueErrorKind::Codec(_)
+                    | QueueErrorKind::PriorSync(_)
+                    | QueueErrorKind::DurabilityUncertain(_)
+                    | QueueErrorKind::CompletionUnknown(_)
+                    | QueueErrorKind::Identity(_)
+                    | QueueErrorKind::Integrity(_)
+                    | QueueErrorKind::AllocationExhausted { .. }
+                    | QueueErrorKind::UnknownDeliveryToken
+                    | QueueErrorKind::NotDeferrable => InboxErrorKind::Storage,
+                },
+                OmpSessionErrorKind::Unavailable
+                | OmpSessionErrorKind::StaleBinding
+                | OmpSessionErrorKind::InvalidSession
+                | OmpSessionErrorKind::InvalidBinding
+                | OmpSessionErrorKind::Output(_)
+                | OmpSessionErrorKind::OutputUnavailable
+                | OmpSessionErrorKind::Worker(_) => InboxErrorKind::Unavailable,
+            };
+            Err(InboxError::new(kind, error))
+        }
     }
 }
 impl OmpControl {
@@ -160,7 +215,7 @@ impl OmpSession {
     pub(crate) async fn open(directory: &Utf8Path) -> Result<Self, OmpSessionError> {
         let queue = Inbox::open(
             directory.to_owned(),
-            Arc::new(OmpCodec),
+            Arc::new(OmpCodec::new()),
             QueueOptions {
                 file_name: "omp-inbox.json",
                 lock_name: "omp-inbox.lock",
@@ -267,7 +322,7 @@ impl State {
 }
 struct Frame {
     binding: OmpBinding,
-    event: LeasedEvent<OmpPayload>,
+    event: LeasedEvent<InboxEvent>,
 }
 struct RecoveryReceipt {
     predecessor: OmpBinding,
@@ -276,8 +331,8 @@ struct RecoveryReceipt {
 
 struct Owner {
     queue: Inbox,
-    controller: BindingController<OmpPayload, ProviderEventKey>,
-    resident: Option<ResidentHandle<OmpPayload, ProviderEventKey>>,
+    controller: BindingController<InboxEvent, ProviderEventKey>,
+    resident: Option<ResidentHandle<InboxEvent, ProviderEventKey>>,
     state: State,
     recovery_predecessor: Option<OmpBinding>,
     recovery_receipt: Option<RecoveryReceipt>,
@@ -412,12 +467,12 @@ impl Owner {
         self.publish(State::Bound(binding.clone()));
         Ok(BindingRecovery::Active(binding))
     }
-    async fn admit(&mut self, event: ResidentEvent) -> Result<AdmissionOutcome, OmpSessionError> {
+    async fn admit(&mut self, event: InboxEvent) -> Result<AdmissionOutcome, OmpSessionError> {
         if self.state.binding().is_some() {
             self.renew().await?;
         }
         let bound = self.state.binding().is_some();
-        let key = event.provider_key();
+        let key = event.key().clone();
         #[cfg(test)]
         if let Some(pause) = self.admission_pause.take() {
             let controls = self.queue.test_pause_owned_completion(pause.lose_response);
@@ -429,7 +484,7 @@ impl Owner {
                 if !bound {
                     return Err(OmpSessionErrorKind::Unavailable.into());
                 }
-                OmpPayload::from_event(event).map(|payload| (payload, false))
+                Ok((event, false))
             })
             .await;
         match &result {
@@ -627,43 +682,24 @@ impl Owner {
 }
 
 fn notification(frame: Frame) -> Value {
-    let lifecycle = json!({
-        "mcp_session_id": frame.binding.session_id, "binding_id": frame.binding.binding_id,
-        "event_id": frame.event.event_id.to_string(), "delivery_token": frame.event.delivery_token,
-    });
-    let (content, mut meta) = match frame.event.payload {
-        OmpPayload::Teams {
-            content,
-            message_id,
-            conversation_id,
-            channel_id,
-            user_id,
-            bot_id,
-            tenant_id,
-            reply_handle,
-            timestamp,
-        } => (
-            content,
-            json!({
-                "provider": "teams", "message_id": message_id, "conversation_id": conversation_id,
-                "channel_id": channel_id, "user_id": user_id, "bot_id": bot_id, "tenant_id": tenant_id,
-                "reply_handle": reply_handle, "timestamp": timestamp,
-            }),
-        ),
-        OmpPayload::Slack {
-            message,
-            reply_handle,
-            timestamp,
-        } => {
-            let meta = crate::slack::notification_meta(&message, &reply_handle, &timestamp);
-            (message.text, meta)
-        }
-    };
-    if let (Some(meta), Value::Object(lifecycle)) = (meta.as_object_mut(), lifecycle) {
-        meta.extend(lifecycle);
+    let event = frame.event.payload;
+    let mut meta = json!(event.meta());
+    if let Some(meta) = meta.as_object_mut() {
+        meta.extend([
+            ("mcp_session_id".to_owned(), json!(frame.binding.session_id)),
+            ("binding_id".to_owned(), json!(frame.binding.binding_id)),
+            (
+                "event_id".to_owned(),
+                json!(frame.event.event_id.to_string()),
+            ),
+            (
+                "delivery_token".to_owned(),
+                json!(frame.event.delivery_token),
+            ),
+        ]);
     }
     json!({ "jsonrpc": "2.0", "method": "notifications/dione/event", "params": {
-        "version": 1, "content": content, "meta": meta,
+        "version": 1, "content": event.content(), "meta": meta,
     }})
 }
 async fn forward(

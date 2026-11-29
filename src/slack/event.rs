@@ -53,6 +53,16 @@ pub enum SlackSurface {
     DirectMessage,
 }
 
+impl SlackSurface {
+    /// The snake-case name hosts show, matching the serialized form.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Mention => "mention",
+            Self::DirectMessage => "direct_message",
+        }
+    }
+}
+
 /// Which lifecycle step of one message an event reports.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

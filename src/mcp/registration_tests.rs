@@ -608,6 +608,9 @@ mod teams_omp_tests;
 #[path = "slack_omp_tests.rs"]
 mod slack_omp_tests;
 
+#[path = "slack_codex_tests.rs"]
+mod slack_codex_tests;
+
 #[tokio::test]
 async fn discord_introspection_registration_preserves_discovery_and_resident_authority() {
     let (_dir, server) = server(HarnessConnection::claude()).await;

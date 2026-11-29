@@ -1,7 +1,6 @@
 //! Teams authentication, ingress, reply authority, and resident delivery.
 
 mod auth;
-pub mod delivery;
 pub mod edge;
 mod identities;
 mod json;
