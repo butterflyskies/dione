@@ -195,6 +195,25 @@ async fn context_reads_report_shown_embeds_as_known() {
     assert!(!page.to_string().contains("Hidden"));
 }
 
+/// R-05: v2 reads mark cut embed text next to the capped list.
+#[tokio::test]
+async fn context_reads_mark_cut_embed_text() {
+    let mut raw = message();
+    raw["embeds"] = json!([{"type":"rich","title":"é".repeat(257)}]);
+    let fixture = Fixture::new(vec![(200, raw.to_string())], "primary").await;
+    let exact = fixture
+        .call(
+            "get_message",
+            &json!({"channel_id":"100","message_id":"1002","response_version":2}),
+        )
+        .await;
+    assert_eq!(
+        exact["message"]["embeds"],
+        json!({"status":"known","value":[{"title":"é".repeat(256)}]})
+    );
+    assert_eq!(exact["message"]["embeds_truncated"], json!(true));
+}
+
 #[tokio::test]
 async fn context_versions_reject_before_provider_io() {
     let fixture = Fixture::new(vec![], "primary").await;

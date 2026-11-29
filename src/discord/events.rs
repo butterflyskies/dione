@@ -3649,6 +3649,20 @@ mod tests {
         assert_eq!(meta, serde_json::to_value(&without_embed.meta).unwrap());
     }
 
+    /// R-05: live meta marks cut embed text, and only cut embed text.
+    #[test]
+    fn live_meta_marks_cut_embed_text() {
+        let meta = |title: String| {
+            let mut payload = wire_message_body(11, wire_author(7, "Alertmanager"), "");
+            payload["embeds"] = serde_json::json!([{"type": "rich", "title": title}]);
+            serde_json::to_value(live_presentation(&message_from_wire(payload)).meta).unwrap()
+        };
+        let cut = meta("é".repeat(257));
+        assert_eq!(cut["embeds_truncated"], serde_json::json!(true));
+        assert_eq!(cut["embed_count"], serde_json::json!("1"));
+        assert!(meta("é".repeat(256)).get("embeds_truncated").is_none());
+    }
+
     /// TC-07: a mention or configured pattern inside an embed leaves the message ambient.
     #[test]
     fn embed_text_never_makes_a_message_directed() {
