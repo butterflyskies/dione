@@ -478,3 +478,41 @@ CI can verify. Four corrections:
   - A Slack retry of a committed event returns `Duplicate` and writes nothing.
   - `is_admin` arrives as `"true"` or `"false"`.
   - A second process on the same state directory fails at startup.
+
+## What #796 built differently
+
+The code required these small deviations from the plan above. #797 builds on
+them.
+
+- **Where the codec lives.** The version 2 codec is
+  `src/harness/inbox_codec.rs`. `InboxCodec::new` takes the host's endpoint
+  check as a function pointer. The OMP codec in
+  `omp_session/codec.rs` wraps it, reads the `version` field, and sends
+  version 1 files to the child module `omp_session/codec/v1.rs`. #797's
+  `ClaudeInbox` sits under `src/harness/` and cannot reach a private module
+  inside `omp_session`. The separate file also makes the boundary exemption a
+  single path.
+- **Error visibility.** `InboxError`, `InboxErrorKind`, and
+  `InboxEventError` are `pub` items inside the crate-private `delivery`
+  module, not `pub(crate)`. The public `TeamsRuntimeErrorKind` carries them,
+  and a `pub(crate)` type there fails `private_interfaces` under
+  `-D warnings`. Code outside the crate cannot name them.
+- **Teams checks before it mints.** Teams builds the event before it mints
+  reply authority, so a refused shape needs no cleanup. It reports the new
+  `TeamsRuntimeErrorKind::EventShape`, and the HTTP answer is still `503`.
+- **The unavailable message.** `ResidentUnavailable` keeps the old text,
+  "resident Teams or Slack ingress requires a prepared Codex or OMP session".
+  Operators see it at startup, and the startup tests pin it. The boundary
+  check ignores string literals.
+- **One mapping function per host.** `OmpAdmission::enqueue` remains the
+  actor request. The `ResidentInbox` impls for OMP and Codex each call one
+  `admission` function, and table tests cover every row a test can build.
+  A lost actor reply is tested with a constructed `RecvError`, because the
+  actor never drops a reply in a test.
+- **The boundary check.** `tests/resident_boundaries.rs` runs the check from
+  Card changes. It skips test files, inline `mod tests` blocks, comments, and
+  string literals. It also rejects `Slack*` and `Teams*` type names in host
+  code and `Codex*` and `Omp*` type names in platform code.
+- **No meta readers yet.** `InboxMeta` has no `get` or `iter`, because both
+  hosts serialize it whole. #797 renders `Flag` values as strings, so it adds
+  an iterator.

@@ -917,7 +917,7 @@ mod tests {
                 )
             }
             .to_string(),
-            "teams replay-identity capacity is full"
+            "resident replay-identity capacity is full"
         );
     }
 

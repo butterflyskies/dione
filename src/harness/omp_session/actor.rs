@@ -98,52 +98,54 @@ impl OmpAdmission {
 }
 impl ResidentInbox for OmpAdmission {
     fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>> {
-        Box::pin(async move {
-            match self.enqueue(event).await {
-                Ok(AdmissionOutcome::Committed) => Ok(Admission::Committed),
-                Ok(AdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
-                Ok(AdmissionOutcome::CommittedDurabilityUncertain(error)) => {
-                    Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
+        Box::pin(async move { admission(self.enqueue(event).await) })
+    }
+}
+/// Maps one OMP admission onto the shared facts, keeping the cause.
+fn admission(result: Result<AdmissionOutcome, OmpSessionError>) -> Result<Admission, InboxError> {
+    match result {
+        Ok(AdmissionOutcome::Committed) => Ok(Admission::Committed),
+        Ok(AdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
+        Ok(AdmissionOutcome::CommittedDurabilityUncertain(error)) => {
+            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
+        }
+        Ok(AdmissionOutcome::CompletionUnknown(error)) => {
+            Ok(Admission::CompletionUnknown(Box::new(error)))
+        }
+        Err(error) => {
+            let kind = match &error.kind {
+                OmpSessionErrorKind::CompletionUnknown(_) => {
+                    return Ok(Admission::CompletionUnknown(Box::new(error)));
                 }
-                Ok(AdmissionOutcome::CompletionUnknown(error)) => {
-                    Ok(Admission::CompletionUnknown(Box::new(error)))
-                }
-                Err(error) => {
-                    let kind = match &error.kind {
-                        OmpSessionErrorKind::CompletionUnknown(_) => {
-                            return Ok(Admission::CompletionUnknown(Box::new(error)));
-                        }
-                        OmpSessionErrorKind::Queue(queue) => match queue.kind {
-                            QueueErrorKind::ReplayCapacity => InboxErrorKind::ReplayCapacity,
-                            QueueErrorKind::ResidentUnavailable
-                            | QueueErrorKind::UnknownConsumer
-                            | QueueErrorKind::NotPrimaryConsumer
-                            | QueueErrorKind::PrimaryConsumerExists => InboxErrorKind::Unavailable,
-                            QueueErrorKind::InvalidStorageLayout
-                            | QueueErrorKind::Io(_)
-                            | QueueErrorKind::Locked(_)
-                            | QueueErrorKind::Codec(_)
-                            | QueueErrorKind::PriorSync(_)
-                            | QueueErrorKind::DurabilityUncertain(_)
-                            | QueueErrorKind::CompletionUnknown(_)
-                            | QueueErrorKind::Identity(_)
-                            | QueueErrorKind::Integrity(_)
-                            | QueueErrorKind::AllocationExhausted { .. }
-                            | QueueErrorKind::UnknownDeliveryToken
-                            | QueueErrorKind::NotDeferrable => InboxErrorKind::Storage,
-                        },
-                        OmpSessionErrorKind::Unavailable
-                        | OmpSessionErrorKind::StaleBinding
-                        | OmpSessionErrorKind::InvalidSession
-                        | OmpSessionErrorKind::InvalidBinding
-                        | OmpSessionErrorKind::Output(_)
-                        | OmpSessionErrorKind::OutputUnavailable
-                        | OmpSessionErrorKind::Worker(_) => InboxErrorKind::Unavailable,
-                    };
-                    Err(InboxError::new(kind, error))
-                }
-            }
-        })
+                OmpSessionErrorKind::Queue(queue) => match queue.kind {
+                    QueueErrorKind::ReplayCapacity => InboxErrorKind::ReplayCapacity,
+                    QueueErrorKind::ResidentUnavailable
+                    | QueueErrorKind::UnknownConsumer
+                    | QueueErrorKind::NotPrimaryConsumer
+                    | QueueErrorKind::PrimaryConsumerExists => InboxErrorKind::Unavailable,
+                    QueueErrorKind::InvalidStorageLayout
+                    | QueueErrorKind::Io(_)
+                    | QueueErrorKind::Locked(_)
+                    | QueueErrorKind::Codec(_)
+                    | QueueErrorKind::PriorSync(_)
+                    | QueueErrorKind::DurabilityUncertain(_)
+                    | QueueErrorKind::CompletionUnknown(_)
+                    | QueueErrorKind::Identity(_)
+                    | QueueErrorKind::Integrity(_)
+                    | QueueErrorKind::AllocationExhausted { .. }
+                    | QueueErrorKind::UnknownDeliveryToken
+                    | QueueErrorKind::NotDeferrable => InboxErrorKind::Storage,
+                },
+                OmpSessionErrorKind::Unavailable
+                | OmpSessionErrorKind::StaleBinding
+                | OmpSessionErrorKind::InvalidSession
+                | OmpSessionErrorKind::InvalidBinding
+                | OmpSessionErrorKind::Output(_)
+                | OmpSessionErrorKind::OutputUnavailable
+                | OmpSessionErrorKind::Worker(_) => InboxErrorKind::Unavailable,
+            };
+            Err(InboxError::new(kind, error))
+        }
     }
 }
 impl OmpControl {

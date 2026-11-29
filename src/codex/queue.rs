@@ -404,24 +404,31 @@ impl ResidentInbox for CodexEventQueue {
                 "method": "notifications/claude/channel",
                 "params": { "content": event.content(), "meta": event.meta() },
             });
-            match self.enqueue_live(notification, event.key().clone()).await {
-                Ok(LiveAdmissionOutcome::Committed) => Ok(Admission::Committed),
-                Ok(LiveAdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
-                Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(error)) => {
-                    Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
-                }
-                Ok(LiveAdmissionOutcome::CompletionUnknown(error)) => {
-                    Ok(Admission::CompletionUnknown(Box::new(error)))
-                }
-                Err(error) => {
-                    let kind = match &error.kind {
-                        LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
-                        LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,
-                        LiveQueueErrorKind::Queue(_) => InboxErrorKind::Storage,
-                    };
-                    Err(InboxError::new(kind, error))
-                }
-            }
+            admission(self.enqueue_live(notification, event.key().clone()).await)
         })
+    }
+}
+
+/// Maps one Codex live admission onto the shared facts, keeping the cause.
+pub(super) fn admission(
+    result: Result<LiveAdmissionOutcome, LiveQueueError>,
+) -> Result<Admission, InboxError> {
+    match result {
+        Ok(LiveAdmissionOutcome::Committed) => Ok(Admission::Committed),
+        Ok(LiveAdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
+        Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(error)) => {
+            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
+        }
+        Ok(LiveAdmissionOutcome::CompletionUnknown(error)) => {
+            Ok(Admission::CompletionUnknown(Box::new(error)))
+        }
+        Err(error) => {
+            let kind = match &error.kind {
+                LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
+                LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,
+                LiveQueueErrorKind::Queue(_) => InboxErrorKind::Storage,
+            };
+            Err(InboxError::new(kind, error))
+        }
     }
 }

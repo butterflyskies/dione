@@ -14,6 +14,9 @@ use std::{
 const PLATFORMS: [&str; 2] = ["src/slack", "src/teams"];
 const HOSTS: [&str; 2] = ["src/codex", "src/harness"];
 const EXEMPT: [&str; 1] = ["src/harness/omp_session/codec/v1.rs"];
+/// Imports of a platform module, its types, and the platform variants of the
+/// shared event key.
+const PLATFORM_NAMES: &str = r"\b(slack::|teams::|Slack[A-Z]\w*|Teams[A-Z]\w*|ProviderEventKey::(Slack|Teams|slack|teams)\b)";
 
 fn sources(root: &Path, directory: &str) -> Vec<PathBuf> {
     let mut pending = vec![root.join(directory)];
@@ -89,14 +92,14 @@ fn no_platform_module_names_a_host() {
 #[test]
 fn no_host_module_names_a_platform() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let platforms = Regex::new(r"\b(slack::|teams::|Slack[A-Z]\w*|Teams[A-Z]\w*)").unwrap();
+    let platforms = Regex::new(PLATFORM_NAMES).unwrap();
     let found = violations(root, HOSTS, &platforms);
     assert!(found.is_empty(), "{found:#?}");
 }
 
 #[test]
 fn the_checks_catch_a_platform_name_in_host_code() {
-    let platforms = Regex::new(r"\b(slack::|teams::|Slack[A-Z]\w*|Teams[A-Z]\w*)").unwrap();
+    let platforms = Regex::new(PLATFORM_NAMES).unwrap();
     let v1 = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/harness/omp_session/codec/v1.rs"),
     )

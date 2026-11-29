@@ -1007,3 +1007,219 @@ fn version_one_inbox_loads_as_the_events_platforms_build_today() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn version_one_inbox_on_disk_delivers_both_entries_after_upgrade() {
+    let directory = TempDir::new().unwrap();
+    let version_one = std::fs::read(format!(
+        "{}/tests/fixtures/resident-inbox/omp-inbox-v1.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let stored = path(&directory).join("omp-inbox.json");
+    std::fs::write(&stored, version_one).unwrap();
+    std::fs::set_permissions(&stored, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let control = session.control();
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let running = session.start(ProtocolOutput::new(writer), CancellationToken::new());
+    let binding = ready(&control, "saved-one").await;
+    let mut lines = BufReader::new(reader).lines();
+    for platform in ["slack", "teams"] {
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut frame: Value = serde_json::from_str(&line).unwrap();
+        let token = frame["params"]["meta"]["delivery_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            frame["params"]["meta"]["binding_id"],
+            json!(binding.binding_id)
+        );
+        let mut expected = fixture(&format!("{platform}-omp-frame.json"));
+        for key in ["binding_id", "delivery_token", "event_id"] {
+            frame["params"]["meta"][key] = Value::Null;
+            expected["params"]["meta"][key] = Value::Null;
+        }
+        assert_eq!(frame, expected, "{platform}");
+        assert!(
+            control
+                .ack(
+                    binding.binding_id.clone(),
+                    DeliveryToken::parse(&token).unwrap()
+                )
+                .await
+                .unwrap()
+        );
+    }
+    running.shutdown().await.unwrap();
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(path(&directory).join("omp-inbox.json")).unwrap())
+            .unwrap();
+    assert_eq!(stored["version"], 2);
+    assert_eq!(stored["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn every_omp_admission_result_keeps_its_kind_and_cause() {
+    use crate::{delivery::InboxErrorKind, durable::QueueError};
+    let lost = {
+        let (sender, receiver) = oneshot::channel::<()>();
+        drop(sender);
+        receiver.await.unwrap_err()
+    };
+    let joined = || async {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        task.await.unwrap_err()
+    };
+    let io = || std::io::Error::other("cause");
+    let queue = |kind| -> OmpSessionError { QueueError::new("admit", kind).into() };
+
+    assert!(matches!(
+        admission(Ok(AdmissionOutcome::Committed)),
+        Ok(Admission::Committed)
+    ));
+    assert!(matches!(
+        admission(Ok(AdmissionOutcome::Duplicate)),
+        Ok(Admission::Duplicate)
+    ));
+    let Ok(Admission::CommittedDurabilityUncertain(cause)) =
+        admission(Ok(AdmissionOutcome::CommittedDurabilityUncertain(
+            QueueError::new("admit", QueueErrorKind::DurabilityUncertain(io())),
+        )))
+    else {
+        panic!("a visible commit stays a commit")
+    };
+    assert!(cause.downcast_ref::<QueueError>().is_some());
+    let Ok(Admission::CompletionUnknown(cause)) =
+        admission(Ok(AdmissionOutcome::CompletionUnknown(joined().await)))
+    else {
+        panic!("an owned completion that was lost stays unknown")
+    };
+    assert!(cause.downcast_ref::<tokio::task::JoinError>().is_some());
+    let Ok(Admission::CompletionUnknown(cause)) =
+        admission(Err(OmpSessionErrorKind::CompletionUnknown(lost).into()))
+    else {
+        panic!("a lost actor reply is not a refusal")
+    };
+    assert!(cause.downcast_ref::<OmpSessionError>().is_some());
+
+    let refusals: Vec<(OmpSessionError, InboxErrorKind)> = vec![
+        (
+            OmpSessionErrorKind::Unavailable.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::StaleBinding.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::InvalidSession.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::InvalidBinding.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::OutputUnavailable.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::Worker(joined().await).into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::ResidentUnavailable),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::UnknownConsumer),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::NotPrimaryConsumer),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::PrimaryConsumerExists),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::ReplayCapacity),
+            InboxErrorKind::ReplayCapacity,
+        ),
+        (queue(QueueErrorKind::Io(io())), InboxErrorKind::Storage),
+        (queue(QueueErrorKind::Locked(io())), InboxErrorKind::Storage),
+        (
+            queue(QueueErrorKind::PriorSync(io())),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::DurabilityUncertain(io())),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::CompletionUnknown(joined().await)),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::InvalidStorageLayout),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::UnknownDeliveryToken),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::NotDeferrable),
+            InboxErrorKind::Storage,
+        ),
+    ];
+    for (error, expected) in refusals {
+        let label = error.to_string();
+        let refused = admission(Err(error)).unwrap_err();
+        assert_eq!(refused.kind, expected, "{label}");
+        assert!(
+            refused.source.downcast_ref::<OmpSessionError>().is_some(),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn omp_inbox_refuses_unbound_and_closed_sessions_as_unavailable() {
+    let directory = TempDir::new().unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let inbox = crate::delivery::Inbox::new(session.admission());
+    let control = session.control();
+    let running = session.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    let refused = inbox.admit(event("one")).await.unwrap_err();
+    assert_eq!(refused.kind, crate::delivery::InboxErrorKind::Unavailable);
+    ready(&control, "saved-one").await;
+    assert!(matches!(
+        inbox.admit(event("one")).await.unwrap(),
+        Admission::Committed
+    ));
+    assert!(matches!(
+        inbox.admit(event("one")).await.unwrap(),
+        Admission::Duplicate
+    ));
+    running.shutdown().await.unwrap();
+    let closed = inbox.admit(event("two")).await.unwrap_err();
+    assert_eq!(closed.kind, crate::delivery::InboxErrorKind::Unavailable);
+    assert!(matches!(
+        closed.source.downcast_ref::<OmpSessionError>(),
+        Some(OmpSessionError {
+            kind: OmpSessionErrorKind::Unavailable
+        })
+    ));
+}

@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.3]
+
+### Changed
+
+- Slack and Teams hand events to Codex and OMP through one resident inbox
+  contract (#796, design in `docs/design/resident-inbox.md`). Each platform
+  builds one event, and each host stores and renders it. Neither side names
+  the other.
+- Teams on Codex now sends the receive time as the meta key `timestamp`, not
+  `ts`. Teams on OMP and Slack on both hosts already used `timestamp`. Frames
+  already queued in `codex-inbox.json` keep `ts`, so a Codex inbox can hold
+  both spellings until it drains.
+- OMP writes `omp-inbox.json` version 2, which stores the shared event. It
+  still reads version 1, so pending Teams entries from an earlier release
+  replay after the upgrade. Version 1 is never written again.
+- Teams checks an activity's channel and body before it mints reply
+  authority. An activity that no host can store returns `503` and leaves no
+  authority behind.
+- The Codex replay-capacity error now reads "resident replay-identity
+  capacity is full", because Slack reaches it too.
+- Breaking library API: `dione::composition`, `dione::slack::delivery` and
+  `dione::teams::delivery` are removed, with `SlackDelivery`,
+  `SlackDeliveryError`, `TeamsDelivery` and `TeamsDeliveryError`.
+  `HarnessSession::codex_admission` is removed. `TeamsResidentBridge::new`
+  and `new_durable` are no longer public.
+  `HarnessSessionErrorKind::TeamsUnavailable` is now `ResidentUnavailable`,
+  with the same message. `TeamsRuntimeErrorKind` variants that carried
+  `TeamsDeliveryError` now carry the resident inbox error, and the new
+  `EventShape` variant reports an activity no host can store.
+
 ## [0.88.1-slack.2]
 
 ### Changed

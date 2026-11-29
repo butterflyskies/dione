@@ -238,3 +238,16 @@ async fn full_replay_retention_refuses_new_keys_and_keeps_duplicates() {
     ));
     assert_eq!(queue.status().await.queued, 0);
 }
+
+#[tokio::test]
+async fn a_lost_codex_completion_stays_unknown_with_its_cause() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let joined = task.await.unwrap_err();
+    let Ok(Admission::CompletionUnknown(cause)) =
+        super::queue::admission(Ok(super::LiveAdmissionOutcome::CompletionUnknown(joined)))
+    else {
+        panic!("a lost owned completion is neither a commit nor a refusal")
+    };
+    assert!(cause.downcast_ref::<tokio::task::JoinError>().is_some());
+}

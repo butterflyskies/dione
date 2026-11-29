@@ -409,6 +409,7 @@ mod tests {
             assert!(serde_json::from_value::<InboxMeta>(json!({ key: "value" })).is_err());
         }
         assert!(InboxMeta::new([("x".repeat(64), MetaValue::from(false))]).is_ok());
+        assert!(InboxMeta::new([("edited_ts", MetaValue::from("1700000005.000000"))]).is_ok());
         assert!(serde_json::from_value::<InboxMeta>(json!({ "count": 3 })).is_err());
     }
 
