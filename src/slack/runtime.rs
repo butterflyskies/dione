@@ -145,8 +145,8 @@ impl SlackBridge {
                 true
             }
             Ok(Admission::CommittedDurabilityUncertain(error)) => {
-                tracing::warn!(%error, %channel_id, %message_ts, "Slack event visible but not confirmed durable");
-                true
+                tracing::warn!(%error, %channel_id, %message_ts, "Slack event visible but not confirmed durable; left for redelivery");
+                false
             }
             Ok(Admission::CompletionUnknown(error)) => {
                 tracing::warn!(%error, %channel_id, %message_ts, "Slack admission outcome unknown; left for redelivery");

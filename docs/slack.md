@@ -146,8 +146,9 @@ Dione admits an event only when all of these hold:
 
 Dione acknowledges every Socket Mode envelope it denies, without storing the
 message. It acknowledges an admitted event only after the host inbox has
-accepted it. Otherwise Slack redelivers the event, and the inbox deduplicates
-it by workspace, channel, message timestamp, and revision.
+committed it durably or already holds it. Otherwise, including when the event
+was stored but its durability is uncertain, Slack redelivers the event, and the
+inbox deduplicates it by workspace, channel, message timestamp, and revision.
 
 A message edit or deletion reaches the host as its own event with the same
 `message_ts` and a `revision` of `edited` or `deleted`. It does not change an

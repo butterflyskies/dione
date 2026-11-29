@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.88.1-slack.6]
+## [0.88.1-slack.7]
 
 ### Changed
 
@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   config with two allowed users must now set it. An empty list turns DMs off.
   Reply handles for a DM recheck the DM user. Channel mentions are unchanged.
   `docs/slack.md` describes running one seat per DM user.
+
+## [0.88.1-slack.6]
+
+### Fixed
+
+- Slack no longer acknowledges an event whose inbox write is visible but not
+  confirmed durable (#809). Slack redelivers it, and the inbox admits it once,
+  as Teams does.
 
 ## [0.88.1-slack.5]
 
