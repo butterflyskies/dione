@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.2]
+
+### Changed
+
+- Breaking OMP control surface: give the saved-session bridge provider-neutral
+  names, since it carries Slack events as well as Teams (#789). The private
+  controls `teams_bind_session`, `teams_check_session`,
+  `teams_recover_session`, `teams_unbind_session` and `teams_ack_event` are now
+  `resident_bind_session`, `resident_check_session`,
+  `resident_recover_session`, `resident_unbind_session` and
+  `resident_ack_event`. The bundled OMP extension now reads
+  `DIONE_RESIDENT_CONTROL_SOCKET` and `DIONE_RESIDENT_SESSION_STORAGE` in place
+  of `DIONE_TEAMS_CONTROL_SOCKET` and `DIONE_TEAMS_SESSION_STORAGE`. Rename
+  both variables in the OMP host environment, and upgrade Dione and the
+  extension together. There are no aliases for the old names. Saved receipts
+  keep their `dione.teams.receipt` type.
+
 ## [0.88.1-slack.1]
 
 ### Added

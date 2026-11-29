@@ -536,14 +536,14 @@ async fn private_controls_require_transport_assigned_origin_and_remain_undiscove
     handle_request(&server, json!({"method": "notifications/initialized"})).await;
     let ready = handle_request_from(
         &server,
-        request("teams_bind_session", json!({})),
+        request("resident_bind_session", json!({})),
         RequestOrigin::ResidentControl,
     )
     .await
     .unwrap();
     assert_eq!(
         result_value(&ready),
-        json!({"name": "teams_bind_session", "ready": true})
+        json!({"name": "resident_bind_session", "ready": true})
     );
     server
         .harness

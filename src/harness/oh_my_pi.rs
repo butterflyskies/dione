@@ -173,27 +173,27 @@ impl HarnessProtocol for OhMyPiAdapter {
         Box::pin(async move {
             let control = self.control.as_ref()?;
             Some(match name {
-                "teams_bind_session" => async {
+                "resident_bind_session" => async {
                     let args: BindArguments = control_arguments(args)?;
                     let binding = control.bind(args.session_id).await.map_err(HarnessError::source)?;
                     Ok(json!({"bound":true,"session_id":binding.session_id,"binding_id":binding.binding_id}))
                 }.await,
-                "teams_check_session" => async {
+                "resident_check_session" => async {
                     let args: RecoveryArguments = control_arguments(args)?;
                     let status = control.check(args.session_id, args.binding_id).await.map_err(HarnessError::source)?;
                     Ok(json!(status))
                 }.await,
-                "teams_recover_session" => async {
+                "resident_recover_session" => async {
                     let args: RecoveryArguments = control_arguments(args)?;
                     let status = control.recover(args.session_id, args.binding_id).await.map_err(HarnessError::source)?;
                     Ok(json!(status))
                 }.await,
-                "teams_unbind_session" => async {
+                "resident_unbind_session" => async {
                     let args: UnbindArguments = control_arguments(args)?;
                     control.disconnect(Some(args.binding_id)).await.map_err(HarnessError::source)?;
                     Ok(json!({"bound":false}))
                 }.await,
-                "teams_ack_event" => async {
+                "resident_ack_event" => async {
                     let args: AckArguments = control_arguments(args)?;
                     let acknowledged = control.ack(args.binding_id, args.delivery_token).await.map_err(HarnessError::source)?;
                     Ok(json!({"acknowledged":acknowledged}))

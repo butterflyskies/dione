@@ -35,11 +35,11 @@ For the generic event path, `sendMessage` returns void. Submission proves neithe
 
 ## Saved-session Teams delivery
 
-Configure Dione's Teams listener and explicit tenant/conversation admission, then launch the OMP child with its private resident-control socket. Set `DIONE_TEAMS_CONTROL_SOCKET` in the **OMP host environment** to that absolute socket path. Its parent must be owned by the same Unix user and mode 0700; the socket must be mode 0600. The extension rejects Windows named pipes and nonprivate sockets. Keep the socket out of model-visible tool arguments.
+Configure Dione's Teams listener and explicit tenant/conversation admission, then launch the OMP child with its private resident-control socket. Set `DIONE_RESIDENT_CONTROL_SOCKET` in the **OMP host environment** to that absolute socket path. Its parent must be owned by the same Unix user and mode 0700; the socket must be mode 0600. The extension rejects Windows named pipes and nonprivate sockets. Keep the socket out of model-visible tool arguments.
 
-Slack events use this same path. Enable [Slack](../../docs/slack.md) in Dione and set the same two variables. The bridge submits Slack events with their reply handle for `slack_reply` and keys their receipts by workspace, channel, message timestamp, and revision. The control tools keep their `teams_*` names.
+Slack events use this same path. Enable [Slack](../../docs/slack.md) in Dione and set the same two variables. The bridge submits Slack events with their reply handle for `slack_reply` and keys their receipts by workspace, channel, message timestamp, and revision. Both providers share the `resident_*` control tools.
 
-Set `DIONE_TEAMS_SESSION_STORAGE=file` in the OMP host environment only when using OMP's local `FileSessionStorage`. OMP 18.10's readonly extension API exposes no authoritative backend discriminator. This explicit setting declares the supported storage configuration; it does not bypass checks of the actual saved JSONL, native file identity, header, or SDK entries. Other backends remain paused.
+Set `DIONE_RESIDENT_SESSION_STORAGE=file` in the OMP host environment only when using OMP's local `FileSessionStorage`. OMP 18.10's readonly extension API exposes no authoritative backend discriminator. This explicit setting declares the supported storage configuration; it does not bypass checks of the actual saved JSONL, native file identity, header, or SDK entries. Other backends remain paused.
 
 The main session must already have a saved transcript. OMP allocates a path before it creates the file; the bridge waits visibly until the file exists. It does not call nonexistent extension flush APIs or change OMP's storage implementation.
 

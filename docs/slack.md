@@ -125,10 +125,10 @@ Codex: start Dione with `--mode codex` as for Teams. Slack events go to the
 bound Codex thread.
 
 OMP: start Dione with `--mode oh-my-pi --resident-control-socket <path>` and
-load the bundled extension with `DIONE_TEAMS_CONTROL_SOCKET` and
-`DIONE_TEAMS_SESSION_STORAGE=file` set, as in
+load the bundled extension with `DIONE_RESIDENT_CONTROL_SOCKET` and
+`DIONE_RESIDENT_SESSION_STORAGE=file` set, as in
 [saved-session Teams delivery](../extensions/oh-my-pi/README.md#saved-session-teams-delivery).
-The saved-session controls are named `teams_*` but carry Slack events too.
+The `resident_*` saved-session controls serve Teams and Slack alike.
 
 ## Not supported yet
 
