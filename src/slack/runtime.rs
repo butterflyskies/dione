@@ -16,6 +16,7 @@ use crate::{
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
 };
 use camino::Utf8Path;
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
@@ -99,6 +100,9 @@ pub struct SlackBridge {
     inbox: Inbox,
     rate_limiter: std::sync::Mutex<RateLimiter>,
     names: std::sync::Mutex<HashMap<SlackUserId, (Instant, Option<String>)>>,
+    /// Each conversation's open coalescing window: when its held events
+    /// reach the host.
+    windows: std::sync::Mutex<HashMap<(super::SlackChannelId, SlackTs), DateTime<Utc>>>,
     threads: Arc<SlackThreads>,
     sends: TaskTracker,
 }
@@ -136,6 +140,7 @@ impl SlackBridge {
             inbox,
             rate_limiter,
             names: std::sync::Mutex::default(),
+            windows: std::sync::Mutex::default(),
             threads: Arc::new(threads),
             sends: TaskTracker::new(),
         })
@@ -212,7 +217,8 @@ impl SlackBridge {
                 return true;
             }
         };
-        match self.inbox.admit(event).await {
+        let deliver_after = self.deliver_after(&config, &message);
+        match self.inbox.admit_held(event, deliver_after).await {
             Ok(Admission::Committed) => {
                 tracing::info!(%channel_id, %message_ts, revision, "Slack event admitted");
                 true
@@ -262,6 +268,36 @@ impl SlackBridge {
             RateLimitDecision::Allowed { .. } => None,
             RateLimitDecision::Denied { retry_after, .. } => Some(retry_after),
         }
+    }
+
+    /// When the host may receive `message`, under `[delivery]
+    /// delivery_delay_ms` or the channel's override. As Discord's delivery
+    /// buffer batches a channel, the first event of a conversation opens a
+    /// window and every event of that conversation admitted before it closes
+    /// reaches the host with it. No delay leaves the event unheld.
+    fn deliver_after(
+        &self,
+        config: &LoadedConfig,
+        message: &SlackMessage,
+    ) -> Option<DateTime<Utc>> {
+        let delay = config.slack_delivery_delay_ms(&message.channel_id);
+        let delay = TimeDelta::try_milliseconds(i64::try_from(delay).ok()?)?;
+        if delay.is_zero() {
+            return None;
+        }
+        let now = Utc::now();
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        windows.retain(|_, closes| *closes > now);
+        let conversation = (message.channel_id.clone(), message.thread_ts.clone());
+        if let Some(closes) = windows.get(&conversation) {
+            return Some(*closes);
+        }
+        let closes = now.checked_add_signed(delay)?;
+        windows.insert(conversation, closes);
+        Some(closes)
     }
 
     /// The sender's display name from `users.info`, cached for an hour. A

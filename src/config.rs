@@ -150,6 +150,10 @@ pub struct SlackChannelConfig {
     /// alike, whether or not `allowed_users` lists them.
     #[serde(default)]
     pub allow_from: BTreeSet<SlackUserId>,
+    /// Coalescing delay for this channel's events, overriding
+    /// `[delivery] delivery_delay_ms`, as a Discord `[[channels]]` entry's does.
+    #[serde(default)]
+    pub delivery_delay_ms: Option<u64>,
 }
 
 /// `[slack]` as written, before the subset checks.
@@ -1523,6 +1527,18 @@ impl LoadedConfig {
     /// Returns the process-monotonic generation of this exact parsed snapshot.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// How long a Slack channel's events wait before the host receives them:
+    /// the channel's `[[slack.channels]]` override, else `[delivery]`'s.
+    pub(crate) fn slack_delivery_delay_ms(&self, channel: &SlackChannelId) -> u64 {
+        self.raw
+            .slack
+            .channels
+            .iter()
+            .find(|entry| &entry.id == channel)
+            .and_then(|entry| entry.delivery_delay_ms)
+            .unwrap_or(self.raw.delivery.delivery_delay_ms)
     }
 
     /// The Slack admission policy, with the `[mentions]` patterns that direct

@@ -165,7 +165,11 @@ impl RunningClaudeInbox {
 }
 
 impl ResidentInbox for ClaudeAdmission {
-    fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>> {
+    fn admit(
+        &self,
+        event: InboxEvent,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> BoxFuture<'_, Result<Admission, InboxError>> {
         Box::pin(async move {
             if self.stopped.is_cancelled() {
                 return Err(InboxError::new(
@@ -176,7 +180,9 @@ impl ResidentInbox for ClaudeAdmission {
             let key = event.key().clone();
             match self
                 .queue
-                .enqueue_resident_with(Some(key), move || Ok::<_, QueueError>((event, false)))
+                .enqueue_resident_with(Some(key), deliver_after, move || {
+                    Ok::<_, QueueError>((event, false))
+                })
                 .await
             {
                 Ok(outcome) => Ok(outcome.into()),

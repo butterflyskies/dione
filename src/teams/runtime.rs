@@ -755,6 +755,7 @@ mod tests {
         fn admit(
             &self,
             _event: InboxEvent,
+            _deliver_after: Option<chrono::DateTime<chrono::Utc>>,
         ) -> futures_util::future::BoxFuture<'_, Result<Admission, InboxError>> {
             Box::pin(async {
                 self.0.fetch_add(1, Ordering::SeqCst);

@@ -1388,6 +1388,7 @@ pub(crate) mod tests {
         fn admit(
             &self,
             _event: crate::delivery::InboxEvent,
+            _deliver_after: Option<chrono::DateTime<chrono::Utc>>,
         ) -> futures_util::future::BoxFuture<
             '_,
             Result<crate::delivery::Admission, crate::delivery::InboxError>,
@@ -1436,6 +1437,7 @@ pub(crate) mod tests {
         fn admit(
             &self,
             event: crate::delivery::InboxEvent,
+            _deliver_after: Option<chrono::DateTime<chrono::Utc>>,
         ) -> futures_util::future::BoxFuture<
             '_,
             Result<crate::delivery::Admission, crate::delivery::InboxError>,

@@ -394,6 +394,7 @@ fn admission(key: WorkKey) -> Admission<WorkItem, WorkKey> {
         payload: item(),
         replay_key: Some(key),
         deferrable: true,
+        deliver_after: None,
     }
 }
 fn seed(dir: &TempDir, state: &QueueSnapshot<WorkItem, WorkKey>) {

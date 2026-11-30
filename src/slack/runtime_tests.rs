@@ -18,10 +18,16 @@ use tokio::sync::mpsc;
 struct RecordingSink {
     events: mpsc::UnboundedSender<InboxEvent>,
     outcome: fn() -> Result<Admission, InboxError>,
+    holds: Arc<std::sync::Mutex<Vec<Option<chrono::DateTime<chrono::Utc>>>>>,
 }
 
 impl ResidentInbox for RecordingSink {
-    fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>> {
+    fn admit(
+        &self,
+        event: InboxEvent,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> BoxFuture<'_, Result<Admission, InboxError>> {
+        self.holds.lock().unwrap().push(deliver_after);
         let _ = self.events.send(event);
         let outcome = (self.outcome)();
         Box::pin(async move { outcome })
@@ -51,7 +57,11 @@ async fn bridge(
     outcome: fn() -> Result<Admission, InboxError>,
 ) -> (Arc<SlackBridge>, mpsc::UnboundedReceiver<InboxEvent>) {
     let (events, received) = mpsc::unbounded_channel();
-    let inbox = Inbox::new(RecordingSink { events, outcome });
+    let inbox = Inbox::new(RecordingSink {
+        events,
+        outcome,
+        holds: Default::default(),
+    });
     let bridge = SlackBridge::connect(
         slack.api(),
         SlackPolicySource::fixed(policy),
@@ -339,6 +349,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             bot_user_id: "UBOT".parse().unwrap(),
         },
         names: std::sync::Mutex::default(),
+        windows: std::sync::Mutex::default(),
         threads: Arc::new(
             crate::slack::threads::SlackThreads::load(state(&temp))
                 .await
@@ -354,6 +365,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
         inbox: Inbox::new(RecordingSink {
             events,
             outcome: committed,
+            holds: Default::default(),
         }),
         sends: TaskTracker::new(),
     };
@@ -386,6 +398,7 @@ async fn a_config_reload_changes_admission_and_reply_authority_without_a_restart
     let inbox = Inbox::new(RecordingSink {
         events,
         outcome: committed,
+        holds: Default::default(),
     });
     let bridge = SlackBridge::connect(slack.api(), source, state(&temp), inbox)
         .await
@@ -427,6 +440,7 @@ async fn rate_limit_drops_a_senders_extra_posts_but_not_their_edits() {
     let inbox = Inbox::new(RecordingSink {
         events,
         outcome: committed,
+        holds: Default::default(),
     });
     let bridge = SlackBridge::connect(
         slack.api(),
@@ -468,6 +482,7 @@ async fn replying_bridge(
     let inbox = Inbox::new(RecordingSink {
         events,
         outcome: committed,
+        holds: Default::default(),
     });
     let bridge = SlackBridge::connect(
         slack.api(),
@@ -670,4 +685,61 @@ async fn a_message_in_a_thread_dione_replied_in_is_admitted_after_a_restart() {
         meta(&events.try_recv().unwrap(), "message_ts"),
         "1700000006.000100"
     );
+}
+
+#[tokio::test]
+async fn delivery_delay_holds_a_conversations_events_until_one_window_closes() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let config: crate::config::Config = toml::from_str(
+        "[delivery]
+delivery_delay_ms = 60000
+[slack]
+allowed_channels = ['C1', 'C2']
+[[slack.channels]]
+id = 'C2'
+delivery_delay_ms = 0",
+    )
+    .unwrap();
+    let policy = config.slack.policy().unwrap();
+    let (events, mut received) = mpsc::unbounded_channel();
+    let holds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inbox = Inbox::new(RecordingSink {
+        events,
+        outcome: committed,
+        holds: holds.clone(),
+    });
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        SlackPolicySource::fixed_with(policy, config),
+        state(&temp),
+        inbox,
+    )
+    .await
+    .unwrap();
+    let post = |ts: &str, thread: &str, channel: &str| {
+        json!({"type":"event_callback","team_id":"T1","event":{
+            "type":"app_mention","user":"UALLOWED","text":"<@UBOT> hello",
+            "ts":ts,"thread_ts":thread,"channel":channel}})
+    };
+    let before = chrono::Utc::now();
+    for event in [
+        post("1700000001.000100", "1600000000.000001", "C1"),
+        post("1700000002.000100", "1600000000.000001", "C1"),
+        post("1700000003.000100", "1600000000.000002", "C1"),
+        post("1700000004.000100", "1600000000.000001", "C2"),
+    ] {
+        assert!(bridge.admit(event).await);
+        received.try_recv().unwrap();
+    }
+    let holds = holds.lock().unwrap().clone();
+    let window = holds[0].expect("a delayed channel holds its events");
+    assert!(window >= before + chrono::TimeDelta::seconds(60));
+    assert!(window <= chrono::Utc::now() + chrono::TimeDelta::seconds(60));
+    assert_eq!(holds[1], Some(window), "the same thread shares one window");
+    assert!(
+        holds[2].is_some_and(|other| other >= window),
+        "another thread opens its own window"
+    );
+    assert_eq!(holds[3], None, "the channel override of 0 delivers at once");
 }

@@ -9,6 +9,7 @@ use crate::{
     slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs},
     teams::{ActivityId, BotId, ConversationId, TenantId},
 };
+use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -271,7 +272,14 @@ impl From<&QueueErrorKind> for InboxErrorKind {
 }
 
 pub(crate) trait ResidentInbox: Send + Sync {
-    fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>>;
+    /// Stores `event` durably. The host is not handed it before
+    /// `deliver_after`, which a platform sets to delay delivery after
+    /// admission; `None` delivers it as soon as the host asks.
+    fn admit(
+        &self,
+        event: InboxEvent,
+        deliver_after: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'_, Result<Admission, InboxError>>;
 }
 
 /// The cloneable handle that platform bridges hold.
@@ -284,7 +292,16 @@ impl Inbox {
     }
 
     pub(crate) async fn admit(&self, event: InboxEvent) -> Result<Admission, InboxError> {
-        self.0.admit(event).await
+        self.0.admit(event, None).await
+    }
+
+    /// Admits `event` now and holds it from the host until `deliver_after`.
+    pub(crate) async fn admit_held(
+        &self,
+        event: InboxEvent,
+        deliver_after: Option<DateTime<Utc>>,
+    ) -> Result<Admission, InboxError> {
+        self.0.admit(event, deliver_after).await
     }
 }
 
