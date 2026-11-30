@@ -1460,7 +1460,11 @@ impl DeliverReply for MessagingCtx {
             None => slack.reply(&request.handle, &request.content).await,
             Some(resume) => {
                 slack
-                    .resume_reply(&request.handle, resume.posted.clone(), resume.chunks.clone())
+                    .resume_reply(
+                        &request.handle,
+                        resume.posted.clone(),
+                        resume.chunks.clone(),
+                    )
                     .await
             }
         }
