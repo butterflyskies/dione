@@ -441,8 +441,8 @@ those checks.
 For public API changes, identify affected consumers and verify their builds and
 behavior. Keep the compile-fail tests that protect verified-action boundaries.
 
-Every PR requires an independent six-lens review and approval of the final
-candidate. Any member of `lacuna-constructs`, `friends-of-lacuna`, or
+Every PR into `main` requires an independent six-lens review and approval of
+the final candidate. Any member of `lacuna-constructs`, `friends-of-lacuna`, or
 `lacuna-blinkers` is an official reviewer and may review and approve a PR.
 The author of a PR cannot review or approve it. Once others have reviewed and
 approved, any member of `lacuna-blinkers` may merge, including the author or
