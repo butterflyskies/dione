@@ -84,4 +84,26 @@ mod tests {
         assert_eq!(serde_json::to_value(&event).unwrap(), fixture);
         assert_eq!(event.key(), &edited.key());
     }
+
+    #[test]
+    fn named_direct_message_matches_the_pinned_slack_dm_fixture() {
+        let dm = SlackMessage {
+            channel_id: "D1".parse().unwrap(),
+            surface: SlackSurface::DirectMessage,
+            text: "synthetic Slack DM".into(),
+            sender_name: Some("Ada".into()),
+            ..message(SlackRevision::Posted)
+        };
+        let event = dm
+            .inbox_event(
+                &SlackReplyHandle::parse("slack-e30.AA").unwrap(),
+                &Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            )
+            .unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/resident-inbox/slack-dm-event.json"
+        ))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), fixture);
+    }
 }

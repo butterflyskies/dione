@@ -6,6 +6,7 @@ import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensio
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -657,12 +658,38 @@ test("late inactive recovery remains owned through stop and lost cleanup respons
 	}
 });
 
-function slackEvent(f: Awaited<ReturnType<typeof fixture>>, meta: Record<string, unknown> = {}) {
-	return { version: 1, content: "synthetic Slack DM", meta: { provider: "slack", team_id: "T1", channel_id: "D1", user_id: "U1",
-		surface: "direct_message", message_ts: "1700000000.000100", thread_ts: "1700000000.000100", revision: "posted",
-		is_admin: false, timestamp: "2026-11-28T10:00:00Z", reply_handle: "slack-e30.AA", mcp_session_id: f.manager.getSessionId(),
-		binding_id: "binding-1", event_id: "12", delivery_token: "slack-token-1", ...meta } };
+// Frames Dione's Rust tests pin (`tests/fixtures/resident-inbox`). Set
+// DIONE_RESIDENT_FIXTURES when this test runs from a copy outside the checkout.
+const rustFixtures = process.env.DIONE_RESIDENT_FIXTURES ?? join(import.meta.dir, "..", "..", "tests", "fixtures", "resident-inbox");
+type RustFrame = { params: { version: number; content: string; meta: Record<string, unknown> } };
+function rustFrame(name: "slack" | "slack-dm" | "teams"): RustFrame {
+	return JSON.parse(readFileSync(join(rustFixtures, `${name}-omp-frame.json`), "utf8"));
 }
+
+// The Rust-pinned Slack DM frame, which carries `meta.user`, bound to this fixture's session.
+function slackEvent(f: Awaited<ReturnType<typeof fixture>>, meta: Record<string, unknown> = {}) {
+	const { params } = rustFrame("slack-dm");
+	return { ...params, meta: { ...params.meta, mcp_session_id: f.manager.getSessionId(),
+		binding_id: "binding-1", delivery_token: "slack-token-1", ...meta } };
+}
+
+test("every event frame Dione's Rust tests pin parses, and a named Slack DM reaches the session", async () => {
+	const schemas = teamsSchemas(zod);
+	for (const name of ["slack", "slack-dm", "teams"] as const) {
+		expect(() => schemas.event.parse(rustFrame(name).params), name).not.toThrow();
+	}
+	expect(rustFrame("slack-dm").params.meta.user).toBe("U1=Ada");
+	const f = await fixture();
+	try {
+		await f.bridge.start(f.ctx);
+		f.bridge.receive({ ...f.notice, params: slackEvent(f) });
+		await f.bridge.pump();
+		expect(f.sent).toHaveLength(1);
+		const [message] = f.sent;
+		if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("expected object submission");
+		expect(message.content).toContain('"user":"U1=Ada"');
+	} finally { await f.bridge.stop(); await f.manager.close(); }
+});
 
 test("Slack events submit once, name slack_reply, and ACK only after their saved receipt", async () => {
 	const f = await fixture();
