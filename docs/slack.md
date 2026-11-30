@@ -64,8 +64,14 @@ config file.
 | `SLACK_BOT_TOKEN` | The `xoxb-` bot token. Required when Slack is enabled. |
 
 Then list who Dione answers in `config.toml`. Every list starts empty, which
-denies every sender. Use Slack's native IDs, such as `C0123ABCD` for a channel
-and `U0123ABCD` for a user. Changes take effect when Dione restarts.
+denies every sender. Use Slack's native IDs, such as `C0123ABCD` for a channel,
+`U0123ABCD` for a user, and `B0123ABCD` for a bot.
+
+Dione rereads `[slack]` when `config.toml` changes, as it does for Discord.
+The next event and the next reply use the new lists; no restart is needed. A
+reloaded config that would admit DMs from two users is refused, and Dione
+keeps the previous Slack policy and logs an error. At startup the same config
+stops Dione, as [Private conversations](#private-conversations) explains.
 
 ```toml
 [slack]
@@ -74,6 +80,13 @@ free_response_channels = ["C0789IJKL"]
 allowed_users = ["U0123ABCD", "U0789IJKL"]
 admins = ["U0456EFGH"]
 direct_message_users = ["U0123ABCD"]
+ignore_from = ["U0999XYZW"]
+allowed_bots = ["B0123ABCD"]
+external_users = "deny"
+
+[[slack.channels]]
+id = "C0789IJKL"
+allow_from = ["U0789IJKL"]
 ```
 
 In a channel listed in `free_response_channels`, Dione admits every new,
@@ -90,6 +103,48 @@ answers. Leave it out and it means every allowed user and admin. An entry
 that is in neither list fails to load the config. An empty list turns DMs
 off. If it names more than one user, Slack refuses to start, as
 [Private conversations](#private-conversations) explains.
+
+`ignore_from` lists users Dione never answers, as Discord's
+`access.ignore_from` does. It overrides every other list, admins included, in
+channels and DMs, and it stops replies on handles those users' messages
+produced.
+
+A `[[slack.channels]]` entry narrows one allowed channel, as a Discord
+`[[channels]]` entry's `allow_from` does. When its `allow_from` is not empty,
+that channel answers only the users it lists. Each entry's `id` must be in
+`allowed_channels`, and each user in `allowed_users` or `admins`, or Dione
+refuses to load the config. A channel without an entry answers every allowed
+user and admin.
+
+`allowed_bots` lists bots, by `bot_id`, whose messages Dione answers as it
+answers an allowed user's, as Discord answers a bot listed in
+`access.allow_from`. The message must carry the bot's user ID, and its
+`is_admin` is always false. A listed bot's DMs are not answered unless that
+bot user is the DM user. Every other bot stays denied, and Dione never
+answers itself.
+
+`external_users` sets the Slack Connect policy. The default, `"deny"`, denies
+every channel shared with another organization and every sender from another
+workspace. `"allow_listed"` admits a shared channel listed in
+`allowed_channels`, and a sender from another workspace listed in
+`allowed_users` or `admins`. Events from a workspace other than the
+installation's are always denied.
+
+### Mention patterns
+
+The top-level `[mentions] patterns` regexes that Discord uses also direct a
+Slack channel message at Dione without an `@` mention:
+
+```toml
+[mentions]
+patterns = ["(?i)\\bdione\\b"]
+```
+
+In an allowed channel, a new message from an allowed sender that matches a
+pattern is admitted as a `mention`, and so are edits and deletions of a
+message that matched. A message that also `@` mentions Dione is admitted
+once, from its `app_mention`. Free-response channels and DMs admit every
+message already.
 
 ## Private conversations
 
@@ -137,12 +192,17 @@ Dione admits an event only when all of these hold:
 
 - It comes from the workspace the bot token belongs to.
 - The channel is not shared with another organization through Slack Connect,
-  and the sender belongs to the same workspace.
-- No bot wrote it, including Dione itself.
-- It is a DM, a mention in a channel listed in `allowed_channels`, or any
-  message in a channel listed in `free_response_channels`.
-- The sender is in `allowed_users` or `admins`. A DM's sender must also be
-  the `direct_message_users` entry.
+  and the sender belongs to the same workspace, unless `external_users` is
+  `"allow_listed"`.
+- Dione did not write it, and any other bot that wrote it is in
+  `allowed_bots`.
+- It is a DM, a mention or a `[mentions]` pattern match in a channel listed
+  in `allowed_channels`, or any message in a channel listed in
+  `free_response_channels`.
+- The sender is not in `ignore_from`, and is in `allowed_users` or `admins`,
+  or is a bot in `allowed_bots`. In a channel with a `[[slack.channels]]`
+  `allow_from`, the sender must be on it. A DM's sender must also be the
+  `direct_message_users` entry.
 
 Dione acknowledges every Socket Mode envelope it denies, without storing the
 message. It acknowledges an admitted event only after the host inbox has
@@ -171,8 +231,8 @@ Each event's `meta` holds `provider: "slack"`, `team_id`, `channel_id`,
 The reply handle fixes the workspace, channel, thread, and original sender. The
 host cannot point it at another conversation. A handle stays valid for 24
 hours and can be used for several replies. Before each use, Dione checks the
-current policy again, so removing a channel or user from the config stops
-replies after the next restart.
+current policy again, so removing a channel or user from the config, or
+adding the user to `ignore_from`, stops replies as soon as the config reloads.
 
 Handles are sealed with a key in `slack-reply.key` in the Dione state
 directory, so they survive restarts. Deleting the file invalidates every

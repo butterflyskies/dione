@@ -1,12 +1,13 @@
 //! Slack domain records and the default-deny admission policy.
 
 use super::{
-    SlackChannelId, SlackTeamId, SlackTs, SlackUserId,
+    SlackBotId, SlackChannelId, SlackTeamId, SlackTs, SlackUserId,
     wire::{EventCallback, WireMessage},
 };
 use crate::delivery::ProviderEventKey;
+use regex::RegexSet;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The workspace and bot identity this process is installed as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +19,7 @@ pub struct SlackInstallation {
 }
 
 /// Operator-configured access. Every set starts empty, which denies everything.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct SlackPolicy {
     /// Channels where a mention of the bot is admitted.
     pub allowed_channels: BTreeSet<SlackChannelId>,
@@ -31,24 +32,72 @@ pub struct SlackPolicy {
     /// The one allowed user or admin whose DMs are admitted. A DM is private,
     /// and this process has one host context, so it serves at most one DM user.
     pub direct_message_user: Option<SlackUserId>,
+    /// Channels that admit only the listed senders, from `[[slack.channels]]`.
+    pub channel_allow_from: BTreeMap<SlackChannelId, BTreeSet<SlackUserId>>,
+    /// Senders never admitted, whatever the other lists say.
+    pub ignore_from: BTreeSet<SlackUserId>,
+    /// Bots, by `bot_id`, whose messages are admitted as an allowed user's are.
+    pub allowed_bots: BTreeSet<SlackBotId>,
+    /// Whether Slack Connect channels and senders from other workspaces are admitted.
+    pub external_users: SlackExternalUsers,
+    /// Patterns from `[mentions] patterns` that direct a channel message at
+    /// the bot without an `@` mention.
+    pub mention_patterns: Option<RegexSet>,
+}
+
+/// Whether Dione admits Slack Connect traffic from other organizations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlackExternalUsers {
+    /// Deny shared channels and every sender from another workspace.
+    #[default]
+    Deny,
+    /// Admit a shared channel, and a sender from another workspace, when the
+    /// ordinary channel and sender lists name them.
+    AllowListed,
 }
 
 impl SlackPolicy {
-    fn admits_sender(&self, user: &SlackUserId, surface: SlackSurface) -> bool {
-        (self.allowed_users.contains(user) || self.admins.contains(user))
+    fn admits_sender(
+        &self,
+        user: &SlackUserId,
+        bot: Option<&SlackBotId>,
+        surface: SlackSurface,
+        channel: &SlackChannelId,
+    ) -> bool {
+        let listed = match bot {
+            Some(bot) => self.allowed_bots.contains(bot),
+            None => self.allowed_users.contains(user) || self.admins.contains(user),
+        };
+        listed
+            && !self.ignore_from.contains(user)
             && match surface {
-                SlackSurface::Mention => true,
+                SlackSurface::Mention => self
+                    .channel_allow_from
+                    .get(channel)
+                    .is_none_or(|senders| senders.contains(user)),
                 SlackSurface::DirectMessage => self.direct_message_user.as_ref() == Some(user),
             }
     }
 
     /// Rechecks a destination before Dione sends or reads on a handle's behalf.
     pub(crate) fn admits_destination(&self, destination: &SlackDestination) -> bool {
-        self.admits_sender(&destination.recipient, destination.surface)
-            && match destination.surface {
-                SlackSurface::Mention => self.allowed_channels.contains(&destination.channel_id),
-                SlackSurface::DirectMessage => true,
-            }
+        self.admits_sender(
+            &destination.recipient,
+            destination.recipient_bot.as_ref(),
+            destination.surface,
+            &destination.channel_id,
+        ) && match destination.surface {
+            SlackSurface::Mention => self.allowed_channels.contains(&destination.channel_id),
+            SlackSurface::DirectMessage => true,
+        }
+    }
+
+    fn matches_pattern(&self, message: &WireMessage) -> bool {
+        self.mention_patterns
+            .as_ref()
+            .zip(message.text.as_deref())
+            .is_some_and(|(patterns, text)| patterns.is_match(text))
     }
 }
 
@@ -106,6 +155,9 @@ pub(crate) struct SlackDestination {
     pub(crate) channel_id: SlackChannelId,
     pub(crate) thread_ts: SlackTs,
     pub(crate) recipient: SlackUserId,
+    /// The recipient's `bot_id` when an allowed bot wrote the admitted message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recipient_bot: Option<SlackBotId>,
     pub(crate) surface: SlackSurface,
 }
 
@@ -116,6 +168,9 @@ pub(crate) struct SlackMessage {
     pub(crate) team_id: SlackTeamId,
     pub(crate) channel_id: SlackChannelId,
     pub(crate) user_id: SlackUserId,
+    /// Set when an allowed bot wrote the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot_id: Option<SlackBotId>,
     pub(crate) surface: SlackSurface,
     pub(crate) message_ts: SlackTs,
     /// The thread root: the message itself when it did not start in a thread.
@@ -142,6 +197,7 @@ impl SlackMessage {
             channel_id: self.channel_id.clone(),
             thread_ts: self.thread_ts.clone(),
             recipient: self.user_id.clone(),
+            recipient_bot: self.bot_id.clone(),
             surface: self.surface,
         }
     }
@@ -158,11 +214,14 @@ pub(crate) enum Skip {
     ExternalSender,
     /// The bot wrote this message.
     OwnMessage,
-    /// Another bot or integration wrote this message.
+    /// A bot or integration not in `allowed_bots` wrote this message.
     BotMessage,
+    /// The sender is on `ignore_from`.
+    IgnoredSender,
     /// A mention arrived in a channel that is not allowed.
     UnlistedChannel,
-    /// The sender is neither an allowed user nor an admin.
+    /// The sender is not admitted here: not an allowed user or admin, not on
+    /// the channel's `allow_from`, or not the DM user.
     UnknownSender,
     /// A channel message that does not mention the bot.
     NotDirected,
@@ -181,6 +240,14 @@ pub(crate) enum Skip {
 
 const MAX_TEXT_BYTES: usize = 262_144;
 
+/// Message subtypes that post a new message.
+const POSTED_SUBTYPES: [Option<&str>; 4] = [
+    None,
+    Some("thread_broadcast"),
+    Some("file_share"),
+    Some("bot_message"),
+];
+
 /// Applies the default-deny policy to one Events API callback.
 pub(crate) fn classify(
     installation: &SlackInstallation,
@@ -194,7 +261,8 @@ pub(crate) fn classify(
     if team_id != installation.team_id {
         return Err(Skip::OtherWorkspace);
     }
-    if callback.is_ext_shared_channel == Some(true) {
+    let external = policy.external_users == SlackExternalUsers::AllowListed;
+    if callback.is_ext_shared_channel == Some(true) && !external {
         return Err(Skip::SharedChannel);
     }
     let event = &callback.event;
@@ -210,78 +278,91 @@ pub(crate) fn classify(
             .as_deref()
             .is_some_and(|text| text.contains(&mention))
     };
-    let (message, message_ts, revision, text) =
-        match (event.kind.as_str(), event.subtype.as_deref()) {
-            ("app_mention", _) if free_response => return Err(Skip::DuplicateMention),
-            ("app_mention", None | Some("thread_broadcast" | "file_share")) if !direct => {
-                let ts = parse_ts(event.message.ts.as_deref())?;
-                (
-                    &event.message,
-                    ts,
-                    SlackRevision::Posted,
-                    text_of(&event.message),
-                )
-            }
-            ("message", None | Some("thread_broadcast" | "file_share"))
-                if direct || free_response =>
+    let directed = |message: &WireMessage| mentions_bot(message) || policy.matches_pattern(message);
+    let subtype = event.subtype.as_deref();
+    let (message, message_ts, revision, text) = match event.kind.as_str() {
+        "app_mention" if free_response => return Err(Skip::DuplicateMention),
+        "app_mention" if !direct && POSTED_SUBTYPES.contains(&subtype) => {
+            let ts = parse_ts(event.message.ts.as_deref())?;
+            (
+                &event.message,
+                ts,
+                SlackRevision::Posted,
+                text_of(&event.message),
+            )
+        }
+        "message" if POSTED_SUBTYPES.contains(&subtype) => {
+            // A posted `@` mention is admitted from its `app_mention`, so in a
+            // mention-only channel only a configured pattern directs the
+            // `message` copy.
+            if !direct
+                && !free_response
+                && (mentions_bot(&event.message) || !policy.matches_pattern(&event.message))
             {
-                let ts = parse_ts(event.message.ts.as_deref())?;
-                (
-                    &event.message,
-                    ts,
-                    SlackRevision::Posted,
-                    text_of(&event.message),
-                )
+                return Err(Skip::NotDirected);
             }
-            ("message", Some("message_changed")) => {
-                let current = event.changed.as_deref().ok_or(Skip::Malformed)?;
-                if !direct
-                    && !free_response
-                    && !mentions_bot(current)
-                    && !event.previous.as_deref().is_some_and(mentions_bot)
-                {
-                    return Err(Skip::NotDirected);
-                }
-                let edited_ts = current
-                    .edited
-                    .as_ref()
-                    .ok_or(Skip::NotEdited)
-                    .and_then(|edited| parse_ts(edited.ts.as_deref()))?;
-                let ts = parse_ts(current.ts.as_deref())?;
-                (
-                    current,
-                    ts,
-                    SlackRevision::Edited { edited_ts },
-                    text_of(current),
-                )
+            let ts = parse_ts(event.message.ts.as_deref())?;
+            (
+                &event.message,
+                ts,
+                SlackRevision::Posted,
+                text_of(&event.message),
+            )
+        }
+        "message" if subtype == Some("message_changed") => {
+            let current = event.changed.as_deref().ok_or(Skip::Malformed)?;
+            if !direct
+                && !free_response
+                && !directed(current)
+                && !event.previous.as_deref().is_some_and(directed)
+            {
+                return Err(Skip::NotDirected);
             }
-            ("message", Some("message_deleted")) => {
-                let previous = event.previous.as_deref().ok_or(Skip::Malformed)?;
-                if !direct && !free_response && !mentions_bot(previous) {
-                    return Err(Skip::NotDirected);
-                }
-                let ts = parse_ts(event.deleted_ts.as_deref())?;
-                (previous, ts, SlackRevision::Deleted, String::new())
+            let edited_ts = current
+                .edited
+                .as_ref()
+                .ok_or(Skip::NotEdited)
+                .and_then(|edited| parse_ts(edited.ts.as_deref()))?;
+            let ts = parse_ts(current.ts.as_deref())?;
+            (
+                current,
+                ts,
+                SlackRevision::Edited { edited_ts },
+                text_of(current),
+            )
+        }
+        "message" if subtype == Some("message_deleted") => {
+            let previous = event.previous.as_deref().ok_or(Skip::Malformed)?;
+            if !direct && !free_response && !directed(previous) {
+                return Err(Skip::NotDirected);
             }
-            ("message", Some("bot_message")) => return Err(Skip::BotMessage),
-            ("message", None) => return Err(Skip::NotDirected),
-            _ => return Err(Skip::Unsupported),
-        };
-    if message.bot_id.is_some() {
-        return Err(Skip::BotMessage);
-    }
-    let user_id = SlackUserId::parse(message.user.as_deref().ok_or(Skip::Malformed)?.to_owned())
-        .map_err(|_| Skip::Malformed)?;
+            let ts = parse_ts(event.deleted_ts.as_deref())?;
+            (previous, ts, SlackRevision::Deleted, String::new())
+        }
+        _ => return Err(Skip::Unsupported),
+    };
+    let bot_id = match message.bot_id.as_deref() {
+        Some(bot) => Some(SlackBotId::parse(bot.to_owned()).map_err(|_| Skip::BotMessage)?),
+        None => None,
+    };
+    let user_id = match message.user.as_deref() {
+        Some(user) => SlackUserId::parse(user.to_owned()).map_err(|_| Skip::Malformed)?,
+        None if bot_id.is_some() => return Err(Skip::BotMessage),
+        None => return Err(Skip::Malformed),
+    };
     if user_id == installation.bot_user_id {
         return Err(Skip::OwnMessage);
     }
-    for team in [&message.user_team, &message.source_team]
-        .into_iter()
-        .flatten()
+    if policy.ignore_from.contains(&user_id) {
+        return Err(Skip::IgnoredSender);
+    }
+    if !external
+        && [&message.user_team, &message.source_team]
+            .into_iter()
+            .flatten()
+            .any(|team| team != installation.team_id.as_str())
     {
-        if team != installation.team_id.as_str() {
-            return Err(Skip::ExternalSender);
-        }
+        return Err(Skip::ExternalSender);
     }
     let surface = if direct {
         SlackSurface::DirectMessage
@@ -291,8 +372,12 @@ pub(crate) fn classify(
         }
         SlackSurface::Mention
     };
-    if !policy.admits_sender(&user_id, surface) {
-        return Err(Skip::UnknownSender);
+    if !policy.admits_sender(&user_id, bot_id.as_ref(), surface, &channel_id) {
+        return Err(if bot_id.is_some() {
+            Skip::BotMessage
+        } else {
+            Skip::UnknownSender
+        });
     }
     if text.len() > MAX_TEXT_BYTES {
         return Err(Skip::Oversize);
@@ -302,10 +387,11 @@ pub(crate) fn classify(
         None => message_ts.clone(),
     };
     Ok(SlackMessage {
-        is_admin: policy.admins.contains(&user_id),
+        is_admin: bot_id.is_none() && policy.admins.contains(&user_id),
         team_id,
         channel_id,
         user_id,
+        bot_id,
         surface,
         message_ts,
         thread_ts,

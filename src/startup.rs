@@ -7,7 +7,7 @@ use crate::{
         AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
     },
     mcp::server::DioneServer,
-    slack::{SlackApi, SlackBridge, SlackEndpoints},
+    slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
     teams::{
         AdmissionPolicy, ChannelPolicy,
@@ -200,7 +200,7 @@ pub async fn run() -> Result<(), StartupError> {
         )
         .await?;
     let teams = prepare_teams(&session, &state_dir, &config.raw.teams, |key| env::var(key)).await?;
-    let slack = prepare_slack(&session, &state_dir, &config.raw.slack, |key| env::var(key)).await?;
+    let slack = prepare_slack(&session, &state_dir, &config, |key| env::var(key)).await?;
 
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(crate::pronouns::PronounService::new(
@@ -666,16 +666,21 @@ async fn prepare_teams(
 async fn prepare_slack(
     session: &HarnessSession,
     state_dir: &Utf8Path,
-    slack_config: &crate::config::SlackConfig,
+    config: &crate::config::LoadedConfig,
     environment: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Option<Arc<SlackBridge>>, StartupError> {
     let Ok(app_token) = environment("SLACK_APP_TOKEN") else {
         return Ok(None);
     };
     let bot_token = environment("SLACK_BOT_TOKEN").map_err(StartupErrorKind::SlackBotToken)?;
-    let policy = slack_config
-        .policy()
+    let slack_config = &config.raw.slack;
+    let policy = config
+        .slack_policy()
         .map_err(StartupErrorKind::SlackSharedDirectMessages)?;
+    let reload_dir = state_dir.to_owned();
+    let policy = SlackPolicySource::live(config, policy, move || {
+        crate::config::load_config(&reload_dir)
+    });
     let inbox = session.resident_inbox()?;
     if slack_config.allowed_users.is_empty() && slack_config.admins.is_empty() {
         tracing::warn!(

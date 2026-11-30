@@ -1,6 +1,6 @@
 //! Local fake Slack Web API and Socket Mode peers. Tests never reach real Slack.
 
-use super::{SlackApi, SlackEndpoints, SlackPolicy};
+use super::{SlackApi, SlackEndpoints, SlackPolicy, SlackPolicySource};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use futures_util::StreamExt;
 use secrecy::SecretString;
@@ -135,7 +135,13 @@ pub(crate) fn policy() -> SlackPolicy {
         allowed_users: ["UALLOWED".parse().unwrap()].into(),
         admins: Default::default(),
         direct_message_user: Some("UALLOWED".parse().unwrap()),
+        ..SlackPolicy::default()
     }
+}
+
+/// [`policy`] as a source that never reloads.
+pub(crate) fn fixed_policy() -> SlackPolicySource {
+    SlackPolicySource::fixed(policy())
 }
 
 pub(crate) async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {

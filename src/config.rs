@@ -6,7 +6,7 @@ use crate::{
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
     pre_send::ConstructId,
-    slack::{SlackChannelId, SlackPolicy, SlackUserId},
+    slack::{SlackBotId, SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
 };
@@ -123,6 +123,25 @@ pub struct SlackConfig {
     pub admins: BTreeSet<SlackUserId>,
     /// Allowed users and admins whose DMs are answered. Unset, every one of them.
     pub direct_message_users: Option<BTreeSet<SlackUserId>>,
+    /// Senders never answered, whatever the other lists say.
+    pub ignore_from: BTreeSet<SlackUserId>,
+    /// Bots, by `bot_id`, answered as allowed users are.
+    pub allowed_bots: BTreeSet<SlackBotId>,
+    /// Per-channel sender lists, as `[[channels]]` gives Discord.
+    pub channels: Vec<SlackChannelConfig>,
+    /// Whether Slack Connect channels and external senders can be answered.
+    pub external_users: SlackExternalUsers,
+}
+
+/// One `[[slack.channels]]` entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackChannelConfig {
+    /// The allowed channel this entry narrows.
+    pub id: SlackChannelId,
+    /// When not empty, the only senders this channel answers.
+    #[serde(default)]
+    pub allow_from: BTreeSet<SlackUserId>,
 }
 
 /// `[slack]` as written, before the subset checks.
@@ -134,6 +153,10 @@ struct RawSlackConfig {
     allowed_users: BTreeSet<SlackUserId>,
     admins: BTreeSet<SlackUserId>,
     direct_message_users: Option<BTreeSet<SlackUserId>>,
+    ignore_from: BTreeSet<SlackUserId>,
+    allowed_bots: BTreeSet<SlackBotId>,
+    channels: Vec<SlackChannelConfig>,
+    external_users: SlackExternalUsers,
 }
 
 impl TryFrom<RawSlackConfig> for SlackConfig {
@@ -149,15 +172,35 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
                 "slack.free_response_channels lists {channel}, which is not in slack.allowed_channels"
             ));
         }
+        let sender =
+            |user: &SlackUserId| raw.allowed_users.contains(user) || raw.admins.contains(user);
         if let Some(user) = raw
             .direct_message_users
             .iter()
             .flatten()
-            .find(|user| !raw.allowed_users.contains(*user) && !raw.admins.contains(*user))
+            .find(|user| !sender(user))
         {
             return Err(format!(
                 "slack.direct_message_users lists {user}, which is not in slack.allowed_users or slack.admins"
             ));
+        }
+        let mut seen = BTreeSet::new();
+        for channel in &raw.channels {
+            if !raw.allowed_channels.contains(&channel.id) {
+                return Err(format!(
+                    "slack.channels lists {}, which is not in slack.allowed_channels",
+                    channel.id
+                ));
+            }
+            if !seen.insert(&channel.id) {
+                return Err(format!("slack.channels lists {} twice", channel.id));
+            }
+            if let Some(user) = channel.allow_from.iter().find(|user| !sender(user)) {
+                return Err(format!(
+                    "slack.channels {} allow_from lists {user}, which is not in slack.allowed_users or slack.admins",
+                    channel.id
+                ));
+            }
         }
         Ok(Self {
             allowed_channels: raw.allowed_channels,
@@ -165,12 +208,17 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
             allowed_users: raw.allowed_users,
             admins: raw.admins,
             direct_message_users: raw.direct_message_users,
+            ignore_from: raw.ignore_from,
+            allowed_bots: raw.allowed_bots,
+            channels: raw.channels,
+            external_users: raw.external_users,
         })
     }
 }
 
 impl SlackConfig {
-    /// The admission policy this configuration describes.
+    /// The admission policy this configuration describes, without mention
+    /// patterns; [`LoadedConfig::slack_policy`] adds them.
     ///
     /// Every host gives one Dione process one context, so DMs from two users
     /// would share it. That configuration is refused.
@@ -188,6 +236,16 @@ impl SlackConfig {
             allowed_users: self.allowed_users.clone(),
             admins: self.admins.clone(),
             direct_message_user: users.pop_first(),
+            channel_allow_from: self
+                .channels
+                .iter()
+                .filter(|channel| !channel.allow_from.is_empty())
+                .map(|channel| (channel.id.clone(), channel.allow_from.clone()))
+                .collect(),
+            ignore_from: self.ignore_from.clone(),
+            allowed_bots: self.allowed_bots.clone(),
+            external_users: self.external_users,
+            mention_patterns: None,
         })
     }
 }
@@ -213,7 +271,7 @@ pub struct Config {
     pub timezone: Option<String>,
     /// Teams conversation admission, applied at startup.
     pub teams: TeamsConfig,
-    /// Slack access policy, applied at startup.
+    /// Slack access policy, reread when the config reloads.
     pub slack: SlackConfig,
     pub access: AccessConfig,
     pub channels: Vec<ChannelConfig>,
@@ -1450,6 +1508,14 @@ impl LoadedConfig {
     /// Returns the process-monotonic generation of this exact parsed snapshot.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The Slack admission policy, with the `[mentions]` patterns that direct
+    /// a channel message at the bot.
+    pub fn slack_policy(&self) -> Result<SlackPolicy, SharedDirectMessages> {
+        let mut policy = self.raw.slack.policy()?;
+        policy.mention_patterns = self.mention_patterns.clone();
+        Ok(policy)
     }
 
     /// O(1) check if a user is in the allowlist.

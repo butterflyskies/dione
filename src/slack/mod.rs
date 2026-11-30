@@ -3,6 +3,7 @@
 mod api;
 mod event;
 mod identities;
+mod live_policy;
 mod outbound;
 mod projection;
 mod reply_handle;
@@ -13,11 +14,12 @@ mod wire;
 pub(crate) use api::{SlackApi, SlackEndpoints};
 pub use api::{SlackApiError, SlackApiErrorKind};
 pub(crate) use event::SlackMessage;
-pub use event::{SlackInstallation, SlackPolicy, SlackRevision, SlackSurface};
+pub use event::{SlackExternalUsers, SlackInstallation, SlackPolicy, SlackRevision, SlackSurface};
 pub use identities::{
     SlackBotId, SlackChannelId, SlackId, SlackIdKind, SlackIdentityError, SlackIdentityKind,
     SlackTeamId, SlackTs, SlackUserId,
 };
+pub(crate) use live_policy::SlackPolicySource;
 pub use reply_handle::{SlackReplyHandle, SlackReplyHandleError, SlackReplyHandleErrorKind};
 pub use runtime::{SlackBridge, SlackRuntimeError, SlackRuntimeErrorKind};
 pub use tools::mcp_tools;

@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.9]
+
+### Added
+
+- Slack carries Dione's access settings over from Discord (#810). `[slack]`
+  gains `ignore_from`, a blocklist that overrides every other list;
+  `[[slack.channels]]` with `allow_from`, which narrows one allowed channel to
+  the users it lists; `allowed_bots`, which admits bots by `bot_id`; and
+  `external_users`, whose default `"deny"` keeps today's Slack Connect denial
+  and whose `"allow_listed"` admits listed shared channels and external
+  senders. The top-level `[mentions] patterns` now direct a Slack channel
+  message at Dione without an `@` mention.
+
+### Changed
+
+- Slack rereads `[slack]` when `config.toml` changes, as Discord does, so
+  admission and reply rechecks use the new lists without a restart. A reload
+  that would admit DMs from two users keeps the previous Slack policy and
+  logs an error.
+
 ## [0.88.1-slack.8]
 
 ### Fixed

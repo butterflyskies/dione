@@ -12,7 +12,7 @@ use crate::{
     slack::{
         SlackBridge,
         runtime::run_socket_mode,
-        test_support::{FakeSlack, accept, envelope, hello, mention, next_ack, policy},
+        test_support::{FakeSlack, accept, envelope, fixed_policy, hello, mention, next_ack},
     },
 };
 use futures_util::SinkExt;
@@ -54,9 +54,14 @@ async fn thread() -> Thread {
         .await
         .unwrap();
     let bridge = Arc::new(
-        SlackBridge::connect(slack.api(), policy(), &path, Inbox::new(queue.clone()))
-            .await
-            .unwrap(),
+        SlackBridge::connect(
+            slack.api(),
+            fixed_policy(),
+            &path,
+            Inbox::new(queue.clone()),
+        )
+        .await
+        .unwrap(),
     );
     let cancel = CancellationToken::new();
     let socket_mode = tokio::spawn(run_socket_mode(bridge.clone(), cancel.clone()));

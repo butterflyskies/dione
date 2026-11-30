@@ -7,7 +7,7 @@ use crate::{
     slack::{
         SlackBridge, SlackReplyHandle,
         runtime::run_socket_mode,
-        test_support::{FakeSlack, accept, envelope, hello, mention, next_ack, policy},
+        test_support::{FakeSlack, accept, envelope, fixed_policy, hello, mention, next_ack},
     },
 };
 use camino::Utf8PathBuf;
@@ -38,9 +38,14 @@ async fn slack_mention_reaches_bound_codex_resident_and_replies_in_thread() {
         .await
         .unwrap();
     let bridge = Arc::new(
-        SlackBridge::connect(slack.api(), policy(), &path, Inbox::new(queue.clone()))
-            .await
-            .unwrap(),
+        SlackBridge::connect(
+            slack.api(),
+            fixed_policy(),
+            &path,
+            Inbox::new(queue.clone()),
+        )
+        .await
+        .unwrap(),
     );
     let cancel = CancellationToken::new();
     let socket_mode = tokio::spawn(run_socket_mode(bridge.clone(), cancel.clone()));

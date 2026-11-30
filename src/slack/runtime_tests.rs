@@ -6,7 +6,7 @@ use crate::{
     core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox},
     slack::{
-        SlackEndpoints, SlackReplyHandleErrorKind,
+        SlackEndpoints, SlackPolicy, SlackReplyHandleErrorKind,
         test_support::{FakeSlack, accept, direct, envelope, hello, mention, next_ack, policy},
     },
 };
@@ -50,9 +50,14 @@ async fn bridge(
 ) -> (Arc<SlackBridge>, mpsc::UnboundedReceiver<InboxEvent>) {
     let (events, received) = mpsc::unbounded_channel();
     let inbox = Inbox::new(RecordingSink { events, outcome });
-    let bridge = SlackBridge::connect(slack.api(), policy, state_dir, inbox)
-        .await
-        .unwrap();
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        SlackPolicySource::fixed(policy),
+        state_dir,
+        inbox,
+    )
+    .await
+    .unwrap();
     (Arc::new(bridge), received)
 }
 
@@ -210,7 +215,7 @@ async fn uncertain_durability_is_not_acked_and_the_redelivery_is_admitted_once()
         .await;
     let bridge = SlackBridge::connect(
         slack.api(),
-        policy(),
+        SlackPolicySource::fixed(policy()),
         state(&temp),
         Inbox::new(queue.clone()),
     )
@@ -330,7 +335,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             team_id: "T1".parse().unwrap(),
             bot_user_id: "UBOT".parse().unwrap(),
         },
-        policy: policy(),
+        policy: SlackPolicySource::fixed(policy()),
         key: SlackReplyKey::load_or_create(state(&temp)).unwrap(),
         inbox: Inbox::new(RecordingSink {
             events,
@@ -345,4 +350,53 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
         error.kind,
         SlackRuntimeErrorKind::InvalidSocketUrl
     ));
+}
+
+#[tokio::test]
+async fn a_config_reload_changes_admission_and_reply_authority_without_a_restart() {
+    use crate::config::{Config, LoadedConfig};
+    let loaded = |toml: &str| {
+        Arc::new(LoadedConfig::from_raw(
+            toml::from_str::<Config>(toml).unwrap(),
+        ))
+    };
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let initial = loaded("[slack]\nallowed_channels = ['C1']\nallowed_users = ['UALLOWED']");
+    let published = Arc::new(arc_swap::ArcSwap::new(initial.clone()));
+    let reader = published.clone();
+    let source = SlackPolicySource::live(&initial, initial.slack_policy().unwrap(), move || {
+        reader.load_full()
+    });
+    let (events, mut received) = mpsc::unbounded_channel();
+    let inbox = Inbox::new(RecordingSink {
+        events,
+        outcome: committed,
+    });
+    let bridge = SlackBridge::connect(slack.api(), source, state(&temp), inbox)
+        .await
+        .unwrap();
+    let callback =
+        |user: &str| json!({"type":"event_callback","team_id":"T1","event":mention(user)});
+
+    assert!(bridge.admit(callback("UOTHER")).await);
+    assert!(received.try_recv().is_err());
+
+    published.store(loaded(
+        "[slack]\nallowed_channels = ['C1']\nallowed_users = ['UALLOWED', 'UOTHER']\ndirect_message_users = ['UALLOWED']",
+    ));
+    assert!(bridge.admit(callback("UOTHER")).await);
+    let event = received.try_recv().unwrap();
+    assert_eq!(meta(&event, "user_id"), "UOTHER");
+    let handle = reply_handle(&event);
+    bridge.reply(&handle, "on it").await.unwrap();
+
+    published.store(loaded(
+        "[slack]\nallowed_channels = ['C1']\nallowed_users = ['UALLOWED', 'UOTHER']\nignore_from = ['UOTHER']\ndirect_message_users = ['UALLOWED']",
+    ));
+    assert!(matches!(
+        bridge.reply(&handle, "late").await.unwrap_err().kind,
+        SlackRuntimeErrorKind::Revoked
+    ));
+    assert_eq!(slack.posts().len(), 1);
 }
