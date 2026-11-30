@@ -2,8 +2,8 @@ name: Slack integration binaries
 
 # Each push to the slack integration branch builds the release binaries and
 # uploads them as a run artifact, so peers can try the branch before it merges
-# to main. Pull requests into slack get their checks from linux.yml. This
-# workflow publishes nothing outside the run and never tags.
+# to main. Pull requests into slack get no Forgejo CI; their checks run
+# locally. This workflow publishes nothing outside the run and never tags.
 on:
   push:
     branches: [slack]
