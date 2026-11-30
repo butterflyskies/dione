@@ -339,6 +339,11 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             bot_user_id: "UBOT".parse().unwrap(),
         },
         names: std::sync::Mutex::default(),
+        threads: Arc::new(
+            crate::slack::threads::SlackThreads::load(state(&temp))
+                .await
+                .unwrap(),
+        ),
         rate_limiter: std::sync::Mutex::new(RateLimiter::new(
             crate::config::LoadedConfig::from_raw(Default::default())
                 .rate_limit_runtime()
@@ -627,4 +632,42 @@ async fn the_sender_is_named_from_the_event_profile_or_one_cached_lookup() {
     assert_eq!(unnamed.get("user"), None, "{unnamed}");
     assert_eq!(unnamed["user_id"], "UOTHER");
     assert_eq!(lookups(), 2);
+}
+
+#[tokio::test]
+async fn a_message_in_a_thread_dione_replied_in_is_admitted_after_a_restart() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let callback = |event: Value| json!({"type":"event_callback","team_id":"T1","event":event});
+    let in_thread = |thread: &str| {
+        json!({"type":"message","channel_type":"channel","user":"UALLOWED","text":"and then?",
+            "ts":"1700000005.000100","thread_ts":thread,"channel":"C1"})
+    };
+    let (first, mut events) = bridge(&slack, state(&temp), policy(), committed).await;
+    assert!(first.admit(callback(in_thread("1600000000.000001"))).await);
+    assert!(
+        events.try_recv().is_err(),
+        "an unmentioned message is not directed"
+    );
+
+    let mut threaded = mention("UALLOWED");
+    threaded["thread_ts"] = json!("1600000000.000001");
+    assert!(first.admit(callback(threaded)).await);
+    let handle = reply_handle(&events.recv().await.unwrap());
+    first.reply(&handle, "on it").await.unwrap();
+    assert!(first.admit(callback(in_thread("1600000000.000001"))).await);
+    let follow_up = events.try_recv().unwrap();
+    assert_eq!(follow_up.content(), "and then?");
+    assert_eq!(meta(&follow_up, "thread_ts"), "1600000000.000001");
+    assert!(first.admit(callback(in_thread("1600000000.000002"))).await);
+    assert!(events.try_recv().is_err(), "another thread is not directed");
+
+    let (restarted, mut events) = bridge(&slack, state(&temp), policy(), committed).await;
+    let mut later = in_thread("1600000000.000001");
+    later["ts"] = json!("1700000006.000100");
+    assert!(restarted.admit(callback(later)).await);
+    assert_eq!(
+        meta(&events.try_recv().unwrap(), "message_ts"),
+        "1700000006.000100"
+    );
 }

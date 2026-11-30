@@ -293,9 +293,14 @@ const POSTED_SUBTYPES: [Option<&str>; 4] = [
 ];
 
 /// Applies the default-deny policy to one Events API callback.
+///
+/// `posted_in` says whether Dione has posted in a thread of a channel. A
+/// message in such a thread is directed at Dione, as a reply to the
+/// construct's message is on Discord.
 pub(crate) fn classify(
     installation: &SlackInstallation,
     policy: &SlackPolicy,
+    posted_in: &dyn Fn(&SlackChannelId, &SlackTs) -> bool,
     callback: &EventCallback,
 ) -> Result<SlackMessage, Skip> {
     if callback.kind != "event_callback" {
@@ -322,7 +327,16 @@ pub(crate) fn classify(
             .as_deref()
             .is_some_and(|text| text.contains(&mention))
     };
-    let directed = |message: &WireMessage| mentions_bot(message) || policy.matches_pattern(message);
+    let in_dione_thread = |message: &WireMessage| {
+        message
+            .thread_ts
+            .as_deref()
+            .and_then(|thread| SlackTs::parse(thread.to_owned()).ok())
+            .is_some_and(|thread| posted_in(&channel_id, &thread))
+    };
+    let directed = |message: &WireMessage| {
+        mentions_bot(message) || policy.matches_pattern(message) || in_dione_thread(message)
+    };
     let subtype = event.subtype.as_deref();
     let (message, message_ts, revision, text) = match event.kind.as_str() {
         "app_mention" if free_response => return Err(Skip::DuplicateMention),
@@ -337,11 +351,11 @@ pub(crate) fn classify(
         }
         "message" if POSTED_SUBTYPES.contains(&subtype) => {
             // A posted `@` mention is admitted from its `app_mention`, so in a
-            // mention-only channel only a configured pattern directs the
-            // `message` copy.
+            // mention-only channel only a configured pattern or a thread
+            // Dione posted in directs the `message` copy.
             if !direct
                 && !free_response
-                && (mentions_bot(&event.message) || !policy.matches_pattern(&event.message))
+                && (mentions_bot(&event.message) || !directed(&event.message))
             {
                 return Err(Skip::NotDirected);
             }

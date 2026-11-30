@@ -157,6 +157,21 @@ message that matched. A message that also `@` mentions Dione is admitted
 once, from its `app_mention`. Free-response channels and DMs admit every
 message already.
 
+### Replies in Dione's threads
+
+On Discord, a reply to the construct's message is directed at it. Slack
+threads have no reply target, so on Slack a message in a thread Dione has
+posted in is directed instead. In a mention-only channel, a new message from
+a sender the channel admits, in a thread where Dione has replied, is admitted
+as a `mention` without an `@` mention, and so are edits and deletions of such
+a message.
+
+Dione records each thread when `slack_reply` posts its first chunk there, in
+`slack-threads.json` in the state directory, keyed by workspace, channel, and
+the thread's root `thread_ts`. The record survives restarts. It keeps the
+4096 threads Dione posted in most recently. Admission reads only this record:
+Dione never reads the thread from Slack before it acknowledges an event.
+
 ## Private conversations
 
 A Dione process gives the host one context: one bound Codex thread, one OMP
@@ -206,9 +221,9 @@ Dione admits an event only when all of these hold:
   and the sender belongs to the same workspace, unless `external_users` is
   `"allow_listed"`.
 - Dione did not write it.
-- It is a DM, a mention or a `[mentions]` pattern match in a channel listed
-  in `allowed_channels`, or any message in a channel listed in
-  `free_response_channels`.
+- It is a DM; a mention, a `[mentions]` pattern match, or a message in a
+  thread Dione posted in, in a channel listed in `allowed_channels`; or any
+  message in a channel listed in `free_response_channels`.
 - The sender is not in `ignore_from`. In a channel with a
   `[[slack.channels]]` `allow_from`, the sender is on it. In another allowed
   channel, the sender is a person from the installing workspace, or a bot or

@@ -1,0 +1,128 @@
+//! The Slack threads Dione has posted in, kept across restarts.
+//!
+//! Discord treats a reply to the construct's message as directed at it.
+//! Slack threads are flat, so a message in a thread Dione has posted in is
+//! directed instead. Admission reads this record, never the thread itself,
+//! so it adds no Web API call before the acknowledgement.
+
+use super::{SlackChannelId, SlackTeamId, SlackTs};
+use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{collections::VecDeque, io, sync::Mutex};
+
+const FILE_NAME: &str = "slack-threads.json";
+/// The most threads kept. Posting in one more forgets the thread Dione
+/// posted in least recently.
+const MAX_THREADS: usize = 4096;
+
+/// One thread, keyed by installation, channel and root `thread_ts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlackThread {
+    pub(crate) team_id: SlackTeamId,
+    pub(crate) channel_id: SlackChannelId,
+    pub(crate) thread_ts: SlackTs,
+}
+
+/// The durable record, oldest post first.
+pub(crate) struct SlackThreads {
+    path: Utf8PathBuf,
+    capacity: usize,
+    known: Mutex<VecDeque<SlackThread>>,
+    writes: tokio::sync::Mutex<()>,
+}
+
+impl SlackThreads {
+    /// Loads the record from the state directory. A missing file is empty.
+    pub(crate) async fn load(state_dir: &Utf8Path) -> io::Result<Self> {
+        Self::load_keeping(state_dir, MAX_THREADS).await
+    }
+
+    async fn load_keeping(state_dir: &Utf8Path, capacity: usize) -> io::Result<Self> {
+        let path = state_dir.join(FILE_NAME);
+        let known = match tokio::fs::read(&path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => VecDeque::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            capacity,
+            known: Mutex::new(known),
+            writes: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Whether Dione has posted in this thread.
+    pub(crate) fn contains(&self, thread: &SlackThread) -> bool {
+        self.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(thread)
+    }
+
+    /// Records a thread Dione posted in, and writes the record durably.
+    pub(crate) async fn record(&self, thread: SlackThread) -> io::Result<()> {
+        let _write = self.writes.lock().await;
+        let bytes = {
+            let mut known = self
+                .known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if known.back() == Some(&thread) {
+                return Ok(());
+            }
+            known.retain(|existing| existing != &thread);
+            known.push_back(thread);
+            while known.len() > self.capacity {
+                known.pop_front();
+            }
+            serde_json::to_vec(&*known)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        };
+        let temporary = self.path.with_extension("json.tmp");
+        let mut file = tokio::fs::File::create(&temporary).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, &bytes).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&temporary, &self.path).await?;
+        if let Some(directory) = self.path.parent() {
+            tokio::fs::File::open(directory).await?.sync_all().await?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(ts: &str) -> SlackThread {
+        SlackThread {
+            team_id: "T1".parse().unwrap(),
+            channel_id: "C1".parse().unwrap(),
+            thread_ts: ts.parse().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_threads_survive_a_reload_and_the_oldest_is_forgotten_first() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let threads = SlackThreads::load_keeping(dir, 3).await.unwrap();
+        assert!(!threads.contains(&thread("1.1")));
+        for ts in ["1.1", "2.1", "3.1", "1.1", "4.1"] {
+            threads.record(thread(ts)).await.unwrap();
+        }
+
+        let reloaded = SlackThreads::load_keeping(dir, 3).await.unwrap();
+        assert!(reloaded.contains(&thread("1.1")));
+        assert!(!reloaded.contains(&thread("2.1")));
+        assert!(reloaded.contains(&thread("3.1")));
+        assert!(reloaded.contains(&thread("4.1")));
+        let mut elsewhere = thread("2.1");
+        elsewhere.channel_id = "C2".parse().unwrap();
+        assert!(!reloaded.contains(&elsewhere));
+    }
+}

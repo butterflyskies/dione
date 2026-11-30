@@ -38,7 +38,7 @@ fn direct(user: &str) -> Value {
 }
 
 fn run(event: Value) -> Result<SlackMessage, Skip> {
-    classify(&installation(), &policy(), &callback(event))
+    classify(&installation(), &policy(), &|_, _| false, &callback(event))
 }
 
 #[test]
@@ -92,13 +92,13 @@ fn unknown_senders_channels_workspaces_and_bots_are_denied() {
     let mut other = callback(mention("UALLOWED", "C1"));
     other.team_id = "T2".into();
     assert_eq!(
-        classify(&installation(), &policy(), &other),
+        classify(&installation(), &policy(), &|_, _| false, &other),
         Err(Skip::OtherWorkspace)
     );
     let mut shared = callback(mention("UALLOWED", "C1"));
     shared.is_ext_shared_channel = Some(true);
     assert_eq!(
-        classify(&installation(), &policy(), &shared),
+        classify(&installation(), &policy(), &|_, _| false, &shared),
         Err(Skip::SharedChannel)
     );
     let mut same_team = mention("UALLOWED", "C1");
@@ -202,7 +202,12 @@ fn only_the_direct_message_user_is_admitted_in_dms() {
     let mut none = policy();
     none.direct_message_user = None;
     assert_eq!(
-        classify(&installation(), &none, &callback(direct("UALLOWED"))),
+        classify(
+            &installation(),
+            &none,
+            &|_, _| false,
+            &callback(direct("UALLOWED"))
+        ),
         Err(Skip::UnknownSender)
     );
 }
@@ -267,7 +272,7 @@ fn with(change: impl FnOnce(&mut SlackPolicy)) -> SlackPolicy {
 }
 
 fn run_with(policy: &SlackPolicy, event: Value) -> Result<SlackMessage, Skip> {
-    classify(&installation(), policy, &callback(event))
+    classify(&installation(), policy, &|_, _| false, &callback(event))
 }
 
 #[test]
@@ -386,10 +391,10 @@ fn external_users_admit_listed_slack_connect_traffic_only_when_allowed() {
     let mut shared = callback(mention("UALLOWED", "C1"));
     shared.is_ext_shared_channel = Some(true);
     assert_eq!(
-        classify(&installation(), &policy(), &shared),
+        classify(&installation(), &policy(), &|_, _| false, &shared),
         Err(Skip::SharedChannel)
     );
-    assert!(classify(&installation(), &external, &shared).is_ok());
+    assert!(classify(&installation(), &external, &|_, _| false, &shared).is_ok());
     let mut guest = mention("UALLOWED", "C1");
     guest["user_team"] = json!("T2");
     assert_eq!(run(guest.clone()), Err(Skip::ExternalSender));
@@ -400,7 +405,7 @@ fn external_users_admit_listed_slack_connect_traffic_only_when_allowed() {
     let mut other = callback(mention("UALLOWED", "C1"));
     other.team_id = "T2".into();
     assert_eq!(
-        classify(&installation(), &external, &other),
+        classify(&installation(), &external, &|_, _| false, &other),
         Err(Skip::OtherWorkspace)
     );
 }
@@ -488,4 +493,60 @@ fn event_time_is_shown_in_the_configured_timezone() {
         message.occurred_at(&utc).to_string(),
         "2023-11-14T22:13:20.000100+00:00"
     );
+}
+
+#[test]
+fn a_message_in_a_thread_dione_posted_in_is_directed() {
+    let dione_thread = |channel: &SlackChannelId, thread: &SlackTs| {
+        channel.as_str() == "C1" && thread.as_str() == "1600000000.000001"
+    };
+    let classify_in =
+        |event: Value| classify(&installation(), &policy(), &dione_thread, &callback(event));
+    let mut reply = plain("USTRANGER", "C1", "thanks");
+    reply["thread_ts"] = json!("1600000000.000001");
+    let admitted = classify_in(reply.clone()).unwrap();
+    assert_eq!(admitted.surface, SlackSurface::Mention);
+    assert_eq!(admitted.thread_ts.as_str(), "1600000000.000001");
+    assert_eq!(run(reply.clone()), Err(Skip::NotDirected));
+
+    let mut other_thread = reply.clone();
+    other_thread["thread_ts"] = json!("1600000000.000002");
+    assert_eq!(classify_in(other_thread), Err(Skip::NotDirected));
+    let mut other_channel = reply.clone();
+    other_channel["channel"] = json!("C9");
+    assert_eq!(classify_in(other_channel), Err(Skip::NotDirected));
+    assert_eq!(
+        classify_in(plain("USTRANGER", "C1", "chatter")),
+        Err(Skip::NotDirected)
+    );
+    // A mention in the thread is admitted once, from its `app_mention`.
+    let mut mentioned = reply.clone();
+    mentioned["text"] = json!("<@UBOT> thanks");
+    assert_eq!(classify_in(mentioned), Err(Skip::NotDirected));
+    let mut ignored = reply;
+    ignored["user"] = json!("UIGNORED");
+    let ignoring = with(|policy| policy.ignore_from = ["UIGNORED".parse().unwrap()].into());
+    assert_eq!(
+        classify(
+            &installation(),
+            &ignoring,
+            &dione_thread,
+            &callback(ignored)
+        ),
+        Err(Skip::IgnoredSender)
+    );
+
+    let edit = classify_in(json!({
+        "type":"message","subtype":"message_changed","channel":"C1","channel_type":"channel",
+        "message":{"user":"USTRANGER","text":"thanks!","ts":"1.1","thread_ts":"1600000000.000001","edited":{"ts":"2.2"}},
+        "previous_message":{"user":"USTRANGER","text":"thanks","ts":"1.1","thread_ts":"1600000000.000001"}
+    }))
+    .unwrap();
+    assert_eq!(edit.text, "thanks!");
+    let deleted = classify_in(json!({
+        "type":"message","subtype":"message_deleted","channel":"C1","channel_type":"channel",
+        "deleted_ts":"1.1","previous_message":{"user":"USTRANGER","text":"thanks","ts":"1.1","thread_ts":"1600000000.000001"}
+    }))
+    .unwrap();
+    assert_eq!(deleted.revision, SlackRevision::Deleted);
 }

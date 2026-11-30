@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.14]
+
+### Added
+
+- A message in a Slack thread Dione has posted in is directed at Dione, as a
+  reply to the construct's message is on Discord (#821). Dione records each
+  thread when `slack_reply` posts there, in `slack-threads.json` in the state
+  directory, and reads only that record before acknowledging an event.
+
 ## [0.88.1-slack.13]
 
 ### Changed
