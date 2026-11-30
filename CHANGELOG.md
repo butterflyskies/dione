@@ -5,256 +5,93 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.88.1-slack.17]
-
-### Changed
-
-- A held Slack reply that `no_rly` or `rephrase` releases resumes when it only
-  partly posts, as on Discord (#821). The handle stays live and records the
-  posted chunks and the text of each unsent one; the next `no_rly` posts only
-  the unsent chunks, so no chunk Slack accepted posts twice.
-
-## [0.88.1-slack.16]
-
-### Added
-
-- `[slack] dm_policy` takes Discord's `queue`, `drop` and `disabled` values
-  (#821). `queue`, the default as on Discord, records a new DM from an
-  unknown sender in the shared access-request queue and DMs the
-  `[slack] admins`, under the `[access_requests]` limits and cooldown.
-  `disabled` turns DMs off, as an empty `direct_message_users` does.
-- `list_access_requests`, `approve_access` and `deny_access` handle Slack
-  requests, which carry `"platform": "slack"` and a Slack `user_id`.
-  Approving a Slack user makes them the seat's DM user; it is refused, with a
-  message to run a separate Dione, when the seat already has one (#807).
-
-### Changed
-
-- Listed access requests carry a `platform` field.
-
-## [0.88.1-slack.15]
-
-### Added
-
-- `[delivery] delivery_delay_ms` and a `[[slack.channels]]` entry's
-  `delivery_delay_ms` override now delay Slack events, batched per
-  conversation as Discord's delivery buffer batches a channel (#821). Dione
-  still commits and acknowledges each event at once; the resident inbox holds
-  it from the host until the window closes, and stores the release time so a
-  restart keeps the hold. Teams events are never held.
-
-## [0.88.1-slack.14]
-
-### Added
-
-- A message in a Slack thread Dione has posted in is directed at Dione, as a
-  reply to the construct's message is on Discord (#821). Dione records each
-  thread when `slack_reply` posts there, in `slack-threads.json` in the state
-  directory, and reads only that record before acknowledging an event.
-
-## [0.88.1-slack.13]
-
-### Changed
-
-- Slack channel senders follow Discord's rules (#821). An allowed channel
-  answers every person in the installing workspace unless its
-  `[[slack.channels]]` `allow_from` names senders; that list then admits its
-  senders on its own, whether or not `allowed_users` lists them. DMs still
-  need `direct_message_users`, and an external sender must still be listed.
-- A bot is answered when its Slack user ID is in `allowed_users`, `admins` or
-  the channel's `allow_from`, as Discord admits a listed bot (#821).
-
-### Removed
-
-- `[slack] allowed_bots`. List the bot's user ID in `allowed_users` instead.
-
-## [0.88.1-slack.12]
-
-### Added
-
-- Slack events carry the sender's display name in `meta.user`, in Discord's
-  `ID=name` form (#810). Dione reads it from the event's `user_profile`, or
-  looks it up with `users.info` and caches it for an hour. The app manifest
-  gains the `users:read` scope; without a name, `user` is left out.
-
-## [0.88.1-slack.11]
-
-### Added
-
-- `slack_reply` takes `no_rly_hooks`, which bypasses named pre-send hooks as on
-  Discord's `reply` (#810). Every bypass is audited.
-- Slack sends write the contradictionary diary records Discord sends write
-  (#810): `log` and `celebrate` hits on a sent reply, and the override when
-  `no_rly` releases a held one. A rephrased replacement keeps its `auto`
-  records.
-- `[slack] text_chunk_limit` (default and maximum 40000) and `chunk_mode` split
-  a long reply into several thread messages, as Discord splits one, instead of
-  refusing text over 40000 characters (#810). A partial send reports the
-  posted chunks and `unsent_chunks`.
-- Slack Web API calls honor `Retry-After` (#810): Dione waits and retries a
-  429 up to three times, and holds later calls of the same method until the
-  wait ends. A wait over 30 seconds fails at once.
-
-## [0.88.1-slack.10]
-
-### Added
-
-- The top-level `[rate_limit]` now limits Slack senders too (#810), per sender
-  and channel, and reloads with the config. A new message over the limit is
-  acknowledged and dropped, as on Discord. Edits and deletions are not
-  limited.
-
-### Changed
-
-- A Slack event's `timestamp` is when the post, edit, or deletion happened,
-  from the event's `event_ts`, in the top-level `timezone` (#810). It was the
-  admission time in UTC.
-
-## [0.88.1-slack.9]
-
-### Added
-
-- Slack carries Dione's access settings over from Discord (#810). `[slack]`
-  gains `ignore_from`, a blocklist that overrides every other list;
-  `[[slack.channels]]` with `allow_from`, which narrows one allowed channel to
-  the users it lists; `allowed_bots`, which admits bots by `bot_id`; and
-  `external_users`, whose default `"deny"` keeps today's Slack Connect denial
-  and whose `"allow_listed"` admits listed shared channels and external
-  senders. The top-level `[mentions] patterns` now direct a Slack channel
-  message at Dione without an `@` mention.
-
-### Changed
-
-- Slack rereads `[slack]` when `config.toml` changes, as Discord does, so
-  admission and reply rechecks use the new lists without a restart. A reload
-  that would admit DMs from two users keeps the previous Slack policy and
-  logs an error.
-
-## [0.88.1-slack.8]
-
-### Fixed
-
-- `slack_reply` runs the contradictionary and the pre-send hooks before it
-  posts (#808), as the Discord `reply` tool does. A block-tier match holds the
-  reply in the shared consent gate and posts nothing until `no_rly` or
-  `rephrase` sends it to the same thread. A halting hook posts nothing.
-  `auto` rewrites apply before the send.
-
-## [0.88.1-slack.7]
-
-### Changed
-
-- Slack admits DMs from at most one user per Dione process (#807). Every host
-  gives a process one context, and the design forbids putting two users'
-  private conversations into it. The new `[slack] direct_message_users` names
-  that user and defaults to every allowed user and admin. If it covers more
-  than one user, Slack refuses to start with an error that names them, so a
-  config with two allowed users must now set it. An empty list turns DMs off.
-  Reply handles for a DM recheck the DM user. Channel mentions are unchanged.
-  `docs/slack.md` describes running one seat per DM user.
-
-## [0.88.1-slack.6]
-
-### Fixed
-
-- Slack no longer acknowledges an event whose inbox write is visible but not
-  confirmed durable (#809). Slack redelivers it, and the inbox admits it once,
-  as Teams does.
-
-## [0.88.1-slack.5]
-
-### Added
-
-- `[slack] free_response_channels` (#806). In a listed channel, Dione admits
-  every new, edited or deleted message from an allowed user without a mention,
-  and admits a mention once, from its `message` event. Every entry must also
-  be in `allowed_channels`, or the config fails to load. Other channels stay
-  mention-only, and DMs are unchanged.
-
-## [0.88.1-slack.4]
-
-### Added
-
-- Claude Code mode accepts Slack and Teams events (#797). With either one
-  enabled, Dione stores admitted events in `claude-inbox.json` and writes them
-  to Claude Code as `notifications/claude/channel` after
-  `notifications/initialized`, oldest first, with string `meta` values. An
-  event is settled once its stdout write succeeds. After a restart, the next
-  process on the same state directory replays what is left, and a Slack retry
-  of a stored event is a duplicate. A second Dione on the same state
-  directory fails at startup. `docs/slack.md` covers backlog ownership,
-  reply-handle expiry on replay, and silent drops when channels are off.
-- Library API: `HarnessSessionErrorKind::Claude` reports a Claude inbox that
-  could not open or whose delivery failed.
-
-## [0.88.1-slack.3]
-
-### Changed
-
-- Slack and Teams hand events to Codex and OMP through one resident inbox
-  contract (#796, design in `docs/design/resident-inbox.md`). Each platform
-  builds one event, and each host stores and renders it. Neither side names
-  the other.
-- Teams on Codex now sends the receive time as the meta key `timestamp`, not
-  `ts`. Teams on OMP and Slack on both hosts already used `timestamp`. Frames
-  already queued in `codex-inbox.json` keep `ts`, so a Codex inbox can hold
-  both spellings until it drains.
-- OMP writes `omp-inbox.json` version 2, which stores the shared event. It
-  still reads version 1, so pending Teams entries from an earlier release
-  replay after the upgrade. Version 1 is never written again.
-- Teams checks an activity's channel and body before it mints reply
-  authority. An activity that no host can store returns `503` and leaves no
-  authority behind.
-- The Codex replay-capacity error now reads "resident replay-identity
-  capacity is full", because Slack reaches it too.
-- Breaking library API: `dione::composition`, `dione::slack::delivery` and
-  `dione::teams::delivery` are removed, with `SlackDelivery`,
-  `SlackDeliveryError`, `TeamsDelivery` and `TeamsDeliveryError`.
-  `HarnessSession::codex_admission` is removed. `TeamsResidentBridge::new`
-  and `new_durable` are no longer public.
-  `HarnessSessionErrorKind::TeamsUnavailable` is now `ResidentUnavailable`,
-  with the same message. `TeamsRuntimeErrorKind` variants that carried
-  `TeamsDeliveryError` now carry the resident inbox error, and the new
-  `EventShape` variant reports an activity no host can store.
-
-## [0.88.1-slack.2]
-
-### Changed
-
-- Breaking OMP control surface: give the saved-session bridge provider-neutral
-  names, since it carries Slack events as well as Teams (#789). The private
-  controls `teams_bind_session`, `teams_check_session`,
-  `teams_recover_session`, `teams_unbind_session` and `teams_ack_event` are now
-  `resident_bind_session`, `resident_check_session`,
-  `resident_recover_session`, `resident_unbind_session` and
-  `resident_ack_event`. The bundled OMP extension now reads
-  `DIONE_RESIDENT_CONTROL_SOCKET` and `DIONE_RESIDENT_SESSION_STORAGE` in place
-  of `DIONE_TEAMS_CONTROL_SOCKET` and `DIONE_TEAMS_SESSION_STORAGE`. Rename
-  both variables in the OMP host environment, and upgrade Dione and the
-  extension together. There are no aliases for the old names. Saved receipts
-  keep their `dione.teams.receipt` type.
-
-## [0.88.1-slack.1]
+## [0.89.0]
 
 ### Added
 
 - Slack provider over Socket Mode (#785). Setting `SLACK_APP_TOKEN` and
-  `SLACK_BOT_TOKEN` connects one workspace. Dione answers mentions in
-  `[slack] allowed_channels` and DMs from `allowed_users` and `admins`, and
-  denies unknown senders, other workspaces, Slack Connect channels and
-  senders, and bot messages. Admitted events enter the Codex or OMP durable
-  inbox before their envelope is acknowledged. Edits and deletions arrive as
-  separate revisions of the same message.
-- `slack_reply` posts in the event's thread through a sealed reply handle that
-  fixes its destination, and `slack_read_thread` reads that thread. Both
-  recheck the current policy on each call. See [Slack](docs/slack.md).
-- The OMP extension delivers and acknowledges Slack events through the same
-  saved-session receipts as Teams. Teams receipt keys are unchanged.
+  `SLACK_BOT_TOKEN` connects one workspace. Admitted events enter the host's
+  durable inbox before their envelope is acknowledged, and Slack redelivers an
+  event whose inbox write is not confirmed durable (#809). Edits and deletions
+  arrive as separate revisions of the same message. Events carry the sender's
+  display name in `meta.user` in Discord's `ID=name` form, so the app manifest
+  needs the `users:read` scope (#810). See [Slack](docs/slack.md).
+- Slack follows Discord's access rules (#810, #821). An allowed channel
+  answers every person in the installing workspace unless its
+  `[[slack.channels]]` `allow_from` names senders; that list then admits its
+  senders on its own. `ignore_from` overrides every other list. A bot is
+  answered when its user ID is in `allowed_users`, `admins` or the channel's
+  `allow_from`. `external_users` defaults to `"deny"` for Slack Connect
+  channels and senders; `"allow_listed"` admits listed ones. The top-level
+  `[mentions] patterns`, `[rate_limit]`, `[delivery] delivery_delay_ms` (and a
+  channel's override) and `timezone` apply to Slack. A message in a thread
+  Dione has posted in is directed at Dione, as a reply is on Discord.
+  `[slack] free_response_channels` admits every message in a listed channel
+  without a mention (#806). `[slack]` rereads when `config.toml` changes.
+- Slack admits DMs from at most one user per Dione process (#807), because a
+  host gives a process one context. `[slack] direct_message_users` names that
+  user and defaults to every allowed user and admin; if it covers more than
+  one user, Slack refuses to start and names them. `[slack] dm_policy` takes
+  Discord's `queue` (default), `drop` and `disabled` values (#821). `queue`
+  records an unknown sender's DM in the shared access-request queue, where
+  `list_access_requests`, `approve_access` and `deny_access` handle it; listed
+  requests now carry a `platform` field.
+- `slack_reply` posts in the event's thread through a sealed reply handle, and
+  `slack_read_thread` reads that thread; both recheck the current policy on
+  each call. `slack_reply` runs the contradictionary and pre-send hooks as
+  Discord's `reply` does (#808, #810): a block-tier match holds the reply in
+  the shared consent gate until `no_rly` or `rephrase`, `no_rly_hooks`
+  bypasses named hooks with an audit record, and the diary records match
+  Discord's. `[slack] text_chunk_limit` (default and maximum 40000) and
+  `chunk_mode` split a long reply; a held reply that only partly posts resumes
+  with just its unsent chunks (#821). Web API calls honor `Retry-After`.
+- Claude Code mode accepts Slack and Teams events (#797). Dione stores them in
+  `claude-inbox.json` and writes them as `notifications/claude/channel` after
+  `notifications/initialized`, oldest first; a restart on the same state
+  directory replays what is left, and a second Dione there fails at startup.
+  Library API: `HarnessSessionErrorKind::Claude`.
 
 ### Changed
 
 - Dione starts without a Discord token when Teams or Slack is enabled, and
   then removes the Discord tools.
+- Slack and Teams hand events to Codex and OMP through one resident inbox
+  contract (#796, design in `docs/design/resident-inbox.md`). Teams on Codex
+  now sends the receive time as the meta key `timestamp`, not `ts`; frames
+  already queued keep `ts` until the inbox drains. OMP writes
+  `omp-inbox.json` version 2 and still reads version 1. A Teams activity that
+  no host can store returns `503` and mints no reply authority. The Codex
+  replay-capacity error now reads "resident replay-identity capacity is full".
+- Breaking OMP control surface (#789): the private controls
+  `teams_bind_session`, `teams_check_session`, `teams_recover_session`,
+  `teams_unbind_session` and `teams_ack_event` are now `resident_*`, and the
+  bundled OMP extension reads `DIONE_RESIDENT_CONTROL_SOCKET` and
+  `DIONE_RESIDENT_SESSION_STORAGE` in place of `DIONE_TEAMS_CONTROL_SOCKET`
+  and `DIONE_TEAMS_SESSION_STORAGE`. Rename both variables in the OMP host
+  environment and upgrade Dione and the extension together; there are no
+  aliases. Saved receipts keep their `dione.teams.receipt` type.
+- Breaking library API (#796): `dione::composition`,
+  `dione::slack::delivery` and `dione::teams::delivery` are removed, with
+  `SlackDelivery`, `SlackDeliveryError`, `TeamsDelivery` and
+  `TeamsDeliveryError`. `HarnessSession::codex_admission` is removed, and
+  `TeamsResidentBridge::new` and `new_durable` are no longer public.
+  `HarnessSessionErrorKind::TeamsUnavailable` is now `ResidentUnavailable`.
+  `TeamsRuntimeErrorKind` variants that carried `TeamsDeliveryError` now carry
+  the resident inbox error, and the new `EventShape` variant reports an
+  activity no host can store.
+
+### Removed
+
+- `[slack] allowed_bots`, which only pre-release `slack` builds had. List the
+  bot's user ID in `allowed_users` instead (#821).
+
+## [0.88.1]
+
+### Removed
+
+- Remove the unwired receipt-gate lab fixture (#216) and its self-contained
+  tests. Nothing called it. Active Discord verification and consent gates are
+  unchanged.
 
 ## [0.88.0]
 
