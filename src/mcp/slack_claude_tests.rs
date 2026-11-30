@@ -6,7 +6,7 @@ use crate::{
     slack::{
         SlackBridge,
         runtime::run_socket_mode,
-        test_support::{FakeSlack, accept, direct, envelope, hello, next_ack, policy},
+        test_support::{FakeSlack, accept, direct, envelope, fixed_policy, hello, next_ack},
     },
 };
 use futures_util::SinkExt;
@@ -27,7 +27,7 @@ async fn slack_dm_reaches_claude_after_initialized_and_a_retry_writes_nothing() 
     let bridge = Arc::new(
         SlackBridge::connect(
             slack.api(),
-            policy(),
+            fixed_policy(),
             &path,
             crate::delivery::Inbox::new(inbox.admission()),
         )

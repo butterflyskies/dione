@@ -15,6 +15,7 @@ fn policy() -> SlackPolicy {
         allowed_users: ["UALLOWED".parse().unwrap()].into(),
         admins: ["UADMIN".parse().unwrap()].into(),
         direct_message_user: Some("UALLOWED".parse().unwrap()),
+        ..SlackPolicy::default()
     }
 }
 
@@ -49,6 +50,7 @@ fn allowed_mention_and_dm_are_admitted_with_their_thread_root() {
             team_id: "T1".parse().unwrap(),
             channel_id: "C1".parse().unwrap(),
             user_id: "UALLOWED".parse().unwrap(),
+            bot_id: None,
             surface: SlackSurface::Mention,
             message_ts: "1700000000.000100".parse().unwrap(),
             thread_ts: "1700000000.000100".parse().unwrap(),
@@ -260,4 +262,163 @@ fn a_mention_in_a_free_response_channel_is_admitted_once() {
         run(mention("UALLOWED", "CFREE")),
         Err(Skip::DuplicateMention)
     );
+}
+
+fn with(change: impl FnOnce(&mut SlackPolicy)) -> SlackPolicy {
+    let mut policy = policy();
+    change(&mut policy);
+    policy
+}
+
+fn run_with(policy: &SlackPolicy, event: Value) -> Result<SlackMessage, Skip> {
+    classify(&installation(), policy, &callback(event))
+}
+
+#[test]
+fn ignore_from_overrides_every_list_and_revokes_replies() {
+    let admitted = run(mention("UADMIN", "C1")).unwrap().destination();
+    let ignoring = with(|policy| {
+        policy.ignore_from = ["UADMIN".parse().unwrap(), "UALLOWED".parse().unwrap()].into();
+    });
+    assert_eq!(
+        run_with(&ignoring, mention("UADMIN", "C1")),
+        Err(Skip::IgnoredSender)
+    );
+    assert_eq!(
+        run_with(&ignoring, plain("UALLOWED", "CFREE", "hi")),
+        Err(Skip::IgnoredSender)
+    );
+    assert_eq!(
+        run_with(&ignoring, direct("UALLOWED")),
+        Err(Skip::IgnoredSender)
+    );
+    assert!(!ignoring.admits_destination(&admitted));
+    assert!(policy().admits_destination(&admitted));
+}
+
+#[test]
+fn a_channel_allow_from_admits_only_its_senders_there() {
+    let narrowed = with(|policy| {
+        policy.channel_allow_from =
+            [("C1".parse().unwrap(), ["UADMIN".parse().unwrap()].into())].into();
+    });
+    let allowed_mention = run(mention("UALLOWED", "C1")).unwrap().destination();
+    assert_eq!(
+        run_with(&narrowed, mention("UALLOWED", "C1")),
+        Err(Skip::UnknownSender)
+    );
+    assert!(run_with(&narrowed, mention("UADMIN", "C1")).is_ok());
+    assert!(run_with(&narrowed, plain("UALLOWED", "CFREE", "hi")).is_ok());
+    assert!(run_with(&narrowed, direct("UALLOWED")).is_ok());
+    assert!(!narrowed.admits_destination(&allowed_mention));
+}
+
+fn patterns() -> SlackPolicy {
+    with(|policy| {
+        policy.mention_patterns = Some(regex::RegexSet::new([r"(?i)\bdione\b"]).unwrap());
+    })
+}
+
+#[test]
+fn a_mention_pattern_directs_an_unmentioned_channel_message() {
+    let named = run_with(&patterns(), plain("UALLOWED", "C1", "Dione, status?")).unwrap();
+    assert_eq!(named.surface, SlackSurface::Mention);
+    assert_eq!(named.revision, SlackRevision::Posted);
+    assert_eq!(named.text, "Dione, status?");
+    assert_eq!(
+        run(plain("UALLOWED", "C1", "Dione, status?")),
+        Err(Skip::NotDirected)
+    );
+    assert_eq!(
+        run_with(&patterns(), plain("UALLOWED", "C1", "chatter")),
+        Err(Skip::NotDirected)
+    );
+    assert_eq!(
+        run_with(&patterns(), plain("USTRANGER", "C1", "dione?")),
+        Err(Skip::UnknownSender)
+    );
+    // An `@` mention that also matches arrives once, from its `app_mention`.
+    let both = "<@UBOT> dione";
+    let mut app_mention = mention("UALLOWED", "C1");
+    app_mention["text"] = json!(both);
+    let admitted: Vec<_> = [app_mention, plain("UALLOWED", "C1", both)]
+        .into_iter()
+        .filter_map(|event| run_with(&patterns(), event).ok())
+        .collect();
+    assert_eq!(admitted.len(), 1);
+
+    let edit = run_with(
+        &patterns(),
+        json!({
+            "type":"message","subtype":"message_changed","channel":"C1","channel_type":"channel",
+            "message":{"user":"UALLOWED","text":"never mind","ts":"1.1","edited":{"ts":"2.2"}},
+            "previous_message":{"user":"UALLOWED","text":"dione?","ts":"1.1"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(edit.text, "never mind");
+    let deleted = run_with(
+        &patterns(),
+        json!({
+            "type":"message","subtype":"message_deleted","channel":"C1","channel_type":"channel",
+            "deleted_ts":"1.1","previous_message":{"user":"UALLOWED","text":"dione?","ts":"1.1"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(deleted.revision, SlackRevision::Deleted);
+}
+
+#[test]
+fn external_users_admit_listed_slack_connect_traffic_only_when_allowed() {
+    let external = with(|policy| policy.external_users = SlackExternalUsers::AllowListed);
+    let mut shared = callback(mention("UALLOWED", "C1"));
+    shared.is_ext_shared_channel = Some(true);
+    assert_eq!(
+        classify(&installation(), &policy(), &shared),
+        Err(Skip::SharedChannel)
+    );
+    assert!(classify(&installation(), &external, &shared).is_ok());
+    let mut guest = mention("UALLOWED", "C1");
+    guest["user_team"] = json!("T2");
+    assert_eq!(run(guest.clone()), Err(Skip::ExternalSender));
+    assert!(run_with(&external, guest).is_ok());
+    let mut stranger = mention("USTRANGER", "C1");
+    stranger["user_team"] = json!("T2");
+    assert_eq!(run_with(&external, stranger), Err(Skip::UnknownSender));
+    let mut other = callback(mention("UALLOWED", "C1"));
+    other.team_id = "T2".into();
+    assert_eq!(
+        classify(&installation(), &external, &other),
+        Err(Skip::OtherWorkspace)
+    );
+}
+
+#[test]
+fn allowed_bots_are_admitted_by_bot_id_and_others_stay_denied() {
+    let bots = with(|policy| policy.allowed_bots = ["B1".parse().unwrap()].into());
+    let mut listed = plain("UHELPER", "CFREE", "build passed");
+    listed["bot_id"] = json!("B1");
+    assert_eq!(run(listed.clone()), Err(Skip::BotMessage));
+    let admitted = run_with(&bots, listed.clone()).unwrap();
+    assert_eq!(admitted.user_id.as_str(), "UHELPER");
+    assert_eq!(admitted.bot_id, Some("B1".parse().unwrap()));
+    assert!(!admitted.is_admin);
+    assert!(bots.admits_destination(&admitted.destination()));
+    assert!(!policy().admits_destination(&admitted.destination()));
+
+    let mut legacy = listed.clone();
+    legacy["subtype"] = json!("bot_message");
+    assert!(run_with(&bots, legacy.clone()).is_ok());
+    legacy.as_object_mut().unwrap().remove("user");
+    assert_eq!(run_with(&bots, legacy), Err(Skip::BotMessage));
+
+    let mut unlisted = listed.clone();
+    unlisted["bot_id"] = json!("B2");
+    assert_eq!(run_with(&bots, unlisted), Err(Skip::BotMessage));
+    let mut own = listed;
+    own["user"] = json!("UBOT");
+    assert_eq!(run_with(&bots, own), Err(Skip::OwnMessage));
+    let mut bot_dm = direct("UHELPER");
+    bot_dm["bot_id"] = json!("B1");
+    assert_eq!(run_with(&bots, bot_dm), Err(Skip::BotMessage));
 }

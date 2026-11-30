@@ -1,7 +1,7 @@
 //! The Slack bridge: Socket Mode intake, resident admission, and handle-bound replies.
 
 use super::{
-    SlackInstallation, SlackPolicy, SlackReplyHandle, SlackTs,
+    SlackInstallation, SlackPolicySource, SlackReplyHandle, SlackTs,
     api::{SlackApi, SlackApiError, ThreadMessage},
     event::{SlackDestination, classify},
     reply_handle::{SlackReplyHandleError, SlackReplyKey},
@@ -52,7 +52,7 @@ pub struct SlackReplyReceipt {
 pub struct SlackBridge {
     api: Arc<SlackApi>,
     installation: SlackInstallation,
-    policy: SlackPolicy,
+    policy: SlackPolicySource,
     key: SlackReplyKey,
     inbox: Inbox,
     sends: TaskTracker,
@@ -62,18 +62,19 @@ impl SlackBridge {
     /// Confirms the bot token's installation and loads the reply key.
     pub(crate) async fn connect(
         api: SlackApi,
-        policy: SlackPolicy,
+        policy: SlackPolicySource,
         state_dir: &Utf8Path,
         inbox: Inbox,
     ) -> Result<Self, SlackRuntimeError> {
         let installation = api.auth_test().await?;
         let key = SlackReplyKey::load_or_create(state_dir)?;
+        let current = policy.current();
         tracing::info!(
             team_id = %installation.team_id,
             bot_user_id = %installation.bot_user_id,
-            allowed_channels = policy.allowed_channels.len(),
-            allowed_users = policy.allowed_users.len(),
-            admins = policy.admins.len(),
+            allowed_channels = current.allowed_channels.len(),
+            allowed_users = current.allowed_users.len(),
+            admins = current.admins.len(),
             "Slack installation confirmed"
         );
         Ok(Self {
@@ -100,7 +101,7 @@ impl SlackBridge {
                 return true;
             }
         };
-        let message = match classify(&self.installation, &self.policy, &callback) {
+        let message = match classify(&self.installation, &self.policy.current(), &callback) {
             Ok(message) => message,
             Err(skip) => {
                 tracing::info!(
@@ -164,7 +165,7 @@ impl SlackBridge {
         if destination.team_id != self.installation.team_id {
             return Err(SlackRuntimeErrorKind::WrongInstallation.into());
         }
-        if !self.policy.admits_destination(&destination) {
+        if !self.policy.current().admits_destination(&destination) {
             return Err(SlackRuntimeErrorKind::Revoked.into());
         }
         Ok(destination)

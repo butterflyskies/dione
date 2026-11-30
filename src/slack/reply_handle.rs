@@ -229,6 +229,7 @@ mod tests {
             channel_id: "C1".parse().unwrap(),
             thread_ts: "1700000000.000100".parse().unwrap(),
             recipient: "U1".parse().unwrap(),
+            recipient_bot: None,
             surface: SlackSurface::Mention,
         }
     }

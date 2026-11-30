@@ -46,6 +46,7 @@ mod tests {
             team_id: "T1".parse().unwrap(),
             channel_id: "C1".parse().unwrap(),
             user_id: "U1".parse().unwrap(),
+            bot_id: None,
             surface: SlackSurface::Mention,
             message_ts: "1700000000.000100".parse().unwrap(),
             thread_ts: "1700000000.000100".parse().unwrap(),
