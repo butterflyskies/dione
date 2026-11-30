@@ -1,15 +1,16 @@
 //! The Slack bridge: Socket Mode intake, resident admission, and handle-bound replies.
 
 use super::{
-    SlackInstallation, SlackPolicySource, SlackReplyHandle, SlackTs,
+    SlackInstallation, SlackMessage, SlackPolicySource, SlackReplyHandle, SlackRevision, SlackTs,
     api::{SlackApi, SlackApiError, ThreadMessage},
     event::{SlackDestination, classify},
     reply_handle::{SlackReplyHandleError, SlackReplyKey},
     wire::{EventCallback, Frame},
 };
 use crate::{
+    config::LoadedConfig,
     delivery::{Admission, Inbox},
-    timestamp::Timestamp,
+    rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
 };
 use camino::Utf8Path;
 use futures_util::{SinkExt, StreamExt};
@@ -55,6 +56,7 @@ pub struct SlackBridge {
     policy: SlackPolicySource,
     key: SlackReplyKey,
     inbox: Inbox,
+    rate_limiter: std::sync::Mutex<RateLimiter>,
     sends: TaskTracker,
 }
 
@@ -69,6 +71,9 @@ impl SlackBridge {
         let installation = api.auth_test().await?;
         let key = SlackReplyKey::load_or_create(state_dir)?;
         let current = policy.current();
+        let rate_limiter = std::sync::Mutex::new(RateLimiter::new(
+            policy.config().rate_limit_runtime().clone(),
+        ));
         tracing::info!(
             team_id = %installation.team_id,
             bot_user_id = %installation.bot_user_id,
@@ -83,6 +88,7 @@ impl SlackBridge {
             policy,
             key,
             inbox,
+            rate_limiter,
             sends: TaskTracker::new(),
         })
     }
@@ -101,6 +107,7 @@ impl SlackBridge {
                 return true;
             }
         };
+        let config = self.policy.config();
         let message = match classify(&self.installation, &self.policy.current(), &callback) {
             Ok(message) => message,
             Err(skip) => {
@@ -114,6 +121,15 @@ impl SlackBridge {
                 return true;
             }
         };
+        if let Some(retry_after) = self.rate_limited(&config, &message) {
+            tracing::info!(
+                channel_id = %message.channel_id,
+                user_id = %message.user_id,
+                retry_after_ms = u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+                "Slack message rate limited; acknowledged and dropped"
+            );
+            return true;
+        }
         let reply_handle = match self
             .key
             .seal(message.destination(), chrono::Utc::now() + REPLY_HANDLE_TTL)
@@ -129,7 +145,7 @@ impl SlackBridge {
             message.message_ts.clone(),
             message.revision.label(),
         );
-        let event = match message.inbox_event(&reply_handle, &Timestamp::now()) {
+        let event = match message.inbox_event(&reply_handle, &message.occurred_at(&config)) {
             Ok(event) => event,
             Err(error) => {
                 tracing::warn!(%error, %channel_id, %message_ts, "Slack event acknowledged without admission");
@@ -157,6 +173,34 @@ impl SlackBridge {
                 tracing::warn!(%error, %channel_id, %message_ts, "Slack event left for redelivery");
                 false
             }
+        }
+    }
+
+    /// Applies `[rate_limit]` to a new message, keyed by sender and channel
+    /// as Discord's delivery loop keys it. Edits and deletions are not
+    /// limited. Returns how long the sender must wait when denied.
+    fn rate_limited(&self, config: &LoadedConfig, message: &SlackMessage) -> Option<Duration> {
+        if message.revision != SlackRevision::Posted {
+            return None;
+        }
+        let mut limiter = self
+            .rate_limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if limiter.config_ref() != config.rate_limit_runtime() {
+            limiter.update_config(config.rate_limit_runtime().clone());
+        }
+        let now = Instant::now();
+        let decision = limiter.check_message(
+            &ParticipantId::new(message.user_id.as_str()),
+            &ChannelRef::new(message.channel_id.as_str()),
+            &[],
+            now,
+        );
+        limiter.prune_idle(now);
+        match decision {
+            RateLimitDecision::Allowed { .. } => None,
+            RateLimitDecision::Denied { retry_after, .. } => Some(retry_after),
         }
     }
 

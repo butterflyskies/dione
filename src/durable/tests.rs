@@ -7,6 +7,8 @@ use super::{
 };
 use camino::Utf8Path;
 use chrono::{DateTime, Utc};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs,
     sync::{
@@ -17,9 +19,6 @@ use std::{
 };
 use tempfile::TempDir;
 use test_codec::{WorkItem, WorkKey, WorkshopCodec};
-
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 type Workshop = DurableQueue<WorkItem, WorkKey>;
 const LEASE: Duration = Duration::from_secs(60);

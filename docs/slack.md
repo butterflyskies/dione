@@ -221,6 +221,18 @@ Each event's `meta` holds `provider: "slack"`, `team_id`, `channel_id`,
 `thread_ts`, `revision`, `edited_ts` for an edit, `is_admin`, `timestamp`, and
 `reply_handle`. The message text is the event content.
 
+`timestamp` is when the post, edit, or deletion happened, from the event's
+own `event_ts`, not when Dione admitted it. It is an RFC 3339 time in the
+top-level `timezone` that Discord events use, or UTC when that is unset. A
+deletion that Slack did not date is dated when Dione admits it.
+
+## Rate limit
+
+The top-level `[rate_limit]` table that limits Discord senders also limits
+Slack ones, per sender and channel, and reloads with the config. When a
+sender is over the limit, Dione acknowledges a new message and drops it, as
+Discord drops it. Edits and deletions are not limited, as on Discord.
+
 ## Tools
 
 | Tool | Does |

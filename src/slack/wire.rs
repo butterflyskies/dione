@@ -86,6 +86,8 @@ pub(crate) struct WireEvent {
     pub(crate) channel: Option<String>,
     pub(crate) channel_type: Option<String>,
     pub(crate) deleted_ts: Option<String>,
+    /// When the event happened: the post, edit, or deletion.
+    pub(crate) event_ts: Option<String>,
     pub(crate) message: WireMessage,
     /// The new message of a `message_changed` event.
     pub(crate) changed: Option<Box<WireMessage>>,
@@ -101,6 +103,7 @@ struct RawEvent {
     channel: Option<String>,
     channel_type: Option<String>,
     deleted_ts: Option<String>,
+    event_ts: Option<String>,
     user: Option<String>,
     bot_id: Option<String>,
     text: Option<String>,
@@ -121,6 +124,7 @@ impl From<RawEvent> for WireEvent {
             channel: raw.channel,
             channel_type: raw.channel_type,
             deleted_ts: raw.deleted_ts,
+            event_ts: raw.event_ts,
             message: WireMessage {
                 user: raw.user,
                 bot_id: raw.bot_id,

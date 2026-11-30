@@ -1,11 +1,5 @@
 //! Private durable projection of common source observations.
 
-use std::num::NonZeroU64;
-
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
 use crate::core::{
     ActorRef, ConversationRef, LocalIdentityRef, MessageRef, ModuleInstanceId, WorkspaceRef,
     context::{
@@ -13,6 +7,10 @@ use crate::core::{
     },
     observation::{MessageObservation, MessageOccurrence, SourceEventIdentity},
 };
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
+use thiserror::Error;
 
 /// A rejected durable observation or supplemental metadata value.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

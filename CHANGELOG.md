@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.10]
+
+### Added
+
+- The top-level `[rate_limit]` now limits Slack senders too (#810), per sender
+  and channel, and reloads with the config. A new message over the limit is
+  acknowledged and dropped, as on Discord. Edits and deletions are not
+  limited.
+
+### Changed
+
+- A Slack event's `timestamp` is when the post, edit, or deletion happened,
+  from the event's `event_ts`, in the top-level `timezone` (#810). It was the
+  admission time in UTC.
+
 ## [0.88.1-slack.9]
 
 ### Added

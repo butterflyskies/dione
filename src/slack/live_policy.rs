@@ -12,7 +12,7 @@ pub(crate) struct SlackPolicySource(Source);
 
 enum Source {
     #[cfg(test)]
-    Fixed(Arc<SlackPolicy>),
+    Fixed(Arc<SlackPolicy>, Arc<LoadedConfig>),
     Live {
         read: ConfigReader,
         current: ArcSwap<Snapshot>,
@@ -26,10 +26,29 @@ struct Snapshot {
 }
 
 impl SlackPolicySource {
-    /// A policy that never changes.
+    /// A policy that never changes, under the default config.
     #[cfg(test)]
     pub(crate) fn fixed(policy: SlackPolicy) -> Self {
-        Self(Source::Fixed(Arc::new(policy)))
+        Self::fixed_with(policy, crate::config::Config::default())
+    }
+
+    /// A policy that never changes, under `config`'s other settings.
+    #[cfg(test)]
+    pub(crate) fn fixed_with(policy: SlackPolicy, config: crate::config::Config) -> Self {
+        Self(Source::Fixed(
+            Arc::new(policy),
+            Arc::new(LoadedConfig::from_raw(config)),
+        ))
+    }
+
+    /// The current config, for settings Slack shares with Discord, such as
+    /// `timezone` and `[rate_limit]`.
+    pub(crate) fn config(&self) -> Arc<LoadedConfig> {
+        match &self.0 {
+            #[cfg(test)]
+            Source::Fixed(_, config) => config.clone(),
+            Source::Live { read, .. } => read(),
+        }
     }
 
     /// Follows the config `read` returns, starting from `initial`'s policy.
@@ -54,7 +73,7 @@ impl SlackPolicySource {
     pub(crate) fn current(&self) -> Arc<SlackPolicy> {
         let (read, current) = match &self.0 {
             #[cfg(test)]
-            Source::Fixed(policy) => return policy.clone(),
+            Source::Fixed(policy, _) => return policy.clone(),
             Source::Live { read, current } => (read, current),
         };
         let config = read();

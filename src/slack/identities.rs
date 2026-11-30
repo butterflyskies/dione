@@ -188,6 +188,18 @@ impl SlackTs {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The instant this timestamp names, to the microsecond. `None` when it
+    /// is outside chrono's range.
+    pub(crate) fn to_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let (seconds, fraction) = self.0.split_once('.')?;
+        let micros: String = fraction
+            .chars()
+            .chain(std::iter::repeat('0'))
+            .take(6)
+            .collect();
+        chrono::DateTime::from_timestamp(seconds.parse().ok()?, micros.parse::<u32>().ok()? * 1000)
+    }
 }
 
 impl TryFrom<String> for SlackTs {

@@ -893,8 +893,7 @@ mod tests {
     }
 
     mod policy_tests {
-        use super::Fixture;
-        use super::*;
+        use super::{Fixture, *};
         use crate::{
             contradictionary::{Entry, MatchMode},
             pre_send::{
