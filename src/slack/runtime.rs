@@ -70,6 +70,9 @@ pub struct SlackUnsent {
     /// the failure was a transport error.
     pub(crate) chunks: usize,
     pub(crate) error: String,
+    /// The rendered text of each unsent chunk, in order, so a retry posts
+    /// exactly these and nothing Slack already accepted.
+    pub(crate) remaining: Vec<String>,
 }
 
 impl SlackReplyReceipt {
@@ -454,23 +457,53 @@ impl SlackBridge {
         .into_iter()
         .map(|chunk| chunk.rendered)
         .collect();
+        self.post_chunks(destination, Vec::new(), chunks).await
+    }
+
+    /// Finishes a reply that posted only `posted`: posts `chunks`, the rendered
+    /// chunks it left unsent, as Discord resumes a partly sent held reply.
+    /// The receipt lists every chunk, `posted` first. Policy is rechecked as
+    /// for any reply.
+    pub(crate) async fn resume_reply(
+        &self,
+        handle: &SlackReplyHandle,
+        posted: Vec<SlackTs>,
+        chunks: Vec<String>,
+    ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
+        if chunks.iter().all(|chunk| chunk.trim().is_empty()) {
+            return Err(SlackRuntimeErrorKind::EmptyReply.into());
+        }
+        let destination = self.authorize(handle)?;
+        self.post_chunks(destination, posted, chunks).await
+    }
+
+    /// Posts `chunks` in order after the `posted` ones. Nothing posted yet
+    /// and a failed chunk is an error; otherwise a failure returns what
+    /// posted with the rest unsent.
+    async fn post_chunks(
+        &self,
+        destination: SlackDestination,
+        posted: Vec<SlackTs>,
+        chunks: Vec<String>,
+    ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
         let api = self.api.clone();
         let threads = self.threads.clone();
         let task = self.sends.spawn(async move {
-            let mut chunk_ts = Vec::with_capacity(chunks.len());
+            let mut chunk_ts = posted;
             for (index, chunk) in chunks.iter().enumerate() {
                 match api.post_message(&destination, chunk).await {
                     Ok(ts) => {
-                        if index == 0 {
+                        if chunk_ts.is_empty() {
                             remember_thread(&threads, &destination).await;
                         }
                         chunk_ts.push(ts);
                     }
-                    Err(error) if index == 0 => return Err(error.into()),
+                    Err(error) if chunk_ts.is_empty() => return Err(error.into()),
                     Err(error) => {
                         let unsent = SlackUnsent {
                             chunks: chunks.len() - index,
                             error: format!("{error}: {}", error.kind),
+                            remaining: chunks[index..].to_vec(),
                         };
                         return Ok(SlackReplyReceipt {
                             channel_id: destination.channel_id,

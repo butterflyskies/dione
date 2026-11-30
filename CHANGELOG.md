@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.17]
+
+### Changed
+
+- A held Slack reply that `no_rly` or `rephrase` releases resumes when it only
+  partly posts, as on Discord (#821). The handle stays live and records the
+  posted chunks and the text of each unsent one; the next `no_rly` posts only
+  the unsent chunks, so no chunk Slack accepted posts twice.
+
 ## [0.88.1-slack.16]
 
 ### Added
