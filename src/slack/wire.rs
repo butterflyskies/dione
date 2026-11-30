@@ -64,6 +64,27 @@ pub(crate) struct WireEdited {
     pub(crate) ts: Option<String>,
 }
 
+/// The sender profile Slack attaches to many message events.
+#[derive(Clone, Default, Deserialize)]
+pub(crate) struct WireProfile {
+    pub(crate) display_name: Option<String>,
+    pub(crate) real_name: Option<String>,
+    pub(crate) name: Option<String>,
+}
+
+impl WireProfile {
+    /// The name Slack shows: the display name, else the real name, else the
+    /// username.
+    pub(crate) fn shown_name(&self) -> Option<String> {
+        [&self.display_name, &self.real_name, &self.name]
+            .into_iter()
+            .flatten()
+            .map(|name| name.trim())
+            .find(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+}
+
 /// The message fields Dione reads, wherever Slack nests them.
 #[derive(Clone, Default, Deserialize)]
 pub(crate) struct WireMessage {
@@ -75,6 +96,7 @@ pub(crate) struct WireMessage {
     pub(crate) user_team: Option<String>,
     pub(crate) source_team: Option<String>,
     pub(crate) edited: Option<WireEdited>,
+    pub(crate) user_profile: Option<WireProfile>,
 }
 
 /// One inner event. Top-level message fields are gathered into `message`.
@@ -112,6 +134,7 @@ struct RawEvent {
     user_team: Option<String>,
     source_team: Option<String>,
     edited: Option<WireEdited>,
+    user_profile: Option<WireProfile>,
     message: Option<Box<WireMessage>>,
     previous_message: Option<Box<WireMessage>>,
 }
@@ -134,6 +157,7 @@ impl From<RawEvent> for WireEvent {
                 user_team: raw.user_team,
                 source_team: raw.source_team,
                 edited: raw.edited,
+                user_profile: raw.user_profile,
             },
             changed: raw.message,
             previous: raw.previous_message,

@@ -109,6 +109,18 @@ impl FakeSlack {
                 ),
             )
             .route(
+                "/api/users.info",
+                post(|State(slack): State<FakeSlack>, body: String| async move {
+                    slack.record(format!("users.info {body}"));
+                    if body == "user=UALLOWED" {
+                        Json(json!({"ok": true, "user": {"id": "UALLOWED", "name": "ada.l",
+                            "profile": {"display_name": "Ada", "real_name": "Ada Lovelace"}}}))
+                    } else {
+                        Json(json!({"ok": false, "error": "user_not_found"}))
+                    }
+                }),
+            )
+            .route(
                 "/api/conversations.replies",
                 post(
                     |State(slack): State<FakeSlack>, headers: HeaderMap, body: String| async move {

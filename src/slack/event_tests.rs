@@ -58,6 +58,7 @@ fn allowed_mention_and_dm_are_admitted_with_their_thread_root() {
             event_ts: Some("1700000000.000100".parse().unwrap()),
             text: "<@UBOT> hello".into(),
             is_admin: false,
+            sender_name: None,
         }
     );
     let mut threaded = mention("UADMIN", "C1");

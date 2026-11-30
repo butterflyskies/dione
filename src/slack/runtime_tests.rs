@@ -124,6 +124,7 @@ async fn socket_mode_admits_allowed_mentions_acks_denials_and_reconnects_on_refr
         [
             "auth.test Bearer xoxb-test",
             "apps.connections.open Bearer xapp-test",
+            "users.info user=UALLOWED",
             "apps.connections.open Bearer xapp-test",
         ]
     );
@@ -337,6 +338,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             team_id: "T1".parse().unwrap(),
             bot_user_id: "UBOT".parse().unwrap(),
         },
+        names: std::sync::Mutex::default(),
         rate_limiter: std::sync::Mutex::new(RateLimiter::new(
             crate::config::LoadedConfig::from_raw(Default::default())
                 .rate_limit_runtime()
@@ -573,4 +575,56 @@ async fn a_rate_limited_reply_waits_for_retry_after_and_posts_once() {
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(posts_called(), 3);
     assert_eq!(slack.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn the_sender_is_named_from_the_event_profile_or_one_cached_lookup() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut policy = policy();
+    policy.allowed_users.insert("UOTHER".parse().unwrap());
+    let (bridge, mut events) = bridge(&slack, state(&temp), policy, committed).await;
+    let lookups = || {
+        slack
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("users.info"))
+            .count()
+    };
+    let admit = |event: Value| {
+        let bridge = bridge.clone();
+        async move {
+            assert!(
+                bridge
+                    .admit(json!({"type":"event_callback","team_id":"T1","event":event}))
+                    .await
+            );
+        }
+    };
+
+    let mut profiled = mention("UOTHER");
+    profiled["user_profile"] =
+        json!({"display_name": "", "real_name": "Grace Hopper", "name": "grace"});
+    admit(profiled).await;
+    assert_eq!(
+        meta(&events.recv().await.unwrap(), "user"),
+        "UOTHER=Grace Hopper"
+    );
+    assert_eq!(lookups(), 0);
+
+    admit(mention("UALLOWED")).await;
+    assert_eq!(meta(&events.recv().await.unwrap(), "user"), "UALLOWED=Ada");
+    let mut again = mention("UALLOWED");
+    again["ts"] = json!("1700000003.000100");
+    admit(again).await;
+    assert_eq!(meta(&events.recv().await.unwrap(), "user"), "UALLOWED=Ada");
+    assert_eq!(lookups(), 1);
+
+    let mut unknown = mention("UOTHER");
+    unknown["ts"] = json!("1700000004.000100");
+    admit(unknown).await;
+    let unnamed = serde_json::to_value(events.recv().await.unwrap().meta()).unwrap();
+    assert_eq!(unnamed.get("user"), None, "{unnamed}");
+    assert_eq!(unnamed["user_id"], "UOTHER");
+    assert_eq!(lookups(), 2);
 }

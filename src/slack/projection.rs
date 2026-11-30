@@ -2,6 +2,7 @@
 
 use super::{SlackReplyHandle, SlackRevision, event::SlackMessage};
 use crate::{
+    core::identity_display::format_identity,
     delivery::{InboxEvent, InboxEventError, InboxMeta, MetaValue},
     timestamp::Timestamp,
 };
@@ -26,6 +27,12 @@ impl SlackMessage {
             ("reply_handle", reply_handle.as_str().into()),
             ("timestamp", timestamp.to_string().into()),
         ])?;
+        if let Some(name) = &self.sender_name {
+            meta.insert(
+                "user",
+                format_identity(self.user_id.as_str(), Some(name)).as_str(),
+            )?;
+        }
         if let SlackRevision::Edited { edited_ts } = &self.revision {
             meta.insert("edited_ts", edited_ts.as_str())?;
         }
@@ -54,6 +61,7 @@ mod tests {
             event_ts: None,
             text: "<@UBOT> status?".into(),
             is_admin: false,
+            sender_name: None,
         }
     }
 

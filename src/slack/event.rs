@@ -182,6 +182,10 @@ pub(crate) struct SlackMessage {
     /// The message text, empty for a deletion.
     pub(crate) text: String,
     pub(crate) is_admin: bool,
+    /// The sender's Slack display name, when Slack or a lookup gave one.
+    /// It names the sender to the host and never grants authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sender_name: Option<String>,
 }
 
 impl SlackMessage {
@@ -418,6 +422,10 @@ pub(crate) fn classify(
         revision,
         event_ts,
         text,
+        sender_name: message
+            .user_profile
+            .as_ref()
+            .and_then(|profile| profile.shown_name()),
     })
 }
 
