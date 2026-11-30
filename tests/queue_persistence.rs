@@ -186,7 +186,10 @@ fn test_slack_and_discord_requests_share_the_file() {
     let stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(state_dir.join("queue.json")).unwrap()).unwrap();
     assert_eq!(stored["9"]["user_id"], serde_json::json!(9));
-    assert_eq!(stored["U0123ABCD"]["user_id"], serde_json::json!("U0123ABCD"));
+    assert_eq!(
+        stored["U0123ABCD"]["user_id"],
+        serde_json::json!("U0123ABCD")
+    );
     let reloaded = AccessQueue::load(&state_dir);
     assert_eq!(reloaded.peek(slack).unwrap().message_preview, "from slack");
     assert_eq!(reloaded.peek(9).unwrap().message_preview, "from discord");

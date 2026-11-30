@@ -242,7 +242,9 @@ fn try_load_queue(path: &Utf8Path) -> io::Result<BTreeMap<AccessRequester, Acces
             let requester = if key.bytes().all(|byte| byte.is_ascii_digit()) {
                 key.parse().ok().map(AccessRequester::Discord)
             } else {
-                SlackUserId::parse(key.clone()).ok().map(AccessRequester::Slack)
+                SlackUserId::parse(key.clone())
+                    .ok()
+                    .map(AccessRequester::Slack)
             };
             requester
                 .map(|requester| (requester, request))

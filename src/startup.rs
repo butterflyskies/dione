@@ -686,8 +686,7 @@ async fn prepare_slack(
         crate::config::load_config(&reload_dir)
     });
     let inbox = session.resident_inbox()?;
-    if slack_config.allowed_channels.is_empty() && slack_config.direct_message_users().is_empty()
-    {
+    if slack_config.allowed_channels.is_empty() && slack_config.direct_message_users().is_empty() {
         tracing::warn!(
             "slack.allowed_channels is empty and no Slack DM user is configured; Dione answers no Slack messages"
         );

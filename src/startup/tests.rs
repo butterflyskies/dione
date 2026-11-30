@@ -423,17 +423,27 @@ async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident
     let dir = tempfile::tempdir().unwrap();
     let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
     let config = crate::config::LoadedConfig::from_raw(crate::config::Config::default());
-    let absent = prepare_slack(&HarnessSession::claude(), &state, &config, crate::slack::test_support::access_queue(&state), |key| {
-        assert_eq!(key, "SLACK_APP_TOKEN");
-        Err(VarError::NotPresent)
-    })
+    let absent = prepare_slack(
+        &HarnessSession::claude(),
+        &state,
+        &config,
+        crate::slack::test_support::access_queue(&state),
+        |key| {
+            assert_eq!(key, "SLACK_APP_TOKEN");
+            Err(VarError::NotPresent)
+        },
+    )
     .await
     .unwrap();
     assert!(absent.is_none());
     let values = BTreeMap::from([("SLACK_APP_TOKEN", "xapp-test")]);
-    let missing = prepare_slack(&HarnessSession::claude(), &state, &config, crate::slack::test_support::access_queue(&state), |key| {
-        environment(&values, key)
-    })
+    let missing = prepare_slack(
+        &HarnessSession::claude(),
+        &state,
+        &config,
+        crate::slack::test_support::access_queue(&state),
+        |key| environment(&values, key),
+    )
     .await
     .err()
     .unwrap();
@@ -442,9 +452,13 @@ async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident
         ("SLACK_APP_TOKEN", "xapp-test"),
         ("SLACK_BOT_TOKEN", "xoxb-test"),
     ]);
-    let unsupported = prepare_slack(&HarnessSession::claude(), &state, &config, crate::slack::test_support::access_queue(&state), |key| {
-        environment(&values, key)
-    })
+    let unsupported = prepare_slack(
+        &HarnessSession::claude(),
+        &state,
+        &config,
+        crate::slack::test_support::access_queue(&state),
+        |key| environment(&values, key),
+    )
     .await
     .err()
     .unwrap();
@@ -486,9 +500,13 @@ allowed_users = ['U1', 'U2']
 direct_message_users = ['U1', 'U2']",
     ] {
         let config = crate::config::LoadedConfig::from_raw(toml::from_str(shared).unwrap());
-        let error = prepare_slack(&HarnessSession::claude(), &state, &config, crate::slack::test_support::access_queue(&state), |key| {
-            environment(&values, key)
-        })
+        let error = prepare_slack(
+            &HarnessSession::claude(),
+            &state,
+            &config,
+            crate::slack::test_support::access_queue(&state),
+            |key| environment(&values, key),
+        )
         .await
         .err()
         .unwrap();

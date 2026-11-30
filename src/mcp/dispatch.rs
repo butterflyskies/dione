@@ -27,14 +27,13 @@ use serde_json::{Value, json};
 /// The `user_id` of an access decision: a Discord user ID, which is all
 /// digits, or a Slack user ID such as `U0123ABCD`.
 fn parse_requester(args: &Value) -> Result<crate::queue::AccessRequester, String> {
-    if let Some(raw) = args.get("user_id").and_then(Value::as_str)
-        && !raw.bytes().all(|byte| byte.is_ascii_digit())
+    if let Some(user) = args
+        .get("user_id")
+        .and_then(Value::as_str)
+        .filter(|raw| !raw.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|raw| crate::slack::SlackUserId::parse(raw.to_owned()).ok())
     {
-        return crate::slack::SlackUserId::parse(raw.to_owned())
-            .map(crate::queue::AccessRequester::Slack)
-            .map_err(|_| {
-                format!("user_id {raw} is neither a Discord user ID nor a Slack user ID")
-            });
+        return Ok(crate::queue::AccessRequester::Slack(user));
     }
     Ok(parse_id(args, "user_id")?.user().into())
 }
@@ -615,6 +614,15 @@ mod tests {
                     })
                 );
             }
+            assert_eq!(
+                call_tool(&server, tool, json!({"user_id":"U0123ABCD"}))
+                    .await
+                    .unwrap(),
+                json!({
+                    "content":[{"type":"text","text":"{\"error\":\"no pending request for user U0123ABCD\"}"}],
+                    "isError":true
+                })
+            );
         }
     }
 

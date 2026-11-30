@@ -66,7 +66,8 @@ fn access_error(error: AccessError) -> Value {
             format!("no pending request for user {}", error.user_id)
         }
         AccessErrorKind::PersistConfig(source) => format!("failed to persist config: {source}"),
-        kind @ (AccessErrorKind::SlackSeatTaken { .. } | AccessErrorKind::SlackDirectMessagesOff) => {
+        kind @ (AccessErrorKind::SlackSeatTaken { .. }
+        | AccessErrorKind::SlackDirectMessagesOff) => {
             format!("cannot approve Slack user {}: {kind}", error.user_id)
         }
     };
@@ -234,7 +235,11 @@ mod tests {
         let message = refused["error"].as_str().unwrap();
         assert!(message.contains("UADA"), "{message}");
         assert!(message.contains("run a separate Dione"), "{message}");
-        assert!(AccessQueue::load(&ctx.state_dir).peek(slack("UBEA")).is_some());
+        assert!(
+            AccessQueue::load(&ctx.state_dir)
+                .peek(slack("UBEA"))
+                .is_some()
+        );
         assert_eq!(
             crate::config::load_config(&ctx.state_dir)
                 .raw

@@ -12,8 +12,8 @@ use super::{
 use crate::{
     config::LoadedConfig,
     delivery::{Admission, Inbox},
-    queue::{AccessQueue, AccessRequest, AccessRequester},
     discord::chunk_preserving_fences,
+    queue::{AccessQueue, AccessRequest, AccessRequester},
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
 };
 use camino::Utf8Path;

@@ -135,6 +135,7 @@ async fn socket_mode_admits_allowed_mentions_acks_denials_and_reconnects_on_refr
         [
             "auth.test Bearer xoxb-test",
             "apps.connections.open Bearer xapp-test",
+            "users.info user=USTRANGER",
             "users.info user=UALLOWED",
             "apps.connections.open Bearer xapp-test",
         ]
@@ -410,8 +411,8 @@ async fn a_config_reload_changes_admission_and_reply_authority_without_a_restart
         inbox,
         crate::slack::test_support::access_queue(state(&temp)),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     let callback =
         |user: &str| json!({"type":"event_callback","team_id":"T1","event":mention(user)});
 
@@ -767,17 +768,15 @@ async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
     for user in ["USTRANGER", "USTRANGER", "UOTHER"] {
         assert!(bridge_a.admit(dm(user)).await, "{user} is acknowledged");
     }
-    assert!(events.try_recv().is_err(), "a queued DM never reaches the host");
+    assert!(
+        events.try_recv().is_err(),
+        "a queued DM never reaches the host"
+    );
     bridge_a.drain_replies().await;
     let mut queued: Vec<_> = crate::queue::AccessQueue::load(state(&temp))
         .list()
         .iter()
-        .map(|request| {
-            (
-                request.user_id.to_string(),
-                request.message_preview.clone(),
-            )
-        })
+        .map(|request| (request.user_id.to_string(), request.message_preview.clone()))
         .collect();
     queued.sort();
     assert_eq!(
