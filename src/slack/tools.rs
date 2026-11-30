@@ -12,6 +12,7 @@ use crate::{
         ToolNameError,
     },
     no_rly::ConsentGate,
+    pre_send::HookName,
 };
 use camino::Utf8Path;
 use futures_util::future::BoxFuture;
@@ -42,7 +43,8 @@ pub fn mcp_tools(
             "required": ["reply_handle", "text"],
             "properties": {
                 "reply_handle": handle_schema,
-                "text": { "type": "string", "description": "Reply text in Slack mrkdwn, at most 40000 characters" }
+                "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass for this send. Every bypass is audited. This does not bypass the contradictionary; use the no_rly(handle) tool for that." },
+                "text": { "type": "string", "description": "Reply text in Slack mrkdwn. Text longer than [slack] text_chunk_limit (default 40000 bytes) posts as several messages in the thread" }
             }
         }),
     );
@@ -100,15 +102,25 @@ struct SlackReplyTool {
 struct ReplyArguments {
     reply_handle: SlackReplyHandle,
     text: String,
+    #[serde(default)]
+    no_rly_hooks: Vec<String>,
 }
 
 impl McpTool for SlackReplyTool {
     fn call<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move {
             let request: ReplyArguments = arguments(args)?;
+            let hooks = request
+                .no_rly_hooks
+                .into_iter()
+                .map(HookName::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| ToolCallError {
+                    kind: ToolCallErrorKind::Arguments(Box::new(error)),
+                })?;
             let report = match self
                 .outbound
-                .reply(&request.reply_handle, &request.text)
+                .reply(&request.reply_handle, &request.text, &hooks)
                 .await
             {
                 Ok(report) => report,
@@ -118,11 +130,7 @@ impl McpTool for SlackReplyTool {
                 Err(error) => return Err(execution(error)),
             };
             let mut value = match report.outcome {
-                SlackReplyOutcome::Sent(receipt) => json!({
-                    "channel_id": receipt.channel_id,
-                    "thread_ts": receipt.thread_ts,
-                    "message_ts": receipt.message_ts,
-                }),
+                SlackReplyOutcome::Sent(receipt) => receipt.to_json(),
                 SlackReplyOutcome::Held(ticket) => bounce_json(&ticket),
             };
             add_auto_rewrite_lines(&mut value, &report.auto_rewrites);

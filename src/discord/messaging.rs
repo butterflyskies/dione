@@ -1203,11 +1203,7 @@ fn auto_send_records(
         .map(|rewrite| DiaryRecord::auto_now(rewrite, written, sent))
         .collect();
     if let Some(ref contradictionary) = ctx.config.contradictionary {
-        records.extend(send_side_records(
-            contradictionary,
-            &contradictionary.check(sent),
-            sent,
-        ));
+        records.extend(contradictionary.sent_records(sent));
     }
     records
 }
@@ -1460,10 +1456,30 @@ impl DeliverReply for MessagingCtx {
         let Some(slack) = &self.slack else {
             return Err(DeliveryCause::SlackUnavailable);
         };
-        slack
+        let receipt = slack
             .reply(&request.handle, &request.content)
             .await
-            .map_err(|error| DeliveryCause::Slack(Box::new(error)))
+            .map_err(|error| DeliveryCause::Slack(Box::new(error)))?;
+        // As on Discord: a complete send writes what it owes, a partial one
+        // only its `auto` records.
+        let owed = if !request.pending_diary_records.is_empty() {
+            request.pending_diary_records.clone()
+        } else {
+            self.config
+                .contradictionary
+                .as_ref()
+                .map(|contradictionary| contradictionary.sent_records(&request.content))
+                .unwrap_or_default()
+        };
+        let records: Vec<_> = if receipt.unsent.is_some() {
+            owed.into_iter()
+                .filter(|record| record.action == Action::Auto)
+                .collect()
+        } else {
+            owed
+        };
+        append_diary_records(self, &records);
+        Ok(receipt)
     }
 }
 

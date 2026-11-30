@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "dione"
-version = "0.88.1-slack.10"
+version = "0.88.1-slack.11"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"

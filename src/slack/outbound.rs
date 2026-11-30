@@ -13,7 +13,7 @@ use crate::{
     config::LoadedConfig,
     contradictionary::{AutoRewrite, DiaryRecord, append_diary_record},
     no_rly::{BounceTicket, ConsentGate, OutboundJudge, RejectReason, SlackReplyRequest, Verdict},
-    pre_send::{ChannelType, HookContext, HookDecision, NoRly, PipelineError},
+    pre_send::{ChannelType, HookContext, HookDecision, HookName, PipelineError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use std::{sync::Arc, time::Instant};
@@ -58,6 +58,9 @@ pub(crate) enum SlackOutboundError {
     RedirectUnsupported,
     #[error("pre-send pipeline failed: {0}")]
     Pipeline(#[source] PipelineError),
+    /// `no_rly_hooks` named hooks, but no pre-send pipeline runs.
+    #[error("no_rly_hooks named hooks, but no pre-send hooks are registered")]
+    HooksNotRegistered,
     #[error("pre-send pipeline task failed: {0}")]
     PipelineTask(#[source] tokio::task::JoinError),
 }
@@ -76,10 +79,12 @@ impl SlackOutbound {
     }
 
     /// Checks `text` and posts it once, or holds it and posts nothing.
+    /// `no_rly_hooks` names pre-send hooks to bypass, as on Discord's `reply`.
     pub(crate) async fn reply(
         &self,
         handle: &SlackReplyHandle,
         text: &str,
+        no_rly_hooks: &[HookName],
     ) -> Result<SlackReplyReport, SlackOutboundError> {
         let config = crate::config::load_config(&self.state_dir);
         let destination = self.bridge.check_reply(handle, text)?;
@@ -105,7 +110,9 @@ impl SlackOutbound {
         .with_metadata("slack_team_id", destination.team_id.as_str())
         .with_metadata("slack_channel_id", destination.channel_id.as_str())
         .with_metadata("slack_thread_ts", destination.thread_ts.as_str());
-        let content = run_pre_send(&config, context).await?.unwrap_or(written);
+        let content = run_pre_send(&config, context, no_rly_hooks)
+            .await?
+            .unwrap_or(written);
 
         if let Some(judge) = config.contradictionary.as_ref()
             && let Verdict::Bounce(reason) = judge.judge(&content)
@@ -117,10 +124,16 @@ impl SlackOutbound {
             });
         }
         let receipt = self.bridge.reply(handle, &content).await?;
-        let records: Vec<_> = auto_rewrites
+        let mut records: Vec<_> = auto_rewrites
             .iter()
             .map(|rewrite| DiaryRecord::auto_now(rewrite, text, &content))
             .collect();
+        // A partial send writes only its `auto` records, as Discord's does.
+        if receipt.unsent.is_none()
+            && let Some(contradictionary) = config.contradictionary.as_ref()
+        {
+            records.extend(contradictionary.sent_records(&content));
+        }
         self.append_diary(&records);
         Ok(SlackReplyReport {
             outcome: SlackReplyOutcome::Sent(receipt),
@@ -168,6 +181,7 @@ impl SlackOutbound {
 async fn run_pre_send(
     config: &LoadedConfig,
     context: HookContext,
+    no_rly_hooks: &[HookName],
 ) -> Result<Option<String>, SlackOutboundError> {
     let Some(pipeline) = config
         .pre_send
@@ -175,9 +189,15 @@ async fn run_pre_send(
         .then(crate::pre_send::installed_pipeline)
         .flatten()
     else {
+        if !no_rly_hooks.is_empty() {
+            return Err(SlackOutboundError::HooksNotRegistered);
+        }
         return Ok(None);
     };
-    let outcome = tokio::task::spawn_blocking(move || pipeline.run(&context, &NoRly::default()))
+    let no_rly = pipeline
+        .no_rly(no_rly_hooks)
+        .map_err(SlackOutboundError::Pipeline)?;
+    let outcome = tokio::task::spawn_blocking(move || pipeline.run(&context, &no_rly))
         .await
         .map_err(SlackOutboundError::PipelineTask)?
         .map_err(SlackOutboundError::Pipeline)?;

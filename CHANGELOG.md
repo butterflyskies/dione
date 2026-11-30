@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.11]
+
+### Added
+
+- `slack_reply` takes `no_rly_hooks`, which bypasses named pre-send hooks as on
+  Discord's `reply` (#810). Every bypass is audited.
+- Slack sends write the contradictionary diary records Discord sends write
+  (#810): `log` and `celebrate` hits on a sent reply, and the override when
+  `no_rly` releases a held one. A rephrased replacement keeps its `auto`
+  records.
+- `[slack] text_chunk_limit` (default and maximum 40000) and `chunk_mode` split
+  a long reply into several thread messages, as Discord splits one, instead of
+  refusing text over 40000 characters (#810). A partial send reports the
+  posted chunks and `unsent_chunks`.
+- Slack Web API calls honor `Retry-After` (#810): Dione waits and retries a
+  429 up to three times, and holds later calls of the same method until the
+  wait ends. A wait over 30 seconds fails at once.
+
 ## [0.88.1-slack.10]
 
 ### Added

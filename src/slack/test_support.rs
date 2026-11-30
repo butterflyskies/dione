@@ -1,11 +1,18 @@
 //! Local fake Slack Web API and Socket Mode peers. Tests never reach real Slack.
 
 use super::{SlackApi, SlackEndpoints, SlackPolicy, SlackPolicySource};
-use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode, header::RETRY_AFTER},
+    response::IntoResponse,
+    routing::post,
+};
 use futures_util::StreamExt;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,6 +31,18 @@ pub(crate) struct FakeSlack {
     socket_url: Arc<Mutex<String>>,
     posts: Arc<Mutex<Vec<(String, Value)>>>,
     calls: Arc<Mutex<Vec<String>>>,
+    post_script: Arc<Mutex<VecDeque<PostReply>>>,
+}
+
+/// How the fake answers one `chat.postMessage`, ahead of the default success.
+#[derive(Clone, Copy)]
+pub(crate) enum PostReply {
+    /// Posts, as without a script.
+    Posts,
+    /// HTTP 429 with this `Retry-After`, in seconds. Nothing posts.
+    RateLimited(u64),
+    /// `ok: false` with this error code. Nothing posts.
+    Rejected(&'static str),
 }
 
 fn authorization(headers: &HeaderMap) -> String {
@@ -43,6 +62,7 @@ impl FakeSlack {
             socket_url: Arc::default(),
             posts: Arc::default(),
             calls: Arc::default(),
+            post_script: Arc::default(),
         };
         let app = Router::new()
             .route(
@@ -66,12 +86,25 @@ impl FakeSlack {
                     |State(slack): State<FakeSlack>,
                      headers: HeaderMap,
                      Json(body): Json<Value>| async move {
-                        slack
-                            .posts
-                            .lock()
-                            .unwrap()
-                            .push((authorization(&headers), body));
-                        Json(json!({"ok": true, "channel": "C1", "ts": "1700000099.000900"}))
+                        slack.record("chat.postMessage".to_owned());
+                        match slack.post_script.lock().unwrap().pop_front() {
+                            Some(PostReply::RateLimited(seconds)) => {
+                                return (
+                                    StatusCode::TOO_MANY_REQUESTS,
+                                    [(RETRY_AFTER, seconds.to_string())],
+                                    Json(json!({"ok": false, "error": "ratelimited"})),
+                                )
+                                    .into_response();
+                            }
+                            Some(PostReply::Rejected(code)) => {
+                                return Json(json!({"ok": false, "error": code})).into_response();
+                            }
+                            Some(PostReply::Posts) | None => {}
+                        }
+                        let mut posts = slack.posts.lock().unwrap();
+                        let ts = format!("1700000099.{:06}", 900 + posts.len());
+                        posts.push((authorization(&headers), body));
+                        Json(json!({"ok": true, "channel": "C1", "ts": ts})).into_response()
                     },
                 ),
             )
@@ -104,6 +137,11 @@ impl FakeSlack {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         *self.socket_url.lock().unwrap() = format!("ws://{}/link", listener.local_addr().unwrap());
         listener
+    }
+
+    /// Answers the next `chat.postMessage` calls with `replies`, in order.
+    pub(crate) fn script_posts(&self, replies: impl IntoIterator<Item = PostReply>) {
+        self.post_script.lock().unwrap().extend(replies);
     }
 
     pub(crate) fn posts(&self) -> Vec<(String, Value)> {

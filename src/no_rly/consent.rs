@@ -118,11 +118,18 @@ impl ReplyRequest {
 pub struct SlackReplyRequest {
     pub(crate) handle: SlackReplyHandle,
     pub(crate) content: String,
+    /// What a rewritten replacement owes the diary once it lands. Empty, the
+    /// send scans its own text, as a Discord release does.
+    pub(crate) pending_diary_records: Vec<DiaryRecord>,
 }
 
 impl SlackReplyRequest {
     pub(crate) fn new(handle: SlackReplyHandle, content: String) -> Self {
-        Self { handle, content }
+        Self {
+            handle,
+            content,
+            pending_diary_records: Vec::new(),
+        }
     }
 }
 
@@ -142,7 +149,6 @@ impl HeldReply {
     }
 
     /// The same addressing with new text and the diary records that text owes.
-    /// A Slack send writes no diary records, so it drops them.
     fn with_content(&self, content: String, diary: Vec<DiaryRecord>) -> Self {
         match self {
             Self::Discord(request) => Self::Discord(ReplyRequest {
@@ -157,6 +163,7 @@ impl HeldReply {
             Self::Slack(request) => Self::Slack(SlackReplyRequest {
                 handle: request.handle.clone(),
                 content,
+                pending_diary_records: diary,
             }),
         }
     }
@@ -177,7 +184,7 @@ impl HeldReply {
     fn diary(&self) -> &[DiaryRecord] {
         match self {
             Self::Discord(request) => &request.pending_diary_records,
-            Self::Slack(_) => &[],
+            Self::Slack(request) => &request.pending_diary_records,
         }
     }
 }

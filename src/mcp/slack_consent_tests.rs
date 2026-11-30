@@ -20,15 +20,16 @@ use tokio_util::sync::CancellationToken;
 
 const CONFIG: &str = "[contradictionary]\nenabled = true\n\
     [[contradictionary.entries]]\npattern = \"degraded\"\naction = \"block\"\n\
-    [[contradictionary.entries]]\npattern = \"utilize\"\naction = \"auto\"\nreplace = \"use\"\n";
+    [[contradictionary.entries]]\npattern = \"utilize\"\naction = \"auto\"\nreplace = \"use\"\n\
+    [[contradictionary.entries]]\npattern = \"shipped\"\naction = \"log\"\n";
 
 /// A server whose Slack tools reply in the thread of one admitted mention.
 struct Thread {
     slack: FakeSlack,
     server: DioneServer,
     reply_handle: Value,
-    _server_dir: tempfile::TempDir,
-    _state: tempfile::TempDir,
+    server_dir: tempfile::TempDir,
+    state: tempfile::TempDir,
 }
 
 async fn thread() -> Thread {
@@ -92,8 +93,8 @@ async fn thread() -> Thread {
         slack,
         server,
         reply_handle,
-        _server_dir: server_dir,
-        _state: state,
+        server_dir,
+        state,
     }
 }
 
@@ -230,4 +231,76 @@ async fn a_halting_pre_send_hook_keeps_the_slack_reply_from_posting() {
         thread.slack.posts().is_empty(),
         "a halted reply must not post"
     );
+}
+
+/// `(action, override)` for each diary line in `dir`.
+fn diary(dir: &tempfile::TempDir) -> Vec<(String, bool)> {
+    std::fs::read_to_string(dir.path().join(crate::contradictionary::DIARY_FILE_NAME))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            (
+                record["action"].as_str().unwrap().to_owned(),
+                record["override"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn slack_sends_write_the_log_records_and_a_release_its_override() {
+    let thread = thread().await;
+    let sent = thread.reply("we shipped it").await;
+    assert_eq!(sent["channel_id"], "C1", "{sent}");
+    assert_eq!(diary(&thread.state), [("log".to_owned(), false)]);
+
+    let held = thread.reply("degraded, but shipped").await;
+    let released = thread
+        .call("no_rly", json!({"handle": held["held"]["handle"]}))
+        .await;
+    assert_eq!(released["ok"], true, "{released}");
+    let mut owed = diary(&thread.state);
+    owed.extend(diary(&thread.server_dir));
+    assert_eq!(
+        owed,
+        [
+            ("log".to_owned(), false),
+            ("block".to_owned(), false),
+            ("block".to_owned(), true),
+            ("log".to_owned(), false),
+        ]
+    );
+    assert_eq!(thread.posted_texts().len(), 2);
+}
+
+#[tokio::test]
+async fn no_rly_hooks_bypass_a_named_pre_send_hook_on_slack() {
+    let thread = thread().await;
+    let with_hooks = |text: &str, hooks: Value| json!({"reply_handle": thread.reply_handle, "text": text, "no_rly_hooks": hooks});
+    let raw = |arguments: Value| async {
+        handle_request(&thread.server, request("slack_reply", arguments))
+            .await
+            .unwrap()
+    };
+    let unregistered = raw(with_hooks("first", json!(["halting"]))).await;
+    crate::pre_send::install_pipeline(Some(Arc::new(
+        PreSendPipeline::new(vec![Box::new(HaltingHook)])
+            .unwrap()
+            .with_mode(PipelineMode::Enforce),
+    )));
+    let unknown = raw(with_hooks("second", json!(["other"]))).await;
+    let bypassed = thread
+        .call("slack_reply", with_hooks("third", json!(["halting"])))
+        .await;
+    crate::pre_send::install_pipeline(None);
+    assert!(
+        unregistered
+            .to_string()
+            .contains("no pre-send hooks are registered"),
+        "{unregistered}"
+    );
+    assert!(unknown.to_string().contains("other"), "{unknown}");
+    assert_eq!(bypassed["channel_id"], "C1", "{bypassed}");
+    assert_eq!(thread.posted_texts(), [json!("third")]);
 }

@@ -10,6 +10,7 @@ use super::{
 use crate::{
     config::LoadedConfig,
     delivery::{Admission, Inbox},
+    discord::chunk_preserving_fences,
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
 };
 use camino::Utf8Path;
@@ -35,7 +36,6 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use url::Url;
 
 const REPLY_HANDLE_TTL: chrono::TimeDelta = chrono::TimeDelta::hours(24);
-const MAX_REPLY_CHARS: usize = 40_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const STALE_AFTER: Duration = Duration::from_secs(120);
@@ -46,7 +46,41 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub struct SlackReplyReceipt {
     pub(crate) channel_id: super::SlackChannelId,
     pub(crate) thread_ts: SlackTs,
+    /// The first chunk's timestamp.
     pub(crate) message_ts: SlackTs,
+    /// Every posted chunk's timestamp, in order, the first included.
+    pub(crate) chunk_ts: Vec<SlackTs>,
+    /// Set when a later chunk failed after earlier ones posted.
+    pub(crate) unsent: Option<SlackUnsent>,
+}
+
+/// The chunks of a reply that did not post, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackUnsent {
+    /// How many chunks did not post. The first of them may have posted when
+    /// the failure was a transport error.
+    pub(crate) chunks: usize,
+    pub(crate) error: String,
+}
+
+impl SlackReplyReceipt {
+    /// The fields `slack_reply`, `no_rly` and `rephrase` report for a send.
+    pub(crate) fn to_json(&self) -> Value {
+        let mut value = json!({
+            "channel_id": self.channel_id,
+            "thread_ts": self.thread_ts,
+            "message_ts": self.message_ts,
+        });
+        if self.chunk_ts.len() > 1 || self.unsent.is_some() {
+            value["chunk_ts"] = json!(self.chunk_ts);
+        }
+        if let Some(unsent) = &self.unsent {
+            value["error"] = json!(unsent.error);
+            value["partially_delivered"] = json!(true);
+            value["unsent_chunks"] = json!(unsent.chunks);
+        }
+        value
+    }
 }
 
 /// Owns one Slack installation's intake, policy, and reply authority.
@@ -225,30 +259,60 @@ impl SlackBridge {
         if text.trim().is_empty() {
             return Err(SlackRuntimeErrorKind::EmptyReply.into());
         }
-        if text.chars().count() > MAX_REPLY_CHARS {
-            return Err(SlackRuntimeErrorKind::ReplyTooLong.into());
-        }
         self.authorize(handle)
     }
 
-    /// Posts a threaded reply to the destination sealed in `handle`.
+    /// Posts a threaded reply to the destination sealed in `handle`, split
+    /// into `[slack] text_chunk_limit` chunks as Discord splits a reply.
     ///
-    /// The send runs to completion even if the caller goes away. A transport
-    /// failure after the request left Dione means the reply may have posted.
+    /// The send runs to completion even if the caller goes away. A failed
+    /// first chunk is an error. A later failure returns the chunks that
+    /// posted, with the rest marked unsent. A transport failure after a
+    /// request left Dione means that chunk may have posted.
     pub(crate) async fn reply(
         &self,
         handle: &SlackReplyHandle,
         text: &str,
     ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
         let destination = self.check_reply(handle, text)?;
+        let config = self.policy.config();
+        let chunks: Vec<String> = chunk_preserving_fences(
+            text,
+            config.raw.slack.text_chunk_limit(),
+            config.raw.slack.chunk_mode,
+        )
+        .map_err(SlackRuntimeErrorKind::Unchunkable)?
+        .into_iter()
+        .map(|chunk| chunk.rendered)
+        .collect();
         let api = self.api.clone();
-        let text = text.to_owned();
         let task = self.sends.spawn(async move {
-            let message_ts = api.post_message(&destination, &text).await?;
+            let mut chunk_ts = Vec::with_capacity(chunks.len());
+            for (index, chunk) in chunks.iter().enumerate() {
+                match api.post_message(&destination, chunk).await {
+                    Ok(ts) => chunk_ts.push(ts),
+                    Err(error) if index == 0 => return Err(error.into()),
+                    Err(error) => {
+                        let unsent = SlackUnsent {
+                            chunks: chunks.len() - index,
+                            error: format!("{error}: {}", error.kind),
+                        };
+                        return Ok(SlackReplyReceipt {
+                            channel_id: destination.channel_id,
+                            thread_ts: destination.thread_ts,
+                            message_ts: chunk_ts[0].clone(),
+                            chunk_ts,
+                            unsent: Some(unsent),
+                        });
+                    }
+                }
+            }
             Ok(SlackReplyReceipt {
                 channel_id: destination.channel_id,
                 thread_ts: destination.thread_ts,
-                message_ts,
+                message_ts: chunk_ts[0].clone(),
+                chunk_ts,
+                unsent: None,
             })
         });
         task.await
@@ -482,9 +546,9 @@ pub enum SlackRuntimeErrorKind {
     /// A reply had no visible text.
     #[error("reply text is empty")]
     EmptyReply,
-    /// A reply exceeded Slack's message length.
-    #[error("reply text exceeds 40000 characters")]
-    ReplyTooLong,
+    /// Fenced text cannot be split within `[slack] text_chunk_limit`.
+    #[error(transparent)]
+    Unchunkable(crate::discord::chunker::FenceChunkError),
     /// The owned send task did not finish normally.
     #[error("reply task failed; the reply may have posted")]
     ReplyTask(#[source] tokio::task::JoinError),
