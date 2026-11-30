@@ -280,7 +280,10 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
     threaded["thread_ts"] = json!("1600000000.000001");
     assert!(
         bridge_a
-            .admit(json!({"type":"event_callback","team_id":"T1","event":threaded}), false)
+            .admit(
+                json!({"type":"event_callback","team_id":"T1","event":threaded}),
+                false
+            )
             .await
     );
     let event = events.recv().await.unwrap();
@@ -595,7 +598,10 @@ async fn replying_bridge(
     .unwrap();
     assert!(
         bridge
-            .admit(json!({"type":"event_callback","team_id":"T1","event":mention("UALLOWED")}), false)
+            .admit(
+                json!({"type":"event_callback","team_id":"T1","event":mention("UALLOWED")}),
+                false
+            )
             .await
     );
     let handle = reply_handle(&received.try_recv().unwrap());
@@ -744,7 +750,10 @@ async fn the_sender_is_named_from_the_event_profile_or_one_cached_lookup() {
         async move {
             assert!(
                 bridge
-                    .admit(json!({"type":"event_callback","team_id":"T1","event":event}), false)
+                    .admit(
+                        json!({"type":"event_callback","team_id":"T1","event":event}),
+                        false
+                    )
                     .await
             );
         }
@@ -787,7 +796,11 @@ async fn a_message_in_a_thread_dione_replied_in_is_admitted_after_a_restart() {
             "ts":"1700000005.000100","thread_ts":thread,"channel":"C1"})
     };
     let (first, mut events) = bridge(&slack, state(&temp), policy(), committed).await;
-    assert!(first.admit(callback(in_thread("1600000000.000001")), false).await);
+    assert!(
+        first
+            .admit(callback(in_thread("1600000000.000001")), false)
+            .await
+    );
     assert!(
         events.try_recv().is_err(),
         "an unmentioned message is not directed"
@@ -798,11 +811,19 @@ async fn a_message_in_a_thread_dione_replied_in_is_admitted_after_a_restart() {
     assert!(first.admit(callback(threaded), false).await);
     let handle = reply_handle(&events.recv().await.unwrap());
     first.reply(&handle, "on it").await.unwrap();
-    assert!(first.admit(callback(in_thread("1600000000.000001")), false).await);
+    assert!(
+        first
+            .admit(callback(in_thread("1600000000.000001")), false)
+            .await
+    );
     let follow_up = events.try_recv().unwrap();
     assert_eq!(follow_up.content(), "and then?");
     assert_eq!(meta(&follow_up, "thread_ts"), "1600000000.000001");
-    assert!(first.admit(callback(in_thread("1600000000.000002")), false).await);
+    assert!(
+        first
+            .admit(callback(in_thread("1600000000.000002")), false)
+            .await
+    );
     assert!(events.try_recv().is_err(), "another thread is not directed");
 
     let (restarted, mut events) = bridge(&slack, state(&temp), policy(), committed).await;
@@ -882,7 +903,10 @@ async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
     let (bridge_a, mut events) = bridge(&slack, state(&temp), queueing.clone(), committed).await;
     let dm = |user: &str| json!({"type":"event_callback","team_id":"T1","event":direct(user)});
     for user in ["USTRANGER", "USTRANGER", "UOTHER"] {
-        assert!(bridge_a.admit(dm(user), false).await, "{user} is acknowledged");
+        assert!(
+            bridge_a.admit(dm(user), false).await,
+            "{user} is acknowledged"
+        );
     }
     assert!(
         events.try_recv().is_err(),

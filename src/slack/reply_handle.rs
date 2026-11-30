@@ -93,7 +93,9 @@ impl SlackReplyKey {
     /// hard-linked into place, so a crash never leaves a short key behind. A
     /// link, unlike a rename, never replaces a key another process placed
     /// first; whichever key is in place is the one loaded.
-    pub(crate) async fn load_or_create(state_dir: &Utf8Path) -> Result<Self, SlackReplyHandleError> {
+    pub(crate) async fn load_or_create(
+        state_dir: &Utf8Path,
+    ) -> Result<Self, SlackReplyHandleError> {
         let path = state_dir.join(KEY_FILE);
         let key_error = |source| SlackReplyHandleError {
             kind: SlackReplyHandleErrorKind::Key {
