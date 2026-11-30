@@ -180,9 +180,7 @@ struct RawSlackConfig {
 #[derive(Debug, Error)]
 pub enum SlackConfigError {
     /// A free-response channel is not an allowed channel.
-    #[error(
-        "slack.free_response_channels lists {0}, which is not in slack.allowed_channels"
-    )]
+    #[error("slack.free_response_channels lists {0}, which is not in slack.allowed_channels")]
     FreeResponseChannelNotAllowed(SlackChannelId),
     /// A DM user is neither an allowed user nor an admin.
     #[error(
@@ -6098,10 +6096,12 @@ action = "celebrate"
             }),
             SlackConfigError::DirectMessageUserNotAllowed(named) if named == user
         ));
-        let config: Config =
-            toml::from_str("[slack]
+        let config: Config = toml::from_str(
+            "[slack]
 allowed_channels = ['C1']
-text_chunk_limit = 12").unwrap();
+text_chunk_limit = 12",
+        )
+        .unwrap();
         assert_eq!(config.slack.text_chunk_limit(), 12);
     }
 }

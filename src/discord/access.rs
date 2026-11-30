@@ -300,4 +300,3 @@ mod tests {
         assert_eq!(source.to_string(), "config source fixture");
     }
 }
-

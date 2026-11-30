@@ -264,12 +264,17 @@ mod tests {
         let slack = |user: &str| crate::queue::AccessRequester::Slack(user.parse().unwrap());
         // Both approvals read the same snapshot with no DM user, as two
         // concurrent calls do; the seat is checked against what is on disk.
-        let (_dir, ctx) = access_fixture("[slack]
+        let (_dir, ctx) = access_fixture(
+            "[slack]
 allowed_channels = ['C1']
-");
+",
+        );
         assert!(ctx.queue.lock().await.enqueue(request("UADA"), 50));
         assert!(ctx.queue.lock().await.enqueue(request("UBEA"), 50));
-        assert_eq!(approval(ctx.access.approve(slack("UADA")).await)["ok"], true);
+        assert_eq!(
+            approval(ctx.access.approve(slack("UADA")).await)["ok"],
+            true
+        );
         let refused = approval(ctx.access.approve(slack("UBEA")).await);
         let message = refused["error"].as_str().unwrap();
         assert!(message.contains("UADA"), "{message}");
