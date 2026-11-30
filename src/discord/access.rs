@@ -2,7 +2,7 @@
 //! decisions. Both platforms share one queue and these decisions.
 
 use crate::{
-    config::{ConfigDurability, ConfigRuntime, LoadedConfig},
+    config::{Config, ConfigDurability, ConfigRuntime, LoadedConfig, SlackConfig},
     config_store::BoxError,
     queue::{AccessQueue, AccessRequester},
     slack::SlackUserId,
@@ -116,9 +116,9 @@ pub(crate) enum AccessErrorKind {
     #[error("failed to persist config: {0}")]
     PersistConfig(#[source] BoxError),
     /// Approving would put a second user's Slack DMs into this process's
-    /// one host context (#807).
+    /// one host context (#807). Only Slack DM users are counted.
     #[error(
-        "this Dione already answers Slack DMs from {existing}, and one Dione has one host context; run a separate Dione, with its own Slack app and DIONE_STATE_DIR, for this user"
+        "this Dione already answers Slack DMs from {existing}, and one Dione has one host context; run a separate Dione, with its own Slack app and DIONE_STATE_DIR, for this user. This limit counts Slack DM users only: Discord DMs and Teams personal chats on this Dione share the same context"
     )]
     SlackSeatTaken { existing: String },
     /// Slack DMs are turned off, so no DM user can be approved.
@@ -190,20 +190,29 @@ impl AccessCtx {
                     .await
             }
             AccessRequester::Slack(user) => {
-                self.slack_seat_admits(user).map_err(|kind| AccessError {
-                    user_id: user_id.clone(),
-                    kind,
-                })?;
+                // Checked against the document this mutation writes, under the
+                // config writer lock, so two approvals cannot both pass.
+                let user = user.clone();
                 runtime
-                    .mutate(move |editor| editor.make_slack_dm_user(&mutation_user_id))
+                    .mutate(move |editor| {
+                        let current: Config = toml::from_str(&editor.document())?;
+                        slack_seat_admits(&current.slack, &user)?;
+                        editor.make_slack_dm_user(&mutation_user_id)
+                    })
                     .await
             }
         }
-        .map_err(|error| {
-            tracing::warn!(%user_id, error = %error, "failed to persist access approval");
-            AccessError {
+        .map_err(|error| match error.downcast::<AccessErrorKind>() {
+            Ok(refused) => AccessError {
                 user_id: user_id.clone(),
-                kind: AccessErrorKind::PersistConfig(error),
+                kind: *refused,
+            },
+            Err(error) => {
+                tracing::warn!(%user_id, error = %error, "failed to persist access approval");
+                AccessError {
+                    user_id: user_id.clone(),
+                    kind: AccessErrorKind::PersistConfig(error),
+                }
             }
         })?;
 
@@ -229,26 +238,6 @@ impl AccessCtx {
         })
     }
 
-    /// Whether `user` may become this process's Slack DM user: DMs are on,
-    /// and no other user has them already (#807).
-    fn slack_seat_admits(&self, user: &SlackUserId) -> Result<(), AccessErrorKind> {
-        let slack = &self.config.raw.slack;
-        if slack.direct_messages_off() {
-            return Err(AccessErrorKind::SlackDirectMessagesOff);
-        }
-        let existing = slack.direct_message_users();
-        if existing.iter().any(|existing| existing != user) {
-            return Err(AccessErrorKind::SlackSeatTaken {
-                existing: existing
-                    .iter()
-                    .map(SlackUserId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            });
-        }
-        Ok(())
-    }
-
     /// Deny a request with the queue's existing best-effort persistence.
     pub(crate) async fn deny(
         &self,
@@ -272,6 +261,25 @@ impl AccessCtx {
     }
 }
 
+/// Whether `user` may become the Slack DM user under `slack`: DMs are on, and
+/// no other user has them already (#807).
+fn slack_seat_admits(slack: &SlackConfig, user: &SlackUserId) -> Result<(), AccessErrorKind> {
+    if slack.direct_messages_off() {
+        return Err(AccessErrorKind::SlackDirectMessagesOff);
+    }
+    let existing = slack.direct_message_users();
+    if existing.iter().any(|existing| existing != user) {
+        return Err(AccessErrorKind::SlackSeatTaken {
+            existing: existing
+                .iter()
+                .map(SlackUserId::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,3 +300,4 @@ mod tests {
         assert_eq!(source.to_string(), "config source fixture");
     }
 }
+
