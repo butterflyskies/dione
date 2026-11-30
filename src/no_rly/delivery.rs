@@ -29,8 +29,8 @@ pub enum DeliveryCause {
     #[error("Slack reply failed: {}", .0.kind)]
     Slack(#[source] Box<crate::slack::SlackRuntimeError>),
     /// A Slack reply posted some chunks, and a later one failed.
-    #[error("Slack reply partly posted; the rest failed: {0}")]
-    SlackPartial(String),
+    #[error(transparent)]
+    SlackPartial(crate::slack::SlackPartialFailure),
 }
 
 /// At least one message published by an attempt.

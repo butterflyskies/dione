@@ -49,6 +49,8 @@ const RATE_LIMIT_ATTEMPTS: u32 = 3;
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
 /// The wait when a 429 names none.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
+/// The longest a method is deferred, so any `Retry-After` fits the clock.
+const MAX_DEFERRAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) struct SlackApi {
     http: reqwest::Client,
@@ -273,7 +275,7 @@ impl SlackApi {
     }
 
     fn defer(&self, method: &'static str, wait: Duration) {
-        let deadline = tokio::time::Instant::now() + wait;
+        let deadline = tokio::time::Instant::now() + wait.min(MAX_DEFERRAL);
         let mut not_before = self
             .not_before
             .lock()

@@ -32,6 +32,7 @@ pub(crate) struct FakeSlack {
     posts: Arc<Mutex<Vec<(String, Value)>>>,
     calls: Arc<Mutex<Vec<String>>>,
     post_script: Arc<Mutex<VecDeque<PostReply>>>,
+    connection_error: Arc<Mutex<Option<&'static str>>>,
 }
 
 /// How the fake answers one `chat.postMessage`, ahead of the default success.
@@ -63,6 +64,7 @@ impl FakeSlack {
             posts: Arc::default(),
             calls: Arc::default(),
             post_script: Arc::default(),
+            connection_error: Arc::default(),
         };
         let app = Router::new()
             .route(
@@ -76,6 +78,9 @@ impl FakeSlack {
                 "/api/apps.connections.open",
                 post(|State(slack): State<FakeSlack>, headers: HeaderMap| async move {
                     slack.record(format!("apps.connections.open {}", authorization(&headers)));
+                    if let Some(code) = *slack.connection_error.lock().unwrap() {
+                        return Json(json!({"ok": false, "error": code}));
+                    }
                     let url = slack.socket_url.lock().unwrap().clone();
                     Json(json!({"ok": true, "url": url}))
                 }),
@@ -149,6 +154,11 @@ impl FakeSlack {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         *self.socket_url.lock().unwrap() = format!("ws://{}/link", listener.local_addr().unwrap());
         listener
+    }
+
+    /// Answers every later `apps.connections.open` with `ok: false` and `code`.
+    pub(crate) fn refuse_connections(&self, code: &'static str) {
+        *self.connection_error.lock().unwrap() = Some(code);
     }
 
     /// Answers the next `chat.postMessage` calls with `replies`, in order.

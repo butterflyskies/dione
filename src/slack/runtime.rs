@@ -3,7 +3,7 @@
 use super::{
     SlackInstallation, SlackMessage, SlackPolicySource, SlackReplyHandle, SlackRevision, SlackTs,
     SlackUserId,
-    api::{SlackApi, SlackApiError, ThreadMessage},
+    api::{SlackApi, SlackApiError, SlackApiErrorKind, ThreadMessage},
     event::{SlackDestination, classify},
     reply_handle::{SlackReplyHandleError, SlackReplyKey},
     threads::{SlackThread, SlackThreads},
@@ -66,14 +66,42 @@ pub struct SlackReplyReceipt {
 /// The chunks of a reply that did not post, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackUnsent {
-    /// How many chunks did not post. The first of them may have posted when
-    /// the failure was a transport error.
-    pub(crate) chunks: usize,
-    pub(crate) error: String,
+    pub(crate) failure: SlackPartialFailure,
     /// The rendered text of each unsent chunk, in order, so a retry posts
     /// exactly these and nothing Slack already accepted.
     pub(crate) remaining: Vec<String>,
 }
+
+/// Why a reply stopped after some of its chunks posted.
+#[derive(Debug, Clone, Error)]
+#[error("Slack reply partly posted; the rest failed")]
+pub struct SlackPartialFailure {
+    #[source]
+    error: Arc<SlackApiError>,
+}
+
+impl SlackPartialFailure {
+    /// The Web API failure that stopped the reply.
+    pub fn error(&self) -> &SlackApiError {
+        &self.error
+    }
+
+    /// Whether the first unsent chunk may have posted anyway: its request
+    /// left Dione and no answer came back, so resuming could post it twice.
+    pub fn first_unsent_may_have_posted(&self) -> bool {
+        matches!(self.error.kind, SlackApiErrorKind::Transport(_))
+    }
+}
+
+/// Failures are equal when they name the same method and the same failure.
+impl PartialEq for SlackPartialFailure {
+    fn eq(&self, other: &Self) -> bool {
+        self.error.method == other.error.method
+            && self.error.kind.to_string() == other.error.kind.to_string()
+            && self.first_unsent_may_have_posted() == other.first_unsent_may_have_posted()
+    }
+}
+impl Eq for SlackPartialFailure {}
 
 impl SlackReplyReceipt {
     /// The fields `slack_reply`, `no_rly` and `rephrase` report for a send.
@@ -87,9 +115,10 @@ impl SlackReplyReceipt {
             value["chunk_ts"] = json!(self.chunk_ts);
         }
         if let Some(unsent) = &self.unsent {
-            value["error"] = json!(unsent.error);
+            let error = unsent.failure.error();
+            value["error"] = json!(format!("{error}: {}", error.kind));
             value["partially_delivered"] = json!(true);
-            value["unsent_chunks"] = json!(unsent.chunks);
+            value["unsent_chunks"] = json!(unsent.remaining.len());
         }
         value
     }
@@ -123,7 +152,7 @@ impl SlackBridge {
         access: Arc<tokio::sync::Mutex<AccessQueue>>,
     ) -> Result<Self, SlackRuntimeError> {
         let installation = api.auth_test().await?;
-        let key = SlackReplyKey::load_or_create(state_dir)?;
+        let key = SlackReplyKey::load_or_create(state_dir).await?;
         let threads = SlackThreads::load(state_dir)
             .await
             .map_err(SlackRuntimeErrorKind::Threads)?;
@@ -160,7 +189,11 @@ impl SlackBridge {
     /// admitted event is acknowledged only once the inbox shows it; anything
     /// else is left for Slack to redeliver, which is safe because the inbox
     /// deduplicates by message identity.
-    pub(crate) async fn admit(&self, payload: Value) -> bool {
+    ///
+    /// A `redelivered` event is not charged to `[rate_limit]` again: its first
+    /// delivery was charged, and was left unacknowledged only because the
+    /// inbox did not confirm it.
+    pub(crate) async fn admit(&self, payload: Value, redelivered: bool) -> bool {
         let callback: EventCallback = match serde_path_to_error::deserialize(payload) {
             Ok(callback) => callback,
             Err(error) => {
@@ -186,7 +219,9 @@ impl SlackBridge {
                 return true;
             }
             Err(skip) => {
-                tracing::info!(
+                // Trace, as Discord logs its skips: with channel subscriptions
+                // this fires for everyone who posts where Dione is a member.
+                tracing::trace!(
                     ?skip,
                     event_type = %callback.event.kind,
                     channel_id = callback.event.channel.as_deref().unwrap_or(""),
@@ -196,7 +231,7 @@ impl SlackBridge {
                 return true;
             }
         };
-        if let Some(retry_after) = self.rate_limited(&config, &message) {
+        if !redelivered && let Some(retry_after) = self.rate_limited(&config, &message) {
             tracing::info!(
                 channel_id = %message.channel_id,
                 user_id = %message.user_id,
@@ -501,8 +536,9 @@ impl SlackBridge {
                     Err(error) if chunk_ts.is_empty() => return Err(error.into()),
                     Err(error) => {
                         let unsent = SlackUnsent {
-                            chunks: chunks.len() - index,
-                            error: format!("{error}: {}", error.kind),
+                            failure: SlackPartialFailure {
+                                error: Arc::new(error),
+                            },
                             remaining: chunks[index..].to_vec(),
                         };
                         return Ok(SlackReplyReceipt {
@@ -700,8 +736,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         tracing::info!(reason = reason.as_deref().unwrap_or(""), "Slack asked Dione to reconnect");
                         return Ok(hello);
                     }
-                    Ok(Frame::Event { envelope_id, payload }) => {
-                        if bridge.admit(payload).await {
+                    Ok(Frame::Event { envelope_id, payload, redelivered }) => {
+                        if bridge.admit(payload, redelivered).await {
                             acknowledge(&mut socket, envelope_id).await?;
                         }
                     }

@@ -280,7 +280,10 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
     threaded["thread_ts"] = json!("1600000000.000001");
     assert!(
         bridge_a
-            .admit(json!({"type":"event_callback","team_id":"T1","event":threaded}))
+            .admit(
+                json!({"type":"event_callback","team_id":"T1","event":threaded}),
+                false
+            )
             .await
     );
     let event = events.recv().await.unwrap();
@@ -365,7 +368,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
                 .clone(),
         )),
         policy: SlackPolicySource::fixed(policy()),
-        key: SlackReplyKey::load_or_create(state(&temp)).unwrap(),
+        key: SlackReplyKey::load_or_create(state(&temp)).await.unwrap(),
         inbox: Inbox::new(RecordingSink {
             events,
             outcome: committed,
@@ -416,13 +419,13 @@ async fn a_config_reload_changes_admission_and_reply_authority_without_a_restart
     let callback =
         |user: &str| json!({"type":"event_callback","team_id":"T1","event":mention(user)});
 
-    assert!(bridge.admit(callback("UOTHER")).await);
+    assert!(bridge.admit(callback("UOTHER"), false).await);
     assert!(received.try_recv().is_err());
 
     published.store(loaded(
         "[slack]\nallowed_channels = ['C1']\nallowed_users = ['UALLOWED', 'UOTHER']\ndirect_message_users = ['UALLOWED']",
     ));
-    assert!(bridge.admit(callback("UOTHER")).await);
+    assert!(bridge.admit(callback("UOTHER"), false).await);
     let event = received.try_recv().unwrap();
     assert_eq!(meta(&event, "user_id"), "UOTHER");
     let handle = reply_handle(&event);
@@ -470,17 +473,106 @@ async fn rate_limit_drops_a_senders_extra_posts_but_not_their_edits() {
         "message":{"user":"UALLOWED","text":"hi","ts":"1700000001.000200","edited":{"ts":"1700000009.000000"}}
     });
 
-    assert!(bridge.admit(callback(mention("UALLOWED"))).await);
+    assert!(bridge.admit(callback(mention("UALLOWED")), false).await);
     let first = received.try_recv().unwrap();
     assert_eq!(meta(&first, "message_ts"), "1700000000.000100");
     assert_eq!(
         meta(&first, "timestamp"),
         "2023-11-14T16:13:20.000100-06:00"
     );
-    assert!(bridge.admit(callback(second)).await);
+    assert!(bridge.admit(callback(second), false).await);
     assert!(received.try_recv().is_err());
-    assert!(bridge.admit(callback(edit)).await);
+    assert!(bridge.admit(callback(edit), false).await);
     assert_eq!(meta(&received.try_recv().unwrap(), "revision"), "edited");
+}
+
+#[tokio::test]
+async fn revoked_credentials_end_socket_mode_and_other_refusals_retry() {
+    for code in ["invalid_auth", "token_revoked"] {
+        let slack = FakeSlack::start().await;
+        let temp = tempfile::TempDir::new().unwrap();
+        let (bridge, _events) = bridge(&slack, state(&temp), policy(), committed).await;
+        slack.refuse_connections(code);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_socket_mode(bridge, CancellationToken::new()),
+        )
+        .await
+        .expect("a credential failure ends Socket Mode at once")
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error.kind,
+                SlackRuntimeErrorKind::Api(SlackApiError {
+                    kind: SlackApiErrorKind::Rejected(rejected),
+                    ..
+                }) if rejected == code
+            ),
+            "{code}: {error:?}"
+        );
+    }
+
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let (bridge, _events) = bridge(&slack, state(&temp), policy(), committed).await;
+    slack.refuse_connections("internal_error");
+    let cancel = CancellationToken::new();
+    let runner = tokio::spawn(run_socket_mode(bridge, cancel.clone()));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!runner.is_finished(), "a transient refusal is retried");
+    cancel.cancel();
+    runner.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_redelivered_event_is_not_charged_to_the_rate_limit_again() {
+    static ADMISSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn first_unavailable() -> Result<Admission, InboxError> {
+        if ADMISSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Err(InboxError::new(
+                InboxErrorKind::Unavailable,
+                io::Error::other("no resident bound"),
+            ));
+        }
+        Ok(Admission::Committed)
+    }
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let config: crate::config::Config = toml::from_str(
+        "[rate_limit]
+enabled = true
+max_tokens = 1
+window_secs = 60
+cooldown_secs = 60",
+    )
+    .unwrap();
+    let (events, mut received) = mpsc::unbounded_channel();
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        SlackPolicySource::fixed_with(policy(), config),
+        state(&temp),
+        Inbox::new(RecordingSink {
+            events,
+            outcome: first_unavailable,
+            holds: Default::default(),
+        }),
+        crate::slack::test_support::access_queue(state(&temp)),
+    )
+    .await
+    .unwrap();
+    let callback = |event: Value| json!({"type":"event_callback","team_id":"T1","event":event});
+
+    assert!(!bridge.admit(callback(mention("UALLOWED")), false).await);
+    received.try_recv().unwrap();
+    assert!(bridge.admit(callback(mention("UALLOWED")), true).await);
+    assert_eq!(
+        meta(&received.try_recv().unwrap(), "message_ts"),
+        "1700000000.000100"
+    );
+    let mut later = mention("UALLOWED");
+    later["ts"] = json!("1700000005.000100");
+    assert!(bridge.admit(callback(later), false).await);
+    assert!(received.try_recv().is_err(), "a new post is still limited");
 }
 
 /// A bridge under `config` with one admitted mention's reply handle.
@@ -506,7 +598,10 @@ async fn replying_bridge(
     .unwrap();
     assert!(
         bridge
-            .admit(json!({"type":"event_callback","team_id":"T1","event":mention("UALLOWED")}))
+            .admit(
+                json!({"type":"event_callback","team_id":"T1","event":mention("UALLOWED")}),
+                false
+            )
             .await
     );
     let handle = reply_handle(&received.try_recv().unwrap());
@@ -548,6 +643,15 @@ async fn a_long_reply_posts_in_chunks_and_reports_what_did_not_post() {
     assert!(
         value["error"].as_str().unwrap().contains("msg_too_long"),
         "{value}"
+    );
+    let failure = &partial.unsent.as_ref().unwrap().failure;
+    assert!(matches!(
+        &failure.error().kind,
+        SlackApiErrorKind::Rejected(code) if code == "msg_too_long"
+    ));
+    assert!(
+        !failure.first_unsent_may_have_posted(),
+        "Slack refused the chunk, so it did not post"
     );
     assert_eq!(slack.posts().len(), 3);
 
@@ -610,6 +714,24 @@ async fn a_rate_limited_reply_waits_for_retry_after_and_posts_once() {
 }
 
 #[tokio::test]
+async fn a_retry_after_past_the_clock_fails_the_reply_without_panicking() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let (bridge, handle) = replying_bridge(&slack, state(&temp), "").await;
+    slack.script_posts([PostReply::RateLimited(u64::MAX)]);
+    let error = bridge.reply(&handle, "later").await.unwrap_err();
+    assert!(matches!(
+        error.kind,
+        SlackRuntimeErrorKind::Api(SlackApiError {
+            kind: SlackApiErrorKind::RateLimited { .. },
+            ..
+        })
+    ));
+    assert!(bridge.reply(&handle, "again").await.is_err());
+    assert!(slack.posts().is_empty());
+}
+
+#[tokio::test]
 async fn the_sender_is_named_from_the_event_profile_or_one_cached_lookup() {
     let slack = FakeSlack::start().await;
     let temp = tempfile::TempDir::new().unwrap();
@@ -628,7 +750,10 @@ async fn the_sender_is_named_from_the_event_profile_or_one_cached_lookup() {
         async move {
             assert!(
                 bridge
-                    .admit(json!({"type":"event_callback","team_id":"T1","event":event}))
+                    .admit(
+                        json!({"type":"event_callback","team_id":"T1","event":event}),
+                        false
+                    )
                     .await
             );
         }
@@ -671,7 +796,11 @@ async fn a_message_in_a_thread_dione_replied_in_is_admitted_after_a_restart() {
             "ts":"1700000005.000100","thread_ts":thread,"channel":"C1"})
     };
     let (first, mut events) = bridge(&slack, state(&temp), policy(), committed).await;
-    assert!(first.admit(callback(in_thread("1600000000.000001"))).await);
+    assert!(
+        first
+            .admit(callback(in_thread("1600000000.000001")), false)
+            .await
+    );
     assert!(
         events.try_recv().is_err(),
         "an unmentioned message is not directed"
@@ -679,20 +808,28 @@ async fn a_message_in_a_thread_dione_replied_in_is_admitted_after_a_restart() {
 
     let mut threaded = mention("UALLOWED");
     threaded["thread_ts"] = json!("1600000000.000001");
-    assert!(first.admit(callback(threaded)).await);
+    assert!(first.admit(callback(threaded), false).await);
     let handle = reply_handle(&events.recv().await.unwrap());
     first.reply(&handle, "on it").await.unwrap();
-    assert!(first.admit(callback(in_thread("1600000000.000001"))).await);
+    assert!(
+        first
+            .admit(callback(in_thread("1600000000.000001")), false)
+            .await
+    );
     let follow_up = events.try_recv().unwrap();
     assert_eq!(follow_up.content(), "and then?");
     assert_eq!(meta(&follow_up, "thread_ts"), "1600000000.000001");
-    assert!(first.admit(callback(in_thread("1600000000.000002"))).await);
+    assert!(
+        first
+            .admit(callback(in_thread("1600000000.000002")), false)
+            .await
+    );
     assert!(events.try_recv().is_err(), "another thread is not directed");
 
     let (restarted, mut events) = bridge(&slack, state(&temp), policy(), committed).await;
     let mut later = in_thread("1600000000.000001");
     later["ts"] = json!("1700000006.000100");
-    assert!(restarted.admit(callback(later)).await);
+    assert!(restarted.admit(callback(later), false).await);
     assert_eq!(
         meta(&events.try_recv().unwrap(), "message_ts"),
         "1700000006.000100"
@@ -742,7 +879,7 @@ delivery_delay_ms = 0",
         post("1700000003.000100", "1600000000.000002", "C1"),
         post("1700000004.000100", "1600000000.000001", "C2"),
     ] {
-        assert!(bridge.admit(event).await);
+        assert!(bridge.admit(event, false).await);
         received.try_recv().unwrap();
     }
     let holds = holds.lock().unwrap().clone();
@@ -766,7 +903,10 @@ async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
     let (bridge_a, mut events) = bridge(&slack, state(&temp), queueing.clone(), committed).await;
     let dm = |user: &str| json!({"type":"event_callback","team_id":"T1","event":direct(user)});
     for user in ["USTRANGER", "USTRANGER", "UOTHER"] {
-        assert!(bridge_a.admit(dm(user)).await, "{user} is acknowledged");
+        assert!(
+            bridge_a.admit(dm(user), false).await,
+            "{user} is acknowledged"
+        );
     }
     assert!(
         events.try_recv().is_err(),
@@ -799,7 +939,7 @@ async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
     let mut dropping = queueing;
     dropping.dm_policy = crate::config::DmPolicy::Drop;
     let (bridge_b, _) = bridge(&slack, state(&other), dropping, committed).await;
-    assert!(bridge_b.admit(dm("USTRANGER")).await);
+    assert!(bridge_b.admit(dm("USTRANGER"), false).await);
     bridge_b.drain_replies().await;
     assert!(
         crate::queue::AccessQueue::load(state(&other))

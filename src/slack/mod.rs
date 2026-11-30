@@ -22,7 +22,7 @@ pub use identities::{
 };
 pub(crate) use live_policy::SlackPolicySource;
 pub use reply_handle::{SlackReplyHandle, SlackReplyHandleError, SlackReplyHandleErrorKind};
-pub use runtime::{SlackBridge, SlackRuntimeError, SlackRuntimeErrorKind};
+pub use runtime::{SlackBridge, SlackPartialFailure, SlackRuntimeError, SlackRuntimeErrorKind};
 pub use tools::mcp_tools;
 
 #[cfg(test)]

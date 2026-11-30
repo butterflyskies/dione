@@ -2,7 +2,7 @@
 //! still hold pending entries. Version 1 stored platform payloads, so this is
 //! the one host-side path that names a platform. Nothing writes version 1.
 use crate::{
-    delivery::{InboxEvent, InboxMeta, MetaValue, ProviderEventKey},
+    delivery::{InboxEvent, InboxMeta, MAX_CONTENT_BYTES, MetaValue, ProviderEventKey},
     durable::{CodecError, ConsumerId, EventId, QueueSnapshot},
     harness::inbox_codec::{self, Entry, FormatError, InboxCodec, Lease, Snapshot, invalid},
     slack::{SlackMessage, SlackReplyHandle},
@@ -54,7 +54,7 @@ impl OmpPayload {
             } => (content, channel_id.as_str()),
             Self::Slack { message, .. } => (&message.text, message.channel_id.as_str()),
         };
-        if content.len() > 262_144
+        if content.len() > MAX_CONTENT_BYTES
             || channel_id.is_empty()
             || channel_id.len() > 512
             || channel_id.chars().any(char::is_control)
