@@ -1,7 +1,7 @@
 # Slack
 
 Dione connects to one Slack workspace over Socket Mode. It answers `@` mentions
-in allowed channels and direct messages from allowed users, and it replies in
+in allowed channels and direct messages from its one DM user, and it replies in
 the message's thread. Claude Code, Codex, and Oh My Pi (OMP) receive Slack
 events through the same durable inbox contract that Teams uses.
 
@@ -65,9 +65,9 @@ config file.
 | `SLACK_APP_TOKEN` | The `xapp-` app-level token. Setting it enables Slack. |
 | `SLACK_BOT_TOKEN` | The `xoxb-` bot token. Required when Slack is enabled. |
 
-Then list who Dione answers in `config.toml`. Every list starts empty, which
-denies every sender. Use Slack's native IDs, such as `C0123ABCD` for a channel,
-`U0123ABCD` for a user, and `B0123ABCD` for a bot.
+Then list where and to whom Dione answers in `config.toml`. Every list starts
+empty, which denies every channel and every DM. Use Slack's native IDs, such
+as `C0123ABCD` for a channel and `U0123ABCD` for a user or a bot's user.
 
 Dione rereads `[slack]` when `config.toml` changes, as it does for Discord.
 The next event and the next reply use the new lists; no restart is needed. A
@@ -83,7 +83,6 @@ allowed_users = ["U0123ABCD", "U0789IJKL"]
 admins = ["U0456EFGH"]
 direct_message_users = ["U0123ABCD"]
 ignore_from = ["U0999XYZW"]
-allowed_bots = ["B0123ABCD"]
 external_users = "deny"
 
 [[slack.channels]]
@@ -91,14 +90,20 @@ id = "C0789IJKL"
 allow_from = ["U0789IJKL"]
 ```
 
+Like a Discord channel, an allowed channel answers every person in the
+installing workspace unless a `[[slack.channels]]` entry names its senders.
+Inviting the bot to a channel and listing the channel is the decision to
+answer the people in it.
+
 In a channel listed in `free_response_channels`, Dione admits every new,
-edited or deleted message from an allowed user, with or without a mention. A
-mention there is admitted once, from its `message` event; Dione drops the
+edited or deleted message from a sender that channel admits, with or without
+a mention. A mention there is admitted once, from its `message` event; Dione drops the
 matching `app_mention`. Every entry must also be in `allowed_channels`, or
 Dione refuses to load the config. Other allowed channels answer mentions only.
 
-Admins are answered wherever allowed users are, and each event tells the host
-whether its sender is an admin.
+`allowed_users` lists the users who may be the DM user, and the bots and
+external senders Dione answers in allowed channels. Admins count as allowed
+users, and each event tells the host whether its sender is an admin.
 
 `direct_message_users` names the one allowed user or admin whose DMs Dione
 answers. Leave it out and it means every allowed user and admin. An entry
@@ -111,25 +116,29 @@ off. If it names more than one user, Slack refuses to start, as
 channels and DMs, and it stops replies on handles those users' messages
 produced.
 
-A `[[slack.channels]]` entry narrows one allowed channel, as a Discord
+A `[[slack.channels]]` entry sets one allowed channel's senders, as a Discord
 `[[channels]]` entry's `allow_from` does. When its `allow_from` is not empty,
-that channel answers only the users it lists. Each entry's `id` must be in
-`allowed_channels`, and each user in `allowed_users` or `admins`, or Dione
-refuses to load the config. A channel without an entry answers every allowed
-user and admin.
+that channel answers the users and bots it lists and no one else, admins
+included. A listed sender need not be in `allowed_users`. An empty or absent
+`allow_from` leaves the channel open to every person in the workspace. Each
+entry's `id` must be in `allowed_channels`, or Dione refuses to load the
+config. `allow_from` never admits DMs; only `direct_message_users` does.
 
-`allowed_bots` lists bots, by `bot_id`, whose messages Dione answers as it
-answers an allowed user's, as Discord answers a bot listed in
-`access.allow_from`. The message must carry the bot's user ID, and its
-`is_admin` is always false. A listed bot's DMs are not answered unless that
-bot user is the DM user. Every other bot stays denied, and Dione never
-answers itself.
+Bots are denied unless listed by their Slack user ID, as Discord admits a bot
+listed in `access.allow_from`. A bot whose user ID is in `allowed_users` or
+`admins` is answered in every allowed channel without an `allow_from`, and a
+bot in a channel's `allow_from` is answered in that channel. Find a bot's user
+ID in its profile or in `bot_profile` of one of its messages. A bot message
+must carry that user ID, and its `is_admin` is always false. A bot's DMs are
+not answered unless that bot user is the DM user, and Dione never answers
+itself.
 
 `external_users` sets the Slack Connect policy. The default, `"deny"`, denies
 every channel shared with another organization and every sender from another
 workspace. `"allow_listed"` admits a shared channel listed in
 `allowed_channels`, and a sender from another workspace listed in
-`allowed_users` or `admins`. Events from a workspace other than the
+`allowed_users`, `admins`, or the channel's `allow_from`. An open channel does
+not admit unlisted external senders. Events from a workspace other than the
 installation's are always denied.
 
 ### Mention patterns
@@ -142,8 +151,8 @@ Slack channel message at Dione without an `@` mention:
 patterns = ["(?i)\\bdione\\b"]
 ```
 
-In an allowed channel, a new message from an allowed sender that matches a
-pattern is admitted as a `mention`, and so are edits and deletions of a
+In an allowed channel, a new message from a sender the channel admits that
+matches a pattern is admitted as a `mention`, and so are edits and deletions of a
 message that matched. A message that also `@` mentions Dione is admitted
 once, from its `app_mention`. Free-response channels and DMs admit every
 message already.
@@ -196,14 +205,14 @@ Dione admits an event only when all of these hold:
 - The channel is not shared with another organization through Slack Connect,
   and the sender belongs to the same workspace, unless `external_users` is
   `"allow_listed"`.
-- Dione did not write it, and any other bot that wrote it is in
-  `allowed_bots`.
+- Dione did not write it.
 - It is a DM, a mention or a `[mentions]` pattern match in a channel listed
   in `allowed_channels`, or any message in a channel listed in
   `free_response_channels`.
-- The sender is not in `ignore_from`, and is in `allowed_users` or `admins`,
-  or is a bot in `allowed_bots`. In a channel with a `[[slack.channels]]`
-  `allow_from`, the sender must be on it. A DM's sender must also be the
+- The sender is not in `ignore_from`. In a channel with a
+  `[[slack.channels]]` `allow_from`, the sender is on it. In another allowed
+  channel, the sender is a person from the installing workspace, or a bot or
+  external sender in `allowed_users` or `admins`. A DM's sender is the
   `direct_message_users` entry.
 
 Dione acknowledges every Socket Mode envelope it denies, without storing the
@@ -224,7 +233,10 @@ Each event's `meta` holds `provider: "slack"`, `team_id`, `channel_id`,
 `reply_handle`. The message text is the event content.
 
 `user` names the sender as Discord events do, as `U0123ABCD=Ada`. It is
-left out when no name is known; `user_id` is always present. The name is the sender's Slack display name, else
+left out when no name is known, rather than sent as a bare ID, so a host can
+tell a looked-up name from a missing one and the event frames of senders
+without a name stay unchanged; `user_id` is always present. The name is the
+sender's Slack display name, else
 their real name, else their username. Dione takes it from the event's
 `user_profile` when Slack sends one, and otherwise asks `users.info`, caching
 each answer, including a failed lookup, for an hour. A lookup that fails or
@@ -276,8 +288,9 @@ same order, before anything reaches Slack:
 A sent reply writes the same diary records to `contradictionary.jsonl` as a
 Discord send: one per `auto` rewrite, one per `log` and `celebrate` tier the
 sent text matches, and the override when `no_rly` releases a held reply.
-Slack does not add the `celebrate` tier's ✨ reaction, because Dione does not
-handle Slack reactions yet.
+Slack does not add the `celebrate` tier's ✨ reaction. The Slack design defers
+reactions to a later extension, so Dione neither adds nor receives them on
+Slack; the `celebrate` record is still written.
 
 ### Long replies
 
@@ -289,6 +302,10 @@ same thread, split as Discord splits a long reply:
 text_chunk_limit = 40000   # 1 to 40000; the default is Slack's limit
 chunk_mode = "paragraph"   # or "length", as [delivery] chunk_mode
 ```
+
+The chunk settings live under `[slack]`, not `[delivery]`, because Slack's
+limit on one message, 40000 characters, is not Discord's 2000. Sharing
+`[delivery] text_chunk_limit` would split Slack replies at Discord's size.
 
 Code fences are closed and reopened across chunks. The result's
 `message_ts` is the first chunk, and `chunk_ts` lists every chunk when there

@@ -588,7 +588,7 @@ fn slack_config_keeps_native_ids_and_rejects_other_shapes() {
 }
 
 #[test]
-fn slack_channel_sender_lists_ignore_bots_and_external_users_load_and_validate() {
+fn slack_channel_sender_lists_ignore_and_external_users_load_and_validate() {
     let config: crate::config::Config = toml::from_str(
         "[slack]
 allowed_channels = ['C1', 'C2']
@@ -596,11 +596,10 @@ allowed_users = ['U1']
 admins = ['U2']
 direct_message_users = ['U1']
 ignore_from = ['U9']
-allowed_bots = ['B1']
 external_users = 'allow_listed'
 [[slack.channels]]
 id = 'C1'
-allow_from = ['U2']
+allow_from = ['U2', 'U7']
 [[slack.channels]]
 id = 'C2'",
     )
@@ -608,10 +607,13 @@ id = 'C2'",
     let policy = config.slack.policy().unwrap();
     assert_eq!(
         policy.channel_allow_from,
-        [("C1".parse().unwrap(), ["U2".parse().unwrap()].into())].into()
+        [(
+            "C1".parse().unwrap(),
+            ["U2".parse().unwrap(), "U7".parse().unwrap()].into()
+        )]
+        .into()
     );
     assert_eq!(policy.ignore_from, ["U9".parse().unwrap()].into());
-    assert_eq!(policy.allowed_bots, ["B1".parse().unwrap()].into());
     assert_eq!(
         policy.external_users,
         crate::slack::SlackExternalUsers::AllowListed
@@ -623,15 +625,11 @@ id = 'C2'",
     for (invalid, named) in [
         ("[[slack.channels]]\nid = 'C9'", "C9"),
         (
-            "allowed_channels = ['C1']\n[[slack.channels]]\nid = 'C1'\nallow_from = ['U7']",
-            "U7",
-        ),
-        (
             "allowed_channels = ['C1']\n[[slack.channels]]\nid = 'C1'\n[[slack.channels]]\nid = 'C1'",
             "twice",
         ),
         ("external_users = 'everyone'", "everyone"),
-        ("allowed_bots = ['bot']", "bot"),
+        ("allowed_bots = ['B1']", "allowed_bots"),
         (
             "allowed_channels = ['C1']\n[[slack.channels]]\nid = 'C1'\nrequire_mention = false",
             "require_mention",

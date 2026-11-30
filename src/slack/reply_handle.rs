@@ -230,6 +230,7 @@ mod tests {
             thread_ts: "1700000000.000100".parse().unwrap(),
             recipient: "U1".parse().unwrap(),
             recipient_bot: None,
+            recipient_external: false,
             surface: SlackSurface::Mention,
         }
     }

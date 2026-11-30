@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.13]
+
+### Changed
+
+- Slack channel senders follow Discord's rules (#821). An allowed channel
+  answers every person in the installing workspace unless its
+  `[[slack.channels]]` `allow_from` names senders; that list then admits its
+  senders on its own, whether or not `allowed_users` lists them. DMs still
+  need `direct_message_users`, and an external sender must still be listed.
+- A bot is answered when its Slack user ID is in `allowed_users`, `admins` or
+  the channel's `allow_from`, as Discord admits a listed bot (#821).
+
+### Removed
+
+- `[slack] allowed_bots`. List the bot's user ID in `allowed_users` instead.
+
 ## [0.88.1-slack.12]
 
 ### Added
