@@ -228,6 +228,37 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Makes `user_id` the one Slack DM user: lists it in
+    /// `slack.allowed_users` and sets `slack.direct_message_users` to it.
+    pub fn make_slack_dm_user(&mut self, user_id: &str) -> Result<(), BoxError> {
+        if self.doc.get("slack").is_none() {
+            self.doc["slack"] = Item::Table(Table::new());
+        }
+        let slack = self.doc["slack"]
+            .as_table_like_mut()
+            .ok_or("slack is not a table")?;
+        if slack.get("allowed_users").is_none() {
+            slack.insert(
+                "allowed_users",
+                Item::Value(toml_edit::Value::Array(Array::new())),
+            );
+        }
+        let allowed = slack
+            .get_mut("allowed_users")
+            .and_then(Item::as_array_mut)
+            .ok_or("slack.allowed_users is not an array")?;
+        if !allowed.iter().any(|v| v.as_str() == Some(user_id)) {
+            allowed.push(user_id);
+        }
+        let mut direct = Array::new();
+        direct.push(user_id);
+        slack.insert(
+            "direct_message_users",
+            Item::Value(toml_edit::Value::Array(direct)),
+        );
+        Ok(())
+    }
+
     pub fn remove_from_allow_from(&mut self, user_id: &str) -> Result<(), BoxError> {
         let access = self
             .doc

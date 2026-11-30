@@ -67,6 +67,7 @@ async fn bridge(
         SlackPolicySource::fixed(policy),
         state_dir,
         inbox,
+        crate::slack::test_support::access_queue(state_dir),
     )
     .await
     .unwrap();
@@ -134,6 +135,7 @@ async fn socket_mode_admits_allowed_mentions_acks_denials_and_reconnects_on_refr
         [
             "auth.test Bearer xoxb-test",
             "apps.connections.open Bearer xapp-test",
+            "users.info user=USTRANGER",
             "users.info user=UALLOWED",
             "apps.connections.open Bearer xapp-test",
         ]
@@ -231,6 +233,7 @@ async fn uncertain_durability_is_not_acked_and_the_redelivery_is_admitted_once()
         SlackPolicySource::fixed(policy()),
         state(&temp),
         Inbox::new(queue.clone()),
+        crate::slack::test_support::access_queue(state(&temp)),
     )
     .await
     .unwrap();
@@ -350,6 +353,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
         },
         names: std::sync::Mutex::default(),
         windows: std::sync::Mutex::default(),
+        access: crate::slack::test_support::access_queue(state(&temp)),
         threads: Arc::new(
             crate::slack::threads::SlackThreads::load(state(&temp))
                 .await
@@ -400,9 +404,15 @@ async fn a_config_reload_changes_admission_and_reply_authority_without_a_restart
         outcome: committed,
         holds: Default::default(),
     });
-    let bridge = SlackBridge::connect(slack.api(), source, state(&temp), inbox)
-        .await
-        .unwrap();
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        source,
+        state(&temp),
+        inbox,
+        crate::slack::test_support::access_queue(state(&temp)),
+    )
+    .await
+    .unwrap();
     let callback =
         |user: &str| json!({"type":"event_callback","team_id":"T1","event":mention(user)});
 
@@ -447,6 +457,7 @@ async fn rate_limit_drops_a_senders_extra_posts_but_not_their_edits() {
         SlackPolicySource::fixed_with(policy(), config),
         state(&temp),
         inbox,
+        crate::slack::test_support::access_queue(state(&temp)),
     )
     .await
     .unwrap();
@@ -489,6 +500,7 @@ async fn replying_bridge(
         SlackPolicySource::fixed_with(policy(), toml::from_str(config).unwrap()),
         state_dir,
         inbox,
+        crate::slack::test_support::access_queue(state_dir),
     )
     .await
     .unwrap();
@@ -714,6 +726,7 @@ delivery_delay_ms = 0",
         SlackPolicySource::fixed_with(policy, config),
         state(&temp),
         inbox,
+        crate::slack::test_support::access_queue(state(&temp)),
     )
     .await
     .unwrap();
@@ -742,4 +755,56 @@ delivery_delay_ms = 0",
         "another thread opens its own window"
     );
     assert_eq!(holds[3], None, "the channel override of 0 delivers at once");
+}
+
+#[tokio::test]
+async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut queueing = policy();
+    queueing.admins = ["UADMIN".parse().unwrap()].into();
+    let (bridge_a, mut events) = bridge(&slack, state(&temp), queueing.clone(), committed).await;
+    let dm = |user: &str| json!({"type":"event_callback","team_id":"T1","event":direct(user)});
+    for user in ["USTRANGER", "USTRANGER", "UOTHER"] {
+        assert!(bridge_a.admit(dm(user)).await, "{user} is acknowledged");
+    }
+    assert!(
+        events.try_recv().is_err(),
+        "a queued DM never reaches the host"
+    );
+    bridge_a.drain_replies().await;
+    let mut queued: Vec<_> = crate::queue::AccessQueue::load(state(&temp))
+        .list()
+        .iter()
+        .map(|request| (request.user_id.to_string(), request.message_preview.clone()))
+        .collect();
+    queued.sort();
+    assert_eq!(
+        queued,
+        [
+            ("UOTHER".to_owned(), "hi there".to_owned()),
+            ("USTRANGER".to_owned(), "hi there".to_owned())
+        ]
+    );
+    assert_eq!(
+        slack.posts(),
+        [(
+            "Bearer xoxb-test".to_owned(),
+            json!({"channel": "UADMIN", "text": "*Access request* from `USTRANGER` (<@USTRANGER>)\nPreview: hi there\nUse the `list_access_requests` MCP tool to review and approve/deny."})
+        )],
+        "one notice per cooldown"
+    );
+
+    let other = tempfile::TempDir::new().unwrap();
+    let mut dropping = queueing;
+    dropping.dm_policy = crate::config::DmPolicy::Drop;
+    let (bridge_b, _) = bridge(&slack, state(&other), dropping, committed).await;
+    assert!(bridge_b.admit(dm("USTRANGER")).await);
+    bridge_b.drain_replies().await;
+    assert!(
+        crate::queue::AccessQueue::load(state(&other))
+            .list()
+            .is_empty()
+    );
+    assert_eq!(slack.posts().len(), 1);
 }

@@ -76,7 +76,7 @@ fn allowed_mention_and_dm_are_admitted_with_their_thread_root() {
 
 #[test]
 fn unknown_senders_channels_workspaces_and_bots_are_denied() {
-    assert_eq!(run(direct("USTRANGER")), Err(Skip::UnknownSender));
+    assert_eq!(run(direct("USTRANGER")), Err(Skip::AccessRequested));
     assert_eq!(run(mention("UALLOWED", "C2")), Err(Skip::UnlistedChannel));
     assert_eq!(run(mention("UBOT", "C1")), Err(Skip::OwnMessage));
     let mut bot = mention("UHELPER", "C1");
@@ -197,7 +197,7 @@ fn destinations_are_rechecked_against_current_policy() {
 
 #[test]
 fn only_the_direct_message_user_is_admitted_in_dms() {
-    assert_eq!(run(direct("UADMIN")), Err(Skip::UnknownSender));
+    assert_eq!(run(direct("UADMIN")), Err(Skip::AccessRequested));
     assert!(run(mention("UADMIN", "C1")).unwrap().is_admin);
     let mut none = policy();
     none.direct_message_user = None;
@@ -208,7 +208,7 @@ fn only_the_direct_message_user_is_admitted_in_dms() {
             &|_, _| false,
             &callback(direct("UALLOWED"))
         ),
-        Err(Skip::UnknownSender)
+        Err(Skip::AccessRequested)
     );
 }
 
@@ -304,7 +304,7 @@ fn a_channel_admits_any_workspace_member_unless_its_allow_from_names_senders() {
     assert!(!open.is_admin);
     assert!(policy().admits_destination(&open.destination()));
     assert!(run(plain("USTRANGER", "CFREE", "hi")).is_ok());
-    assert_eq!(run(direct("USTRANGER")), Err(Skip::UnknownSender));
+    assert_eq!(run(direct("USTRANGER")), Err(Skip::AccessRequested));
 
     let narrowed = with(|policy| {
         policy.channel_allow_from =
@@ -325,7 +325,7 @@ fn a_channel_admits_any_workspace_member_unless_its_allow_from_names_senders() {
     assert!(run_with(&narrowed, plain("USTRANGER", "CFREE", "hi")).is_ok());
     assert_eq!(
         run_with(&narrowed, direct("UOUTSIDER")),
-        Err(Skip::UnknownSender)
+        Err(Skip::AccessRequested)
     );
     assert!(run_with(&narrowed, direct("UALLOWED")).is_ok());
 }
@@ -549,4 +549,55 @@ fn a_message_in_a_thread_dione_posted_in_is_directed() {
     }))
     .unwrap();
     assert_eq!(deleted.revision, SlackRevision::Deleted);
+}
+
+#[test]
+fn dm_policy_queues_drops_or_turns_off_dms_from_unknown_senders() {
+    assert_eq!(run(direct("USTRANGER")), Err(Skip::AccessRequested));
+    let mut bot = direct("UHELPER");
+    bot["bot_id"] = json!("B1");
+    assert_eq!(run(bot), Err(Skip::BotMessage));
+    let edit = json!({
+        "type":"message","subtype":"message_changed","channel":"D1","channel_type":"im",
+        "message":{"user":"USTRANGER","text":"hi?","ts":"1.1","edited":{"ts":"2.2"}}
+    });
+    assert_eq!(run(edit), Err(Skip::UnknownSender));
+    let ignoring = with(|policy| policy.ignore_from = ["USTRANGER".parse().unwrap()].into());
+    assert_eq!(
+        run_with(&ignoring, direct("USTRANGER")),
+        Err(Skip::IgnoredSender)
+    );
+
+    let dropping = with(|policy| policy.dm_policy = crate::config::DmPolicy::Drop);
+    assert_eq!(
+        run_with(&dropping, direct("USTRANGER")),
+        Err(Skip::UnknownSender)
+    );
+    assert!(run_with(&dropping, direct("UALLOWED")).is_ok());
+
+    let off = |config: &str| {
+        toml::from_str::<crate::config::Config>(config)
+            .unwrap()
+            .slack
+            .policy()
+            .unwrap()
+    };
+    for disabled in [
+        "[slack]\nallowed_users = ['UALLOWED', 'UOTHER']\ndm_policy = 'disabled'",
+        "[slack]\nallowed_users = ['UALLOWED', 'UOTHER']\ndirect_message_users = []",
+    ] {
+        let policy = off(disabled);
+        assert_eq!(policy.direct_message_user, None, "{disabled}");
+        for user in ["UALLOWED", "USTRANGER"] {
+            assert_eq!(
+                run_with(&policy, direct(user)),
+                Err(Skip::UnknownSender),
+                "{disabled}: {user}"
+            );
+        }
+    }
+    assert_eq!(
+        off("[slack]\nallowed_users = ['UALLOWED']").dm_policy,
+        crate::config::DmPolicy::Queue
+    );
 }

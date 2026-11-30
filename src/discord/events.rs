@@ -451,7 +451,7 @@ impl EventHandler for Handler {
                     );
                     let sender_name = display_name(&msg);
                     let request = AccessRequest {
-                        user_id: sender_id,
+                        user_id: sender_id.into(),
                         username: sender_name.clone(),
                         message_preview: msg.content.clone(),
                         timestamp: chrono::Utc::now(),

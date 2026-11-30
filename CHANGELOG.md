@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.16]
+
+### Added
+
+- `[slack] dm_policy` takes Discord's `queue`, `drop` and `disabled` values
+  (#821). `queue`, the default as on Discord, records a new DM from an
+  unknown sender in the shared access-request queue and DMs the
+  `[slack] admins`, under the `[access_requests]` limits and cooldown.
+  `disabled` turns DMs off, as an empty `direct_message_users` does.
+- `list_access_requests`, `approve_access` and `deny_access` handle Slack
+  requests, which carry `"platform": "slack"` and a Slack `user_id`.
+  Approving a Slack user makes them the seat's DM user; it is refused, with a
+  message to run a separate Dione, when the seat already has one (#807).
+
+### Changed
+
+- Listed access requests carry a `platform` field.
+
 ## [0.88.1-slack.15]
 
 ### Added

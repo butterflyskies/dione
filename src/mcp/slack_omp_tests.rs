@@ -29,6 +29,7 @@ async fn slack_dm_reaches_bound_omp_session_and_replies_in_thread() {
             fixed_policy(),
             &path,
             crate::delivery::Inbox::new(session.admission()),
+            crate::slack::test_support::access_queue(&path),
         )
         .await
         .unwrap(),

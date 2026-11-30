@@ -247,3 +247,12 @@ pub(crate) async fn next_ack<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 }
+
+/// An empty access-request queue in `state_dir`, as startup shares it.
+pub(crate) fn access_queue(
+    state_dir: &camino::Utf8Path,
+) -> std::sync::Arc<tokio::sync::Mutex<crate::queue::AccessQueue>> {
+    std::sync::Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
+        state_dir,
+    )))
+}

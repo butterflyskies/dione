@@ -160,6 +160,22 @@ impl SlackApi {
         Ok(response.ts)
     }
 
+    /// Posts `text` to the bot's DM with `user`, as an access-request
+    /// notice to an admin.
+    pub(crate) async fn post_direct(
+        &self,
+        user: &SlackUserId,
+        text: &str,
+    ) -> Result<SlackTs, SlackApiError> {
+        let body = json!({ "channel": user, "text": text });
+        let response: PostMessage = self
+            .send("chat.postMessage", &self.bot_token, |request| {
+                request.json(&body)
+            })
+            .await?;
+        Ok(response.ts)
+    }
+
     /// The name Slack shows for `user`. Needs the `users:read` scope.
     pub(crate) async fn display_name(
         &self,

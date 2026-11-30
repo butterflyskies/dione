@@ -82,6 +82,7 @@ free_response_channels = ["C0789IJKL"]
 allowed_users = ["U0123ABCD", "U0789IJKL"]
 admins = ["U0456EFGH"]
 direct_message_users = ["U0123ABCD"]
+dm_policy = "queue"
 ignore_from = ["U0999XYZW"]
 external_users = "deny"
 
@@ -110,6 +111,54 @@ answers. Leave it out and it means every allowed user and admin. An entry
 that is in neither list fails to load the config. An empty list turns DMs
 off. If it names more than one user, Slack refuses to start, as
 [Private conversations](#private-conversations) explains.
+
+`dm_policy` takes Discord's `access.dm_policy` values and decides what
+happens to a new DM from anyone but the DM user:
+
+| Value | A DM from an unknown sender |
+|-------|-----------------------------|
+| `"queue"` (default) | Is recorded as an access request, and the admins are told, as on Discord. |
+| `"drop"` | Is dropped. |
+| `"disabled"` | Is dropped, and so is every DM from the DM user. |
+
+`"disabled"` means the same as an empty `direct_message_users`, and either
+turns DMs off whatever the other setting says. With DMs off, several allowed
+users and admins do not stop Dione from starting. Every DM Dione does not
+admit is acknowledged and never reaches the host.
+
+### Access requests
+
+Under `dm_policy = "queue"`, Dione records a new DM from an unknown sender in
+the access-request queue that Discord uses, `queue.json` in the state
+directory, with the sender's name and the first 100 characters of the
+message. Edits, deletions, bots, and senders in `ignore_from` are never
+queued. The `[access_requests]` settings apply to both platforms: at most
+`max_pending` requests wait, each expires after `expiry_seconds`, and the
+admins hear about new requests at most once per `notify_cooldown_seconds`.
+
+Dione tells each `[slack] admins` user in a DM from the bot, after it has
+acknowledged the event:
+
+```text
+*Access request* from `Ada` (<@U0789IJKL>)
+Preview: hi, can you help?
+Use the `list_access_requests` MCP tool to review and approve/deny.
+```
+
+The Discord tools `list_access_requests`, `approve_access`, and
+`deny_access` handle Slack requests too. A listed request carries
+`"platform": "slack"`, and its `user_id` is the Slack user ID, which
+`approve_access` and `deny_access` take as `user_id`.
+
+Approving a Slack user makes them this Dione's one DM user: Dione adds them
+to `allowed_users` and sets `direct_message_users` to them in `config.toml`,
+and the next event uses the new policy. Approving is refused when this Dione
+already answers another user's DMs, because their private conversations would
+share one host context. The refusal names the current DM user and tells the
+admin to run a separate Dione for the new user, as
+[Private conversations](#private-conversations) describes. The request stays
+queued until it is denied or expires. Approving is also refused while DMs
+are off.
 
 `ignore_from` lists users Dione never answers, as Discord's
 `access.ignore_from` does. It overrides every other list, admins included, in
@@ -228,7 +277,8 @@ Dione admits an event only when all of these hold:
   `[[slack.channels]]` `allow_from`, the sender is on it. In another allowed
   channel, the sender is a person from the installing workspace, or a bot or
   external sender in `allowed_users` or `admins`. A DM's sender is the
-  `direct_message_users` entry.
+  `direct_message_users` entry, and DMs are not off; `dm_policy` decides
+  what happens to a DM from anyone else.
 
 Dione acknowledges every Socket Mode envelope it denies, without storing the
 message. It acknowledges an admitted event only after the host inbox has
@@ -301,6 +351,7 @@ Discord drops it. Edits and deletions are not limited, as on Discord.
 |------|------|
 | `slack_reply` | Posts `text` in the thread the `reply_handle` came from. |
 | `slack_read_thread` | Returns up to `limit` (1 to 100, default 20) messages of that thread. |
+| `list_access_requests`, `approve_access`, `deny_access` | Review queued Slack DM senders, as [Access requests](#access-requests) describes. |
 
 The reply handle fixes the workspace, channel, thread, and original sender. The
 host cannot point it at another conversation. A handle stays valid for 24

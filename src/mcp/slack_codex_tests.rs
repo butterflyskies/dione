@@ -45,6 +45,7 @@ async fn slack_mention_reaches_bound_codex_resident_and_replies_in_thread() {
             fixed_policy(),
             &path,
             Inbox::new(queue.clone()),
+            crate::slack::test_support::access_queue(&path),
         )
         .await
         .unwrap(),
