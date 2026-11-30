@@ -35,6 +35,8 @@ For the generic event path, `sendMessage` returns void. Submission proves neithe
 
 ## Saved-session Teams delivery
 
+> **Upgrading from Dione 0.88 or earlier:** `DIONE_TEAMS_CONTROL_SOCKET` and `DIONE_TEAMS_SESSION_STORAGE` are now `DIONE_RESIDENT_CONTROL_SOCKET` and `DIONE_RESIDENT_SESSION_STORAGE`, and Dione's private controls are `resident_*` instead of `teams_*`. There are no aliases. An OMP host that still sets only the old names loads this extension with delivery inactive and no error, so Teams events wait undelivered in Dione's inbox. Rename both variables in the OMP host environment and upgrade Dione and this extension together.
+
 Configure Dione's Teams listener and explicit tenant/conversation admission, then launch the OMP child with its private resident-control socket. Set `DIONE_RESIDENT_CONTROL_SOCKET` in the **OMP host environment** to that absolute socket path. Its parent must be owned by the same Unix user and mode 0700; the socket must be mode 0600. The extension rejects Windows named pipes and nonprivate sockets. Keep the socket out of model-visible tool arguments.
 
 Slack events use this same path. Enable [Slack](../../docs/slack.md) in Dione and set the same two variables. The bridge submits Slack events with their reply handle for `slack_reply` and keys their receipts by workspace, channel, message timestamp, and revision. Both providers share the `resident_*` control tools.
