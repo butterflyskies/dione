@@ -926,7 +926,7 @@ fn entry(event: InboxEvent) -> crate::durable::state::Entry<InboxEvent, Provider
 
 #[test]
 fn every_platform_event_persists_and_renders_its_pinned_omp_frame() {
-    for platform in ["slack", "teams"] {
+    for platform in ["slack", "slack-dm", "teams"] {
         let event: InboxEvent =
             serde_json::from_value(fixture(&format!("{platform}-event.json"))).unwrap();
         let mut snapshot = crate::durable::QueueSnapshot::default();
