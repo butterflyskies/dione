@@ -31,6 +31,7 @@ oauth_config:
       - im:history
       - channels:history
       - groups:history
+      - users:read
 settings:
   event_subscriptions:
     bot_events:
@@ -48,7 +49,8 @@ and `message.groups` carry edits and deletions of channel mentions, and every
 message in a free-response channel. `channels:history` and `groups:history`
 let Slack send those events and let `slack_read_thread` read channel threads.
 Drop them to run with mentions and DMs only; free response then admits
-nothing.
+nothing. `users:read` lets Dione look up a sender's display name when an event
+does not carry one; without it, such events carry `user_id` only.
 
 Create an app-level token with the `connections:write` scope. It starts with
 `xapp-`. The bot token from the installation starts with `xoxb-`.
@@ -217,9 +219,16 @@ event the host has already received.
 ## Event metadata
 
 Each event's `meta` holds `provider: "slack"`, `team_id`, `channel_id`,
-`user_id`, `surface` (`mention` or `direct_message`), `message_ts`,
+`user_id`, `user`, `surface` (`mention` or `direct_message`), `message_ts`,
 `thread_ts`, `revision`, `edited_ts` for an edit, `is_admin`, `timestamp`, and
 `reply_handle`. The message text is the event content.
+
+`user` names the sender as Discord events do, as `U0123ABCD=Ada`. It is
+left out when no name is known; `user_id` is always present. The name is the sender's Slack display name, else
+their real name, else their username. Dione takes it from the event's
+`user_profile` when Slack sends one, and otherwise asks `users.info`, caching
+each answer, including a failed lookup, for an hour. A lookup that fails or
+takes over 1.5 seconds leaves the name out. The name never grants access.
 
 `timestamp` is when the post, edit, or deletion happened, from the event's
 own `event_ts`, not when Dione admitted it. It is an RFC 3339 time in the

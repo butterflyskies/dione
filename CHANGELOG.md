@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.12]
+
+### Added
+
+- Slack events carry the sender's display name in `meta.user`, in Discord's
+  `ID=name` form (#810). Dione reads it from the event's `user_profile`, or
+  looks it up with `users.info` and caches it for an hour. The app manifest
+  gains the `users:read` scope; without a name, `user` is left out.
+
 ## [0.88.1-slack.11]
 
 ### Added

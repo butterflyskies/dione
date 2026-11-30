@@ -2,6 +2,7 @@
 
 use super::{
     SlackInstallation, SlackMessage, SlackPolicySource, SlackReplyHandle, SlackRevision, SlackTs,
+    SlackUserId,
     api::{SlackApi, SlackApiError, ThreadMessage},
     event::{SlackDestination, classify},
     reply_handle::{SlackReplyHandleError, SlackReplyKey},
@@ -17,6 +18,7 @@ use camino::Utf8Path;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io,
     sync::Arc,
     time::{Duration, Instant},
@@ -40,6 +42,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const STALE_AFTER: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long a looked-up display name, or a failed lookup, is reused.
+const NAME_TTL: Duration = Duration::from_secs(60 * 60);
+/// The longest a display-name lookup may delay an acknowledgement.
+const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// What Slack recorded for a sent reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +97,7 @@ pub struct SlackBridge {
     key: SlackReplyKey,
     inbox: Inbox,
     rate_limiter: std::sync::Mutex<RateLimiter>,
+    names: std::sync::Mutex<HashMap<SlackUserId, (Instant, Option<String>)>>,
     sends: TaskTracker,
 }
 
@@ -123,6 +130,7 @@ impl SlackBridge {
             key,
             inbox,
             rate_limiter,
+            names: std::sync::Mutex::default(),
             sends: TaskTracker::new(),
         })
     }
@@ -142,7 +150,7 @@ impl SlackBridge {
             }
         };
         let config = self.policy.config();
-        let message = match classify(&self.installation, &self.policy.current(), &callback) {
+        let mut message = match classify(&self.installation, &self.policy.current(), &callback) {
             Ok(message) => message,
             Err(skip) => {
                 tracing::info!(
@@ -163,6 +171,9 @@ impl SlackBridge {
                 "Slack message rate limited; acknowledged and dropped"
             );
             return true;
+        }
+        if message.sender_name.is_none() {
+            message.sender_name = self.display_name(&message.user_id).await;
         }
         let reply_handle = match self
             .key
@@ -236,6 +247,37 @@ impl SlackBridge {
             RateLimitDecision::Allowed { .. } => None,
             RateLimitDecision::Denied { retry_after, .. } => Some(retry_after),
         }
+    }
+
+    /// The sender's display name from `users.info`, cached for an hour. A
+    /// failed or slow lookup leaves the name out; it never blocks admission.
+    async fn display_name(&self, user: &SlackUserId) -> Option<String> {
+        let cached = self
+            .names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(user)
+            .filter(|(at, _)| at.elapsed() < NAME_TTL)
+            .map(|(_, name)| name.clone());
+        if let Some(name) = cached {
+            return name;
+        }
+        let name = match timeout(NAME_LOOKUP_TIMEOUT, self.api.display_name(user)).await {
+            Ok(Ok(name)) => name,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, kind = %error.kind, "Slack display name lookup failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("Slack display name lookup timed out");
+                None
+            }
+        };
+        self.names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user.clone(), (Instant::now(), name.clone()));
+        name
     }
 
     fn authorize(&self, handle: &SlackReplyHandle) -> Result<SlackDestination, SlackRuntimeError> {

@@ -73,6 +73,17 @@ struct PostMessage {
     ts: SlackTs,
 }
 #[derive(Deserialize)]
+struct UsersInfo {
+    user: UserInfo,
+}
+#[derive(Deserialize)]
+struct UserInfo {
+    #[serde(default)]
+    profile: super::wire::WireProfile,
+    name: Option<String>,
+    real_name: Option<String>,
+}
+#[derive(Deserialize)]
 struct Replies {
     messages: Vec<ThreadMessage>,
 }
@@ -147,6 +158,23 @@ impl SlackApi {
             })
             .await?;
         Ok(response.ts)
+    }
+
+    /// The name Slack shows for `user`. Needs the `users:read` scope.
+    pub(crate) async fn display_name(
+        &self,
+        user: &SlackUserId,
+    ) -> Result<Option<String>, SlackApiError> {
+        let query = [("user", user.as_str())];
+        let response: UsersInfo = self
+            .send("users.info", &self.bot_token, |request| {
+                request.form(&query)
+            })
+            .await?;
+        let mut profile = response.user.profile;
+        profile.name = profile.name.or(response.user.name);
+        profile.real_name = profile.real_name.or(response.user.real_name);
+        Ok(profile.shown_name())
     }
 
     pub(crate) async fn replies(
