@@ -677,16 +677,17 @@ async fn prepare_slack(
         return Ok(None);
     };
     let bot_token = environment("SLACK_BOT_TOKEN").map_err(StartupErrorKind::SlackBotToken)?;
-    let slack_config = &config.raw.slack;
     let policy = config
         .slack_policy()
         .map_err(StartupErrorKind::SlackSharedDirectMessages)?;
+    let answers_nothing =
+        policy.allowed_channels.is_empty() && policy.direct_message_user.is_none();
     let reload_dir = state_dir.to_owned();
     let policy = SlackPolicySource::live(config, policy, move || {
         crate::config::load_config(&reload_dir)
     });
     let inbox = session.resident_inbox()?;
-    if slack_config.allowed_channels.is_empty() && slack_config.direct_message_users().is_empty() {
+    if answers_nothing {
         tracing::warn!(
             "slack.allowed_channels is empty and no Slack DM user is configured; Dione answers no Slack messages"
         );

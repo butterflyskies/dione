@@ -153,8 +153,8 @@ The Discord tools `list_access_requests`, `approve_access`, and
 Approving a Slack user makes them this Dione's one DM user: Dione adds them
 to `allowed_users` and sets `direct_message_users` to them in `config.toml`,
 and the next event uses the new policy. Approving is refused when this Dione
-already answers another user's DMs, because their private conversations would
-share one host context. The refusal names the current DM user and tells the
+already answers another Slack user's DMs, because their private conversations
+would share one host context. Only Slack DM users are counted. The refusal names the current DM user and tells the
 admin to run a separate Dione for the new user, as
 [Private conversations](#private-conversations) describes. The request stays
 queued until it is denied or expires. Approving is also refused while DMs
@@ -229,15 +229,25 @@ that context. Mentions in allowed channels are visible to everyone in the
 channel, so several users can share it. A DM is private, and the design
 forbids putting two users' private conversations into one context.
 
-Dione therefore admits DMs from at most one user per process. If the config
-admits DMs from two or more users, Dione exits at startup with an error that
-names them:
+Dione therefore admits Slack DMs from at most one Slack user per process. If
+the config admits Slack DMs from two or more users, Dione exits at startup
+with an error that names them:
 
 ```text
 Slack DMs from U0123ABCD, U0789IJKL would share this Dione process's one host
 context; set slack.direct_message_users to at most one user and run a separate
-Dione, with its own DIONE_STATE_DIR, for each other user
+Dione, with its own DIONE_STATE_DIR, for each other user. This limit counts
+Slack DM users only: Discord DMs and Teams personal chats on this Dione share
+the same context
 ```
+
+This guarantee covers Slack DMs only. Dione does not count Discord DMs or Teams
+personal chats, and does not refuse a config that has them. On a seat that
+also runs Discord or Teams, the Discord DMs that `access.allow_from` and
+`access.dm_policy` admit, and the Teams personal chats in
+`teams.allowed_conversations`, share the host context with the Slack DM
+user's DMs. To keep a Slack DM user's conversations private, run their seat
+with Slack only.
 
 The check is the same for every host. No host today lets one Dione process
 own several contexts: the durable inbox in a state directory binds one
@@ -445,8 +455,9 @@ inbox. Plan for these consequences:
   project. The default state directory, `~/.claude/channels/dione`, is shared
   by every session of the user. Give each seat that should receive Slack its
   own `DIONE_STATE_DIR`. The state directory holds one host context, so it
-  holds at most one user's DMs, as
-  [Private conversations](#private-conversations) describes.
+  holds at most one Slack user's DMs, as
+  [Private conversations](#private-conversations) describes. Discord DMs and
+  Teams personal chats on the same seat are not counted.
 - **One process per state directory.** Dione holds a lock on the inbox for its
   whole life. A second Dione on the same state directory fails at startup, so
   two sessions never split one workspace's events.
@@ -476,6 +487,12 @@ load the bundled extension with `DIONE_RESIDENT_CONTROL_SOCKET` and
 `DIONE_RESIDENT_SESSION_STORAGE=file` set, as in
 [saved-session Teams delivery](../extensions/oh-my-pi/README.md#saved-session-teams-delivery).
 The `resident_*` saved-session controls serve Teams and Slack alike.
+
+> **Upgrading an OMP host from 0.88 or earlier:** rename
+> `DIONE_TEAMS_CONTROL_SOCKET` and `DIONE_TEAMS_SESSION_STORAGE` to the
+> `DIONE_RESIDENT_*` names. There are no aliases. With only the old names set,
+> the extension loads but stays inactive and reports nothing, and events wait
+> undelivered in Dione's inbox.
 
 ## Not supported yet
 
