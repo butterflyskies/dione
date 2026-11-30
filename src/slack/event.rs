@@ -4,7 +4,7 @@ use super::{
     SlackBotId, SlackChannelId, SlackTeamId, SlackTs, SlackUserId,
     wire::{EventCallback, WireMessage},
 };
-use crate::{delivery::ProviderEventKey, timestamp::Timestamp};
+use crate::{config::DmPolicy, delivery::ProviderEventKey, timestamp::Timestamp};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,9 @@ pub struct SlackPolicy {
     /// The one allowed user or admin whose DMs are admitted. A DM is private,
     /// and this process has one host context, so it serves at most one DM user.
     pub direct_message_user: Option<SlackUserId>,
+    /// What happens to a new DM from anyone else: queued for the admins,
+    /// dropped, or, when DMs are off, dropped with every other DM.
+    pub dm_policy: DmPolicy,
     /// Channels that admit only the listed senders, from `[[slack.channels]]`.
     /// An allowed channel without an entry admits every person from the
     /// installing workspace, as a Discord channel without `allow_from` does.
@@ -267,6 +270,9 @@ pub(crate) enum Skip {
     /// The sender is not admitted here: not on the channel's `allow_from`,
     /// an external sender no list names, or not the DM user.
     UnknownSender,
+    /// A new DM from a person who is not the DM user, under
+    /// `dm_policy = "queue"`: the bridge records an access request.
+    AccessRequested,
     /// A channel message that does not mention the bot.
     NotDirected,
     /// An `app_mention` in a free-response channel, which admits the same post
@@ -437,6 +443,11 @@ pub(crate) fn classify(
     if !policy.admits_sender(sender, surface, &channel_id) {
         return Err(if bot_id.is_some() {
             Skip::BotMessage
+        } else if surface == SlackSurface::DirectMessage
+            && revision == SlackRevision::Posted
+            && policy.dm_policy == DmPolicy::Queue
+        {
+            Skip::AccessRequested
         } else {
             Skip::UnknownSender
         });

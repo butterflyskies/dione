@@ -200,7 +200,10 @@ pub async fn run() -> Result<(), StartupError> {
         )
         .await?;
     let teams = prepare_teams(&session, &state_dir, &config.raw.teams, |key| env::var(key)).await?;
-    let slack = prepare_slack(&session, &state_dir, &config, |key| env::var(key)).await?;
+    let slack = prepare_slack(&session, &state_dir, &config, queue.clone(), |key| {
+        env::var(key)
+    })
+    .await?;
 
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(crate::pronouns::PronounService::new(
@@ -667,6 +670,7 @@ async fn prepare_slack(
     session: &HarnessSession,
     state_dir: &Utf8Path,
     config: &crate::config::LoadedConfig,
+    access: Arc<tokio::sync::Mutex<crate::queue::AccessQueue>>,
     environment: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Option<Arc<SlackBridge>>, StartupError> {
     let Ok(app_token) = environment("SLACK_APP_TOKEN") else {
@@ -682,9 +686,10 @@ async fn prepare_slack(
         crate::config::load_config(&reload_dir)
     });
     let inbox = session.resident_inbox()?;
-    if slack_config.allowed_users.is_empty() && slack_config.admins.is_empty() {
+    if slack_config.allowed_channels.is_empty() && slack_config.direct_message_users().is_empty()
+    {
         tracing::warn!(
-            "slack.allowed_users and slack.admins are empty; every Slack sender is denied"
+            "slack.allowed_channels is empty and no Slack DM user is configured; Dione answers no Slack messages"
         );
     }
     let api = SlackApi::new(
@@ -693,7 +698,7 @@ async fn prepare_slack(
         secrecy::SecretString::from(bot_token),
     )
     .map_err(StartupErrorKind::SlackApi)?;
-    let bridge = SlackBridge::connect(api, policy, state_dir, inbox)
+    let bridge = SlackBridge::connect(api, policy, state_dir, inbox, access)
         .await
         .map_err(StartupErrorKind::Slack)?;
     Ok(Some(Arc::new(bridge)))

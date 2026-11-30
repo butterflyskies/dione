@@ -124,6 +124,9 @@ pub struct SlackConfig {
     pub admins: BTreeSet<SlackUserId>,
     /// Allowed users and admins whose DMs are answered. Unset, every one of them.
     pub direct_message_users: Option<BTreeSet<SlackUserId>>,
+    /// What happens to a DM from anyone but the DM user, with Discord's
+    /// `access.dm_policy` values. `disabled` also turns off the DM user's DMs.
+    pub dm_policy: DmPolicy,
     /// Senders never answered, whatever the other lists say.
     pub ignore_from: BTreeSet<SlackUserId>,
     /// Per-channel sender lists, as `[[channels]]` gives Discord.
@@ -165,6 +168,7 @@ struct RawSlackConfig {
     allowed_users: BTreeSet<SlackUserId>,
     admins: BTreeSet<SlackUserId>,
     direct_message_users: Option<BTreeSet<SlackUserId>>,
+    dm_policy: DmPolicy,
     ignore_from: BTreeSet<SlackUserId>,
     channels: Vec<SlackChannelConfig>,
     external_users: SlackExternalUsers,
@@ -222,6 +226,7 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
             allowed_users: raw.allowed_users,
             admins: raw.admins,
             direct_message_users: raw.direct_message_users,
+            dm_policy: raw.dm_policy,
             ignore_from: raw.ignore_from,
             channels: raw.channels,
             external_users: raw.external_users,
@@ -243,10 +248,7 @@ impl SlackConfig {
     /// Every host gives one Dione process one context, so DMs from two users
     /// would share it. That configuration is refused.
     pub fn policy(&self) -> Result<SlackPolicy, SharedDirectMessages> {
-        let mut users = match &self.direct_message_users {
-            Some(users) => users.clone(),
-            None => self.allowed_users.union(&self.admins).cloned().collect(),
-        };
+        let mut users = self.direct_message_users();
         if users.len() > 1 {
             return Err(SharedDirectMessages { users });
         }
@@ -256,6 +258,11 @@ impl SlackConfig {
             allowed_users: self.allowed_users.clone(),
             admins: self.admins.clone(),
             direct_message_user: users.pop_first(),
+            dm_policy: if self.direct_messages_off() {
+                DmPolicy::Disabled
+            } else {
+                self.dm_policy
+            },
             channel_allow_from: self
                 .channels
                 .iter()
@@ -266,6 +273,30 @@ impl SlackConfig {
             external_users: self.external_users,
             mention_patterns: None,
         })
+    }
+}
+
+impl SlackConfig {
+    /// Whether DMs are off: `dm_policy = "disabled"`, or an empty
+    /// `direct_message_users`, which means the same.
+    pub fn direct_messages_off(&self) -> bool {
+        self.dm_policy == DmPolicy::Disabled
+            || self
+                .direct_message_users
+                .as_ref()
+                .is_some_and(BTreeSet::is_empty)
+    }
+
+    /// The users whose DMs this configuration admits: the listed DM users,
+    /// else every allowed user and admin, and nobody when DMs are off.
+    pub fn direct_message_users(&self) -> BTreeSet<SlackUserId> {
+        if self.direct_messages_off() {
+            return BTreeSet::new();
+        }
+        match &self.direct_message_users {
+            Some(users) => users.clone(),
+            None => self.allowed_users.union(&self.admins).cloned().collect(),
+        }
     }
 }
 

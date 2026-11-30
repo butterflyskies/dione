@@ -1,39 +1,38 @@
-//! Pending Discord access requests and configuration-backed decisions.
+//! Pending Discord and Slack access requests and configuration-backed
+//! decisions. Both platforms share one queue and these decisions.
 
 use crate::{
     config::{ConfigDurability, ConfigRuntime, LoadedConfig},
     config_store::BoxError,
-    queue::AccessQueue,
+    queue::{AccessQueue, AccessRequester},
+    slack::SlackUserId,
     timestamp::Timestamp,
 };
 use camino::Utf8PathBuf;
 use serenity::model::id::UserId;
-use std::{fmt, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-/// An observed persisted user ID, including historical zero values.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StoredAccessUserId(u64);
-
-impl fmt::Display for StoredAccessUserId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+impl From<UserId> for AccessRequester {
+    fn from(user_id: UserId) -> Self {
+        Self::Discord(user_id.get())
     }
 }
 
 /// A pending request localized to the caller's configuration snapshot.
 pub(crate) struct PendingAccessRequest {
-    user_id: StoredAccessUserId,
+    user_id: AccessRequester,
     username: String,
     message_preview: String,
     timestamp: Timestamp,
 }
 
 impl PendingAccessRequest {
-    /// The user ID observed in the persisted request.
-    pub(crate) fn user_id(&self) -> StoredAccessUserId {
-        self.user_id
+    /// The user ID observed in the persisted request, including historical
+    /// zero values.
+    pub(crate) fn user_id(&self) -> &AccessRequester {
+        &self.user_id
     }
 
     /// The requesting user's recorded name.
@@ -54,7 +53,7 @@ impl PendingAccessRequest {
 
 /// An applied access grant and its configuration durability.
 pub(crate) struct AccessApproval {
-    user_id: UserId,
+    user_id: AccessRequester,
     username: String,
     generation: u64,
     durability: ConfigDurability,
@@ -62,8 +61,8 @@ pub(crate) struct AccessApproval {
 
 impl AccessApproval {
     /// The user whose access was granted.
-    pub(crate) fn user_id(&self) -> UserId {
-        self.user_id
+    pub(crate) fn user_id(&self) -> &AccessRequester {
+        &self.user_id
     }
 
     /// The name recorded on the pending request.
@@ -84,14 +83,14 @@ impl AccessApproval {
 
 /// A request removed from the in-memory queue with best-effort persistence.
 pub(crate) struct AccessDenial {
-    user_id: UserId,
+    user_id: AccessRequester,
     username: String,
 }
 
 impl AccessDenial {
     /// The user whose request was denied.
-    pub(crate) fn user_id(&self) -> UserId {
-        self.user_id
+    pub(crate) fn user_id(&self) -> &AccessRequester {
+        &self.user_id
     }
 
     /// The name recorded on the removed request.
@@ -104,7 +103,7 @@ impl AccessDenial {
 #[derive(Debug, Error)]
 #[error("access decision failed for user {user_id}: {kind}")]
 pub(crate) struct AccessError {
-    pub(crate) user_id: UserId,
+    pub(crate) user_id: AccessRequester,
     #[source]
     pub(crate) kind: AccessErrorKind,
 }
@@ -116,6 +115,17 @@ pub(crate) enum AccessErrorKind {
     NoPendingRequest,
     #[error("failed to persist config: {0}")]
     PersistConfig(#[source] BoxError),
+    /// Approving would put a second user's Slack DMs into this process's
+    /// one host context (#807).
+    #[error(
+        "this Dione already answers Slack DMs from {existing}, and one Dione has one host context; run a separate Dione, with its own Slack app and DIONE_STATE_DIR, for this user"
+    )]
+    SlackSeatTaken { existing: String },
+    /// Slack DMs are turned off, so no DM user can be approved.
+    #[error(
+        "Slack DMs are turned off by slack.dm_policy = disabled or an empty slack.direct_message_users"
+    )]
+    SlackDirectMessagesOff,
 }
 
 /// Owns access-request decisions across the queue and configuration store.
@@ -146,7 +156,7 @@ impl AccessCtx {
             .list()
             .iter()
             .map(|request| PendingAccessRequest {
-                user_id: StoredAccessUserId(request.user_id),
+                user_id: request.user_id.clone(),
                 username: request.username.clone(),
                 message_preview: request.message_preview.clone(),
                 timestamp: self.config.localize_utc(&request.timestamp),
@@ -155,29 +165,52 @@ impl AccessCtx {
     }
 
     /// Apply an access grant, retaining the request when durability is unknown.
-    pub(crate) async fn approve(&self, user_id: UserId) -> Result<AccessApproval, AccessError> {
-        let uid = user_id.get();
+    ///
+    /// A Discord user joins `access.allow_from`. A Slack user becomes this
+    /// process's Slack DM user, which is refused when it already has one.
+    pub(crate) async fn approve(
+        &self,
+        user_id: impl Into<AccessRequester>,
+    ) -> Result<AccessApproval, AccessError> {
+        let user_id = user_id.into();
         let request = {
             let queue = self.queue.lock().await;
-            queue.peek(uid).cloned()
+            queue.peek(user_id.clone()).cloned()
         }
-        .ok_or(AccessError {
-            user_id,
+        .ok_or_else(|| AccessError {
+            user_id: user_id.clone(),
             kind: AccessErrorKind::NoPendingRequest,
         })?;
-        let mutation_user_id = uid.to_string();
-        let outcome = ConfigRuntime::new(self.state_dir.clone())
-            .mutate(move |editor| editor.ensure_in_allow_from(&mutation_user_id))
-            .await
-            .map_err(|error| {
-                tracing::warn!(user_id = uid, error = %error, "failed to persist allow_from update");
-                AccessError { user_id, kind: AccessErrorKind::PersistConfig(error) }
-            })?;
+        let mutation_user_id = user_id.to_string();
+        let runtime = ConfigRuntime::new(self.state_dir.clone());
+        let outcome = match &user_id {
+            AccessRequester::Discord(_) => {
+                runtime
+                    .mutate(move |editor| editor.ensure_in_allow_from(&mutation_user_id))
+                    .await
+            }
+            AccessRequester::Slack(user) => {
+                self.slack_seat_admits(user).map_err(|kind| AccessError {
+                    user_id: user_id.clone(),
+                    kind,
+                })?;
+                runtime
+                    .mutate(move |editor| editor.make_slack_dm_user(&mutation_user_id))
+                    .await
+            }
+        }
+        .map_err(|error| {
+            tracing::warn!(%user_id, error = %error, "failed to persist access approval");
+            AccessError {
+                user_id: user_id.clone(),
+                kind: AccessErrorKind::PersistConfig(error),
+            }
+        })?;
 
         match &outcome.durability {
             ConfigDurability::Unknown { warning } => {
                 tracing::warn!(
-                    user_id = uid,
+                    %user_id,
                     generation = outcome.generation,
                     warning,
                     "access approval applied with unknown durability; retaining pending request"
@@ -185,7 +218,7 @@ impl AccessCtx {
             }
             ConfigDurability::Durable => {
                 let mut queue = self.queue.lock().await;
-                queue.approve(uid);
+                queue.approve(user_id.clone());
             }
         }
         Ok(AccessApproval {
@@ -196,16 +229,42 @@ impl AccessCtx {
         })
     }
 
+    /// Whether `user` may become this process's Slack DM user: DMs are on,
+    /// and no other user has them already (#807).
+    fn slack_seat_admits(&self, user: &SlackUserId) -> Result<(), AccessErrorKind> {
+        let slack = &self.config.raw.slack;
+        if slack.direct_messages_off() {
+            return Err(AccessErrorKind::SlackDirectMessagesOff);
+        }
+        let existing = slack.direct_message_users();
+        if existing.iter().any(|existing| existing != user) {
+            return Err(AccessErrorKind::SlackSeatTaken {
+                existing: existing
+                    .iter()
+                    .map(SlackUserId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+        Ok(())
+    }
+
     /// Deny a request with the queue's existing best-effort persistence.
-    pub(crate) async fn deny(&self, user_id: UserId) -> Result<AccessDenial, AccessError> {
+    pub(crate) async fn deny(
+        &self,
+        user_id: impl Into<AccessRequester>,
+    ) -> Result<AccessDenial, AccessError> {
+        let user_id = user_id.into();
         let removed = {
             let mut queue = self.queue.lock().await;
-            queue.deny(user_id.get())
+            queue.deny(user_id.clone())
         };
-        let request = removed.ok_or(AccessError {
-            user_id,
-            kind: AccessErrorKind::NoPendingRequest,
-        })?;
+        let Some(request) = removed else {
+            return Err(AccessError {
+                user_id,
+                kind: AccessErrorKind::NoPendingRequest,
+            });
+        };
         Ok(AccessDenial {
             user_id,
             username: request.username,
@@ -221,12 +280,12 @@ mod tests {
     #[test]
     fn access_error_retains_config_source() {
         let error = AccessError {
-            user_id: UserId::new(42),
+            user_id: UserId::new(42).into(),
             kind: AccessErrorKind::PersistConfig(Box::new(io::Error::other(
                 "config source fixture",
             ))),
         };
-        assert_eq!(error.user_id, UserId::new(42));
+        assert_eq!(error.user_id, AccessRequester::Discord(42));
         let source = error.source().unwrap().source().unwrap();
         let source = source.downcast_ref::<io::Error>().unwrap();
         assert_eq!(source.kind(), io::ErrorKind::Other);

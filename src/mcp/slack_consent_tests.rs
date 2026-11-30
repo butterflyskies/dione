@@ -60,6 +60,7 @@ async fn thread() -> Thread {
             fixed_policy(),
             &path,
             Inbox::new(queue.clone()),
+            crate::slack::test_support::access_queue(&path),
         )
         .await
         .unwrap(),

@@ -12,6 +12,7 @@ use super::{
 use crate::{
     config::LoadedConfig,
     delivery::{Admission, Inbox},
+    queue::{AccessQueue, AccessRequest, AccessRequester},
     discord::chunk_preserving_fences,
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
 };
@@ -104,6 +105,8 @@ pub struct SlackBridge {
     /// reach the host.
     windows: std::sync::Mutex<HashMap<(super::SlackChannelId, SlackTs), DateTime<Utc>>>,
     threads: Arc<SlackThreads>,
+    /// The access-request queue Discord shares.
+    access: Arc<tokio::sync::Mutex<AccessQueue>>,
     sends: TaskTracker,
 }
 
@@ -114,6 +117,7 @@ impl SlackBridge {
         policy: SlackPolicySource,
         state_dir: &Utf8Path,
         inbox: Inbox,
+        access: Arc<tokio::sync::Mutex<AccessQueue>>,
     ) -> Result<Self, SlackRuntimeError> {
         let installation = api.auth_test().await?;
         let key = SlackReplyKey::load_or_create(state_dir)?;
@@ -142,6 +146,7 @@ impl SlackBridge {
             names: std::sync::Mutex::default(),
             windows: std::sync::Mutex::default(),
             threads: Arc::new(threads),
+            access,
             sends: TaskTracker::new(),
         })
     }
@@ -172,6 +177,11 @@ impl SlackBridge {
         let policy = self.policy.current();
         let mut message = match classify(&self.installation, &policy, &posted_in, &callback) {
             Ok(message) => message,
+            Err(super::event::Skip::AccessRequested) => {
+                self.request_access(&config, &policy.admins, &callback)
+                    .await;
+                return true;
+            }
             Err(skip) => {
                 tracing::info!(
                     ?skip,
@@ -267,6 +277,71 @@ impl SlackBridge {
         match decision {
             RateLimitDecision::Allowed { .. } => None,
             RateLimitDecision::Denied { retry_after, .. } => Some(retry_after),
+        }
+    }
+
+    /// Records a DM from an unknown sender in the access-request queue
+    /// Discord shares, and DMs each Slack admin, as Discord notifies its
+    /// admins, at most once per `[access_requests] notify_cooldown_seconds`.
+    /// The notices post after the acknowledgement.
+    async fn request_access(
+        &self,
+        config: &LoadedConfig,
+        admins: &std::collections::BTreeSet<SlackUserId>,
+        callback: &EventCallback,
+    ) {
+        let message = &callback.event.message;
+        let Some(user) = message
+            .user
+            .as_deref()
+            .and_then(|user| SlackUserId::parse(user.to_owned()).ok())
+        else {
+            return;
+        };
+        let name = match message
+            .user_profile
+            .as_ref()
+            .and_then(|profile| profile.shown_name())
+        {
+            Some(name) => Some(name),
+            None => self.display_name(&user).await,
+        }
+        .unwrap_or_else(|| user.as_str().to_owned());
+        let text = message.text.clone().unwrap_or_default();
+        let request = AccessRequest {
+            user_id: AccessRequester::Slack(user.clone()),
+            username: name.clone(),
+            message_preview: text.clone(),
+            timestamp: Utc::now(),
+        };
+        let notify = {
+            let mut queue = self.access.lock().await;
+            let added = queue.enqueue(request, config.access_requests.max_pending);
+            let due = added
+                && queue.should_notify_admin(Duration::from_secs(
+                    config.access_requests.notify_cooldown_seconds,
+                ));
+            if due {
+                queue.mark_notified();
+            }
+            due
+        };
+        tracing::info!(user_id = %user, notify, "Slack DM from an unknown sender queued for access");
+        if !notify {
+            return;
+        }
+        let preview: String = text.chars().take(100).collect();
+        let notice = format!(
+            "*Access request* from `{name}` (<@{user}>)\nPreview: {preview}\nUse the `list_access_requests` MCP tool to review and approve/deny."
+        );
+        for admin in admins.iter().cloned() {
+            let api = self.api.clone();
+            let notice = notice.clone();
+            self.sends.spawn(async move {
+                if let Err(error) = api.post_direct(&admin, &notice).await {
+                    tracing::warn!(%error, admin = %admin, "failed to send a Slack access-request notice");
+                }
+            });
         }
     }
 

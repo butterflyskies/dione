@@ -30,6 +30,7 @@ async fn slack_dm_reaches_claude_after_initialized_and_a_retry_writes_nothing() 
             fixed_policy(),
             &path,
             crate::delivery::Inbox::new(inbox.admission()),
+            crate::slack::test_support::access_queue(&path),
         )
         .await
         .unwrap(),

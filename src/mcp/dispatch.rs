@@ -24,6 +24,21 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+/// The `user_id` of an access decision: a Discord user ID, which is all
+/// digits, or a Slack user ID such as `U0123ABCD`.
+fn parse_requester(args: &Value) -> Result<crate::queue::AccessRequester, String> {
+    if let Some(raw) = args.get("user_id").and_then(Value::as_str)
+        && !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return crate::slack::SlackUserId::parse(raw.to_owned())
+            .map(crate::queue::AccessRequester::Slack)
+            .map_err(|_| {
+                format!("user_id {raw} is neither a Discord user ID nor a Slack user ID")
+            });
+    }
+    Ok(parse_id(args, "user_id")?.user().into())
+}
+
 fn check_admin_gate(config: &crate::config::LoadedConfig) -> Result<(), String> {
     if config.access.admin_only_mutations {
         Err("admin_only_mutations is enabled; config mutation tools are disabled".to_string())
@@ -198,13 +213,13 @@ pub(crate) async fn call_tool(
             "approve_access" => {
                 check_admin_gate(&config)?;
                 let ctx = server.access_ctx(config.clone());
-                let user_id = parse_id(&args, "user_id")?.user();
+                let user_id = parse_requester(&args)?;
                 access_wire::approval(ctx.approve(user_id).await)
             }
             "deny_access" => {
                 check_admin_gate(&config)?;
                 let ctx = server.access_ctx(config.clone());
-                let user_id = parse_id(&args, "user_id")?.user();
+                let user_id = parse_requester(&args)?;
                 access_wire::denial(ctx.deny(user_id).await)
             }
 

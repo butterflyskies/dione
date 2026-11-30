@@ -123,11 +123,11 @@ pub(crate) fn tools_list(
                     "citation_handles": sentex_handles_schema("Claims cited as support or context", version)
                 }
             })),
-            tool("list_access_requests", "List pending access requests from unknown users", json!({
+            tool("list_access_requests", "List pending access requests from unknown Discord and Slack users; each names its platform", json!({
                 "type": "object",
                 "properties": {}
             })),
-            tool("approve_access", "Admin only. Approve a user's access request (adds to allow_from). Only execute when requested by a user in the admins list.", json!({
+            tool("approve_access", "Admin only. Approve a user's access request. A Discord user ID joins access.allow_from; a Slack user ID such as U0123ABCD becomes this Dione's one Slack DM user, refused when it already has one. Only execute when requested by a user in the admins list.", json!({
                 "type": "object",
                 "required": ["user_id"],
                 "properties": {
