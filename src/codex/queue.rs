@@ -122,6 +122,7 @@ impl CodexEventQueue {
             })
             .await
     }
+    #[cfg(test)]
     pub(crate) async fn enqueue_live(
         &self,
         value: Value,

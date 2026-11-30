@@ -93,6 +93,7 @@ async fn request<T>(
         .map_err(OmpSessionErrorKind::CompletionUnknown)?
 }
 impl OmpAdmission {
+    #[cfg(test)]
     pub(crate) async fn enqueue(
         &self,
         event: InboxEvent,
