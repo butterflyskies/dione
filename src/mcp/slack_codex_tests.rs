@@ -7,7 +7,9 @@ use crate::{
     slack::{
         SlackBridge, SlackReplyHandle,
         runtime::run_socket_mode,
-        test_support::{FakeSlack, accept, envelope, fixed_policy, hello, mention, next_ack},
+        test_support::{
+            FakeSlack, accept, direct, envelope, fixed_policy, hello, mention, next_ack,
+        },
     },
 };
 use camino::Utf8PathBuf;
@@ -52,7 +54,7 @@ async fn slack_mention_reaches_bound_codex_resident_and_replies_in_thread() {
     let mut socket = accept(&ws).await;
     socket.send(hello()).await.unwrap();
     socket
-        .send(envelope("stranger", mention("USTRANGER")))
+        .send(envelope("stranger", direct("USTRANGER")))
         .await
         .unwrap();
     assert_eq!(next_ack(&mut socket).await, "stranger");
