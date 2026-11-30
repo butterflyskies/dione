@@ -161,7 +161,7 @@ async fn restart_replays_a_written_but_unacknowledged_event_first() {
         assert!(matches!(
             crashed
                 .admission()
-                .admit(event(activity, false))
+                .admit(event(activity, false), None)
                 .await
                 .unwrap(),
             Admission::Committed
@@ -250,7 +250,7 @@ async fn flags_arrive_as_true_or_false_strings() {
     for (activity, is_admin, rendered) in [("admin", true, "true"), ("member", false, "false")] {
         client
             .admission
-            .admit(event(activity, is_admin))
+            .admit(event(activity, is_admin), None)
             .await
             .unwrap();
         assert_eq!(

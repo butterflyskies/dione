@@ -96,6 +96,13 @@ impl OmpAdmission {
     pub(crate) async fn enqueue(
         &self,
         event: InboxEvent,
+    ) -> Result<AdmissionOutcome, OmpSessionError> {
+        self.enqueue_held(event, None).await
+    }
+    /// Admits `event`, holding it from the extension until `deliver_after`.
+    pub(crate) async fn enqueue_held(
+        &self,
+        event: InboxEvent,
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<AdmissionOutcome, OmpSessionError> {
         request(&self.sender, |reply| {
@@ -110,7 +117,7 @@ impl ResidentInbox for OmpAdmission {
         event: InboxEvent,
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> BoxFuture<'_, Result<Admission, InboxError>> {
-        Box::pin(async move { admission(self.enqueue(event, deliver_after).await) })
+        Box::pin(async move { admission(self.enqueue_held(event, deliver_after).await) })
     }
 }
 /// Maps one OMP admission onto the shared facts, keeping the cause.

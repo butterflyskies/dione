@@ -275,7 +275,11 @@ impl SlackBridge {
     /// buffer batches a channel, the first event of a conversation opens a
     /// window and every event of that conversation admitted before it closes
     /// reaches the host with it. No delay leaves the event unheld.
-    fn deliver_after(&self, config: &LoadedConfig, message: &SlackMessage) -> Option<DateTime<Utc>> {
+    fn deliver_after(
+        &self,
+        config: &LoadedConfig,
+        message: &SlackMessage,
+    ) -> Option<DateTime<Utc>> {
         let delay = config.slack_delivery_delay_ms(&message.channel_id);
         let delay = TimeDelta::try_milliseconds(i64::try_from(delay).ok()?)?;
         if delay.is_zero() {
