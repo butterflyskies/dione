@@ -446,7 +446,7 @@ fn a_bot_is_admitted_when_its_user_id_is_listed() {
     assert_eq!(run_with(&listed, own), Err(Skip::OwnMessage));
     let mut bot_dm = direct("UHELPER");
     bot_dm["bot_id"] = json!("B1");
-    assert_eq!(run_with(&listed, bot_dm), Err(Skip::UnknownSender));
+    assert_eq!(run_with(&listed, bot_dm), Err(Skip::BotMessage));
 }
 
 #[test]
