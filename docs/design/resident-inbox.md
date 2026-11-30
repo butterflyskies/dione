@@ -121,7 +121,13 @@ pub(crate) enum InboxErrorKind {
 }
 
 pub(crate) trait ResidentInbox: Send + Sync {
-	fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>>;
+	/// Stores `event` durably. The host is not handed it before
+	/// `deliver_after`; `None` delivers it as soon as the host asks.
+	fn admit(
+		&self,
+		event: InboxEvent,
+		deliver_after: Option<DateTime<Utc>>,
+	) -> BoxFuture<'_, Result<Admission, InboxError>>;
 }
 
 /// The cloneable handle that `SlackBridge` and `TeamsResidentBridge` hold.
@@ -130,7 +136,14 @@ pub(crate) struct Inbox(Arc<dyn ResidentInbox>);
 
 impl Inbox {
 	pub(crate) fn new(inbox: impl ResidentInbox + 'static) -> Self;
+	/// Admits `event` for delivery as soon as the host asks.
 	pub(crate) async fn admit(&self, event: InboxEvent) -> Result<Admission, InboxError>;
+	/// Admits `event` now and holds it from the host until `deliver_after`.
+	pub(crate) async fn admit_held(
+		&self,
+		event: InboxEvent,
+		deliver_after: Option<DateTime<Utc>>,
+	) -> Result<Admission, InboxError>;
 }
 ```
 
@@ -325,9 +338,9 @@ activity.
   belongs to another project. This is the intended behavior. `docs/slack.md`
   tells operators to set `DIONE_STATE_DIR` once for each seat that should
   receive Slack. The state directory is one host context, so it may hold at
-  most one user's private conversations. [Private
-  conversations](#private-conversations-807) states that rule and how startup
-  enforces it. A new endpoint per process would not change that, and it drops
+  most one Slack user's DMs. [Private
+  conversations](#private-conversations-807) states that rule, how startup
+  enforces it, and that Discord DMs and Teams personal chats are not counted. A new endpoint per process would not change that, and it drops
   the backlog that #797 must replay. Replay that follows one specific
   conversation would need a stable binding identity, which Claude Code does
   not give.
@@ -340,8 +353,8 @@ activity.
   (`engine.rs:378-393`), and clears the old process's leases
   (`engine.rs:397-413`). Admission succeeds from process start. Events that
   arrive before Claude Code sends `notifications/initialized` wait in the
-  store. After a restart, the first lease is the oldest entry, so replay keeps
-  admission order. Plain `register_resident` does not clear leases, so the
+  store. After a restart, the first lease is the oldest ready entry, so replay
+  keeps admission order among ready entries. Plain `register_resident` does not clear leases, so the
   lease scan can skip a leased older entry and send a newer one first.
 - **Acknowledging the platform.** The platform rules above do not change. Slack
   and Teams acknowledge when `admit` reports a commit, which happens before
@@ -371,7 +384,11 @@ activity.
   resend the same entry or pass it. When the pump has stopped, `admit` returns
   `Unavailable`, so Slack and Teams do not acknowledge new events.
 - **Ordering.** The pump holds at most one lease and acknowledges it before it
-  leases the next one. Claude Code therefore sees events in admission order.
+  leases the next one. Claude Code therefore sees ready events in admission
+  order. A held event is not ready until its `deliver_after`: Slack holds a
+  conversation's events for `[delivery] delivery_delay_ms` to coalesce them,
+  so an event admitted later in another conversation, or with no hold, can
+  reach Claude Code first.
   The Discord path writes to the same `ProtocolOutput`, and the two streams are
   not ordered against each other. They never were.
 - **Delivery guarantee.** Dione retries each event until one stdout write and
@@ -429,6 +446,15 @@ last-known-good config cannot hide it. `SlackPolicy` holds
 `direct_message_user: Option<SlackUserId>`, so a running policy cannot admit
 two DM users. Reply handles recheck it, so moving the DM user to another seat
 stops the old seat's DM replies after restart.
+
+The check counts Slack DM users only. Discord and Teams are not counted, and
+#807 does not change them: on a seat that also runs Discord or Teams, every
+Discord DM that `access.allow_from` and `access.dm_policy` admit, and every
+Teams personal chat in `teams.allowed_conversations`, goes into the same host
+context as the Slack DM user's DMs. Several Discord users' DMs in one context
+is existing Discord behavior. So the one-user guarantee holds for Slack DMs
+only, and a Slack DM user whose conversations must stay private needs a seat
+that runs Slack alone.
 
 Channel mentions are not private. Several users can share one seat's context
 through them. Operators who need DMs from several users run one seat per
