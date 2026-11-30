@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import * as zod from "@oh-my-pi/omptype/zod";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -88,13 +88,60 @@ test("lazy file and unsupported backend remain unbound until saved file becomes 
 	try {
 		await f.bridge.start(f.ctx);
 		expect(f.controls).toEqual([]);
+		// A fresh OMP session has no file until its first reply: that is a wait, not a pause.
+		expect(f.notices).toEqual(["Dione delivery waits until OMP saves this session's transcript. Unacknowledged events remain in Dione."]);
 		await f.manager.ensureOnDisk();
 		await f.bridge.pump();
 		expect(f.controls.map(request => request.name)).toEqual(["resident_bind_session"]);
 		await unsupported.bridge.start(unsupported.ctx);
 		expect(unsupported.controls).toEqual([]);
-		expect(unsupported.notices[0]).toContain("FileSessionStorage");
+		expect(unsupported.notices).toEqual(["Dione delivery paused. FileSessionStorage requires DIONE_RESIDENT_SESSION_STORAGE=file; other storage backends are unsupported."]);
 	} finally { await f.bridge.stop(); await f.manager.close(); await unsupported.manager.close(); }
+});
+
+function socketError(code: string): Error {
+	return Object.assign(new Error(`connect ${code} /run/dione/control.sock`), { code });
+}
+
+test("session start before the Dione MCP child binds its control socket waits without a pause", async () => {
+	const f = await fixture();
+	// OMP's interactive mode starts MCP discovery after session_start, so the first pump can beat Dione's socket.
+	const unready = ["ENOENT", "ECONNREFUSED"];
+	const bridge = createTeamsBridge(f.pi, async request => {
+		const code = request.name === "resident_bind_session" ? unready.shift() : undefined;
+		if (code) { f.controls.push(request); throw socketError(code); }
+		return f.call(request);
+	}, true);
+	try {
+		await bridge.start(f.ctx);
+		await bridge.pump();
+		expect(f.notices).toEqual([]);
+		await bridge.pump();
+		expect(f.controls.map(request => request.name)).toEqual(["resident_bind_session", "resident_bind_session", "resident_bind_session"]);
+		bridge.receive(f.notice);
+		await bridge.pump();
+		expect(f.sent).toHaveLength(1);
+		expect(f.notices).toEqual([]);
+	} finally { await bridge.stop(); await f.manager.close(); }
+});
+
+test("a control socket still missing after the startup grace reports the pause", async () => {
+	const f = await fixture();
+	const bridge = createTeamsBridge(f.pi, async request => {
+		if (request.name === "resident_bind_session") { f.controls.push(request); throw socketError("ENOENT"); }
+		return f.call(request);
+	}, true);
+	const started = Date.now();
+	try {
+		setSystemTime(new Date(started));
+		await bridge.start(f.ctx);
+		setSystemTime(new Date(started + 29_000));
+		await bridge.pump();
+		expect(f.notices).toEqual([]);
+		setSystemTime(new Date(started + 31_000));
+		await bridge.pump();
+		expect(f.notices).toEqual(["Dione delivery paused. Save the session and check its transcript and private Dione control socket; unacknowledged events remain in Dione."]);
+	} finally { setSystemTime(); await bridge.stop().catch(() => {}); await f.manager.close(); }
 });
 
 test("wrong session, binding, precision-losing event ID and malformed Teams frames never submit", async () => {

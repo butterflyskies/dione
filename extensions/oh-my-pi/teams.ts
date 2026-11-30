@@ -7,6 +7,8 @@ import { dirname, isAbsolute, resolve } from "node:path";
 export const TEAMS_RECEIPT = "dione.teams.receipt";
 const MAX_FRAME = 1024 * 1024;
 const MAX_TRANSCRIPT = 64 * 1024 * 1024;
+// Interactive OMP starts MCP discovery after session_start, so Dione's control socket may not exist yet.
+const CONTROL_STARTUP_GRACE_MS = 30_000;
 type BridgeContext = Pick<ExtensionContext, "agent" | "sessionManager" | "isIdle" | "hasPendingMessages">
 	& { ui: Pick<ExtensionContext["ui"], "notify"> };
 
@@ -120,6 +122,10 @@ function identity(ctx: BridgeContext): Session {
 	const cwd = ctx.sessionManager.getRecordedCwd();
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(id) || !file || !cwd) throw new Error("saved file session required");
 	return { id, file: resolve(file), cwd: resolve(cwd) };
+}
+
+function errno(error: unknown): unknown {
+	return error instanceof Error && "code" in error ? error.code : undefined;
 }
 
 function sameSession(left: Session, right: Session): boolean {
@@ -244,6 +250,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 	const pending = new Map<string, TeamsEvent>();
 	const submitted = new Map<string, Receipt>();
 	const issued = new Map<string, { ctx: BridgeContext; session: Session; binding: Binding }>();
+	let startedAt = 0;
 	let lastStatus = "";
 	function status(ctx: BridgeContext, message: string): void {
 		if (message === lastStatus) return;
@@ -339,7 +346,14 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 			const session = identity(ctx);
 			if ([...submitted.values()].some(receipt => receipt.session_id !== session.id)) throw new Error("unresolved submission belongs to another session");
 			if ((state.kind === "bound" || state.kind === "recovering") && !sameSession(state.session, session)) throw new Error("session changed without lifecycle transition");
-			const receipts = await transcriptReceipts(session, ctx, schemas);
+			let receipts: Receipt[];
+			try { receipts = await transcriptReceipts(session, ctx, schemas); }
+			catch (error) {
+				// OMP creates a new session's file lazily, at its first saved reply.
+				if (state.kind !== "awaiting" || errno(error) !== "ENOENT") throw error;
+				status(ctx, "Dione delivery waits until OMP saves this session's transcript. Unacknowledged events remain in Dione.");
+				return;
+			}
 			if (!current(generation, session, ctx)) return;
 			// Local persistence settles independently of a remote ACK response.
 			for (const [key, receipt] of submitted) {
@@ -348,7 +362,16 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 			const initialBind = state.kind === "awaiting";
 			if (state.kind === "awaiting") {
 				bindingOutcome = { kind: "uncertain", ctx, session };
-				const binding = schemas.bound.parse(await call({ name: "resident_bind_session", arguments: { session_id: session.id } }));
+				let reply: unknown;
+				try { reply = await call({ name: "resident_bind_session", arguments: { session_id: session.id } }); }
+				catch (error) {
+					const code = errno(error);
+					if ((code !== "ENOENT" && code !== "ECONNREFUSED") || Date.now() - startedAt >= CONTROL_STARTUP_GRACE_MS) throw error;
+					// The socket was absent or refused the connection, so no bind request reached Dione.
+					bindingOutcome = { kind: "settled" };
+					return;
+				}
+				const binding = schemas.bound.parse(reply);
 				if (binding.session_id === session.id) issued.clear();
 				issued.set(binding.binding_id, { ctx, session, binding });
 				if (binding.session_id === session.id) bindingOutcome = { kind: "settled" };
@@ -406,7 +429,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 					continue;
 				}
 				if (submitted.has(key)) {
-					status(ctx, "Teams delivery awaits a saved transcript receipt. No acknowledgement or automatic resubmission has occurred.");
+					status(ctx, "Dione delivery awaits a saved transcript receipt. No acknowledgement or automatic resubmission has occurred.");
 					continue;
 				}
 				if (!ctx.isIdle() || ctx.hasPendingMessages()) continue;
@@ -425,8 +448,8 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 				state = { kind: "recovering", ctx, session: state.session, predecessor: {
 					session_id: state.session.id, binding_id: state.binding.binding_id } };
 			}
-			status(ctx, fileStorage ? "Teams delivery paused. Save the session and check its transcript and private Dione control socket; unacknowledged events remain in Dione."
-				: "Teams delivery paused. FileSessionStorage requires DIONE_RESIDENT_SESSION_STORAGE=file; other storage backends are unsupported.");
+			status(ctx, fileStorage ? "Dione delivery paused. Save the session and check its transcript and private Dione control socket; unacknowledged events remain in Dione."
+				: "Dione delivery paused. FileSessionStorage requires DIONE_RESIDENT_SESSION_STORAGE=file; other storage backends are unsupported.");
 		}
 	}
 	function pump(): Promise<void> {
@@ -439,10 +462,11 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 		await stop();
 		if (ctx.agent.kind !== "main") return;
 		if ([...submitted.values()].some(receipt => receipt.session_id !== ctx.sessionManager.getSessionId())) {
-			status(ctx, "Teams delivery paused after an unexpected session change with an unresolved submission. Restart the host before retrying.");
+			status(ctx, "Dione delivery paused after an unexpected session change with an unresolved submission. Restart the host before retrying.");
 			return;
 		}
 		state = { kind: "awaiting", ctx };
+		startedAt = Date.now();
 		await pump();
 	}
 	function receive(event: { server: string; method: string; params?: unknown }): void {
@@ -459,7 +483,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 		if (!running && !stopping && state.kind === "stopped" && bindingOutcome.kind === "settled" && issued.size === 0) return undefined;
 		const ctx = state.kind !== "stopped" ? state.ctx : bindingOutcome.kind !== "settled" ? bindingOutcome.ctx : undefined;
 		void stop().catch(() => {
-			if (ctx) status(ctx, "Teams binding outcome is unresolved. Retry after recovery, or close the Dione MCP child before changing sessions.");
+			if (ctx) status(ctx, "Dione binding outcome is unresolved. Retry after recovery, or close the Dione MCP child before changing sessions.");
 		});
 		return { cancel: true };
 	}
@@ -485,7 +509,7 @@ export function registerTeams(pi: ExtensionAPI): void {
 	const before = async (_event: unknown, ctx: ExtensionContext) => {
 		try {
 			const result = await bridge.beforeTransition();
-			if (result) ctx.ui.notify("Teams is pausing delivery before the session change. Retry after pending delivery or binding recovery finishes.", "warning");
+			if (result) ctx.ui.notify("Dione is pausing delivery before the session change. Retry after pending delivery or binding recovery finishes.", "warning");
 			return result;
 		} catch { return { cancel: true }; }
 	};
