@@ -30,11 +30,6 @@ pub mod principal_policy;
 pub mod pronouns;
 pub mod queue;
 pub mod rate_limiter;
-#[expect(
-    dead_code,
-    reason = "standalone receipt-gate fixture is runtime-wired in a follow-up PR"
-)]
-pub(crate) mod receipt_gate;
 pub mod rook;
 pub mod slack;
 pub mod state;

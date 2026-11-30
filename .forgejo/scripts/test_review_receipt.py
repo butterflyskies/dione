@@ -1132,6 +1132,7 @@ class ReceiptTests(unittest.TestCase):
                 "push:",
                 "    branches: [main]",
                 "  pull_request_target:",
+                "    branches: [main]",
                 "    types: [opened, synchronize, reopened, edited]",
                 "  issue_comment:",
                 "    types: [created, edited, deleted]",
@@ -1153,7 +1154,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(1, workflow.count("ref: main"))
         for required in (
             "  push:\n    branches: [main]",
-            "  pull_request_target:\n    types: [opened, synchronize, reopened, edited]",
+            "  pull_request_target:\n    branches: [main]\n    types: [opened, synchronize, reopened, edited]",
             "  issue_comment:\n    types: [created, edited, deleted]",
             "    enable-openid-connect: true",
             "          ref: main",
