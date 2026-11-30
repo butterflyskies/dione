@@ -6,6 +6,7 @@ use super::{
     api::{SlackApi, SlackApiError, ThreadMessage},
     event::{SlackDestination, classify},
     reply_handle::{SlackReplyHandleError, SlackReplyKey},
+    threads::{SlackThread, SlackThreads},
     wire::{EventCallback, Frame},
 };
 use crate::{
@@ -98,6 +99,7 @@ pub struct SlackBridge {
     inbox: Inbox,
     rate_limiter: std::sync::Mutex<RateLimiter>,
     names: std::sync::Mutex<HashMap<SlackUserId, (Instant, Option<String>)>>,
+    threads: Arc<SlackThreads>,
     sends: TaskTracker,
 }
 
@@ -111,6 +113,9 @@ impl SlackBridge {
     ) -> Result<Self, SlackRuntimeError> {
         let installation = api.auth_test().await?;
         let key = SlackReplyKey::load_or_create(state_dir)?;
+        let threads = SlackThreads::load(state_dir)
+            .await
+            .map_err(SlackRuntimeErrorKind::Threads)?;
         let current = policy.current();
         let rate_limiter = std::sync::Mutex::new(RateLimiter::new(
             policy.config().rate_limit_runtime().clone(),
@@ -131,6 +136,7 @@ impl SlackBridge {
             inbox,
             rate_limiter,
             names: std::sync::Mutex::default(),
+            threads: Arc::new(threads),
             sends: TaskTracker::new(),
         })
     }
@@ -150,7 +156,16 @@ impl SlackBridge {
             }
         };
         let config = self.policy.config();
-        let mut message = match classify(&self.installation, &self.policy.current(), &callback) {
+        let team_id = &self.installation.team_id;
+        let posted_in = |channel_id: &super::SlackChannelId, thread_ts: &SlackTs| {
+            self.threads.contains(&SlackThread {
+                team_id: team_id.clone(),
+                channel_id: channel_id.clone(),
+                thread_ts: thread_ts.clone(),
+            })
+        };
+        let policy = self.policy.current();
+        let mut message = match classify(&self.installation, &policy, &posted_in, &callback) {
             Ok(message) => message,
             Err(skip) => {
                 tracing::info!(
@@ -328,11 +343,17 @@ impl SlackBridge {
         .map(|chunk| chunk.rendered)
         .collect();
         let api = self.api.clone();
+        let threads = self.threads.clone();
         let task = self.sends.spawn(async move {
             let mut chunk_ts = Vec::with_capacity(chunks.len());
             for (index, chunk) in chunks.iter().enumerate() {
                 match api.post_message(&destination, chunk).await {
-                    Ok(ts) => chunk_ts.push(ts),
+                    Ok(ts) => {
+                        if index == 0 {
+                            remember_thread(&threads, &destination).await;
+                        }
+                        chunk_ts.push(ts);
+                    }
                     Err(error) if index == 0 => return Err(error.into()),
                     Err(error) => {
                         let unsent = SlackUnsent {
@@ -375,6 +396,25 @@ impl SlackBridge {
     pub async fn drain_replies(&self) {
         self.sends.close();
         self.sends.wait().await;
+    }
+}
+
+/// Records that Dione posted in the destination's thread, so a later
+/// message there counts as directed. A failed write is logged; the reply
+/// already posted.
+async fn remember_thread(threads: &SlackThreads, destination: &SlackDestination) {
+    let thread = SlackThread {
+        team_id: destination.team_id.clone(),
+        channel_id: destination.channel_id.clone(),
+        thread_ts: destination.thread_ts.clone(),
+    };
+    if let Err(error) = threads.record(thread).await {
+        tracing::warn!(
+            %error,
+            channel_id = %destination.channel_id,
+            thread_ts = %destination.thread_ts,
+            "failed to record a Slack thread Dione posted in"
+        );
     }
 }
 
@@ -591,6 +631,9 @@ pub enum SlackRuntimeErrorKind {
     /// Fenced text cannot be split within `[slack] text_chunk_limit`.
     #[error(transparent)]
     Unchunkable(crate::discord::chunker::FenceChunkError),
+    /// The record of threads Dione posted in could not be read.
+    #[error("failed to read the Slack thread record")]
+    Threads(#[source] io::Error),
     /// The owned send task did not finish normally.
     #[error("reply task failed; the reply may have posted")]
     ReplyTask(#[source] tokio::task::JoinError),
