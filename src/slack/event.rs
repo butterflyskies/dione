@@ -25,19 +25,20 @@ pub struct SlackPolicy {
     pub allowed_channels: BTreeSet<SlackChannelId>,
     /// Allowed channels where every message is admitted, mentioned or not.
     pub free_response_channels: BTreeSet<SlackChannelId>,
-    /// Users whose mentions and DMs are admitted.
+    /// Users and bots, by user ID, admitted beyond what a channel admits on
+    /// its own: the possible DM users, and bots and external senders.
     pub allowed_users: BTreeSet<SlackUserId>,
-    /// Users admitted everywhere senders are, and marked as admins to the host.
+    /// Users treated as allowed users and marked as admins to the host.
     pub admins: BTreeSet<SlackUserId>,
     /// The one allowed user or admin whose DMs are admitted. A DM is private,
     /// and this process has one host context, so it serves at most one DM user.
     pub direct_message_user: Option<SlackUserId>,
     /// Channels that admit only the listed senders, from `[[slack.channels]]`.
+    /// An allowed channel without an entry admits every person from the
+    /// installing workspace, as a Discord channel without `allow_from` does.
     pub channel_allow_from: BTreeMap<SlackChannelId, BTreeSet<SlackUserId>>,
     /// Senders never admitted, whatever the other lists say.
     pub ignore_from: BTreeSet<SlackUserId>,
-    /// Bots, by `bot_id`, whose messages are admitted as an allowed user's are.
-    pub allowed_bots: BTreeSet<SlackBotId>,
     /// Whether Slack Connect channels and senders from other workspaces are admitted.
     pub external_users: SlackExternalUsers,
     /// Patterns from `[mentions] patterns` that direct a channel message at
@@ -57,40 +58,58 @@ pub enum SlackExternalUsers {
     AllowListed,
 }
 
+/// Who wrote a message, as admission sees them.
+#[derive(Clone, Copy, Debug)]
+struct Sender<'a> {
+    user: &'a SlackUserId,
+    /// A bot or integration wrote it.
+    bot: bool,
+    /// The sender belongs to another workspace.
+    external: bool,
+}
+
 impl SlackPolicy {
+    /// Applies Discord's sender rules. A channel's `allow_from`, when set,
+    /// decides on its own. Without one, the channel admits every person from
+    /// the installing workspace, and a bot or an external sender only when
+    /// `allowed_users` or `admins` lists it. A DM is admitted only from the
+    /// DM user.
     fn admits_sender(
         &self,
-        user: &SlackUserId,
-        bot: Option<&SlackBotId>,
+        sender: Sender<'_>,
         surface: SlackSurface,
         channel: &SlackChannelId,
     ) -> bool {
-        let listed = match bot {
-            Some(bot) => self.allowed_bots.contains(bot),
-            None => self.allowed_users.contains(user) || self.admins.contains(user),
-        };
-        listed
-            && !self.ignore_from.contains(user)
-            && match surface {
-                SlackSurface::Mention => self
-                    .channel_allow_from
-                    .get(channel)
-                    .is_none_or(|senders| senders.contains(user)),
-                SlackSurface::DirectMessage => self.direct_message_user.as_ref() == Some(user),
-            }
+        if self.ignore_from.contains(sender.user)
+            || (sender.external && self.external_users == SlackExternalUsers::Deny)
+        {
+            return false;
+        }
+        match surface {
+            SlackSurface::Mention => match self.channel_allow_from.get(channel) {
+                Some(senders) => senders.contains(sender.user),
+                None => {
+                    !(sender.bot || sender.external)
+                        || self.allowed_users.contains(sender.user)
+                        || self.admins.contains(sender.user)
+                }
+            },
+            SlackSurface::DirectMessage => self.direct_message_user.as_ref() == Some(sender.user),
+        }
     }
 
     /// Rechecks a destination before Dione sends or reads on a handle's behalf.
     pub(crate) fn admits_destination(&self, destination: &SlackDestination) -> bool {
-        self.admits_sender(
-            &destination.recipient,
-            destination.recipient_bot.as_ref(),
-            destination.surface,
-            &destination.channel_id,
-        ) && match destination.surface {
-            SlackSurface::Mention => self.allowed_channels.contains(&destination.channel_id),
-            SlackSurface::DirectMessage => true,
-        }
+        let sender = Sender {
+            user: &destination.recipient,
+            bot: destination.recipient_bot.is_some(),
+            external: destination.recipient_external,
+        };
+        self.admits_sender(sender, destination.surface, &destination.channel_id)
+            && match destination.surface {
+                SlackSurface::Mention => self.allowed_channels.contains(&destination.channel_id),
+                SlackSurface::DirectMessage => true,
+            }
     }
 
     fn matches_pattern(&self, message: &WireMessage) -> bool {
@@ -155,9 +174,12 @@ pub(crate) struct SlackDestination {
     pub(crate) channel_id: SlackChannelId,
     pub(crate) thread_ts: SlackTs,
     pub(crate) recipient: SlackUserId,
-    /// The recipient's `bot_id` when an allowed bot wrote the admitted message.
+    /// The recipient's `bot_id` when a bot wrote the admitted message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recipient_bot: Option<SlackBotId>,
+    /// Whether the recipient belongs to another workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) recipient_external: bool,
     pub(crate) surface: SlackSurface,
 }
 
@@ -168,9 +190,12 @@ pub(crate) struct SlackMessage {
     pub(crate) team_id: SlackTeamId,
     pub(crate) channel_id: SlackChannelId,
     pub(crate) user_id: SlackUserId,
-    /// Set when an allowed bot wrote the message.
+    /// Set when a bot wrote the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bot_id: Option<SlackBotId>,
+    /// Whether the sender belongs to another workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) external: bool,
     pub(crate) surface: SlackSurface,
     pub(crate) message_ts: SlackTs,
     /// The thread root: the message itself when it did not start in a thread.
@@ -216,6 +241,7 @@ impl SlackMessage {
             thread_ts: self.thread_ts.clone(),
             recipient: self.user_id.clone(),
             recipient_bot: self.bot_id.clone(),
+            recipient_external: self.external,
             surface: self.surface,
         }
     }
@@ -232,14 +258,14 @@ pub(crate) enum Skip {
     ExternalSender,
     /// The bot wrote this message.
     OwnMessage,
-    /// A bot or integration not in `allowed_bots` wrote this message.
+    /// A bot or integration that is not admitted here wrote this message.
     BotMessage,
     /// The sender is on `ignore_from`.
     IgnoredSender,
     /// A mention arrived in a channel that is not allowed.
     UnlistedChannel,
-    /// The sender is not admitted here: not an allowed user or admin, not on
-    /// the channel's `allow_from`, or not the DM user.
+    /// The sender is not admitted here: not on the channel's `allow_from`,
+    /// an external sender no list names, or not the DM user.
     UnknownSender,
     /// A channel message that does not mention the bot.
     NotDirected,
@@ -374,12 +400,11 @@ pub(crate) fn classify(
     if policy.ignore_from.contains(&user_id) {
         return Err(Skip::IgnoredSender);
     }
-    if !external
-        && [&message.user_team, &message.source_team]
-            .into_iter()
-            .flatten()
-            .any(|team| team != installation.team_id.as_str())
-    {
+    let sender_external = [&message.user_team, &message.source_team]
+        .into_iter()
+        .flatten()
+        .any(|team| team != installation.team_id.as_str());
+    if sender_external && !external {
         return Err(Skip::ExternalSender);
     }
     let surface = if direct {
@@ -390,7 +415,12 @@ pub(crate) fn classify(
         }
         SlackSurface::Mention
     };
-    if !policy.admits_sender(&user_id, bot_id.as_ref(), surface, &channel_id) {
+    let sender = Sender {
+        user: &user_id,
+        bot: bot_id.is_some(),
+        external: sender_external,
+    };
+    if !policy.admits_sender(sender, surface, &channel_id) {
         return Err(if bot_id.is_some() {
             Skip::BotMessage
         } else {
@@ -416,6 +446,7 @@ pub(crate) fn classify(
         channel_id,
         user_id,
         bot_id,
+        external: sender_external,
         surface,
         message_ts,
         thread_ts,

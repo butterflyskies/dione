@@ -6,7 +6,7 @@ use crate::{
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
     pre_send::ConstructId,
-    slack::{SlackBotId, SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
+    slack::{SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
 };
@@ -117,16 +117,15 @@ pub struct SlackConfig {
     pub allowed_channels: BTreeSet<SlackChannelId>,
     /// Allowed channels where every message from an allowed user is answered, mentioned or not.
     pub free_response_channels: BTreeSet<SlackChannelId>,
-    /// Users whose mentions and DMs are answered.
+    /// Users who may be the DM user, and bots and external senders answered
+    /// in allowed channels. Bots are listed by their Slack user ID.
     pub allowed_users: BTreeSet<SlackUserId>,
-    /// Users answered wherever allowed users are, marked as admins to the host.
+    /// Users treated as allowed users, marked as admins to the host.
     pub admins: BTreeSet<SlackUserId>,
     /// Allowed users and admins whose DMs are answered. Unset, every one of them.
     pub direct_message_users: Option<BTreeSet<SlackUserId>>,
     /// Senders never answered, whatever the other lists say.
     pub ignore_from: BTreeSet<SlackUserId>,
-    /// Bots, by `bot_id`, answered as allowed users are.
-    pub allowed_bots: BTreeSet<SlackBotId>,
     /// Per-channel sender lists, as `[[channels]]` gives Discord.
     pub channels: Vec<SlackChannelConfig>,
     /// Whether Slack Connect channels and external senders can be answered.
@@ -147,7 +146,8 @@ pub const SLACK_MAX_CHUNK: usize = 40_000;
 pub struct SlackChannelConfig {
     /// The allowed channel this entry narrows.
     pub id: SlackChannelId,
-    /// When not empty, the only senders this channel answers.
+    /// When not empty, the only senders this channel answers, people and bots
+    /// alike, whether or not `allowed_users` lists them.
     #[serde(default)]
     pub allow_from: BTreeSet<SlackUserId>,
 }
@@ -162,7 +162,6 @@ struct RawSlackConfig {
     admins: BTreeSet<SlackUserId>,
     direct_message_users: Option<BTreeSet<SlackUserId>>,
     ignore_from: BTreeSet<SlackUserId>,
-    allowed_bots: BTreeSet<SlackBotId>,
     channels: Vec<SlackChannelConfig>,
     external_users: SlackExternalUsers,
     text_chunk_limit: Option<usize>,
@@ -212,12 +211,6 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
             if !seen.insert(&channel.id) {
                 return Err(format!("slack.channels lists {} twice", channel.id));
             }
-            if let Some(user) = channel.allow_from.iter().find(|user| !sender(user)) {
-                return Err(format!(
-                    "slack.channels {} allow_from lists {user}, which is not in slack.allowed_users or slack.admins",
-                    channel.id
-                ));
-            }
         }
         Ok(Self {
             allowed_channels: raw.allowed_channels,
@@ -226,7 +219,6 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
             admins: raw.admins,
             direct_message_users: raw.direct_message_users,
             ignore_from: raw.ignore_from,
-            allowed_bots: raw.allowed_bots,
             channels: raw.channels,
             external_users: raw.external_users,
             text_chunk_limit: raw.text_chunk_limit,
@@ -267,7 +259,6 @@ impl SlackConfig {
                 .map(|channel| (channel.id.clone(), channel.allow_from.clone()))
                 .collect(),
             ignore_from: self.ignore_from.clone(),
-            allowed_bots: self.allowed_bots.clone(),
             external_users: self.external_users,
             mention_patterns: None,
         })

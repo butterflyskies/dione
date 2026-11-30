@@ -12,7 +12,9 @@ allowed_conversations = []
 [slack]
 # Used when SLACK_APP_TOKEN enables Slack; SLACK_BOT_TOKEN is also required.
 # Native IDs such as C0123ABCD and U0123ABCD are preserved exactly. Empty lists
-# deny every sender. Changes require restarting Dione.
+# deny every channel and DM. An allowed channel answers every person in the
+# workspace unless a [[slack.channels]] allow_from names its senders. Bots are
+# answered only when allowed_users or allow_from lists their user ID.
 allowed_channels = []
 # Allowed channels answered without a mention. Each must be in allowed_channels.
 free_response_channels = []

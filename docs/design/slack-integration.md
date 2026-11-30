@@ -88,7 +88,7 @@ Bound intake size, dedupe capacity, retries, context reads, and retention. Defin
 
 Slack lands on the `slack` integration branch and reaches `main` through one PR. Forgejo runs no CI on PRs into `slack`; run the checks in CLAUDE.md locally before merging. Each push to `slack` builds release binaries and uploads them as a run artifact (`.forgejo/workflows/slack-binaries.yml`) so peers can run the branch. Every piece of Slack work is a Trundle card labelled `slack`, listed on [#566](https://forgejo.svc.echoes/lacuna/dione/issues/566).
 
-The first card delivers mentions, DMs, allowed channels and threaded replies on Codex and OMP, which already reach Teams through the shared harness. Allowed channels are mention-only unless listed in `free_response_channels`, which admits every message from an allowed user, like Discord's `require_mention = false` (#806). The native panel, several workspaces, HTTP ingress, OAuth, files, reactions and search get cards only when real use calls for them. The domain records, policy defaults and acknowledgment rules above still apply to that later work.
+The first card delivers mentions, DMs, allowed channels and threaded replies on Codex and OMP, which already reach Teams through the shared harness. Allowed channels are mention-only unless listed in `free_response_channels`, which admits every message from a sender the channel admits, like Discord's `require_mention = false` (#806). The native panel, several workspaces, HTTP ingress, OAuth, files, reactions and search get cards only when real use calls for them. The domain records, policy defaults and acknowledgment rules above still apply to that later work.
 
 ## Verification and release gates
 

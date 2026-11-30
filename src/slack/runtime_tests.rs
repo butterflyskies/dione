@@ -79,7 +79,7 @@ async fn socket_mode_admits_allowed_mentions_acks_denials_and_reconnects_on_refr
     let mut socket = accept(&ws).await;
     socket.send(hello()).await.unwrap();
     socket
-        .send(envelope("denied", mention("USTRANGER")))
+        .send(envelope("denied", direct("USTRANGER")))
         .await
         .unwrap();
     assert_eq!(next_ack(&mut socket).await, "denied");
@@ -184,7 +184,7 @@ async fn unconfirmed_admission_is_left_for_slack_to_redeliver() {
         .await
         .unwrap();
     socket
-        .send(envelope("denied", mention("USTRANGER")))
+        .send(envelope("denied", direct("USTRANGER")))
         .await
         .unwrap();
     assert_eq!(next_ack(&mut socket).await, "denied");
@@ -233,7 +233,7 @@ async fn uncertain_durability_is_not_acked_and_the_redelivery_is_admitted_once()
         .await
         .unwrap();
     socket
-        .send(envelope("denied", mention("USTRANGER")))
+        .send(envelope("denied", direct("USTRANGER")))
         .await
         .unwrap();
     assert_eq!(
@@ -371,7 +371,7 @@ async fn a_config_reload_changes_admission_and_reply_authority_without_a_restart
     };
     let slack = FakeSlack::start().await;
     let temp = tempfile::TempDir::new().unwrap();
-    let initial = loaded("[slack]\nallowed_channels = ['C1']\nallowed_users = ['UALLOWED']");
+    let initial = loaded("[slack]\nallowed_users = ['UALLOWED']");
     let published = Arc::new(arc_swap::ArcSwap::new(initial.clone()));
     let reader = published.clone();
     let source = SlackPolicySource::live(&initial, initial.slack_policy().unwrap(), move || {
