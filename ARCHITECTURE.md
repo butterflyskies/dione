@@ -211,6 +211,8 @@ mode. Observe records findings without changing or stopping output. Separately,
 the [no_rly consent gate](src/no_rly/consent.rs) can hold rejected message text
 for an explicit release or rephrase. Its pending handles are in memory, while
 resolved outcomes go to the journal. These are different mechanisms.
+[no_rly/outbound.rs](src/no_rly/outbound.rs) is the platform-independent owner
+that Discord and Slack both hold, release, and write diary records through.
 
 [permissions.rs](src/permissions.rs) relays Claude Code permission requests to
 configured Discord admins. Permission button responses are separate from

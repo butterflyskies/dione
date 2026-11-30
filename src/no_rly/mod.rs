@@ -22,6 +22,7 @@ pub mod consent;
 pub mod delivery;
 pub mod journal;
 pub mod judge;
+pub(crate) mod outbound;
 pub mod queue;
 
 pub use consent::{

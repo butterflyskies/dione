@@ -154,7 +154,7 @@ pub enum HeldReply {
 }
 
 impl HeldReply {
-    fn content(&self) -> &str {
+    pub(crate) fn content(&self) -> &str {
         match self {
             Self::Discord(request) => &request.content,
             Self::Slack(request) => &request.content,
