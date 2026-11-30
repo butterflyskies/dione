@@ -36,7 +36,7 @@ use crate::{
         judge::{OutboundJudge, RejectReason, Verdict},
         queue::{ClaimError, Held, HoldHandle, HoldQueue},
     },
-    slack::{SlackReplyHandle, runtime::SlackReplyReceipt},
+    slack::{SlackReplyHandle, SlackTs, runtime::SlackReplyReceipt},
 };
 use camino::Utf8Path;
 use serenity::model::id::{ChannelId, MessageId};
@@ -121,6 +121,18 @@ pub struct SlackReplyRequest {
     /// What a rewritten replacement owes the diary once it lands. Empty, the
     /// send scans its own text, as a Discord release does.
     pub(crate) pending_diary_records: Vec<DiaryRecord>,
+    /// Set after a send posted only some chunks: the next attempt posts just
+    /// the rest, so no chunk Slack accepted posts twice.
+    pub(crate) resume: Option<SlackResume>,
+}
+
+/// Where a partly posted Slack reply stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackResume {
+    /// The chunks already in the thread, in order.
+    pub(crate) posted: Vec<SlackTs>,
+    /// The rendered chunks still to post, in order.
+    pub(crate) chunks: Vec<String>,
 }
 
 impl SlackReplyRequest {
@@ -129,6 +141,7 @@ impl SlackReplyRequest {
             handle,
             content,
             pending_diary_records: Vec::new(),
+            resume: None,
         }
     }
 }
@@ -164,6 +177,7 @@ impl HeldReply {
                 handle: request.handle.clone(),
                 content,
                 pending_diary_records: diary,
+                resume: None,
             }),
         }
     }
@@ -241,17 +255,57 @@ pub trait DeliverReply: Send + Sync {
     }
 }
 
+/// Why a held reply did not land in full.
+enum HeldFailure {
+    /// A Discord send failed, or a Slack send posted nothing.
+    Deliver(DeliverError),
+    /// A Slack send posted some chunks. `remainder` posts only the rest.
+    SlackPartial {
+        cause: DeliveryCause,
+        posted: Vec<SlackTs>,
+        remainder: Box<HeldReply>,
+    },
+}
+
+impl HeldFailure {
+    fn progress(&self) -> DeliveryProgress {
+        match self {
+            Self::Deliver(failure) => failure.progress(),
+            Self::SlackPartial { posted, .. } => DeliveryProgress::Slack(posted.clone()),
+        }
+    }
+}
+
 async fn deliver_held<D: DeliverReply>(
     deliver: &D,
     request: &HeldReply,
-) -> Result<Delivered, DeliverError> {
+) -> Result<Delivered, HeldFailure> {
     match request {
-        HeldReply::Discord(request) => deliver.deliver(request).await.map(Delivered::Discord),
-        HeldReply::Slack(request) => deliver
-            .deliver_slack(request)
+        HeldReply::Discord(request) => deliver
+            .deliver(request)
             .await
-            .map(Delivered::Slack)
-            .map_err(DeliverError::total),
+            .map(Delivered::Discord)
+            .map_err(HeldFailure::Deliver),
+        HeldReply::Slack(request) => {
+            let receipt = deliver
+                .deliver_slack(request)
+                .await
+                .map_err(|cause| HeldFailure::Deliver(DeliverError::total(cause)))?;
+            let Some(unsent) = &receipt.unsent else {
+                return Ok(Delivered::Slack(receipt));
+            };
+            Err(HeldFailure::SlackPartial {
+                cause: DeliveryCause::SlackPartial(unsent.error.clone()),
+                posted: receipt.chunk_ts.clone(),
+                remainder: Box::new(HeldReply::Slack(SlackReplyRequest {
+                    resume: Some(SlackResume {
+                        posted: receipt.chunk_ts.clone(),
+                        chunks: unsent.remaining.clone(),
+                    }),
+                    ..request.clone()
+                })),
+            })
+        }
     }
 }
 
@@ -452,12 +506,12 @@ impl ConsentGate {
             Err(failure) => {
                 let progress = failure.progress();
                 let mut queue = self.queue.lock().await;
+                let full = entry
+                    .original_message
+                    .clone()
+                    .unwrap_or_else(|| entry.payload.content().to_owned());
                 let cause = match failure {
-                    DeliverError::Partial(failure) => {
-                        let full = entry
-                            .original_message
-                            .clone()
-                            .unwrap_or_else(|| entry.payload.content().to_owned());
+                    HeldFailure::Deliver(DeliverError::Partial(failure)) => {
                         let remainder_req = entry
                             .payload
                             .with_remainder(failure.remainder, failure.diary);
@@ -469,7 +523,13 @@ impl ConsentGate {
                         );
                         failure.cause
                     }
-                    DeliverError::Total(failure) => {
+                    HeldFailure::SlackPartial {
+                        cause, remainder, ..
+                    } => {
+                        queue.record_partial(handle, *remainder, Vec::new(), full);
+                        cause
+                    }
+                    HeldFailure::Deliver(DeliverError::Total(failure)) => {
                         queue.release_reservation(handle);
                         failure.cause
                     }
@@ -549,7 +609,7 @@ impl ConsentGate {
                     let mut queue = self.queue.lock().await;
                     queue.set_withdrawn_original(handle, original);
                     let cause = match failure {
-                        DeliverError::Partial(failure) => {
+                        HeldFailure::Deliver(DeliverError::Partial(failure)) => {
                             let remainder_req =
                                 request.with_remainder(failure.remainder, failure.diary);
                             queue.record_partial(
@@ -560,7 +620,18 @@ impl ConsentGate {
                             );
                             failure.cause
                         }
-                        DeliverError::Total(failure) => {
+                        HeldFailure::SlackPartial {
+                            cause, remainder, ..
+                        } => {
+                            queue.record_partial(
+                                handle,
+                                *remainder,
+                                Vec::new(),
+                                request.content().to_owned(),
+                            );
+                            cause
+                        }
+                        HeldFailure::Deliver(DeliverError::Total(failure)) => {
                             queue.update_payload(handle, as_written);
                             queue.release_reservation(handle);
                             failure.cause

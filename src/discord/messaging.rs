@@ -1456,12 +1456,22 @@ impl DeliverReply for MessagingCtx {
         let Some(slack) = &self.slack else {
             return Err(DeliveryCause::SlackUnavailable);
         };
-        let receipt = slack
-            .reply(&request.handle, &request.content)
-            .await
-            .map_err(|error| DeliveryCause::Slack(Box::new(error)))?;
+        let receipt = match &request.resume {
+            None => slack.reply(&request.handle, &request.content).await,
+            Some(resume) => {
+                slack
+                    .resume_reply(
+                        &request.handle,
+                        resume.posted.clone(),
+                        resume.chunks.clone(),
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| DeliveryCause::Slack(Box::new(error)))?;
         // As on Discord: a complete send writes what it owes, a partial one
-        // only its `auto` records.
+        // only its `auto` records, and the send that finishes a partial one
+        // the rest.
         let owed = if !request.pending_diary_records.is_empty() {
             request.pending_diary_records.clone()
         } else {
@@ -1471,13 +1481,19 @@ impl DeliverReply for MessagingCtx {
                 .map(|contradictionary| contradictionary.sent_records(&request.content))
                 .unwrap_or_default()
         };
-        let records: Vec<_> = if receipt.unsent.is_some() {
-            owed.into_iter()
-                .filter(|record| record.action == Action::Auto)
-                .collect()
-        } else {
-            owed
-        };
+        let (partial, resumed) = (receipt.unsent.is_some(), request.resume.is_some());
+        let records: Vec<_> = owed
+            .into_iter()
+            .filter(|record| {
+                let auto = record.action == Action::Auto;
+                match (partial, resumed) {
+                    (false, false) => true,
+                    (true, false) => auto,
+                    (false, true) => !auto,
+                    (true, true) => false,
+                }
+            })
+            .collect();
         append_diary_records(self, &records);
         Ok(receipt)
     }

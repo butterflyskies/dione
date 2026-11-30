@@ -28,6 +28,9 @@ pub enum DeliveryCause {
     /// The Slack bridge refused or failed the reply.
     #[error("Slack reply failed: {}", .0.kind)]
     Slack(#[source] Box<crate::slack::SlackRuntimeError>),
+    /// A Slack reply posted some chunks, and a later one failed.
+    #[error("Slack reply partly posted; the rest failed: {0}")]
+    SlackPartial(String),
 }
 
 /// At least one message published by an attempt.
@@ -61,6 +64,9 @@ pub enum DeliveryProgress {
     None,
     /// One or more messages were published.
     Partial(PostedMessages),
+    /// One or more Slack chunks were posted, by their `ts`, earlier
+    /// attempts included.
+    Slack(Vec<crate::slack::SlackTs>),
 }
 
 /// An attempt that published nothing.

@@ -404,8 +404,15 @@ Code fences are closed and reopened across chunks. The result's
 is more than one. If a later chunk fails, the result lists the chunks that
 posted, with `partially_delivered: true`, `unsent_chunks`, and the `error`.
 When the failure was a transport error, the first unsent chunk may have
-posted. A released held reply that only partly posts closes its handle, so
-`no_rly` never posts a chunk twice; send the rest with `slack_reply`.
+posted.
+
+A held reply that `no_rly` or `rephrase` releases resumes as a Discord one
+does when it only partly posts. The result keeps the handle live, as
+`handle_still_live`, with `partially_delivered: true` and the posted
+`chunk_ts`. The handle remembers which chunks posted and the exact text of
+each unsent one, so the next `no_rly` on it posts only the unsent chunks,
+and its result's `chunk_ts` lists every chunk. A chunk Slack accepted never
+posts twice. If the handle expires first, the rest is not sent.
 
 ### Slack rate limits
 

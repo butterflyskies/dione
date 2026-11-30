@@ -63,6 +63,10 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
             match progress {
                 DeliveryProgress::None => {}
                 DeliveryProgress::Partial(sent) => add_partial_receipt(&mut value, sent),
+                DeliveryProgress::Slack(posted) => {
+                    value["partially_delivered"] = json!(true);
+                    value["chunk_ts"] = json!(posted);
+                }
             }
             value
         }

@@ -305,3 +305,46 @@ async fn no_rly_hooks_bypass_a_named_pre_send_hook_on_slack() {
     assert_eq!(bypassed["channel_id"], "C1", "{bypassed}");
     assert_eq!(thread.posted_texts(), [json!("third")]);
 }
+
+#[tokio::test]
+async fn a_partly_posted_release_resumes_the_rest_and_never_reposts_a_chunk() {
+    let thread = thread().await;
+    let first = format!("degraded {}", "x".repeat(39_990));
+    let second = "y".repeat(5_000);
+    let held = thread.reply(&format!("{first}{second}")).await;
+    let handle = held["held"]["handle"].clone();
+    assert!(handle.is_string(), "{held}");
+
+    thread.slack.script_posts([
+        crate::slack::test_support::PostReply::Posts,
+        crate::slack::test_support::PostReply::Rejected("msg_too_long"),
+    ]);
+    let partial = thread.call("no_rly", json!({"handle": handle})).await;
+    assert_eq!(partial["handle_still_live"], handle, "{partial}");
+    assert_eq!(partial["partially_delivered"], true, "{partial}");
+    assert_eq!(
+        partial["chunk_ts"],
+        json!(["1700000099.000900"]),
+        "{partial}"
+    );
+    let posted = thread.posted_texts();
+    assert_eq!(posted.len(), 1);
+    let first_chunk = posted[0].as_str().unwrap().to_owned();
+
+    let released = thread.call("no_rly", json!({"handle": handle})).await;
+    assert_eq!(released["ok"], true, "{released}");
+    // Every chunk posted exactly once: the first by the partial release,
+    // the rest by the resumed one, and together they are the held text.
+    let posted = thread.posted_texts();
+    assert!(posted.len() > 1, "{released}");
+    let chunk_ts: Vec<Value> = (0..posted.len())
+        .map(|index| json!(format!("1700000099.{:06}", 900 + index)))
+        .collect();
+    assert_eq!(released["chunk_ts"], json!(chunk_ts), "{released}");
+    assert_eq!(posted[0], json!(first_chunk));
+    let joined: String = posted.iter().map(|text| text.as_str().unwrap()).collect();
+    assert_eq!(joined, format!("{first}{second}"));
+    let replay = thread.call("no_rly", json!({"handle": handle})).await;
+    assert!(replay["error"].is_string(), "{replay}");
+    assert_eq!(thread.slack.posts().len(), posted.len());
+}
