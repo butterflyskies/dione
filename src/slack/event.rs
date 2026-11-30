@@ -4,7 +4,7 @@ use super::{
     SlackBotId, SlackChannelId, SlackTeamId, SlackTs, SlackUserId,
     wire::{EventCallback, WireMessage},
 };
-use crate::delivery::ProviderEventKey;
+use crate::{delivery::ProviderEventKey, timestamp::Timestamp};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -176,6 +176,9 @@ pub(crate) struct SlackMessage {
     /// The thread root: the message itself when it did not start in a thread.
     pub(crate) thread_ts: SlackTs,
     pub(crate) revision: SlackRevision,
+    /// When Slack says the post, edit, or deletion happened, if it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event_ts: Option<SlackTs>,
     /// The message text, empty for a deletion.
     pub(crate) text: String,
     pub(crate) is_admin: bool,
@@ -189,6 +192,17 @@ impl SlackMessage {
             message_ts: self.message_ts.clone(),
             revision: self.revision.clone(),
         }
+    }
+
+    /// When the event happened, in the configured `timezone`. A deletion
+    /// Slack did not date is dated now.
+    pub(crate) fn occurred_at(&self, config: &crate::config::LoadedConfig) -> Timestamp {
+        let utc = self
+            .event_ts
+            .as_ref()
+            .and_then(SlackTs::to_utc)
+            .unwrap_or_else(chrono::Utc::now);
+        config.localize_utc(&utc)
     }
 
     pub(crate) fn destination(&self) -> SlackDestination {
@@ -386,6 +400,12 @@ pub(crate) fn classify(
         Some(thread) => parse_ts(Some(thread))?,
         None => message_ts.clone(),
     };
+    let event_ts = match (event.event_ts.as_deref(), &revision) {
+        (Some(ts), _) => Some(parse_ts(Some(ts))?),
+        (None, SlackRevision::Posted) => Some(message_ts.clone()),
+        (None, SlackRevision::Edited { edited_ts }) => Some(edited_ts.clone()),
+        (None, SlackRevision::Deleted) => None,
+    };
     Ok(SlackMessage {
         is_admin: bot_id.is_none() && policy.admins.contains(&user_id),
         team_id,
@@ -396,6 +416,7 @@ pub(crate) fn classify(
         message_ts,
         thread_ts,
         revision,
+        event_ts,
         text,
     })
 }

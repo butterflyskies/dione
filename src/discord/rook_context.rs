@@ -1,13 +1,5 @@
 //! Recipient context through Discord's existing authorized query boundary.
 
-use std::sync::Arc;
-
-use futures_util::future::BoxFuture;
-use serenity::{
-    http::HttpError,
-    model::id::{ChannelId, MessageId},
-};
-
 use super::{
     messaging::{MessagingCtx, MessagingError, MessagingErrorKind, queries},
     rook_observation::native_supplement,
@@ -19,6 +11,12 @@ use crate::{
         ContextPage, ContextProvider, ContextQuery, ContextResponse, ConversationKey,
     },
 };
+use futures_util::future::BoxFuture;
+use serenity::{
+    http::HttpError,
+    model::id::{ChannelId, MessageId},
+};
+use std::sync::Arc;
 
 /// Discord context reader bound to one configured module slot.
 ///

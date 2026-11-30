@@ -51,6 +51,7 @@ mod tests {
             message_ts: "1700000000.000100".parse().unwrap(),
             thread_ts: "1700000000.000100".parse().unwrap(),
             revision,
+            event_ts: None,
             text: "<@UBOT> status?".into(),
             is_admin: false,
         }

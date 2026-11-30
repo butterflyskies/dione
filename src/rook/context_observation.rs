@@ -1,11 +1,10 @@
 //! Authoritative context reads without a fabricated gateway occurrence.
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-
 use super::observation::{
     ActorKey, ContextFields, MessageKey, NativeSupplement, ObservationError, WorkspaceKey,
 };
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 /// An authoritative provider context read, independent of event delivery identity.
 ///

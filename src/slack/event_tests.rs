@@ -55,6 +55,7 @@ fn allowed_mention_and_dm_are_admitted_with_their_thread_root() {
             message_ts: "1700000000.000100".parse().unwrap(),
             thread_ts: "1700000000.000100".parse().unwrap(),
             revision: SlackRevision::Posted,
+            event_ts: Some("1700000000.000100".parse().unwrap()),
             text: "<@UBOT> hello".into(),
             is_admin: false,
         }
@@ -421,4 +422,45 @@ fn allowed_bots_are_admitted_by_bot_id_and_others_stay_denied() {
     let mut bot_dm = direct("UHELPER");
     bot_dm["bot_id"] = json!("B1");
     assert_eq!(run_with(&bots, bot_dm), Err(Skip::BotMessage));
+}
+
+#[test]
+fn each_revision_is_dated_by_the_event_slack_sent() {
+    let mut late = mention("UALLOWED", "C1");
+    late["event_ts"] = json!("1700000003.000000");
+    assert_eq!(
+        run(late).unwrap().event_ts,
+        Some("1700000003.000000".parse().unwrap())
+    );
+    let edit = run(json!({
+        "type":"message","subtype":"message_changed","channel":"D1","channel_type":"im",
+        "message":{"user":"UALLOWED","text":"hi","ts":"1.1","edited":{"ts":"2.2"}}
+    }))
+    .unwrap();
+    assert_eq!(edit.event_ts, Some("2.2".parse().unwrap()));
+    let deleted = json!({
+        "type":"message","subtype":"message_deleted","channel":"D1","channel_type":"im",
+        "deleted_ts":"1.1","previous_message":{"user":"UALLOWED","text":"hi","ts":"1.1"}
+    });
+    assert_eq!(run(deleted.clone()).unwrap().event_ts, None);
+    let mut dated = deleted;
+    dated["event_ts"] = json!("9.9");
+    assert_eq!(run(dated).unwrap().event_ts, Some("9.9".parse().unwrap()));
+}
+
+#[test]
+fn event_time_is_shown_in_the_configured_timezone() {
+    let message = run(mention("UALLOWED", "C1")).unwrap();
+    let chicago = crate::config::LoadedConfig::from_raw(
+        toml::from_str("timezone = 'America/Chicago'").unwrap(),
+    );
+    assert_eq!(
+        message.occurred_at(&chicago).to_string(),
+        "2023-11-14T16:13:20.000100-06:00"
+    );
+    let utc = crate::config::LoadedConfig::from_raw(Default::default());
+    assert_eq!(
+        message.occurred_at(&utc).to_string(),
+        "2023-11-14T22:13:20.000100+00:00"
+    );
 }

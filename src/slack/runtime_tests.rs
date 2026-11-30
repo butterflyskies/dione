@@ -335,6 +335,11 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             team_id: "T1".parse().unwrap(),
             bot_user_id: "UBOT".parse().unwrap(),
         },
+        rate_limiter: std::sync::Mutex::new(RateLimiter::new(
+            crate::config::LoadedConfig::from_raw(Default::default())
+                .rate_limit_runtime()
+                .clone(),
+        )),
         policy: SlackPolicySource::fixed(policy()),
         key: SlackReplyKey::load_or_create(state(&temp)).unwrap(),
         inbox: Inbox::new(RecordingSink {
@@ -399,4 +404,47 @@ async fn a_config_reload_changes_admission_and_reply_authority_without_a_restart
         SlackRuntimeErrorKind::Revoked
     ));
     assert_eq!(slack.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn rate_limit_drops_a_senders_extra_posts_but_not_their_edits() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let config: crate::config::Config = toml::from_str(
+        "timezone = 'America/Chicago'\n[rate_limit]\nenabled = true\nmax_tokens = 1\nwindow_secs = 60\ncooldown_secs = 60",
+    )
+    .unwrap();
+    let (events, mut received) = mpsc::unbounded_channel();
+    let inbox = Inbox::new(RecordingSink {
+        events,
+        outcome: committed,
+    });
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        SlackPolicySource::fixed_with(policy(), config),
+        state(&temp),
+        inbox,
+    )
+    .await
+    .unwrap();
+    let callback = |event: Value| json!({"type":"event_callback","team_id":"T1","event":event});
+    let mut second = mention("UALLOWED");
+    second["ts"] = json!("1700000005.000100");
+    let edit = json!({
+        "type":"message","subtype":"message_changed","channel":"D1","channel_type":"im",
+        "event_ts":"1700000009.000000",
+        "message":{"user":"UALLOWED","text":"hi","ts":"1700000001.000200","edited":{"ts":"1700000009.000000"}}
+    });
+
+    assert!(bridge.admit(callback(mention("UALLOWED"))).await);
+    let first = received.try_recv().unwrap();
+    assert_eq!(meta(&first, "message_ts"), "1700000000.000100");
+    assert_eq!(
+        meta(&first, "timestamp"),
+        "2023-11-14T16:13:20.000100-06:00"
+    );
+    assert!(bridge.admit(callback(second)).await);
+    assert!(received.try_recv().is_err());
+    assert!(bridge.admit(callback(edit)).await);
+    assert_eq!(meta(&received.try_recv().unwrap(), "revision"), "edited");
 }

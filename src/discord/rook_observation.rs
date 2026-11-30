@@ -1,5 +1,10 @@
 //! Lossless bounded native metadata beside the durable common observation.
 
+use super::{messaging::queries::DiscordNativeObservation, observation::DiscordMessageObservation};
+use crate::{
+    core::context::{Availability, UnavailableReason},
+    rook::{NativeSupplement, ObservationError, RetainedObservation},
+};
 use serde::Serialize;
 use serenity::model::{
     Timestamp,
@@ -7,12 +12,6 @@ use serenity::model::{
     id::{ApplicationId, ChannelId, GuildId, MessageId, UserId, WebhookId},
 };
 use thiserror::Error;
-
-use super::{messaging::queries::DiscordNativeObservation, observation::DiscordMessageObservation};
-use crate::{
-    core::context::{Availability, UnavailableReason},
-    rook::{NativeSupplement, ObservationError, RetainedObservation},
-};
 
 #[derive(Serialize)]
 struct NativeMetadata<'a> {
