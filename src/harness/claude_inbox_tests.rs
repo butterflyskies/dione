@@ -60,7 +60,7 @@ impl Client {
         }
     }
     async fn admit(&self, activity: &str) -> Result<Admission, InboxError> {
-        self.admission.admit(event(activity, false)).await
+        self.admission.admit(event(activity, false), None).await
     }
     async fn frame(&mut self) -> Value {
         let line = timeout(Duration::from_secs(5), self.lines.next_line())
@@ -99,6 +99,37 @@ impl Client {
     async fn stop(self) {
         self.running.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_held_event_reaches_claude_after_its_time_even_across_a_restart() {
+    let directory = TempDir::new().unwrap();
+    let first = Client::start(&path(&directory)).await;
+    let until = chrono::Utc::now() + chrono::TimeDelta::milliseconds(1500);
+    assert!(matches!(
+        first
+            .admission
+            .admit(event("held", false), Some(until))
+            .await
+            .unwrap(),
+        Admission::Committed
+    ));
+    first.stop().await;
+
+    let mut client = Client::start(&path(&directory)).await;
+    assert!(matches!(
+        client.admit("plain").await.unwrap(),
+        Admission::Committed
+    ));
+    client.link.initialized();
+    assert_eq!(client.message_id().await, "plain");
+    assert_eq!(client.message_id().await, "held");
+    assert!(
+        chrono::Utc::now() >= until,
+        "the held event arrived before its time"
+    );
+    client.drained().await;
+    client.stop().await;
 }
 
 #[tokio::test]

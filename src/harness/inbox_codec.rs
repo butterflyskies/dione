@@ -88,6 +88,10 @@ pub(crate) struct Entry {
     pub(crate) consumer_id: ConsumerId,
     pub(crate) endpoint: String,
     pub(crate) lease: Option<Lease>,
+    /// When a platform delayed delivery, the earliest time the host may
+    /// receive the event. Absent for every event delivered at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred_until: Option<DateTime<Utc>>,
 }
 
 /// Parses one complete JSON document and rejects trailing bytes.
@@ -148,7 +152,7 @@ impl InboxCodec {
                 endpoint: Some(self.endpoint(&raw.endpoint)?),
                 visibility: EntryVisibility::ResidentOnly,
                 deferrable: false,
-                deferred_until: None,
+                deferred_until: raw.deferred_until,
                 lease: raw.lease.map(|lease| state::Lease {
                     token: lease.token,
                     consumer_id: Some(lease.consumer_id),
@@ -237,10 +241,7 @@ impl QueueCodec for InboxCodec {
             .entries
             .iter()
             .map(|entry| {
-                if entry.visibility != EntryVisibility::ResidentOnly
-                    || entry.deferrable
-                    || entry.deferred_until.is_some()
-                {
+                if entry.visibility != EntryVisibility::ResidentOnly || entry.deferrable {
                     return Err(invalid(FormatError::Ownership));
                 }
                 let [key] = entry.replay_keys.as_slice() else {
@@ -278,6 +279,7 @@ impl QueueCodec for InboxCodec {
                     consumer_id,
                     endpoint: endpoint.as_str().to_owned(),
                     lease,
+                    deferred_until: entry.deferred_until,
                 })
             })
             .collect::<Result<VecDeque<_>, CodecError>>()?;

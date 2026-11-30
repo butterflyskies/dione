@@ -190,6 +190,7 @@ pub(super) fn enqueue<P, K: Clone + Eq + Hash>(
         payload,
         replay_key: key,
         deferrable,
+        deliver_after,
     } = admission;
     let resident = matches!(route, AdmissionRoute::Resident);
     if key
@@ -255,7 +256,7 @@ pub(super) fn enqueue<P, K: Clone + Eq + Hash>(
         endpoint,
         visibility,
         deferrable,
-        deferred_until: None,
+        deferred_until: deliver_after.filter(|at| *at > now),
         lease: None,
     });
     Ok(true)

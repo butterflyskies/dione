@@ -117,6 +117,7 @@ impl CodexEventQueue {
                     payload,
                     replay_key,
                     deferrable,
+                    deliver_after: None,
                 })
             })
             .await
@@ -126,11 +127,22 @@ impl CodexEventQueue {
         value: Value,
         key: ProviderEventKey,
     ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
+        self.enqueue_live_after(value, key, None).await
+    }
+    /// Like [`Self::enqueue_live`], holding the event from the thread until
+    /// `deliver_after`.
+    pub(crate) async fn enqueue_live_after(
+        &self,
+        value: Value,
+        key: ProviderEventKey,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
         let scope = self.scope.clone();
         match self
             .inner
             .enqueue_resident_with::<LiveQueueError>(
                 Some(LegacyReplayIdentity::Provider(key)),
+                deliver_after,
                 move || {
                     let payload = LegacyPayload::new(value, &scope)?;
                     let deferrable = payload.attention().is_some();
@@ -397,14 +409,21 @@ impl CodexBindingController {
 /// Codex stores each resident event as its rendered channel notification, so
 /// `codex-inbox.json` keeps the shape it had before the shared contract.
 impl ResidentInbox for CodexEventQueue {
-    fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>> {
+    fn admit(
+        &self,
+        event: InboxEvent,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> BoxFuture<'_, Result<Admission, InboxError>> {
         Box::pin(async move {
             let notification = json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/claude/channel",
                 "params": { "content": event.content(), "meta": event.meta() },
             });
-            admission(self.enqueue_live(notification, event.key().clone()).await)
+            admission(
+                self.enqueue_live_after(notification, event.key().clone(), deliver_after)
+                    .await,
+            )
         })
     }
 }

@@ -144,6 +144,7 @@ pub(super) fn decode(
             consumer_id: entry.consumer_id,
             endpoint: entry.endpoint,
             lease: entry.lease,
+            deferred_until: None,
         })
     })
 }

@@ -262,6 +262,32 @@ own `event_ts`, not when Dione admitted it. It is an RFC 3339 time in the
 top-level `timezone` that Discord events use, or UTC when that is unset. A
 deletion that Slack did not date is dated when Dione admits it.
 
+## Delivery delay
+
+The `[delivery] delivery_delay_ms` setting that coalesces Discord events also
+delays Slack events, and a `[[slack.channels]]` entry can override it for one
+channel, as a Discord `[[channels]]` entry can:
+
+```toml
+[delivery]
+delivery_delay_ms = 1500
+
+[[slack.channels]]
+id = "C0789IJKL"
+delivery_delay_ms = 0   # this channel's events reach the host at once
+```
+
+The delay never slows the acknowledgement. Dione commits each event to the
+durable inbox and acknowledges it first, then holds it from the host until
+its conversation's window closes. As Discord's delivery buffer batches a
+channel, the first event of a conversation (a channel thread, or a DM) opens
+a window of the configured length, and every later event of that
+conversation admitted before the window closes reaches the host with it, in
+order. Events of other conversations are not held up. The inbox stores each
+held event's release time, so a restart keeps the hold. With no delay
+configured, events reach the host as soon as it asks, and Teams events are
+never held.
+
 ## Rate limit
 
 The top-level `[rate_limit]` table that limits Discord senders also limits

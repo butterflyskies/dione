@@ -47,7 +47,11 @@ enum Command {
     Check(SavedSessionId, BindingId, Reply<BindingStatus>),
     Recover(SavedSessionId, BindingId, Reply<BindingRecovery>),
     Disconnect(Option<BindingId>, Reply<()>),
-    Admit(Box<InboxEvent>, Reply<AdmissionOutcome>),
+    Admit(
+        Box<InboxEvent>,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Reply<AdmissionOutcome>,
+    ),
     Ack(BindingId, DeliveryToken, Reply<bool>),
     #[cfg(test)]
     PausedAdmit(Box<InboxEvent>, Reply<AdmissionOutcome>, Pause),
@@ -92,13 +96,21 @@ impl OmpAdmission {
     pub(crate) async fn enqueue(
         &self,
         event: InboxEvent,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<AdmissionOutcome, OmpSessionError> {
-        request(&self.sender, |reply| Command::Admit(Box::new(event), reply)).await
+        request(&self.sender, |reply| {
+            Command::Admit(Box::new(event), deliver_after, reply)
+        })
+        .await
     }
 }
 impl ResidentInbox for OmpAdmission {
-    fn admit(&self, event: InboxEvent) -> BoxFuture<'_, Result<Admission, InboxError>> {
-        Box::pin(async move { admission(self.enqueue(event).await) })
+    fn admit(
+        &self,
+        event: InboxEvent,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> BoxFuture<'_, Result<Admission, InboxError>> {
+        Box::pin(async move { admission(self.enqueue(event, deliver_after).await) })
     }
 }
 /// Maps one OMP admission onto the shared facts, keeping the cause.
@@ -442,7 +454,11 @@ impl Owner {
         self.publish(State::Bound(binding.clone()));
         Ok(BindingRecovery::Active(binding))
     }
-    async fn admit(&mut self, event: InboxEvent) -> Result<AdmissionOutcome, OmpSessionError> {
+    async fn admit(
+        &mut self,
+        event: InboxEvent,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<AdmissionOutcome, OmpSessionError> {
         if self.state.binding().is_some() {
             self.renew().await?;
         }
@@ -455,7 +471,7 @@ impl Owner {
         }
         let result = self
             .queue
-            .enqueue_resident_with(Some(key), move || {
+            .enqueue_resident_with(Some(key), deliver_after, move || {
                 if !bound {
                     return Err(OmpSessionErrorKind::Unavailable.into());
                 }
@@ -524,8 +540,8 @@ impl Owner {
                     .await;
                 let _ = reply.send(result);
             }
-            Command::Admit(event, reply) => {
-                let result = self.admit(*event).await;
+            Command::Admit(event, deliver_after, reply) => {
+                let result = self.admit(*event, deliver_after).await;
                 let _ = reply.send(result);
             }
             Command::Ack(binding, token, reply) => {
@@ -569,7 +585,7 @@ impl Owner {
             #[cfg(test)]
             Command::PausedAdmit(event, reply, pause) => {
                 self.admission_pause = Some(pause);
-                let result = self.admit(*event).await;
+                let result = self.admit(*event, None).await;
                 let _ = reply.send(result);
             }
             #[cfg(test)]

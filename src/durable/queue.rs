@@ -30,6 +30,9 @@ pub struct Admission<P, K> {
     pub replay_key: Option<K>,
     /// Whether the owner permits deferring this payload.
     pub deferrable: bool,
+    /// The earliest time a consumer may lease the payload, for a delay the
+    /// owner applies after admission. `None` makes it available at once.
+    pub deliver_after: Option<DateTime<Utc>>,
 }
 /// Resident admission distinguishes visibility from durability and response delivery.
 #[derive(Debug)]
@@ -245,15 +248,17 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
         &self,
         admission: Admission<P, K>,
     ) -> Result<AdmissionOutcome, QueueError> {
-        self.enqueue_resident_with(admission.replay_key, move || {
+        self.enqueue_resident_with(admission.replay_key, admission.deliver_after, move || {
             Ok((admission.payload, admission.deferrable))
         })
         .await
     }
     /// Suppresses a known replay before adapter validation, retaining legacy ordering.
+    /// The stored payload is not leased before `deliver_after`.
     pub(crate) async fn enqueue_resident_with<E: From<QueueError> + Send + 'static>(
         &self,
         replay_key: Option<K>,
+        deliver_after: Option<DateTime<Utc>>,
         prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
     ) -> Result<AdmissionOutcome, E> {
         let queue = self.clone();
@@ -274,6 +279,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
                             payload,
                             replay_key,
                             deferrable,
+                            deliver_after,
                         };
                         let result = store.transaction(move |state, options| {
                             engine::enqueue(

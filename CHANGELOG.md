@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.88.1-slack.15]
+
+### Added
+
+- `[delivery] delivery_delay_ms` and a `[[slack.channels]]` entry's
+  `delivery_delay_ms` override now delay Slack events, batched per
+  conversation as Discord's delivery buffer batches a channel (#821). Dione
+  still commits and acknowledges each event at once; the resident inbox holds
+  it from the host until the window closes, and stores the release time so a
+  restart keeps the hold. Teams events are never held.
+
 ## [0.88.1-slack.14]
 
 ### Added
