@@ -645,7 +645,10 @@ async fn a_message_in_a_thread_dione_replied_in_is_admitted_after_a_restart() {
     };
     let (first, mut events) = bridge(&slack, state(&temp), policy(), committed).await;
     assert!(first.admit(callback(in_thread("1600000000.000001"))).await);
-    assert!(events.try_recv().is_err(), "an unmentioned message is not directed");
+    assert!(
+        events.try_recv().is_err(),
+        "an unmentioned message is not directed"
+    );
 
     let mut threaded = mention("UALLOWED");
     threaded["thread_ts"] = json!("1600000000.000001");

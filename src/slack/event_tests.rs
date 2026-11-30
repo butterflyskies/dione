@@ -202,7 +202,12 @@ fn only_the_direct_message_user_is_admitted_in_dms() {
     let mut none = policy();
     none.direct_message_user = None;
     assert_eq!(
-        classify(&installation(), &none, &|_, _| false, &callback(direct("UALLOWED"))),
+        classify(
+            &installation(),
+            &none,
+            &|_, _| false,
+            &callback(direct("UALLOWED"))
+        ),
         Err(Skip::UnknownSender)
     );
 }
@@ -495,14 +500,8 @@ fn a_message_in_a_thread_dione_posted_in_is_directed() {
     let dione_thread = |channel: &SlackChannelId, thread: &SlackTs| {
         channel.as_str() == "C1" && thread.as_str() == "1600000000.000001"
     };
-    let classify_in = |event: Value| {
-        classify(
-            &installation(),
-            &policy(),
-            &dione_thread,
-            &callback(event),
-        )
-    };
+    let classify_in =
+        |event: Value| classify(&installation(), &policy(), &dione_thread, &callback(event));
     let mut reply = plain("USTRANGER", "C1", "thanks");
     reply["thread_ts"] = json!("1600000000.000001");
     let admitted = classify_in(reply.clone()).unwrap();
@@ -528,7 +527,12 @@ fn a_message_in_a_thread_dione_posted_in_is_directed() {
     ignored["user"] = json!("UIGNORED");
     let ignoring = with(|policy| policy.ignore_from = ["UIGNORED".parse().unwrap()].into());
     assert_eq!(
-        classify(&installation(), &ignoring, &dione_thread, &callback(ignored)),
+        classify(
+            &installation(),
+            &ignoring,
+            &dione_thread,
+            &callback(ignored)
+        ),
         Err(Skip::IgnoredSender)
     );
 
