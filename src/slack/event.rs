@@ -4,7 +4,11 @@ use super::{
     SlackBotId, SlackChannelId, SlackTeamId, SlackTs, SlackUserId,
     wire::{EventCallback, WireMessage},
 };
-use crate::{config::DmPolicy, delivery::ProviderEventKey, timestamp::Timestamp};
+use crate::{
+    config::DmPolicy,
+    delivery::{MAX_CONTENT_BYTES, ProviderEventKey},
+    timestamp::Timestamp,
+};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -288,8 +292,6 @@ pub(crate) enum Skip {
     Malformed,
 }
 
-const MAX_TEXT_BYTES: usize = 262_144;
-
 /// Message subtypes that post a new message.
 const POSTED_SUBTYPES: [Option<&str>; 4] = [
     None,
@@ -452,7 +454,7 @@ pub(crate) fn classify(
             Skip::UnknownSender
         });
     }
-    if text.len() > MAX_TEXT_BYTES {
+    if text.len() > MAX_CONTENT_BYTES {
         return Err(Skip::Oversize);
     }
     let thread_ts = match message.thread_ts.as_deref() {

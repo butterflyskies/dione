@@ -295,7 +295,7 @@ async fn deliver_held<D: DeliverReply>(
                 return Ok(Delivered::Slack(receipt));
             };
             Err(HeldFailure::SlackPartial {
-                cause: DeliveryCause::SlackPartial(unsent.error.clone()),
+                cause: DeliveryCause::SlackPartial(unsent.failure.clone()),
                 posted: receipt.chunk_ts.clone(),
                 remainder: Box::new(HeldReply::Slack(SlackReplyRequest {
                     resume: Some(SlackResume {

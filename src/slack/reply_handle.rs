@@ -14,13 +14,9 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt,
-    fs::OpenOptions,
-    io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-};
+use std::{fmt, io};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 
 const PREFIX: &str = "slack-";
 const KEY_FILE: &str = "slack-reply.key";
@@ -92,7 +88,12 @@ impl fmt::Debug for SlackReplyKey {
 
 impl SlackReplyKey {
     /// Loads the state directory's key, creating it on first use.
-    pub(crate) fn load_or_create(state_dir: &Utf8Path) -> Result<Self, SlackReplyHandleError> {
+    ///
+    /// A new key is written to a private temporary file, synchronized, and
+    /// hard-linked into place, so a crash never leaves a short key behind. A
+    /// link, unlike a rename, never replaces a key another process placed
+    /// first; whichever key is in place is the one loaded.
+    pub(crate) async fn load_or_create(state_dir: &Utf8Path) -> Result<Self, SlackReplyHandleError> {
         let path = state_dir.join(KEY_FILE);
         let key_error = |source| SlackReplyHandleError {
             kind: SlackReplyHandleErrorKind::Key {
@@ -100,35 +101,38 @@ impl SlackReplyKey {
                 source,
             },
         };
-        std::fs::create_dir_all(state_dir).map_err(key_error)?;
-        let mut bytes = [0_u8; KEY_BYTES];
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                SystemRandom::new()
-                    .fill(&mut bytes)
-                    .map_err(|_| key_error(io::Error::other("system randomness is unavailable")))?;
-                file.write_all(&bytes)
-                    .and_then(|()| file.sync_all())
-                    .map_err(key_error)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut file = std::fs::File::open(&path).map_err(key_error)?;
-                let mut contents = Vec::new();
-                file.read_to_end(&mut contents).map_err(key_error)?;
-                bytes = contents.try_into().map_err(|_| {
-                    key_error(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "reply key must be exactly 32 bytes",
-                    ))
-                })?;
-            }
+        tokio::fs::create_dir_all(state_dir)
+            .await
+            .map_err(key_error)?;
+        match tokio::fs::read(&path).await {
+            Ok(stored) => return Self::from_stored(stored).map_err(key_error),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(key_error(error)),
         }
+        let temporary = state_dir.join(format!("{KEY_FILE}.{}.tmp", std::process::id()));
+        let written = write_new_key(&temporary).await;
+        let linked = match written {
+            Ok(()) => match tokio::fs::hard_link(&temporary, &path).await {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+                _ => Ok(()),
+            },
+            Err(error) => Err(error),
+        };
+        let removed = tokio::fs::remove_file(&temporary).await;
+        linked.map_err(key_error)?;
+        removed.map_err(key_error)?;
+        let directory = tokio::fs::File::open(state_dir).await.map_err(key_error)?;
+        directory.sync_all().await.map_err(key_error)?;
+        Self::from_stored(tokio::fs::read(&path).await.map_err(key_error)?).map_err(key_error)
+    }
+
+    fn from_stored(stored: Vec<u8>) -> io::Result<Self> {
+        let bytes: [u8; KEY_BYTES] = stored.try_into().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "reply key must be exactly 32 bytes",
+            )
+        })?;
         Ok(Self::from_bytes(&bytes))
     }
 
@@ -217,6 +221,27 @@ pub enum SlackReplyHandleErrorKind {
     },
 }
 
+/// Writes fresh random key bytes to `temporary`, replacing a file a crashed
+/// earlier attempt left, and synchronizes them.
+async fn write_new_key(temporary: &Utf8Path) -> io::Result<()> {
+    let mut bytes = [0_u8; KEY_BYTES];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| io::Error::other("system randomness is unavailable"))?;
+    match tokio::fs::remove_file(temporary).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temporary)
+        .await?;
+    file.write_all(&bytes).await?;
+    file.sync_all().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,17 +306,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn key_persists_across_loads_with_private_permissions() {
+    #[tokio::test]
+    async fn key_persists_across_loads_with_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::TempDir::new().unwrap();
         let dir = Utf8Path::from_path(temp.path()).unwrap();
-        let first = SlackReplyKey::load_or_create(dir).unwrap();
+        let first = SlackReplyKey::load_or_create(dir).await.unwrap();
         let now = Utc::now();
         let handle = first
             .seal(destination(), now + TimeDelta::hours(1))
             .unwrap();
-        let second = SlackReplyKey::load_or_create(dir).unwrap();
+        let second = SlackReplyKey::load_or_create(dir).await.unwrap();
         assert_eq!(second.open(&handle, now).unwrap(), destination());
         let mode = std::fs::metadata(dir.join(KEY_FILE))
             .unwrap()
@@ -300,8 +325,28 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         std::fs::write(dir.join(KEY_FILE), b"short").unwrap();
         assert!(matches!(
-            SlackReplyKey::load_or_create(dir).unwrap_err().kind,
+            SlackReplyKey::load_or_create(dir).await.unwrap_err().kind,
             SlackReplyHandleErrorKind::Key { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_write_a_crash_interrupted_never_becomes_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let interrupted = dir.join(format!("{KEY_FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&interrupted, b"short").unwrap();
+        SlackReplyKey::load_or_create(dir).await.unwrap();
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap().len(), KEY_BYTES);
+        assert_eq!(
+            std::fs::metadata(dir.join(KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(!interrupted.exists());
     }
 }

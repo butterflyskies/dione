@@ -18,7 +18,7 @@ use thiserror::Error;
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The largest event body any host accepts.
-const MAX_CONTENT_BYTES: usize = 262_144;
+pub(crate) const MAX_CONTENT_BYTES: usize = 262_144;
 const MAX_META_KEY_BYTES: usize = 64;
 /// Lifecycle keys that hosts add when they render. A platform cannot set them.
 const HOST_META_KEYS: [&str; 4] = ["mcp_session_id", "binding_id", "event_id", "delivery_token"];

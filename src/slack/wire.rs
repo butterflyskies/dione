@@ -14,6 +14,9 @@ pub(super) struct FrameHeader {
     pub(super) envelope_id: Option<String>,
     pub(super) reason: Option<String>,
     pub(super) payload: Option<Value>,
+    /// How many times Slack sent this envelope before, unacknowledged.
+    #[serde(default)]
+    pub(super) retry_attempt: u32,
 }
 
 /// A Socket Mode frame Dione acts on.
@@ -23,7 +26,12 @@ pub(super) enum Frame {
     /// Slack will close this connection; open another.
     Disconnect { reason: Option<String> },
     /// An Events API callback that must be acknowledged by envelope.
-    Event { envelope_id: String, payload: Value },
+    /// `redelivered` when Slack sent it before and no acknowledgement came.
+    Event {
+        envelope_id: String,
+        payload: Value,
+        redelivered: bool,
+    },
     /// Any other enveloped frame, acknowledged and ignored.
     Ignored { envelope_id: String },
     /// A frame without an envelope that needs no response.
@@ -41,6 +49,7 @@ impl Frame {
             ("events_api", Some(envelope_id)) => Self::Event {
                 envelope_id,
                 payload: header.payload.unwrap_or(Value::Null),
+                redelivered: header.retry_attempt > 0,
             },
             (_, Some(envelope_id)) => Self::Ignored { envelope_id },
             (_, None) => Self::Unknown,
@@ -181,7 +190,11 @@ mod tests {
         ));
         assert!(matches!(
             Frame::parse(r#"{"type":"events_api","envelope_id":"e1","payload":{"a":1}}"#).unwrap(),
-            Frame::Event { envelope_id, payload } if envelope_id == "e1" && payload["a"] == 1
+            Frame::Event { envelope_id, payload, redelivered: false } if envelope_id == "e1" && payload["a"] == 1
+        ));
+        assert!(matches!(
+            Frame::parse(r#"{"type":"events_api","envelope_id":"e1","retry_attempt":2,"retry_reason":"timeout","payload":{}}"#).unwrap(),
+            Frame::Event { redelivered: true, .. }
         ));
         assert!(matches!(
             Frame::parse(r#"{"type":"slash_commands","envelope_id":"e2"}"#).unwrap(),
