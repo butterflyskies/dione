@@ -263,7 +263,7 @@ enum HeldFailure {
     SlackPartial {
         cause: DeliveryCause,
         posted: Vec<SlackTs>,
-        remainder: HeldReply,
+        remainder: Box<HeldReply>,
     },
 }
 
@@ -297,13 +297,13 @@ async fn deliver_held<D: DeliverReply>(
             Err(HeldFailure::SlackPartial {
                 cause: DeliveryCause::SlackPartial(unsent.error.clone()),
                 posted: receipt.chunk_ts.clone(),
-                remainder: HeldReply::Slack(SlackReplyRequest {
+                remainder: Box::new(HeldReply::Slack(SlackReplyRequest {
                     resume: Some(SlackResume {
                         posted: receipt.chunk_ts.clone(),
                         chunks: unsent.remaining.clone(),
                     }),
                     ..request.clone()
-                }),
+                })),
             })
         }
     }
@@ -526,7 +526,7 @@ impl ConsentGate {
                     HeldFailure::SlackPartial {
                         cause, remainder, ..
                     } => {
-                        queue.record_partial(handle, remainder, Vec::new(), full);
+                        queue.record_partial(handle, *remainder, Vec::new(), full);
                         cause
                     }
                     HeldFailure::Deliver(DeliverError::Total(failure)) => {
@@ -625,7 +625,7 @@ impl ConsentGate {
                         } => {
                             queue.record_partial(
                                 handle,
-                                remainder,
+                                *remainder,
                                 Vec::new(),
                                 request.content().to_owned(),
                             );
