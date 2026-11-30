@@ -339,6 +339,11 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             bot_user_id: "UBOT".parse().unwrap(),
         },
         names: std::sync::Mutex::default(),
+        threads: Arc::new(
+            crate::slack::threads::SlackThreads::load(state(&temp))
+                .await
+                .unwrap(),
+        ),
         rate_limiter: std::sync::Mutex::new(RateLimiter::new(
             crate::config::LoadedConfig::from_raw(Default::default())
                 .rate_limit_runtime()
