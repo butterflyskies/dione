@@ -5,7 +5,7 @@
 
 use camino::Utf8PathBuf;
 use chrono::Utc;
-use dione::queue::{AccessQueue, AccessRequest};
+use dione::queue::{AccessQueue, AccessRequest, AccessRequester};
 use tempfile::TempDir;
 
 fn temp_state() -> (TempDir, Utf8PathBuf) {
@@ -16,7 +16,7 @@ fn temp_state() -> (TempDir, Utf8PathBuf) {
 
 fn make_request(user_id: u64, preview: &str) -> AccessRequest {
     AccessRequest {
-        user_id,
+        user_id: user_id.into(),
         username: format!("user_{user_id}"),
         message_preview: preview.to_string(),
         timestamp: Utc::now(),
@@ -47,17 +47,17 @@ fn test_queue_persists_and_reloads() {
     let entries = q2.list();
     assert_eq!(entries.len(), 3, "all 3 entries must survive a reload");
 
-    let mut restored: Vec<(u64, &str)> = entries
+    let mut restored: Vec<(AccessRequester, &str)> = entries
         .iter()
-        .map(|request| (request.user_id, request.message_preview.as_str()))
+        .map(|request| (request.user_id.clone(), request.message_preview.as_str()))
         .collect();
-    restored.sort_by_key(|(user_id, _)| *user_id);
+    restored.sort_by_key(|(user_id, _)| user_id.clone());
     assert_eq!(
         restored,
         vec![
-            (1, "first request"),
-            (2, "second request"),
-            (3, "third request")
+            (AccessRequester::Discord(1), "first request"),
+            (AccessRequester::Discord(2), "second request"),
+            (AccessRequester::Discord(3), "third request")
         ]
     );
 }
@@ -109,7 +109,10 @@ fn test_approve_removes_entry_from_disk() {
     let mut q = AccessQueue::load(&state_dir);
     assert!(q.enqueue(make_request(7, "approve me"), 50));
     assert_eq!(AccessQueue::load(&state_dir).list().len(), 1);
-    assert_eq!(q.approve(7).map(|request| request.user_id), Some(7));
+    assert_eq!(
+        q.approve(7).map(|request| request.user_id),
+        Some(AccessRequester::Discord(7))
+    );
 
     // Reload and check the entry is gone.
     let q2 = AccessQueue::load(&state_dir);
@@ -128,7 +131,10 @@ fn test_deny_removes_entry_from_disk() {
     let mut q = AccessQueue::load(&state_dir);
     assert!(q.enqueue(make_request(8, "deny me"), 50));
     assert_eq!(AccessQueue::load(&state_dir).list().len(), 1);
-    assert_eq!(q.deny(8).map(|request| request.user_id), Some(8));
+    assert_eq!(
+        q.deny(8).map(|request| request.user_id),
+        Some(AccessRequester::Discord(8))
+    );
 
     let q2 = AccessQueue::load(&state_dir);
     assert_eq!(
@@ -161,4 +167,27 @@ fn test_dedup_is_persistent() {
         "original",
         "the original preview must be preserved, not the duplicate"
     );
+}
+
+// Slack and Discord requests share one file; Discord's shape is unchanged.
+#[test]
+fn test_slack_and_discord_requests_share_the_file() {
+    let (_dir, state_dir) = temp_state();
+    let mut q = AccessQueue::load(&state_dir);
+    q.enqueue(make_request(9, "from discord"), 50);
+    let slack = AccessRequester::Slack("U0123ABCD".parse().unwrap());
+    q.enqueue(
+        AccessRequest {
+            user_id: slack.clone(),
+            ..make_request(10, "from slack")
+        },
+        50,
+    );
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state_dir.join("queue.json")).unwrap()).unwrap();
+    assert_eq!(stored["9"]["user_id"], serde_json::json!(9));
+    assert_eq!(stored["U0123ABCD"]["user_id"], serde_json::json!("U0123ABCD"));
+    let reloaded = AccessQueue::load(&state_dir);
+    assert_eq!(reloaded.peek(slack).unwrap().message_preview, "from slack");
+    assert_eq!(reloaded.peek(9).unwrap().message_preview, "from discord");
 }

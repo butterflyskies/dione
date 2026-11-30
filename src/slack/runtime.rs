@@ -334,7 +334,8 @@ impl SlackBridge {
         let notice = format!(
             "*Access request* from `{name}` (<@{user}>)\nPreview: {preview}\nUse the `list_access_requests` MCP tool to review and approve/deny."
         );
-        for admin in admins.iter().cloned() {
+        for admin in admins {
+            let admin = admin.clone();
             let api = self.api.clone();
             let notice = notice.clone();
             self.sends.spawn(async move {
