@@ -486,7 +486,7 @@ impl SlackBridge {
         let chunks: Vec<String> = chunk_preserving_fences(
             text,
             config.raw.slack.text_chunk_limit(),
-            config.raw.slack.chunk_mode,
+            config.raw.slack.chunk_mode(),
         )
         .map_err(SlackRuntimeErrorKind::Unchunkable)?
         .into_iter()
