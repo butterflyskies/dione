@@ -131,7 +131,15 @@ pub struct SlackConfig {
     pub channels: Vec<SlackChannelConfig>,
     /// Whether Slack Connect channels and external senders can be answered.
     pub external_users: SlackExternalUsers,
+    /// Largest reply chunk in bytes, as `[delivery] text_chunk_limit` is for
+    /// Discord. Unset, Slack's 40000.
+    pub text_chunk_limit: Option<usize>,
+    /// How a long reply splits, as `[delivery] chunk_mode` is for Discord.
+    pub chunk_mode: ChunkMode,
 }
+
+/// Slack's limit on one message, which also caps `[slack] text_chunk_limit`.
+pub const SLACK_MAX_CHUNK: usize = 40_000;
 
 /// One `[[slack.channels]]` entry.
 #[derive(Debug, Clone, Deserialize)]
@@ -157,6 +165,8 @@ struct RawSlackConfig {
     allowed_bots: BTreeSet<SlackBotId>,
     channels: Vec<SlackChannelConfig>,
     external_users: SlackExternalUsers,
+    text_chunk_limit: Option<usize>,
+    chunk_mode: ChunkMode,
 }
 
 impl TryFrom<RawSlackConfig> for SlackConfig {
@@ -182,6 +192,13 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
         {
             return Err(format!(
                 "slack.direct_message_users lists {user}, which is not in slack.allowed_users or slack.admins"
+            ));
+        }
+        if let Some(limit) = raw.text_chunk_limit
+            && !(1..=SLACK_MAX_CHUNK).contains(&limit)
+        {
+            return Err(format!(
+                "slack.text_chunk_limit is {limit}; it must be between 1 and {SLACK_MAX_CHUNK}"
             ));
         }
         let mut seen = BTreeSet::new();
@@ -212,11 +229,18 @@ impl TryFrom<RawSlackConfig> for SlackConfig {
             allowed_bots: raw.allowed_bots,
             channels: raw.channels,
             external_users: raw.external_users,
+            text_chunk_limit: raw.text_chunk_limit,
+            chunk_mode: raw.chunk_mode,
         })
     }
 }
 
 impl SlackConfig {
+    /// The reply chunk size in bytes.
+    pub fn text_chunk_limit(&self) -> usize {
+        self.text_chunk_limit.unwrap_or(SLACK_MAX_CHUNK)
+    }
+
     /// The admission policy this configuration describes, without mention
     /// patterns; [`LoadedConfig::slack_policy`] adds them.
     ///

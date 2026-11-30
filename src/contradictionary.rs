@@ -488,6 +488,16 @@ impl Contradictionary {
         }
     }
 
+    /// The records a send of `content` owes the diary once it lands: its
+    /// `log`/`celebrate` hits, and the override when a held block is
+    /// released. Every platform's send path writes these.
+    pub fn sent_records(&self, content: &str) -> Vec<DiaryRecord> {
+        match self.evaluate_block(&self.check(content), content, true) {
+            BlockOutcome::Overridden(records) | BlockOutcome::Recorded(records) => records,
+            BlockOutcome::Clear | BlockOutcome::Rejected { .. } => Vec::new(),
+        }
+    }
+
     /// One [`DiaryRecord`] per non-block tier present in `hits` — `log` first,
     /// then `celebrate` — each naming that tier's comma-joined patterns, the
     /// same way the block tier joins its own.

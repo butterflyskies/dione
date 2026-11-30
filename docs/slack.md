@@ -257,10 +257,45 @@ same order, before anything reaches Slack:
    each rewrite under `auto_rewrites`.
 2. When `[pre_send] enabled` is true, the pre-send hooks run with
    `platform: "slack"` and the Slack channel and thread in their metadata. In
-   the default observe mode they only record findings.
+   the default observe mode they only record findings. `no_rly_hooks` names
+   hooks to bypass for this send, as on the Discord `reply` tool; every
+   bypass is audited, and naming a hook when no pipeline runs is an error.
 3. A contradictionary block-tier match holds the reply under a single-use
    handle and posts nothing. `no_rly` posts the held text to the same thread,
    `rephrase` posts a re-checked replacement, and an ignored handle expires.
+
+A sent reply writes the same diary records to `contradictionary.jsonl` as a
+Discord send: one per `auto` rewrite, one per `log` and `celebrate` tier the
+sent text matches, and the override when `no_rly` releases a held reply.
+Slack does not add the `celebrate` tier's ✨ reaction, because Dione does not
+handle Slack reactions yet.
+
+### Long replies
+
+A reply longer than `text_chunk_limit` bytes posts as several messages in the
+same thread, split as Discord splits a long reply:
+
+```toml
+[slack]
+text_chunk_limit = 40000   # 1 to 40000; the default is Slack's limit
+chunk_mode = "paragraph"   # or "length", as [delivery] chunk_mode
+```
+
+Code fences are closed and reopened across chunks. The result's
+`message_ts` is the first chunk, and `chunk_ts` lists every chunk when there
+is more than one. If a later chunk fails, the result lists the chunks that
+posted, with `partially_delivered: true`, `unsent_chunks`, and the `error`.
+When the failure was a transport error, the first unsent chunk may have
+posted. A released held reply that only partly posts closes its handle, so
+`no_rly` never posts a chunk twice; send the rest with `slack_reply`.
+
+### Slack rate limits
+
+When Slack answers a Web API call with HTTP 429, Dione waits the
+`Retry-After` time Slack names and tries again, up to three times. Until that
+time passes, other calls of the same method wait too, so Dione does not keep
+calling a method Slack has paused. A `Retry-After` longer than 30 seconds
+fails the call at once, and nothing posts.
 
 ## Run with Claude Code
 

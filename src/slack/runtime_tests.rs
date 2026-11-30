@@ -6,8 +6,10 @@ use crate::{
     core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox},
     slack::{
-        SlackEndpoints, SlackPolicy, SlackReplyHandleErrorKind,
-        test_support::{FakeSlack, accept, direct, envelope, hello, mention, next_ack, policy},
+        SlackApiErrorKind, SlackEndpoints, SlackPolicy, SlackReplyHandleErrorKind,
+        test_support::{
+            FakeSlack, PostReply, accept, direct, envelope, hello, mention, next_ack, policy,
+        },
     },
 };
 use futures_util::future::BoxFuture;
@@ -447,4 +449,128 @@ async fn rate_limit_drops_a_senders_extra_posts_but_not_their_edits() {
     assert!(received.try_recv().is_err());
     assert!(bridge.admit(callback(edit)).await);
     assert_eq!(meta(&received.try_recv().unwrap(), "revision"), "edited");
+}
+
+/// A bridge under `config` with one admitted mention's reply handle.
+async fn replying_bridge(
+    slack: &FakeSlack,
+    state_dir: &Utf8Path,
+    config: &str,
+) -> (SlackBridge, SlackReplyHandle) {
+    let (events, mut received) = mpsc::unbounded_channel();
+    let inbox = Inbox::new(RecordingSink {
+        events,
+        outcome: committed,
+    });
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        SlackPolicySource::fixed_with(policy(), toml::from_str(config).unwrap()),
+        state_dir,
+        inbox,
+    )
+    .await
+    .unwrap();
+    assert!(
+        bridge
+            .admit(json!({"type":"event_callback","team_id":"T1","event":mention("UALLOWED")}))
+            .await
+    );
+    let handle = reply_handle(&received.try_recv().unwrap());
+    (bridge, handle)
+}
+
+#[tokio::test]
+async fn a_long_reply_posts_in_chunks_and_reports_what_did_not_post() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let (bridge, handle) =
+        replying_bridge(&slack, state(&temp), "[slack]\ntext_chunk_limit = 12").await;
+
+    let receipt = bridge
+        .reply(&handle, "first part\n\nsecond part")
+        .await
+        .unwrap();
+    let texts: Vec<_> = slack
+        .posts()
+        .into_iter()
+        .map(|(_, body)| body["text"].clone())
+        .collect();
+    assert_eq!(texts, [json!("first part\n\n"), json!("second part")]);
+    assert_eq!(
+        receipt.to_json(),
+        json!({"channel_id":"C1","thread_ts":"1700000000.000100","message_ts":"1700000099.000900",
+               "chunk_ts":["1700000099.000900","1700000099.000901"]})
+    );
+
+    slack.script_posts([PostReply::Posts, PostReply::Rejected("msg_too_long")]);
+    let partial = bridge
+        .reply(&handle, "third\n\nfourth\n\nfifth")
+        .await
+        .unwrap();
+    let value = partial.to_json();
+    assert_eq!(value["chunk_ts"], json!(["1700000099.000902"]));
+    assert_eq!(value["partially_delivered"], true);
+    assert_eq!(value["unsent_chunks"], 2);
+    assert!(
+        value["error"].as_str().unwrap().contains("msg_too_long"),
+        "{value}"
+    );
+    assert_eq!(slack.posts().len(), 3);
+
+    slack.script_posts([PostReply::Rejected("channel_not_found")]);
+    assert!(matches!(
+        bridge.reply(&handle, "lost").await.unwrap_err().kind,
+        SlackRuntimeErrorKind::Api(_)
+    ));
+
+    let (unlimited, handle) = replying_bridge(&slack, state(&temp), "").await;
+    let long = "x".repeat(50_000);
+    let receipt = unlimited.reply(&handle, &long).await.unwrap();
+    assert_eq!(receipt.chunk_ts.len(), 2);
+    let posts = slack.posts();
+    assert_eq!(
+        posts[posts.len() - 2].1["text"].as_str().unwrap().len(),
+        40_000
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limited_reply_waits_for_retry_after_and_posts_once() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let (bridge, handle) = replying_bridge(&slack, state(&temp), "").await;
+    let posts_called = || {
+        slack
+            .calls()
+            .iter()
+            .filter(|call| *call == "chat.postMessage")
+            .count()
+    };
+
+    slack.script_posts([PostReply::RateLimited(1)]);
+    let started = Instant::now();
+    bridge.reply(&handle, "on it").await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(slack.posts().len(), 1);
+    assert_eq!(posts_called(), 2);
+
+    slack.script_posts([PostReply::RateLimited(120)]);
+    let started = Instant::now();
+    let error = bridge.reply(&handle, "later").await.unwrap_err();
+    assert!(matches!(
+        error.kind,
+        SlackRuntimeErrorKind::Api(SlackApiError {
+            kind: SlackApiErrorKind::RateLimited { .. },
+            ..
+        })
+    ));
+    // The next call waits out the same Retry-After without calling Slack.
+    assert!(bridge.reply(&handle, "again").await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(posts_called(), 3);
+    assert_eq!(slack.posts().len(), 1);
 }

@@ -214,12 +214,11 @@ fn delivered_json(delivered: &Delivered) -> Value {
         Delivered::Discord(ids) => {
             json!({"ok": true, "message_ids": ids.iter().map(|id| id.get()).collect::<Vec<_>>()})
         }
-        Delivered::Slack(receipt) => json!({
-            "ok": true,
-            "channel_id": receipt.channel_id,
-            "thread_ts": receipt.thread_ts,
-            "message_ts": receipt.message_ts,
-        }),
+        Delivered::Slack(receipt) => {
+            let mut value = receipt.to_json();
+            value["ok"] = json!(true);
+            value
+        }
     }
 }
 

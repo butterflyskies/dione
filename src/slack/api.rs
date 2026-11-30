@@ -5,7 +5,10 @@ use reqwest::{StatusCode, header::RETRY_AFTER};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 use url::Url;
 
@@ -40,11 +43,20 @@ pub(crate) struct ThreadMessage {
 
 const NO_FIELDS: [(&str, &str); 0] = [];
 
+/// How many times one call is tried while Slack answers 429.
+const RATE_LIMIT_ATTEMPTS: u32 = 3;
+/// The longest `Retry-After` Dione waits out before failing the call.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
+/// The wait when a 429 names none.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(1);
+
 pub(crate) struct SlackApi {
     http: reqwest::Client,
     endpoints: SlackEndpoints,
     app_token: SecretString,
     bot_token: SecretString,
+    /// Per Web API method, when Slack's last `Retry-After` ends.
+    not_before: std::sync::Mutex<HashMap<&'static str, tokio::time::Instant>>,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +98,7 @@ impl SlackApi {
             endpoints,
             app_token,
             bot_token,
+            not_before: std::sync::Mutex::default(),
         })
     }
 
@@ -154,11 +167,82 @@ impl SlackApi {
         Ok(response.messages)
     }
 
+    /// Calls `method`, honoring Slack's `Retry-After`.
+    ///
+    /// A 429 means Slack did not perform the call, so Dione waits the time
+    /// Slack names and tries again, up to [`RATE_LIMIT_ATTEMPTS`] times. Until
+    /// that time passes, later calls of the same method wait too. A wait
+    /// longer than [`MAX_RATE_LIMIT_WAIT`] fails at once instead.
     async fn send<T: DeserializeOwned>(
         &self,
         method: &'static str,
         token: &SecretString,
-        build: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+        build: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<T, SlackApiError> {
+        let mut attempt = 1;
+        loop {
+            self.wait_for(method).await?;
+            let error = match self.send_once(method, token, &build).await {
+                Err(error) => error,
+                done => return done,
+            };
+            let SlackApiErrorKind::RateLimited { retry_after } = &error.kind else {
+                return Err(error);
+            };
+            let wait = retry_after.unwrap_or(DEFAULT_RETRY_AFTER);
+            self.defer(method, wait);
+            if attempt >= RATE_LIMIT_ATTEMPTS || wait > MAX_RATE_LIMIT_WAIT {
+                return Err(error);
+            }
+            tracing::info!(
+                method,
+                attempt,
+                retry_after_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "Slack rate limited the call; retrying after Retry-After"
+            );
+            attempt += 1;
+        }
+    }
+
+    /// Waits out a `Retry-After` an earlier call of `method` received.
+    async fn wait_for(&self, method: &'static str) -> Result<(), SlackApiError> {
+        let deadline = self
+            .not_before
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(method)
+            .copied();
+        let Some(deadline) = deadline else {
+            return Ok(());
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining > MAX_RATE_LIMIT_WAIT {
+            return Err(SlackApiError {
+                method,
+                kind: SlackApiErrorKind::RateLimited {
+                    retry_after: Some(remaining),
+                },
+            });
+        }
+        tokio::time::sleep_until(deadline).await;
+        Ok(())
+    }
+
+    fn defer(&self, method: &'static str, wait: Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut not_before = self
+            .not_before
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = not_before.entry(method).or_insert(deadline);
+        *slot = (*slot).max(deadline);
+    }
+
+    async fn send_once<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        token: &SecretString,
+        build: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
     ) -> Result<T, SlackApiError> {
         let error = |kind| SlackApiError { method, kind };
         let url = self
