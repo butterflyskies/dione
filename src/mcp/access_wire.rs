@@ -253,6 +253,46 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_slack_approval_from_a_stale_snapshot_cannot_take_a_second_seat() {
+        let request = |user: &str| AccessRequest {
+            user_id: crate::queue::AccessRequester::Slack(user.parse().unwrap()),
+            username: "Ada".to_owned(),
+            message_preview: "hello?".to_owned(),
+            timestamp: "2026-01-02T12:00:00Z".parse().unwrap(),
+        };
+        let slack = |user: &str| crate::queue::AccessRequester::Slack(user.parse().unwrap());
+        // Both approvals read the same snapshot with no DM user, as two
+        // concurrent calls do; the seat is checked against what is on disk.
+        let (_dir, ctx) = access_fixture(
+            "[slack]
+allowed_channels = ['C1']
+",
+        );
+        assert!(ctx.queue.lock().await.enqueue(request("UADA"), 50));
+        assert!(ctx.queue.lock().await.enqueue(request("UBEA"), 50));
+        assert_eq!(
+            approval(ctx.access.approve(slack("UADA")).await)["ok"],
+            true
+        );
+        let refused = approval(ctx.access.approve(slack("UBEA")).await);
+        let message = refused["error"].as_str().unwrap();
+        assert!(message.contains("UADA"), "{message}");
+        assert!(message.contains("Slack DM users only"), "{message}");
+        assert_eq!(
+            crate::config::load_config(&ctx.state_dir)
+                .raw
+                .slack
+                .direct_message_users(),
+            [slack_user("UADA")].into()
+        );
+        assert!(
+            AccessQueue::load(&ctx.state_dir)
+                .peek(slack("UBEA"))
+                .is_some()
+        );
+    }
+
     fn slack_user(user: &str) -> crate::slack::SlackUserId {
         user.parse().unwrap()
     }

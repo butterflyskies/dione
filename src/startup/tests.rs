@@ -637,7 +637,11 @@ id = 'C2'",
         crate::slack::SlackExternalUsers::AllowListed
     );
     assert_eq!(
-        crate::config::Config::default().slack.external_users,
+        crate::config::Config::default()
+            .slack
+            .policy()
+            .unwrap()
+            .external_users,
         crate::slack::SlackExternalUsers::Deny
     );
     for (invalid, named) in [
