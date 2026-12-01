@@ -24,6 +24,7 @@ pub mod journal;
 pub mod judge;
 pub(crate) mod outbound;
 pub mod queue;
+pub(crate) mod wire;
 
 pub use consent::{
     BounceTicket, ConsentGate, DeliverReply, Delivered, HeldReply, RejectedHandle, Released,

@@ -1,10 +1,8 @@
 //! MCP projections of typed access requests and decisions.
 
 use crate::{
+    access::{AccessApproval, AccessDenial, AccessError, AccessErrorKind, PendingAccessRequest},
     config::ConfigDurability,
-    discord::access::{
-        AccessApproval, AccessDenial, AccessError, AccessErrorKind, PendingAccessRequest,
-    },
 };
 use serde_json::{Value, json};
 
@@ -78,8 +76,8 @@ fn access_error(error: AccessError) -> Value {
 mod tests {
     use super::*;
     use crate::{
+        access::AccessCtx,
         config::{Config, LoadedConfig},
-        discord::access::AccessCtx,
         queue::{AccessQueue, AccessRequest},
     };
     use camino::Utf8PathBuf;

@@ -15,6 +15,7 @@
 use crate::core::{ModuleSlotId, ProviderId};
 pub use crate::tracing_channel::TraceLevelController;
 use crate::{
+    access::AccessCtx,
     attention::{
         delivery::AttentionGuardFailure,
         types::{Admission, DeliveryState},
@@ -27,7 +28,6 @@ use crate::{
     },
     delivery_buffer::BufferResult,
     discord::{
-        access::AccessCtx,
         events::{MessageEvent, NotificationEvent},
         messaging::MessagingCtx,
         presence::PresenceCapability,
