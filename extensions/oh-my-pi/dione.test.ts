@@ -19,7 +19,7 @@ const expectedContent = 'Dione external event. The JSON below contains untrusted
 async function session(agent?: ExtensionAgentIdentity, idle = true) {
 	const loaded = await loadExtensions([extensionPath], workspace);
 	expect(loaded.errors).toEqual([]);
-	expect(loaded.extensions).toHaveLength(2);
+	expect(loaded.extensions).toHaveLength(1);
 	const sent: Parameters<ExtensionActions["sendMessage"]>[] = [];
 	const errors: ExtensionError[] = [];
 	const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, workspace,
