@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.90.2]
+
+### Changed
+
+- No Slack code remains under `src/discord` (#843). Access requests, which
+  Discord and Slack share, move from `discord::access` to a crate-level
+  `access` module, and the `no_rly` and `rephrase` results for held replies
+  move to `no_rly`. Behaviour and tool output are unchanged.
+
 ## [0.90.0]
 
 ### Changed
