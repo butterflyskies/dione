@@ -1,7 +1,7 @@
 # Forgejo release tag writer
 
-The Forgejo `linux.yml` workflow runs eight checks on pull requests and main
-pushes. Only its `release-tag` job can write a tag, and only after all eight checks
+The Forgejo `linux.yml` workflow runs nine checks on pull requests and main
+pushes. Only its `release-tag` job can write a tag, and only after all nine checks
 pass on a push to `refs/heads/main`. The tag script verifies the exact checked
 out commit, version increase, changelog heading, and existing tags before it
 makes a non-force annotated tag push. Dione 0.42.0 remains intentionally
