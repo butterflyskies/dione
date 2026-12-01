@@ -130,7 +130,7 @@ pub struct SlackReplyRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackResume {
     /// The chunks already in the thread, in order.
-    pub(crate) posted: Vec<SlackTs>,
+    pub(crate) posted: PostedMessages<SlackTs>,
     /// The rendered chunks still to post, in order.
     pub(crate) chunks: Vec<String>,
 }
@@ -262,7 +262,7 @@ enum HeldFailure {
     /// A Slack send posted some chunks. `remainder` posts only the rest.
     SlackPartial {
         cause: DeliveryCause,
-        posted: Vec<SlackTs>,
+        posted: PostedMessages<SlackTs>,
         remainder: Box<HeldReply>,
     },
 }
@@ -271,7 +271,7 @@ impl HeldFailure {
     fn progress(&self) -> DeliveryProgress {
         match self {
             Self::Deliver(failure) => failure.progress(),
-            Self::SlackPartial { posted, .. } => DeliveryProgress::Slack(posted.clone()),
+            Self::SlackPartial { posted, .. } => DeliveryProgress::Slack(Box::new(posted.clone())),
         }
     }
 }
