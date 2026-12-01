@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.90.1]
+
+### Fixed
+
+- The Oh My Pi extension shows a delivery pause again after delivery has
+  recovered (#841). It used to show each status message only once for the
+  bridge's lifetime, so a second pause was silent. When delivery binds or
+  recovers after a pause or wait, the extension now shows "Dione delivery
+  resumed."
+
 ## [0.89.1]
 
 ### Fixed
