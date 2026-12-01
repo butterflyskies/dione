@@ -9,6 +9,7 @@ const MAX_FRAME = 1024 * 1024;
 const MAX_TRANSCRIPT = 64 * 1024 * 1024;
 // Interactive OMP starts MCP discovery after session_start, so Dione's control socket may not exist yet.
 const CONTROL_STARTUP_GRACE_MS = 30_000;
+const AWAITING_RECEIPT = "Dione delivery awaits a saved transcript receipt. No acknowledgement or automatic resubmission has occurred.";
 type BridgeContext = Pick<ExtensionContext, "agent" | "sessionManager" | "isIdle" | "hasPendingMessages">
 	& { ui: Pick<ExtensionContext["ui"], "notify"> };
 
@@ -251,11 +252,17 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 	const submitted = new Map<string, Receipt>();
 	const issued = new Map<string, { ctx: BridgeContext; session: Session; binding: Binding }>();
 	let startedAt = 0;
+	// The warning still in force. A repeat is shown only after delivery resumes in between.
 	let lastStatus = "";
 	function status(ctx: BridgeContext, message: string): void {
 		if (message === lastStatus) return;
 		lastStatus = message;
 		ctx.ui.notify(message, "warning");
+	}
+	function resumed(ctx: BridgeContext): void {
+		if (lastStatus === "" || lastStatus === AWAITING_RECEIPT) return;
+		lastStatus = "";
+		ctx.ui.notify("Dione delivery resumed.", "info");
 	}
 	function current(generation: number, session: Session, ctx: BridgeContext): boolean {
 		try { return generation === epoch && state.kind !== "stopped" && state.kind !== "paused" && sameSession(session, identity(ctx)); }
@@ -418,6 +425,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 			}
 			if (state.kind !== "bound" || !sameSession(state.session, session)) throw new Error("session changed without lifecycle transition");
 			const binding = state.binding;
+			resumed(ctx);
 			for (const [key, item] of pending) {
 				if (!current(generation, session, ctx)) return;
 				if (item.meta.binding_id !== binding.binding_id) continue;
@@ -429,7 +437,7 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 					continue;
 				}
 				if (submitted.has(key)) {
-					status(ctx, "Dione delivery awaits a saved transcript receipt. No acknowledgement or automatic resubmission has occurred.");
+					status(ctx, AWAITING_RECEIPT);
 					continue;
 				}
 				if (!ctx.isIdle() || ctx.hasPendingMessages()) continue;

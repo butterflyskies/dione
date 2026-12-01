@@ -93,6 +93,7 @@ test("lazy file and unsupported backend remain unbound until saved file becomes 
 		await f.manager.ensureOnDisk();
 		await f.bridge.pump();
 		expect(f.controls.map(request => request.name)).toEqual(["resident_bind_session"]);
+		expect(f.notices.at(-1)).toBe("Dione delivery resumed.");
 		await unsupported.bridge.start(unsupported.ctx);
 		expect(unsupported.controls).toEqual([]);
 		expect(unsupported.notices).toEqual(["Dione delivery paused. FileSessionStorage requires DIONE_RESIDENT_SESSION_STORAGE=file; other storage backends are unsupported."]);
@@ -142,6 +143,42 @@ test("a control socket still missing after the startup grace reports the pause",
 		await bridge.pump();
 		expect(f.notices).toEqual(["Dione delivery paused. Save the session and check its transcript and private Dione control socket; unacknowledged events remain in Dione."]);
 	} finally { setSystemTime(); await bridge.stop().catch(() => {}); await f.manager.close(); }
+});
+
+test("a second pause after recovery shows again, and each recovery says delivery resumed", async () => {
+	const f = await fixture();
+	let checkFails = false;
+	const bridge = createTeamsBridge(f.pi, async request => {
+		// While the control socket refuses connections, health checks and recovery both fail.
+		if ((request.name === "resident_check_session" || request.name === "resident_recover_session") && checkFails) {
+			f.controls.push(request);
+			throw socketError("ECONNREFUSED");
+		}
+		return f.call(request);
+	}, true);
+	const paused = "Dione delivery paused. Save the session and check its transcript and private Dione control socket; unacknowledged events remain in Dione.";
+	try {
+		await bridge.start(f.ctx);
+		await bridge.pump();
+		expect(f.notices).toEqual([]);
+		checkFails = true;
+		await bridge.pump();
+		await bridge.pump();
+		expect(f.notices).toEqual([paused]);
+		checkFails = false;
+		await bridge.pump();
+		await bridge.pump();
+		expect(f.notices).toEqual([paused, "Dione delivery resumed."]);
+		checkFails = true;
+		await bridge.pump();
+		expect(f.notices).toEqual([paused, "Dione delivery resumed.", paused]);
+		checkFails = false;
+		await bridge.pump();
+		bridge.receive(f.notice);
+		await bridge.pump();
+		expect(f.sent).toHaveLength(1);
+		expect(f.notices).toEqual([paused, "Dione delivery resumed.", paused, "Dione delivery resumed."]);
+	} finally { await bridge.stop(); await f.manager.close(); }
 });
 
 test("wrong session, binding, precision-losing event ID and malformed Teams frames never submit", async () => {
