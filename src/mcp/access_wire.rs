@@ -13,6 +13,7 @@ pub(super) fn requests(requests: Vec<PendingAccessRequest>) -> Value {
         .iter()
         .map(|request| {
             json!({
+                "platform": request.user_id().platform(),
                 "user_id": request.user_id().to_string(),
                 "username": request.username(),
                 "message_preview": request.message_preview(),
@@ -65,6 +66,10 @@ fn access_error(error: AccessError) -> Value {
             format!("no pending request for user {}", error.user_id)
         }
         AccessErrorKind::PersistConfig(source) => format!("failed to persist config: {source}"),
+        kind @ (AccessErrorKind::SlackSeatTaken { .. }
+        | AccessErrorKind::SlackDirectMessagesOff) => {
+            format!("cannot approve Slack user {}: {kind}", error.user_id)
+        }
     };
     json!({ "error": message })
 }
@@ -108,7 +113,7 @@ mod tests {
 
     fn pending(user_id: u64) -> AccessRequest {
         AccessRequest {
-            user_id,
+            user_id: user_id.into(),
             username: "pending-user".to_owned(),
             message_preview: "please".to_owned(),
             timestamp: "2026-01-02T12:00:00Z".parse().unwrap(),
@@ -146,10 +151,10 @@ mod tests {
         assert_eq!(
             requests(ctx.access.list().await),
             json!({"requests":[
-                {"user_id":"99","username":"pending-user","message_preview":"please","timestamp":"2026-01-01T06:00:00-06:00"},
-                {"user_id":"0","username":"pending-user","message_preview":"please","timestamp":"2026-01-02T06:00:00-06:00"},
-                {"user_id":"18446744073709551615","username":"pending-user","message_preview":"please","timestamp":"2026-01-02T06:00:00-06:00"},
-                {"user_id":"42","username":"pending-user","message_preview":"please","timestamp":"2026-01-02T06:00:00-06:00"}
+                {"platform":"discord","user_id":"99","username":"pending-user","message_preview":"please","timestamp":"2026-01-01T06:00:00-06:00"},
+                {"platform":"discord","user_id":"0","username":"pending-user","message_preview":"please","timestamp":"2026-01-02T06:00:00-06:00"},
+                {"platform":"discord","user_id":"18446744073709551615","username":"pending-user","message_preview":"please","timestamp":"2026-01-02T06:00:00-06:00"},
+                {"platform":"discord","user_id":"42","username":"pending-user","message_preview":"please","timestamp":"2026-01-02T06:00:00-06:00"}
             ]})
         );
     }
@@ -179,6 +184,117 @@ mod tests {
                 json!({"error":"no pending request for user 42"})
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_slack_approval_makes_the_first_dm_user_and_refuses_a_second() {
+        let slack_request = |user: &str| AccessRequest {
+            user_id: crate::queue::AccessRequester::Slack(user.parse().unwrap()),
+            username: "Ada".to_owned(),
+            message_preview: "hello?".to_owned(),
+            timestamp: "2026-01-02T12:00:00Z".parse().unwrap(),
+        };
+        let slack = |user: &str| crate::queue::AccessRequester::Slack(user.parse().unwrap());
+        let config = "[slack]\nallowed_channels = ['C1']\n";
+        let (_dir, mut ctx) = access_fixture(config);
+        ctx.access = AccessCtx::new(
+            ctx.queue.clone(),
+            Arc::new(LoadedConfig::try_from_raw(toml::from_str(config).unwrap()).unwrap()),
+            ctx.state_dir.clone(),
+        );
+        assert!(ctx.queue.lock().await.enqueue(slack_request("UADA"), 50));
+        assert_eq!(
+            requests(ctx.access.list().await)["requests"][0]["platform"],
+            "slack"
+        );
+        let mut receipt = approval(ctx.access.approve(slack("UADA")).await);
+        normalize_generation(&mut receipt);
+        assert_eq!(
+            receipt,
+            json!({
+                "ok":true,"username":"Ada","user_id":"UADA",
+                "generation":"<generation>","durability":"durable","request_retained":false
+            })
+        );
+        assert!(AccessQueue::load(&ctx.state_dir).list().is_empty());
+        let approved = crate::config::load_config(&ctx.state_dir);
+        assert_eq!(
+            approved
+                .raw
+                .slack
+                .policy()
+                .unwrap()
+                .direct_message_user
+                .map(|user| user.as_str().to_owned()),
+            Some("UADA".to_owned())
+        );
+
+        ctx.access = AccessCtx::new(ctx.queue.clone(), approved, ctx.state_dir.clone());
+        assert!(ctx.queue.lock().await.enqueue(slack_request("UBEA"), 50));
+        let refused = approval(ctx.access.approve(slack("UBEA")).await);
+        let message = refused["error"].as_str().unwrap();
+        assert!(message.contains("UADA"), "{message}");
+        assert!(message.contains("run a separate Dione"), "{message}");
+        assert!(
+            AccessQueue::load(&ctx.state_dir)
+                .peek(slack("UBEA"))
+                .is_some()
+        );
+        assert_eq!(
+            crate::config::load_config(&ctx.state_dir)
+                .raw
+                .slack
+                .direct_message_users(),
+            [slack_user("UADA")].into()
+        );
+        assert_eq!(
+            denial(ctx.access.deny(slack("UBEA")).await),
+            json!({"ok":true,"username":"Ada","user_id":"UBEA"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slack_approval_from_a_stale_snapshot_cannot_take_a_second_seat() {
+        let request = |user: &str| AccessRequest {
+            user_id: crate::queue::AccessRequester::Slack(user.parse().unwrap()),
+            username: "Ada".to_owned(),
+            message_preview: "hello?".to_owned(),
+            timestamp: "2026-01-02T12:00:00Z".parse().unwrap(),
+        };
+        let slack = |user: &str| crate::queue::AccessRequester::Slack(user.parse().unwrap());
+        // Both approvals read the same snapshot with no DM user, as two
+        // concurrent calls do; the seat is checked against what is on disk.
+        let (_dir, ctx) = access_fixture(
+            "[slack]
+allowed_channels = ['C1']
+",
+        );
+        assert!(ctx.queue.lock().await.enqueue(request("UADA"), 50));
+        assert!(ctx.queue.lock().await.enqueue(request("UBEA"), 50));
+        assert_eq!(
+            approval(ctx.access.approve(slack("UADA")).await)["ok"],
+            true
+        );
+        let refused = approval(ctx.access.approve(slack("UBEA")).await);
+        let message = refused["error"].as_str().unwrap();
+        assert!(message.contains("UADA"), "{message}");
+        assert!(message.contains("Slack DM users only"), "{message}");
+        assert_eq!(
+            crate::config::load_config(&ctx.state_dir)
+                .raw
+                .slack
+                .direct_message_users(),
+            [slack_user("UADA")].into()
+        );
+        assert!(
+            AccessQueue::load(&ctx.state_dir)
+                .peek(slack("UBEA"))
+                .is_some()
+        );
+    }
+
+    fn slack_user(user: &str) -> crate::slack::SlackUserId {
+        user.parse().unwrap()
     }
 
     #[tokio::test]

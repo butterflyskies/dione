@@ -19,7 +19,7 @@ pub enum PipelineMode {
     Enforce,
 }
 
-/// The Discord destination kind for an outbound message.
+/// The destination kind for an outbound message.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelType {
@@ -89,7 +89,8 @@ impl Default for ConstructId {
 pub struct HookContext {
     text: String,
     author_id: Option<UserId>,
-    destination: OutboundDestination,
+    /// `None` for a send outside Discord; `metadata("platform")` names it.
+    destination: Option<OutboundDestination>,
     channel_type: ChannelType,
     guild_id: Option<GuildId>,
     reply_to_message_id: Option<MessageId>,
@@ -107,7 +108,7 @@ impl HookContext {
         Self {
             text: text.into(),
             author_id: None,
-            destination,
+            destination: Some(destination),
             channel_type,
             guild_id: None,
             reply_to_message_id: None,
@@ -116,25 +117,46 @@ impl HookContext {
         }
     }
 
+    /// Context for a send to a platform other than Discord, such as `slack`.
+    /// It carries no Discord IDs, and `metadata("platform")` names the platform.
+    pub fn external(
+        text: impl Into<String>,
+        platform: &str,
+        channel_type: ChannelType,
+        construct_id: ConstructId,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            author_id: None,
+            destination: None,
+            channel_type,
+            guild_id: None,
+            reply_to_message_id: None,
+            construct_id,
+            metadata: HashMap::from([("platform".to_owned(), platform.to_owned())]),
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    pub fn destination(&self) -> OutboundDestination {
+    /// The Discord destination, or `None` for a send outside Discord.
+    pub fn destination(&self) -> Option<OutboundDestination> {
         self.destination
     }
 
     pub fn channel_id(&self) -> Option<ChannelId> {
         match self.destination {
-            OutboundDestination::Channel(channel_id) => Some(channel_id),
-            OutboundDestination::DmRecipient(_) => None,
+            Some(OutboundDestination::Channel(channel_id)) => Some(channel_id),
+            _ => None,
         }
     }
 
     pub fn dm_recipient_id(&self) -> Option<UserId> {
         match self.destination {
-            OutboundDestination::DmRecipient(user_id) => Some(user_id),
-            OutboundDestination::Channel(_) => None,
+            Some(OutboundDestination::DmRecipient(user_id)) => Some(user_id),
+            _ => None,
         }
     }
 

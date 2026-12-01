@@ -106,6 +106,7 @@ pub struct DioneServer {
     pub(super) module_tools: ToolRegistry,
     discord_tools: Vec<RegisteredTool>,
     discord: Arc<crate::discord::reply_tool::ReplyServices>,
+    slack: Option<Arc<crate::slack::SlackBridge>>,
 }
 
 impl DioneServer {
@@ -203,7 +204,14 @@ impl DioneServer {
             module_tools,
             discord_tools,
             discord,
+            slack: None,
         })
+    }
+
+    /// Lets `no_rly` and `rephrase` send Slack replies the consent gate held.
+    pub fn with_slack(mut self, slack: Option<Arc<crate::slack::SlackBridge>>) -> Self {
+        self.slack = slack;
+        self
     }
 
     /// Selects the direct, queued, or unavailable presence connection.
@@ -214,6 +222,13 @@ impl DioneServer {
 
     /// Replaces optional module tools while retaining the Discord registrations.
     /// The resulting registrations remain immutable while serving requests.
+    /// Drops the Discord tools for a process started without Discord.
+    /// Takes effect at the next [`Self::with_module_tools`].
+    pub fn without_discord_tools(mut self) -> Self {
+        self.discord_tools.clear();
+        self
+    }
+
     pub fn with_module_tools(
         mut self,
         mut tools: Vec<RegisteredTool>,
@@ -230,7 +245,9 @@ impl DioneServer {
     }
 
     pub(crate) fn messaging_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> MessagingCtx {
-        self.discord.messaging_ctx(config)
+        self.discord
+            .messaging_ctx(config)
+            .with_slack(self.slack.clone())
     }
 
     pub(crate) fn no_rly_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> NoRlyCtx {

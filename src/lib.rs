@@ -31,6 +31,7 @@ pub mod pronouns;
 pub mod queue;
 pub mod rate_limiter;
 pub mod rook;
+pub mod slack;
 pub mod state;
 pub(crate) mod status_lint;
 pub mod teams;
@@ -45,7 +46,5 @@ pub mod harness;
 /// Process composition and offline operator commands.
 pub mod startup;
 
-/// Explicit application composition adapters.
-pub mod composition;
 /// Generic durable queue ownership and adapter-selected storage.
 pub(crate) mod durable;

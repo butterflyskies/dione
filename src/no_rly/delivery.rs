@@ -22,6 +22,15 @@ pub enum DeliveryCause {
         #[source]
         source: Box<serenity::Error>,
     },
+    /// A Slack message was held, and this process has no Slack bridge to send it.
+    #[error("Slack is not connected")]
+    SlackUnavailable,
+    /// The Slack bridge refused or failed the reply.
+    #[error("Slack reply failed: {}", .0.kind)]
+    Slack(#[source] Box<crate::slack::SlackRuntimeError>),
+    /// A Slack reply posted some chunks, and a later one failed.
+    #[error(transparent)]
+    SlackPartial(crate::slack::SlackPartialFailure),
 }
 
 /// At least one message published by an attempt.
@@ -55,6 +64,9 @@ pub enum DeliveryProgress {
     None,
     /// One or more messages were published.
     Partial(PostedMessages),
+    /// One or more Slack chunks were posted, by their `ts`, earlier
+    /// attempts included.
+    Slack(Vec<crate::slack::SlackTs>),
 }
 
 /// An attempt that published nothing.

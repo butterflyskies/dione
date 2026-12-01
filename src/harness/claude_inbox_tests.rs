@@ -1,0 +1,359 @@
+//! A fake Claude Code client reads the stdout side of the inbox's writer.
+use super::*;
+use crate::{
+    delivery::InboxMeta,
+    durable::{PersistFailure, QueueErrorKind},
+    harness::{CodexSessionOptions, HarnessSelection, HarnessSessionErrorKind},
+};
+use camino::Utf8PathBuf;
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, DuplexStream, Lines},
+    time::timeout,
+};
+
+fn path(directory: &TempDir) -> Utf8PathBuf {
+    Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap()
+}
+
+fn event(activity: &str, is_admin: bool) -> InboxEvent {
+    let key = ProviderEventKey::teams(
+        "tenant".parse().unwrap(),
+        "bot".parse().unwrap(),
+        "conversation".parse().unwrap(),
+        activity.parse().unwrap(),
+    );
+    let meta = InboxMeta::new([
+        ("provider", MetaValue::from("teams")),
+        ("message_id", activity.into()),
+        ("is_admin", is_admin.into()),
+    ])
+    .unwrap();
+    InboxEvent::new(key, format!("body {activity}"), meta).unwrap()
+}
+
+/// The Claude Code end of one Dione process.
+struct Client {
+    lines: Lines<BufReader<DuplexStream>>,
+    admission: ClaudeAdmission,
+    link: ClaudeLink,
+    queue: Queue,
+    running: RunningClaudeInbox,
+    process_shutdown: CancellationToken,
+}
+impl Client {
+    async fn start(directory: &Utf8Path) -> Self {
+        let inbox = ClaudeInbox::open(directory).await.unwrap();
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let process_shutdown = CancellationToken::new();
+        let admission = inbox.admission();
+        let link = inbox.link();
+        let queue = inbox.queue.clone();
+        let running = inbox.start(ProtocolOutput::new(writer), process_shutdown.clone());
+        Self {
+            lines: BufReader::new(reader).lines(),
+            admission,
+            link,
+            queue,
+            running,
+            process_shutdown,
+        }
+    }
+    async fn admit(&self, activity: &str) -> Result<Admission, InboxError> {
+        self.admission.admit(event(activity, false), None).await
+    }
+    async fn frame(&mut self) -> Value {
+        let line = timeout(Duration::from_secs(5), self.lines.next_line())
+            .await
+            .expect("no frame arrived")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    async fn message_id(&mut self) -> String {
+        let frame = self.frame().await;
+        assert_eq!(frame["method"], "notifications/claude/channel");
+        frame["params"]["meta"]["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    async fn assert_quiet(&mut self) {
+        // A stopped pump drops its writer, so end of stream is quiet too.
+        let next = timeout(Duration::from_millis(300), self.lines.next_line()).await;
+        assert!(
+            matches!(next, Err(_) | Ok(Ok(None))),
+            "unexpected frame: {next:?}"
+        );
+    }
+    /// Waits until every delivered event has been settled on disk.
+    async fn drained(&self) {
+        timeout(Duration::from_secs(5), async {
+            while !self.queue.test_snapshot().await.entries.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    async fn stop(self) {
+        self.running.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_held_event_reaches_claude_after_its_time_even_across_a_restart() {
+    let directory = TempDir::new().unwrap();
+    let first = Client::start(&path(&directory)).await;
+    let until = chrono::Utc::now() + chrono::TimeDelta::milliseconds(1500);
+    assert!(matches!(
+        first
+            .admission
+            .admit(event("held", false), Some(until))
+            .await
+            .unwrap(),
+        Admission::Committed
+    ));
+    first.stop().await;
+
+    let mut client = Client::start(&path(&directory)).await;
+    assert!(matches!(
+        client.admit("plain").await.unwrap(),
+        Admission::Committed
+    ));
+    client.link.initialized();
+    assert_eq!(client.message_id().await, "plain");
+    assert_eq!(client.message_id().await, "held");
+    assert!(
+        chrono::Utc::now() >= until,
+        "the held event arrived before its time"
+    );
+    client.drained().await;
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn events_admitted_before_initialized_arrive_after_it_in_order() {
+    let directory = TempDir::new().unwrap();
+    let mut client = Client::start(&path(&directory)).await;
+    for activity in ["first", "second", "third"] {
+        assert!(matches!(
+            client.admit(activity).await.unwrap(),
+            Admission::Committed
+        ));
+    }
+    client.assert_quiet().await;
+    client.link.initialized();
+    client.link.initialized();
+    for expected in ["first", "second", "third"] {
+        assert_eq!(client.message_id().await, expected);
+    }
+    client.drained().await;
+    client.assert_quiet().await;
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn restart_replays_a_written_but_unacknowledged_event_first() {
+    let directory = TempDir::new().unwrap();
+    let crashed = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    for activity in ["written", "queued"] {
+        assert!(matches!(
+            crashed
+                .admission()
+                .admit(event(activity, false), None)
+                .await
+                .unwrap(),
+            Admission::Committed
+        ));
+    }
+    // The dead process leased and wrote `written`, then died before settling it.
+    let leased = crashed
+        .resident
+        .next_event(&crashed.endpoint, Duration::ZERO, LEASE_DURATION)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(leased.payload, event("written", false));
+    drop(crashed);
+
+    let mut client = Client::start(&path(&directory)).await;
+    client.link.initialized();
+    assert_eq!(client.message_id().await, "written");
+    assert_eq!(client.message_id().await, "queued");
+    client.drained().await;
+    client.assert_quiet().await;
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn restart_delivers_a_never_written_event_once() {
+    let directory = TempDir::new().unwrap();
+    let mut first = Client::start(&path(&directory)).await;
+    assert!(matches!(
+        first.admit("pending").await.unwrap(),
+        Admission::Committed
+    ));
+    first.assert_quiet().await;
+    first.stop().await;
+
+    let mut second = Client::start(&path(&directory)).await;
+    second.link.initialized();
+    assert_eq!(second.message_id().await, "pending");
+    second.drained().await;
+    second.assert_quiet().await;
+    second.stop().await;
+
+    let mut third = Client::start(&path(&directory)).await;
+    third.link.initialized();
+    third.assert_quiet().await;
+    assert!(matches!(
+        third.admit("pending").await.unwrap(),
+        Admission::Duplicate
+    ));
+    third.stop().await;
+}
+
+#[tokio::test]
+async fn a_retried_event_is_a_duplicate_and_writes_nothing() {
+    let directory = TempDir::new().unwrap();
+    let mut client = Client::start(&path(&directory)).await;
+    assert!(matches!(
+        client.admit("retried").await.unwrap(),
+        Admission::Committed
+    ));
+    assert!(matches!(
+        client.admit("retried").await.unwrap(),
+        Admission::Duplicate
+    ));
+    client.link.initialized();
+    assert_eq!(client.message_id().await, "retried");
+    client.drained().await;
+    assert!(matches!(
+        client.admit("retried").await.unwrap(),
+        Admission::Duplicate
+    ));
+    client.assert_quiet().await;
+    assert!(matches!(
+        client.admit("fresh").await.unwrap(),
+        Admission::Committed
+    ));
+    assert_eq!(client.message_id().await, "fresh");
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn flags_arrive_as_true_or_false_strings() {
+    let directory = TempDir::new().unwrap();
+    let mut client = Client::start(&path(&directory)).await;
+    client.link.initialized();
+    for (activity, is_admin, rendered) in [("admin", true, "true"), ("member", false, "false")] {
+        client
+            .admission
+            .admit(event(activity, is_admin), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.frame().await,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel",
+                "params": {
+                    "content": format!("body {activity}"),
+                    "meta": {"is_admin": rendered, "message_id": activity, "provider": "teams"},
+                },
+            })
+        );
+    }
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn a_second_process_on_the_state_directory_fails_at_startup() {
+    let directory = TempDir::new().unwrap();
+    let state = path(&directory);
+    let prepare = |resident| {
+        HarnessSelection::ClaudeCode.prepare(
+            &state,
+            CodexSessionOptions::new(
+                None,
+                None,
+                crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                    crate::core::ProviderId::new("discord").unwrap(),
+                    crate::core::ModuleSlotId::new("primary").unwrap(),
+                )),
+            ),
+            resident,
+        )
+    };
+    let discord_only = prepare(false).await.unwrap();
+    assert!(discord_only.resident_inbox().is_err());
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+
+    let holder = prepare(true).await.unwrap();
+    assert!(holder.resident_inbox().is_ok());
+    let error = match prepare(true).await {
+        Ok(_) => panic!("a second process opened a locked Claude inbox"),
+        Err(error) => error,
+    };
+    let HarnessSessionErrorKind::Claude(source) = error.kind else {
+        panic!("unexpected error: {error}");
+    };
+    let Some(ClaudeInboxError::Queue(queue)) = source.downcast_ref::<ClaudeInboxError>() else {
+        panic!("unexpected source: {source}");
+    };
+    assert!(matches!(queue.kind, QueueErrorKind::Locked(_)), "{queue}");
+
+    drop(holder);
+    assert!(prepare(true).await.unwrap().resident_inbox().is_ok());
+}
+
+#[tokio::test]
+async fn disconnect_stops_delivery_and_refuses_admission() {
+    let directory = TempDir::new().unwrap();
+    let mut client = Client::start(&path(&directory)).await;
+    client.link.initialized();
+    assert!(matches!(
+        client.admit("before").await.unwrap(),
+        Admission::Committed
+    ));
+    assert_eq!(client.message_id().await, "before");
+    client.link.disconnected();
+    let refused = client.admit("after").await.unwrap_err();
+    assert_eq!(refused.kind, InboxErrorKind::Unavailable);
+    client.assert_quiet().await;
+    assert!(!client.process_shutdown.is_cancelled());
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn a_storage_failure_stops_the_process_and_the_next_one_replays() {
+    let directory = TempDir::new().unwrap();
+    let mut failing = Client::start(&path(&directory)).await;
+    assert!(matches!(
+        failing.admit("kept").await.unwrap(),
+        Admission::Committed
+    ));
+    failing
+        .queue
+        .test_set_persist_failure(Some(PersistFailure::BeforeWrite))
+        .await;
+    failing.link.initialized();
+    timeout(Duration::from_secs(5), failing.process_shutdown.cancelled())
+        .await
+        .unwrap();
+    failing.assert_quiet().await;
+    let refused = failing.admit("late").await.unwrap_err();
+    assert_eq!(refused.kind, InboxErrorKind::Unavailable);
+    assert!(matches!(
+        failing.running.shutdown().await,
+        Err(ClaudeInboxError::Queue(_))
+    ));
+    drop(failing.queue);
+    drop(failing.admission);
+
+    let mut next = Client::start(&path(&directory)).await;
+    next.link.initialized();
+    assert_eq!(next.message_id().await, "kept");
+    next.stop().await;
+}

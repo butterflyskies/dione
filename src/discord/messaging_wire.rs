@@ -7,7 +7,7 @@ use crate::{
     },
     evidence::SentexRole,
     no_rly::{
-        consent::{BounceTicket, RejectedHandle, Released, Rephrased},
+        consent::{BounceTicket, Delivered, RejectedHandle, Released, Rephrased},
         delivery::{DeliveryProgress, PostedMessages},
         queue::HoldHandle,
     },
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use serenity::model::id::MessageId;
 /// Make every `auto` rewrite visible to the sender: one
 /// `auto: <match> → <replace>` line each, under `auto_rewrites`.
-fn add_auto_rewrite_lines(response: &mut Value, rewrites: &[AutoRewrite]) {
+pub(crate) fn add_auto_rewrite_lines(response: &mut Value, rewrites: &[AutoRewrite]) {
     if !rewrites.is_empty() {
         response["auto_rewrites"] =
             json!(rewrites.iter().map(AutoRewrite::line).collect::<Vec<_>>());
@@ -63,6 +63,10 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
             match progress {
                 DeliveryProgress::None => {}
                 DeliveryProgress::Partial(sent) => add_partial_receipt(&mut value, sent),
+                DeliveryProgress::Slack(posted) => {
+                    value["partially_delivered"] = json!(true);
+                    value["chunk_ts"] = json!(posted);
+                }
             }
             value
         }
@@ -207,10 +211,28 @@ pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
     }
 }
 
+/// A released or rephrased send: Discord message IDs, or the Slack reply
+/// fields `slack_reply` returns.
+fn delivered_json(delivered: &Delivered) -> Value {
+    match delivered {
+        Delivered::Discord(ids) => {
+            json!({"ok": true, "message_ids": ids.iter().map(|id| id.get()).collect::<Vec<_>>()})
+        }
+        Delivered::Slack(receipt) => {
+            let mut value = receipt.to_json();
+            value["ok"] = json!(true);
+            value
+        }
+    }
+}
+
 pub(crate) fn release(handle: &HoldHandle, result: Result<Released, RejectedHandle>) -> Value {
     match result {
         Ok(released) => {
-            json!({"ok": true, "message_ids": released.message_ids.iter().map(|id| id.get()).collect::<Vec<_>>(), "released": handle, "latency_ms": released.latency_ms})
+            let mut value = delivered_json(&released.delivered);
+            value["released"] = json!(handle);
+            value["latency_ms"] = json!(released.latency_ms);
+            value
         }
         Err(cause) => rejected_handle_json(cause),
     }
@@ -222,8 +244,10 @@ pub(crate) fn rephrase(
     match result {
         Ok(report) => {
             let mut value = match report.outcome {
-                Rephrased::Sent { message_ids } => {
-                    json!({"ok": true, "message_ids": message_ids.iter().map(|id| id.get()).collect::<Vec<_>>(), "rephrased": handle})
+                Rephrased::Sent { delivered } => {
+                    let mut value = delivered_json(&delivered);
+                    value["rephrased"] = json!(handle);
+                    value
                 }
                 Rephrased::ReBounced(ticket) => bounce_json(&ticket),
             };

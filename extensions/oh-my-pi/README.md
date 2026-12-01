@@ -35,9 +35,13 @@ For the generic event path, `sendMessage` returns void. Submission proves neithe
 
 ## Saved-session Teams delivery
 
-Configure Dione's Teams listener and explicit tenant/conversation admission, then launch the OMP child with its private resident-control socket. Set `DIONE_TEAMS_CONTROL_SOCKET` in the **OMP host environment** to that absolute socket path. Its parent must be owned by the same Unix user and mode 0700; the socket must be mode 0600. The extension rejects Windows named pipes and nonprivate sockets. Keep the socket out of model-visible tool arguments.
+> **Upgrading from Dione 0.88 or earlier:** `DIONE_TEAMS_CONTROL_SOCKET` and `DIONE_TEAMS_SESSION_STORAGE` are now `DIONE_RESIDENT_CONTROL_SOCKET` and `DIONE_RESIDENT_SESSION_STORAGE`, and Dione's private controls are `resident_*` instead of `teams_*`. There are no aliases. An OMP host that still sets only the old names loads this extension with delivery inactive and no error, so Teams events wait undelivered in Dione's inbox. Rename both variables in the OMP host environment and upgrade Dione and this extension together.
 
-Set `DIONE_TEAMS_SESSION_STORAGE=file` in the OMP host environment only when using OMP's local `FileSessionStorage`. OMP 18.10's readonly extension API exposes no authoritative backend discriminator. This explicit setting declares the supported storage configuration; it does not bypass checks of the actual saved JSONL, native file identity, header, or SDK entries. Other backends remain paused.
+Configure Dione's Teams listener and explicit tenant/conversation admission, then launch the OMP child with its private resident-control socket. Set `DIONE_RESIDENT_CONTROL_SOCKET` in the **OMP host environment** to that absolute socket path. Its parent must be owned by the same Unix user and mode 0700; the socket must be mode 0600. The extension rejects Windows named pipes and nonprivate sockets. Keep the socket out of model-visible tool arguments.
+
+Slack events use this same path. Enable [Slack](../../docs/slack.md) in Dione and set the same two variables. The bridge submits Slack events with their reply handle for `slack_reply` and keys their receipts by workspace, channel, message timestamp, and revision. Both providers share the `resident_*` control tools.
+
+Set `DIONE_RESIDENT_SESSION_STORAGE=file` in the OMP host environment only when using OMP's local `FileSessionStorage`. OMP 18.10's readonly extension API exposes no authoritative backend discriminator. This explicit setting declares the supported storage configuration; it does not bypass checks of the actual saved JSONL, native file identity, header, or SDK entries. Other backends remain paused.
 
 The main session must already have a saved transcript. OMP allocates a path before it creates the file; the bridge waits visibly until the file exists. It does not call nonexistent extension flush APIs or change OMP's storage implementation.
 
@@ -49,7 +53,7 @@ Teams reply handles expire 15 minutes after their authority is minted. Durable e
 
 Session-change hooks cancel promptly while delivery or binding work remains active; they never wait for that work inside OMP's lifecycle timeout. The first change request pauses delivery and starts revocation in the background. Retry after it finishes. A lost bind response remains uncertain because Dione may already have bound the session. Recovery must rebind that exact saved session and confirm revocation; a failed socket exchange never grants permission to change sessions. If recovery remains unavailable, close the old Dione MCP child before restarting the host.
 
-`teams.test.ts` exercises the bridge using real OMP `SessionManager` files and recording control/submission boundaries. It covers saved-file admission, receipt ACKs, duplicate replay, renewed leases, silent submission, malformed identities, incomplete/altered transcripts, and late bind shutdown. It does not prove a Unix socket exchange, a Dione child, inference, or a live Teams round trip. Those require the separate native integration gate and an authorized live check.
+`teams.test.ts` exercises the bridge using real OMP `SessionManager` files and recording control/submission boundaries. It covers saved-file admission, receipt ACKs, duplicate replay, renewed leases, silent submission, malformed identities, incomplete/altered transcripts, and late bind shutdown. It also parses the Slack and Teams event frames that Dione's Rust tests pin in `tests/fixtures/resident-inbox`, so a meta key Dione adds without a matching schema change fails here. Run from a copy outside the checkout, set `DIONE_RESIDENT_FIXTURES` to that directory's absolute path. It does not prove a Unix socket exchange, a Dione child, inference, or a live Teams round trip. Those require the separate native integration gate and an authorized live check.
 
 ### Diagnose rejected Teams deliveries
 

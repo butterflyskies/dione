@@ -5,6 +5,96 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.89.0]
+
+### Added
+
+- Slack provider over Socket Mode (#785). Setting `SLACK_APP_TOKEN` and
+  `SLACK_BOT_TOKEN` connects one workspace. Admitted events enter the host's
+  durable inbox before their envelope is acknowledged, and Slack redelivers an
+  event whose inbox write is not confirmed durable (#809). Edits and deletions
+  arrive as separate revisions of the same message. Events carry the sender's
+  display name in `meta.user` in Discord's `ID=name` form, so the app manifest
+  needs the `users:read` scope (#810). See [Slack](docs/slack.md).
+- Slack follows Discord's access rules (#810, #821). An allowed channel
+  answers every person in the installing workspace unless its
+  `[[slack.channels]]` `allow_from` names senders; that list then admits its
+  senders on its own. `ignore_from` overrides every other list. A bot is
+  answered when its user ID is in `allowed_users`, `admins` or the channel's
+  `allow_from`. `external_users` defaults to `"deny"` for Slack Connect
+  channels and senders; `"allow_listed"` admits listed ones. The top-level
+  `[mentions] patterns`, `[rate_limit]`, `[delivery] delivery_delay_ms` (and a
+  channel's override) and `timezone` apply to Slack. A message in a thread
+  Dione has posted in is directed at Dione, as a reply is on Discord.
+  `[slack] free_response_channels` admits every message in a listed channel
+  without a mention (#806). `[slack]` rereads when `config.toml` changes.
+- Slack admits Slack DMs from at most one Slack user per Dione process
+  (#807), because a host gives a process one context. `[slack]
+  direct_message_users` names that user and defaults to every allowed user
+  and admin; if it covers more than one user, Slack refuses to start and names
+  them, and `approve_access` refuses a second Slack DM user. The limit counts
+  Slack DM users only: Discord DMs and Teams personal chats on the same Dione
+  share the host context and are not refused. `[slack] dm_policy` takes
+  Discord's `queue` (default), `drop` and `disabled` values (#821). `queue`
+  records an unknown sender's DM in the shared access-request queue, where
+  `list_access_requests`, `approve_access` and `deny_access` handle it; listed
+  requests now carry a `platform` field.
+- `slack_reply` posts in the event's thread through a sealed reply handle, and
+  `slack_read_thread` reads that thread; both recheck the current policy on
+  each call. `slack_reply` runs the contradictionary and pre-send hooks as
+  Discord's `reply` does (#808, #810): a block-tier match holds the reply in
+  the shared consent gate until `no_rly` or `rephrase`, `no_rly_hooks`
+  bypasses named hooks with an audit record, and the diary records match
+  Discord's. `[slack] text_chunk_limit` (default and maximum 40000) and
+  `chunk_mode` split a long reply; a held reply that only partly posts resumes
+  with just its unsent chunks (#821). Web API calls honor `Retry-After`.
+- Claude Code mode accepts Slack and Teams events (#797). Dione stores them in
+  `claude-inbox.json` and writes them as `notifications/claude/channel` after
+  `notifications/initialized`, oldest first; a restart on the same state
+  directory replays what is left, and a second Dione there fails at startup.
+  Library API: `HarnessSessionErrorKind::Claude`.
+
+### Changed
+
+- Dione starts without a Discord token when Teams or Slack is enabled, and
+  then removes the Discord tools.
+- Slack and Teams hand events to Codex and OMP through one resident inbox
+  contract (#796, design in `docs/design/resident-inbox.md`). Teams on Codex
+  now sends the receive time as the meta key `timestamp`, not `ts`; frames
+  already queued keep `ts` until the inbox drains. OMP writes
+  `omp-inbox.json` version 2 and still reads version 1. A Teams activity that
+  no host can store returns `503` and mints no reply authority. The Codex
+  replay-capacity error now reads "resident replay-identity capacity is full".
+- **Upgrade note for OMP hosts with Teams.** Breaking OMP control surface
+  (#789): the private controls `teams_bind_session`, `teams_check_session`,
+  `teams_recover_session`, `teams_unbind_session` and `teams_ack_event` are
+  now `resident_*`, and the bundled OMP extension reads
+  `DIONE_RESIDENT_CONTROL_SOCKET` and `DIONE_RESIDENT_SESSION_STORAGE` in
+  place of `DIONE_TEAMS_CONTROL_SOCKET` and `DIONE_TEAMS_SESSION_STORAGE`.
+  There are no aliases: an OMP host that still sets only the old names loads
+  the extension inactive, reports no error, and leaves Teams events
+  undelivered in Dione's inbox. Rename both variables in the OMP host
+  environment and upgrade Dione and the extension together. Saved receipts
+  keep their `dione.teams.receipt` type.
+- Breaking library API (#796): `dione::composition` and
+  `dione::teams::delivery` are removed, with `TeamsDelivery` and
+  `TeamsDeliveryError`. `HarnessSession::codex_admission` is removed, and
+  `TeamsResidentBridge::new` and `new_durable` are no longer public.
+  `HarnessSessionErrorKind::TeamsUnavailable` is now `ResidentUnavailable`.
+  `TeamsRuntimeErrorKind` variants that carried `TeamsDeliveryError` now carry
+  the resident inbox error, and the new `EventShape` variant reports an
+  activity no host can store.
+- Breaking library API (#808, #821): in `dione::no_rly`, `Released::message_ids`
+  is now `delivered: Delivered`, and `Rephrased::Sent` carries `delivered` in
+  place of `message_ids`. `Delivered` is `Discord(Vec<MessageId>)` or
+  `Slack(SlackReplyReceipt)`. `ConsentGate::bounce` takes
+  `impl Into<HeldReply>`. The exhaustive `DeliveryCause` gains
+  `SlackUnavailable`, `Slack` and `SlackPartial`, and the exhaustive
+  `DeliveryProgress` gains `Slack`, so a `match` on either needs new arms.
+  New public items: `Delivered`, `HeldReply`, `SlackReplyRequest`, and
+  `dione::slack::SlackPartialFailure`, which `SlackPartial` carries and which
+  says whether the first unsent chunk may have posted.
+
 ## [0.88.1]
 
 ### Removed

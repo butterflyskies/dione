@@ -51,7 +51,7 @@ pub(crate) enum LiveQueueErrorKind {
     Queue(#[source] CodexQueueError),
     #[error("no exact live resident route is ready")]
     ResidentUnavailable(#[source] QueueError),
-    #[error("teams replay-identity capacity is full")]
+    #[error("resident replay-identity capacity is full")]
     ReplayCapacity(#[source] QueueError),
 }
 impl From<CodexQueueError> for LiveQueueError {
@@ -92,7 +92,7 @@ fn legacy_queue_message(error: &QueueError) -> String {
             "delivery token does not identify an attention-managed event".into()
         }
         QueueErrorKind::ResidentUnavailable => "no exact live resident route is ready".into(),
-        QueueErrorKind::ReplayCapacity => "teams replay-identity capacity is full".into(),
+        QueueErrorKind::ReplayCapacity => "resident replay-identity capacity is full".into(),
         QueueErrorKind::Identity(source) => source.to_string(),
         QueueErrorKind::InvalidStorageLayout => "invalid durable storage layout".into(),
         QueueErrorKind::Integrity(source) => format!("invalid durable snapshot: {source}"),

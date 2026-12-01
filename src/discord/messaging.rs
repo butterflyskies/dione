@@ -21,7 +21,7 @@ use crate::{
     no_rly::{
         consent::{
             ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
-            Released, Rephrased, Replacement, ReplyRequest,
+            Released, Rephrased, Replacement, ReplyRequest, SlackReplyRequest,
         },
         judge::{AlwaysClear, OutboundJudge, Verdict},
         queue::HoldHandle,
@@ -374,6 +374,8 @@ pub struct MessagingCtx {
     pub no_rly: Arc<ConsentGate>,
     pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
     pub ingress_ledger: Arc<IngressLedger>,
+    /// Sends Slack replies the consent gate held, on release or rephrase.
+    slack: Option<Arc<crate::slack::SlackBridge>>,
 }
 
 impl MessagingCtx {
@@ -401,7 +403,14 @@ impl MessagingCtx {
             no_rly,
             event_tx: None,
             ingress_ledger,
+            slack: None,
         }
+    }
+
+    /// Lets release and rephrase send Slack replies the consent gate held.
+    pub(crate) fn with_slack(mut self, slack: Option<Arc<crate::slack::SlackBridge>>) -> Self {
+        self.slack = slack;
+        self
     }
 
     #[cfg(test)]
@@ -1194,11 +1203,7 @@ fn auto_send_records(
         .map(|rewrite| DiaryRecord::auto_now(rewrite, written, sent))
         .collect();
     if let Some(ref contradictionary) = ctx.config.contradictionary {
-        records.extend(send_side_records(
-            contradictionary,
-            &contradictionary.check(sent),
-            sent,
-        ));
+        records.extend(contradictionary.sent_records(sent));
     }
     records
 }
@@ -1442,6 +1447,55 @@ async fn deliver_reply(
 impl DeliverReply for MessagingCtx {
     async fn deliver(&self, request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
         deliver_reply(self, request).await
+    }
+
+    async fn deliver_slack(
+        &self,
+        request: &SlackReplyRequest,
+    ) -> Result<crate::slack::runtime::SlackReplyReceipt, DeliveryCause> {
+        let Some(slack) = &self.slack else {
+            return Err(DeliveryCause::SlackUnavailable);
+        };
+        let receipt = match &request.resume {
+            None => slack.reply(&request.handle, &request.content).await,
+            Some(resume) => {
+                slack
+                    .resume_reply(
+                        &request.handle,
+                        resume.posted.clone(),
+                        resume.chunks.clone(),
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| DeliveryCause::Slack(Box::new(error)))?;
+        // As on Discord: a complete send writes what it owes, a partial one
+        // only its `auto` records, and the send that finishes a partial one
+        // the rest.
+        let owed = if !request.pending_diary_records.is_empty() {
+            request.pending_diary_records.clone()
+        } else {
+            self.config
+                .contradictionary
+                .as_ref()
+                .map(|contradictionary| contradictionary.sent_records(&request.content))
+                .unwrap_or_default()
+        };
+        let (partial, resumed) = (receipt.unsent.is_some(), request.resume.is_some());
+        let records: Vec<_> = owed
+            .into_iter()
+            .filter(|record| {
+                let auto = record.action == Action::Auto;
+                match (partial, resumed) {
+                    (false, false) => true,
+                    (true, false) => auto,
+                    (false, true) => !auto,
+                    (true, true) => false,
+                }
+            })
+            .collect();
+        append_diary_records(self, &records);
+        Ok(receipt)
     }
 }
 
@@ -4677,7 +4731,7 @@ mod tests {
         let context = captured.lock().unwrap().clone().unwrap();
         assert_eq!(
             context.destination(),
-            OutboundDestination::DmRecipient(UserId::new(77))
+            Some(OutboundDestination::DmRecipient(UserId::new(77)))
         );
         assert_eq!(context.channel_id(), None);
         assert_eq!(context.dm_recipient_id(), Some(UserId::new(77)));
