@@ -215,7 +215,10 @@ jobs:
           persist-credentials: false
       - name: Install Bun
         run: |
-          curl --fail --silent --show-error --location             --connect-timeout 5 --max-time 120 --retry 3 --retry-all-errors             "https://github.com/oven-sh/bun/releases/download/bun-v1.2.23/bun-linux-x64.zip"             -o /tmp/bun.zip
+          curl --fail --silent --show-error --location \
+            --connect-timeout 5 --max-time 120 --retry 3 --retry-all-errors \
+            "https://github.com/oven-sh/bun/releases/download/bun-v1.2.23/bun-linux-x64.zip" \
+            -o /tmp/bun.zip
           echo "cf0ed0a920799d576ffde4e0cae66d732bf23c2530407f26f59c7831dffe1f0e  /tmp/bun.zip" | sha256sum -c -
           python3 -m zipfile -e /tmp/bun.zip /tmp/bun
           install -m 0755 /tmp/bun/bun-linux-x64/bun /usr/local/bin/bun
@@ -232,7 +235,9 @@ jobs:
           checkout=$PWD
           cp extensions/oh-my-pi/*.ts /tmp/omp-proof/
           cd /tmp/omp-proof
-          DIONE_RESIDENT_FIXTURES="$checkout/tests/fixtures/resident-inbox"             DIONE_EXTENSION_PATH=/tmp/omp-proof/dione.ts             bun test ./teams.test.ts ./dione.test.ts
+          DIONE_RESIDENT_FIXTURES="$checkout/tests/fixtures/resident-inbox" \
+            DIONE_EXTENSION_PATH=/tmp/omp-proof/dione.ts \
+            bun test ./teams.test.ts ./dione.test.ts
 
   # Not yet a required check: main still carries names until the cleanup PRs land. Add it to
   # `required` and require-successful-checks.sh once this job is green on main.
@@ -270,7 +275,8 @@ jobs:
             "package=${{ needs.package.result }}" \
             "msrv=${{ needs.msrv.result }}" \
             "build=${{ needs.build.result }}" \
-            "audit=${{ needs.audit.result }}"             "extension=${{ needs.extension.result }}"
+            "audit=${{ needs.audit.result }}" \
+            "extension=${{ needs.extension.result }}"
 
   release-tag:
     name: Annotated release tag
