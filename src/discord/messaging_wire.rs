@@ -147,6 +147,7 @@ pub(crate) fn target_error(error: TargetError) -> Value {
         TargetError::CanonicalMismatch => "canonical_mismatch",
         TargetError::GuildLookup(_) | TargetError::MessageLookup(_) => "canonical_lookup_failed",
         TargetError::NotFound { .. } => "target_not_found",
+        TargetError::Deleted { .. } => "target_deleted",
         TargetError::ChannelMismatch {
             message,
             admitted,

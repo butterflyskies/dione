@@ -94,6 +94,7 @@ pub(crate) enum TargetPolicy {
 /// nor identity filtering applies. Management requires ingress or own-send.
 /// Missing canonical targets raise the canary; unledgered management attempts
 /// are separately alerted and blocked. Inconclusive lookups block without accusation.
+/// A target admitted and then deleted is refused without an alert.
 /// `Expired` and `Unavailable` still allow the operation.
 ///
 /// `own_send` exempts one specific `Unknown` case: a target this seat itself
@@ -298,6 +299,19 @@ fn verify_message_target_with_alert(
                 );
             }
             Err(TargetError::NotFound {
+                message: message_id,
+                channel: channel_id,
+                operation,
+            })
+        }
+        crate::ingress_ledger::VerifyResult::Deleted => {
+            tracing::info!(
+                message_id = message_id.get(),
+                channel_id = channel_id.get(),
+                operation = %operation,
+                "egress: target was admitted and then deleted"
+            );
+            Err(TargetError::Deleted {
                 message: message_id,
                 channel: channel_id,
                 operation,
@@ -2351,6 +2365,112 @@ mod tests {
             1,
             "a channel mismatch must not page even when own_send is set"
         );
+    }
+
+    /// dione#815: a reply_to target that was admitted and then deleted is
+    /// refused as deleted without paging the phantom canary. A target the
+    /// ledger never admitted still pages.
+    #[test]
+    fn deleted_reply_target_is_refused_without_canary() {
+        let config = configured_ingress_test_config();
+        let ledger = IngressLedger::new();
+        ledger.note_admitted(
+            MessageId::new(7),
+            ChannelId::new(42),
+            UserId::new(100),
+            "soon deleted",
+        );
+        ledger.transition_delete(
+            MessageId::new(7),
+            ChannelId::new(42),
+            crate::discord::verified_action::LifecycleContext::DirectMessage,
+        );
+        let mut alerts = Vec::new();
+
+        let deleted = verify_message_target_with_alert(
+            ledger.verify(MessageId::new(7), ChannelId::new(42)),
+            &config,
+            MessageId::new(7),
+            ChannelId::new(42),
+            TargetOperation::ReplyTo,
+            false,
+            |channel, content| alerts.push((channel, content)),
+        )
+        .map_err(crate::discord::messaging_wire::target_error)
+        .expect_err("a deleted target must be refused");
+        assert_eq!(deleted["reason"], "target_deleted");
+        assert!(
+            deleted["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("was deleted")),
+            "the caller must be told the target was deleted: {deleted}"
+        );
+        assert!(
+            alerts.is_empty(),
+            "a deleted target must not page: {alerts:?}"
+        );
+
+        let never_admitted = verify_message_target_with_alert(
+            ledger.verify(MessageId::new(8), ChannelId::new(42)),
+            &config,
+            MessageId::new(8),
+            ChannelId::new(42),
+            TargetOperation::ReplyTo,
+            false,
+            |channel, content| alerts.push((channel, content)),
+        )
+        .map_err(crate::discord::messaging_wire::target_error)
+        .expect_err("a never-admitted target must be refused");
+        assert_eq!(never_admitted["reason"], "target_not_found");
+        assert_eq!(alerts.len(), 1, "a never-admitted target must page once");
+        assert_eq!(alerts[0].0, ChannelId::new(99));
+    }
+
+    /// dione#815 on the live reply path: the deleted target is refused before
+    /// any Discord request, so neither a lookup nor a canary post goes out.
+    #[tokio::test]
+    async fn reply_to_deleted_target_sends_nothing_to_discord() {
+        let (http, requests, server) = fake_discord_http().await;
+        let ledger = Arc::new(IngressLedger::new());
+        ledger.note_admitted(
+            MessageId::new(7),
+            ChannelId::new(42),
+            UserId::new(100),
+            "soon deleted",
+        );
+        ledger.transition_delete(
+            MessageId::new(7),
+            ChannelId::new(42),
+            crate::discord::verified_action::LifecycleContext::DirectMessage,
+        );
+        let ctx = MessagingCtx::new(
+            http,
+            new_state(),
+            Arc::new(configured_ingress_test_config()),
+            "/tmp".into(),
+            Arc::new(ConsentGate::new(camino::Utf8Path::new("/tmp"))),
+            Arc::clone(&ledger),
+        );
+
+        let result = crate::discord::messaging_wire::reply(
+            reply(
+                &ctx,
+                ChannelId::new(42),
+                "answer to a deleted message",
+                Some(MessageId::new(7)),
+                ReplyPing::Allow,
+            )
+            .await,
+        );
+
+        assert_eq!(result["reason"], "target_deleted", "{result}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let seen = requests.lock().expect("request capture lock").clone();
+        assert!(
+            seen.is_empty(),
+            "a deleted target must reach neither Discord nor the canary channel: {seen:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

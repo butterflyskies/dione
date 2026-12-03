@@ -167,6 +167,7 @@ impl DiscordPublicationProvider {
                 | TargetError::CanonicalRequiresIngress
                 | TargetError::CanonicalMismatch
                 | TargetError::NotFound { .. }
+                | TargetError::Deleted { .. }
                 | TargetError::ChannelMismatch { .. } => PublicationRejection::InvalidTarget,
             })?;
         }

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.89.1]
+
+### Fixed
+
+- A `reply_to` or react target that Dione admitted and then saw deleted no
+  longer posts a false `PHANTOM CANARY` alert (#815). The reply or reaction is
+  refused with reason `target_deleted`, and Dione makes no Discord request for
+  it. A target the ingress ledger never admitted still raises the alert.
+
 ## [0.89.0]
 
 ### Added
