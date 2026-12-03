@@ -181,6 +181,28 @@ test("a second pause after recovery shows again, and each recovery says delivery
 	} finally { await bridge.stop(); await f.manager.close(); }
 });
 
+test("waiting for a saved receipt is not a pause, so its end never says delivery resumed", async () => {
+	const f = await fixture();
+	const awaiting = "Dione delivery awaits a saved transcript receipt. No acknowledgement or automatic resubmission has occurred.";
+	try {
+		await f.bridge.start(f.ctx);
+		f.bridge.receive(f.notice);
+		await f.bridge.pump();
+		expect(f.sent).toHaveLength(1);
+		await f.bridge.pump();
+		await f.bridge.pump();
+		expect(f.notices).toEqual([awaiting]);
+		const [message] = f.sent;
+		if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("expected object submission");
+		f.manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details, "agent");
+		await f.manager.flush();
+		await f.bridge.pump();
+		await f.bridge.pump();
+		expect(f.controls.filter(request => request.name === "resident_ack_event")).toHaveLength(1);
+		expect(f.notices).toEqual([awaiting]);
+	} finally { await f.bridge.stop(); await f.manager.close(); }
+});
+
 test("wrong session, binding, precision-losing event ID and malformed Teams frames never submit", async () => {
 	const f = await fixture();
 	try {
