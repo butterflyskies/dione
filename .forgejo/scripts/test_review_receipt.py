@@ -239,6 +239,7 @@ class ReceiptTests(unittest.TestCase):
             for event_name, event in (
                 ("pull_request", {"pull_request": {"base": {"ref": "main"}}}),
                 ("pull_request_target", {"pull_request": {"base": {"ref": "main"}}}),
+                ("pull_request_target", {"pull_request": {"base": {"ref": "develop"}}}),
                 ("pull_request", {"number": 513}),
                 ("pull_request", {"pull_request": {"base": {"ref": ""}}}),
                 ("issue_comment", {"pull_request": {"base": {"ref": "refactor/example"}}}),
@@ -909,6 +910,13 @@ class ReceiptTests(unittest.TestCase):
                 check_with([value], [], posted)
             self.assertEqual([], posted)
 
+    def test_develop_pr_gets_the_receipt_status(self) -> None:
+        develop = review_receipt.object_fields(pr(), "fixture")
+        develop["base"] = {"sha": BASE, "ref": "develop"}
+        posted: list[StatusPayload] = []
+        self.assertEqual(0, check_with([develop] * 3, [[review()]] * 3, posted))
+        self.assertEqual(["pending", "success"], [item["state"] for item in posted])
+
     def test_selected_review_validation_preserves_blockers_without_receipts(self) -> None:
         blocker = review_receipt.object_fields(review(state="REQUEST_CHANGES"), "fixture")
         del blocker["html_url"]
@@ -1132,7 +1140,7 @@ class ReceiptTests(unittest.TestCase):
                 "push:",
                 "    branches: [main]",
                 "  pull_request_target:",
-                "    branches: [main]",
+                "    branches: [main, develop]",
                 "    types: [opened, synchronize, reopened, edited]",
                 "  issue_comment:",
                 "    types: [created, edited, deleted]",
@@ -1154,7 +1162,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(1, workflow.count("ref: main"))
         for required in (
             "  push:\n    branches: [main]",
-            "  pull_request_target:\n    branches: [main]\n    types: [opened, synchronize, reopened, edited]",
+            "  pull_request_target:\n    branches: [main, develop]\n    types: [opened, synchronize, reopened, edited]",
             "  issue_comment:\n    types: [created, edited, deleted]",
             "    enable-openid-connect: true",
             "          ref: main",

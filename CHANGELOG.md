@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.89.2]
+
+### Changed
+
+- Work PRs now target a protected `develop` branch, and one release PR carries
+  `develop` to `main` and sets the version (#849). Forgejo CI and the
+  six-lens receipt status run on PRs into `develop` and on pushes to it. The
+  release tag stays on `main` pushes only.
+- Release hygiene reads the target branch from `BASE_BRANCH`. When `src/`
+  changes, a PR or push into `develop` must change the `## [Unreleased]`
+  section of `CHANGELOG.md` and must not lower the version. It needs no
+  version bump. PRs into `main` and other branches keep the version-bump rule.
+  `scripts/pr-ready.sh` defaults to `origin/develop` and passes the base
+  branch through.
+- `CODING_STANDARDS.md` records the release PR, the merge rule for `develop`,
+  how a blocking review finding must show its failure path, and the
+  migration rule for changes that break a persisted format.
+
 ## [0.89.0]
 
 ### Added

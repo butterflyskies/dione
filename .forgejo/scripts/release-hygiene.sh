@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+# BASE_BRANCH names the branch the change lands on: the PR base for
+# pull_request events, the pushed branch for push events. Work merges into
+# develop without a version bump; the release PR into main sets the version.
+: "${BASE_BRANCH:?BASE_BRANCH must name the branch the change lands on}"
+
 case "$EVENT_NAME" in
   pull_request)
     # Compare the PR's own changes, not unrelated commits that reached main
@@ -40,6 +45,33 @@ fi
 
 old_version="$(git show "${VERSION_BASE}:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
 new_version="$(git show "${AFTER}:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
+
+if [ "$BASE_BRANCH" = develop ]; then
+  downgrade_status=0
+  sh scripts/semver-is-greater.sh "$old_version" "$new_version" || downgrade_status="$?"
+  if [ "$downgrade_status" -eq 2 ]; then
+    echo "::error::Cargo.toml versions must be valid SemVer (candidate '${new_version}', baseline '${old_version}')."
+    exit 2
+  fi
+  if [ "$downgrade_status" -eq 0 ]; then
+    echo "::error::Cargo.toml version ${new_version} is lower than develop's version ${old_version}."
+    exit 1
+  fi
+  # Non-blank lines from '## [Unreleased]' up to the next '## ' heading.
+  unreleased() {
+    git show "${1}:CHANGELOG.md" 2>/dev/null | awk '
+      /^## / { inside = ($0 == "## [Unreleased]"); next }
+      inside && NF { print }
+    '
+  }
+  if [ "$(unreleased "$CHANGE_BASE")" = "$(unreleased "$AFTER")" ]; then
+    echo "::error::src/ changed in ${CHANGE_BASE}..${AFTER} but the '## [Unreleased]' section of CHANGELOG.md did not change."
+    exit 1
+  fi
+  echo "src/ changed; CHANGELOG.md '## [Unreleased]' changed at version ${new_version}. ✅"
+  exit 0
+fi
+
 comparison_status=0
 sh scripts/semver-is-greater.sh "$new_version" "$old_version" || comparison_status="$?"
 if [ "$comparison_status" -ne 0 ]; then

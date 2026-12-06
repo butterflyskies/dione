@@ -441,36 +441,77 @@ those checks.
 For public API changes, identify affected consumers and verify their builds and
 behavior. Keep the compile-fail tests that protect verified-action boundaries.
 
-Every PR into `main` requires an independent six-lens review and approval of
-the final candidate. Any member of `lacuna-constructs`, `friends-of-lacuna`, or
-`lacuna-blinkers` is an official reviewer and may review and approve a PR.
-The author of a PR cannot review or approve it. Once others have reviewed and
-approved, any member of `lacuna-blinkers` may merge, including the author or
-the reviewer.
+Every PR into `develop` or `main` requires an independent six-lens review and
+approval of the final candidate. Any member of `lacuna-constructs`,
+`friends-of-lacuna`, or `lacuna-blinkers` is an official reviewer and may
+review and approve a PR. The author of a PR cannot review or approve it.
+Spread review requests across the official reviewers. Do not send every
+request to the same reviewer.
 Resolve findings before approval and check the required CI results before
 merging. Verify the repository's current branch protection settings separately
 before claiming that the server enforces these requirements.
 For pre-PR review, consult the group's pinned design principles and review
 lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
 
-### Integration branches and versions
+### Branches, versions, and releases
 
-A large feature lands through an integration branch named after it, such as
-`slack` or `teams`. Each slice opens a PR into that branch, and the branch
-reaches `main` through one PR. Forgejo runs no CI on integration branches or
-on PRs into them, so keep them out of the `pull_request` branch lists in
-`.forgejo/workflows/linux.yml` and `.forgejo/workflows/release-hygiene.yml`.
-Run the task-completion checklist locally before merging a slice. A branch
-that peers need to run can add a push-only workflow that builds and uploads its
-binaries, as `slack` does with `.forgejo/workflows/slack-binaries.yml`.
+Work PRs target `develop`. Forgejo CI and the six-lens receipt status run on
+every PR into `develop`. A work PR that changes `src/` adds an entry under
+`## [Unreleased]` at the top of `CHANGELOG.md`. It does not change the version
+in `Cargo.toml`, and it must not lower that version. Release hygiene enforces
+both rules.
 
-A version number is not stable until it lands on `main`, because another PR
-can take it first. Until then, use a SemVer pre-release of the next `main`
-version that ends in the branch name and a counter, for example
-`0.87.4-teams.1`. Release hygiene still applies inside the branch: each slice
-that changes `src/` raises the counter above its base branch's version, and
-its `CHANGELOG.md` heading uses the same pre-release version. The PR that
-merges the integration branch into `main` sets the next stable version.
+A feature that is not ready for users merges into `develop` turned off by
+configuration. Teams and Slack already work this way. Teams starts only when
+`TEAMS_APP_ID` is set, and Slack starts only when `SLACK_APP_TOKEN` is set.
+See `prepare_teams` and `prepare_slack` in `src/startup.rs`. Do not start new
+long-lived feature integration branches. Integration branches that already exist keep the
+version-bump rule until they merge.
+
+To release, follow these steps:
+
+1. Cut `release/X.Y.Z` from `develop`.
+2. Set the `dione` package version to `X.Y.Z` in `Cargo.toml` and
+   `Cargo.lock`. Change no other package in `Cargo.lock`.
+3. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z]`. Add a new,
+   empty `## [Unreleased]` section above it.
+4. Open a PR from `release/X.Y.Z` into `main`. A push to `main` tags the
+   version and publishes it.
+5. After the release PR merges, open a PR that merges `main` back into
+   `develop`.
+
+### Merging
+
+A member of `lacuna-blinkers` may merge a PR into `develop` without waiting
+for the repository owner when the PR has both of these at its exact head
+commit:
+
+- An official approval from someone other than the author, with a six-lens
+  receipt in the review body.
+- Green required CI.
+
+These PRs into `develop` wait for the repository owner even when reviewed and
+green:
+
+- A change to a persisted storage format.
+- A wire or MCP protocol change that existing peers can see.
+- A change that publishes or deploys anything.
+
+The repository owner decides every merge into `main`, including the release
+PR.
+
+### Blocking review findings
+
+A blocking review finding must say how the problem actually happens: the
+input, the order of events, or the state that triggers it. A rare
+interleaving does not block a merge. Record it in the PR's known gaps or
+limits, with the manual steps that recover from it.
+
+### Changes that break stored data
+
+A PR that breaks an existing persisted format ships its migration in the same
+PR. Test the migration against data written by the previous release. The PR
+reports the source revision that wrote that data and the test results.
 
 ---
 

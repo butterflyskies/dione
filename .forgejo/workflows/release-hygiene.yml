@@ -5,10 +5,11 @@ name: Release Hygiene
 # code beyond this fixed metadata check.
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
     branches:
       - main
+      - develop
       - refactor/vertical-slices
       - refactor/teams-identities-publication
       - fix/reply-secure-publication
@@ -22,7 +23,7 @@ on:
 
 concurrency:
   group: release-hygiene-${{ forgejo.ref }}
-  cancel-in-progress: ${{ forgejo.ref_name != 'main' }}
+  cancel-in-progress: ${{ forgejo.ref_name != 'main' && forgejo.ref_name != 'develop' }}
 
 jobs:
   hygiene:
@@ -37,6 +38,7 @@ jobs:
       - name: Require version bump + changelog entry when src/ changes
         env:
           EVENT_NAME: ${{ forgejo.event_name }}
+          BASE_BRANCH: ${{ forgejo.event.pull_request.base.ref || forgejo.ref_name }}
           PR_BASE: ${{ forgejo.event.pull_request.base.sha }}
           PR_HEAD: ${{ forgejo.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ forgejo.event.before }}
