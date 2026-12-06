@@ -217,9 +217,9 @@ jobs:
         run: |
           curl --fail --silent --show-error --location \
             --connect-timeout 5 --max-time 120 --retry 3 --retry-all-errors \
-            "https://github.com/oven-sh/bun/releases/download/bun-v1.2.23/bun-linux-x64.zip" \
+            "https://github.com/oven-sh/bun/releases/download/bun-v1.4.2/bun-linux-x64.zip" \
             -o /tmp/bun.zip
-          echo "cf0ed0a920799d576ffde4e0cae66d732bf23c2530407f26f59c7831dffe1f0e  /tmp/bun.zip" | sha256sum -c -
+          echo "36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913  /tmp/bun.zip" | sha256sum -c -
           python3 -m zipfile -e /tmp/bun.zip /tmp/bun
           install -m 0755 /tmp/bun/bun-linux-x64/bun /usr/local/bin/bun
           bun --version

@@ -82,7 +82,7 @@ $env:DIONE_EXTENSION_PATH = '/absolute/path/to/dione/extensions/oh-my-pi/dione.t
 bun test ./dione.test.ts
 ```
 
-The `OMP extension tests` job in `.forgejo/workflows/linux.yml` runs `teams.test.ts` and `dione.test.ts` this way on Linux for every pull request, with Bun 1.2.23. It sets `DIONE_RESIDENT_FIXTURES` to the checkout's `tests/fixtures/resident-inbox` because the copied tests run outside the checkout.
+The `OMP extension tests` job in `.forgejo/workflows/linux.yml` runs `teams.test.ts` and `dione.test.ts` this way on Linux for every pull request, with Bun 1.4.2. The pinned OMP package requires Bun 1.3.14 or later, and its CLI refuses older runtimes, so CI uses the same Bun as the local proof. It sets `DIONE_RESIDENT_FIXTURES` to the checkout's `tests/fixtures/resident-inbox` because the copied tests run outside the checkout.
 
 Run from the external proof directory. The fixture creates a `dione-runner-*` directory there for its empty auth database. Seven tests cover startup buffering, main and child contexts, schema rejection, hostile content, complete metadata, and separate runners. Idle and streaming contexts verify the requested submission options; they do not run inference.
 
