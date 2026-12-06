@@ -1,0 +1,38 @@
+# Probe for card #854. A standalone crate with its own workspace and lockfile,
+# not a member of the root workspace. It pins a patched songbird fork by git
+# rev, and a git dependency in the root manifest would force every Dione
+# build to fetch that fork, including builds without voice.
+[workspace]
+
+[package]
+name = "dione-voice-probe"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+description = "DAVE join/receive/send probe for songbird (card #854)"
+publish = false
+
+[[bin]]
+name = "voice_probe"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+clap = { version = "4", features = ["derive"] }
+color-eyre = "0.6"
+secrecy = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "model", "http", "native_tls_backend", "cache", "voice"] }
+# Upstream songbird 0.6.1 with serenity-rs/songbird#314, #322, #323 and #319
+# applied, plus fork-only tracing events. See docs/design/voice-transport.md.
+songbird = { git = "https://forgejo.svc.echoes/synscott/songbird", rev = "4296dfc86b4590adf72a2d02651ab154fee34dbb", default-features = false, features = ["serenity", "driver", "gateway", "receive", "native", "tungstenite"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+
+# Build OpenSSL from source on Linux, as the root crate does, so the probe
+# needs no libssl-dev. Windows uses the system TLS stack.
+[target.'cfg(not(windows))'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }

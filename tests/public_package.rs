@@ -186,7 +186,12 @@ fn assert_public_tree(
                         "public tree content violates structural package rule {rule}"
                     );
                 }
-                if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+                // tools/voice-probe is a separate workspace that is neither a member
+                // of the root workspace nor part of the published package. It pins a
+                // songbird fork by git rev and cannot enter the root dependency graph.
+                if path.file_name().is_some_and(|name| name == "Cargo.toml")
+                    && !relative.starts_with("tools/voice-probe/")
+                {
                     assert_toml_has_no_git_sources(&relative, contents);
                 }
             }
