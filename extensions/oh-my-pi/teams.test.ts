@@ -126,6 +126,33 @@ test("session start before the Dione MCP child binds its control socket waits wi
 	} finally { await bridge.stop(); await f.manager.close(); }
 });
 
+test("a quiet startup retry keeps an earlier bind whose response was lost uncertain", async () => {
+	const f = await fixture();
+	let bound = false;
+	const binds = ["lost", "ENOENT"];
+	const bridge = createTeamsBridge(f.pi, async request => {
+		if (request.name === "resident_bind_session") {
+			const next = binds.shift();
+			if (next === "lost") { bound = true; throw new Error("server committed; response lost"); }
+			if (next === "ENOENT") { f.controls.push(request); throw socketError("ENOENT"); }
+			bound = true;
+		}
+		if (request.name === "resident_unbind_session") bound = false;
+		return f.call(request);
+	}, true);
+	try {
+		await bridge.start(f.ctx);
+		await bridge.pump();
+		expect(binds).toEqual([]);
+		expect(bound).toBe(true);
+		expect(bridge.beforeTransition()).toEqual({ cancel: true });
+		await bridge.stop();
+		expect(bound).toBe(false);
+		expect(bridge.beforeTransition()).toBeUndefined();
+		expect(f.sent).toEqual([]);
+	} finally { await f.manager.close(); }
+});
+
 test("a control socket still missing after the startup grace reports the pause", async () => {
 	const f = await fixture();
 	const bridge = createTeamsBridge(f.pi, async request => {
