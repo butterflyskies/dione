@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.90.1]
+
+### Fixed
+
+- The Oh My Pi extension shows a delivery pause again after delivery has
+  recovered (#841). It used to show each status message only once for the
+  bridge's lifetime, so a second pause was silent. When delivery binds or
+  recovers after a pause or wait, the extension now shows "Dione delivery
+  resumed."
+
+## [0.89.1]
+
+### Fixed
+
+- The Oh My Pi extension no longer reports "delivery paused" at OMP startup
+  before anything has failed (#838). Interactive OMP starts MCP servers after
+  `session_start`, so the bridge now retries quietly for 30 seconds while the
+  Dione control socket is absent or refuses connections, then reports the
+  pause. A session whose transcript OMP has not yet saved shows a wait message
+  instead of a pause. Status messages name Dione rather than Teams for every
+  resident provider.
+
 ## [0.89.0]
 
 ### Added
