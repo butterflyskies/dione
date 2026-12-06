@@ -1191,6 +1191,21 @@ mod tests {
         assert_eq!(Clip::beeps().duration(), Duration::from_millis(1500));
     }
 
+    /// songbird finds a decoder only for codecs symphonia was built with, so a
+    /// missing feature fails here instead of silently in a live call.
+    #[tokio::test]
+    async fn songbird_can_decode_the_clip() {
+        let input = Clip::beeps()
+            .input()
+            .make_playable_async(
+                songbird::input::codecs::get_codec_registry(),
+                songbird::input::codecs::get_probe(),
+            )
+            .await
+            .unwrap();
+        assert!(input.is_playable());
+    }
+
     #[test]
     fn wav_clip_round_trips_through_the_parser() {
         let samples: [i16; 4] = [0, 16384, -16384, 32767];
