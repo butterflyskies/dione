@@ -361,14 +361,16 @@ export function createTeamsBridge(pi: Pick<ExtensionAPI, "zod" | "sendMessage">,
 			}
 			const initialBind = state.kind === "awaiting";
 			if (state.kind === "awaiting") {
+				const prior = bindingOutcome;
 				bindingOutcome = { kind: "uncertain", ctx, session };
 				let reply: unknown;
 				try { reply = await call({ name: "resident_bind_session", arguments: { session_id: session.id } }); }
 				catch (error) {
 					const code = errno(error);
 					if ((code !== "ENOENT" && code !== "ECONNREFUSED") || Date.now() - startedAt >= CONTROL_STARTUP_GRACE_MS) throw error;
-					// The socket was absent or refused the connection, so no bind request reached Dione.
-					bindingOutcome = { kind: "settled" };
+					// The socket was absent or refused the connection, so this bind request never reached Dione.
+					// An earlier bind whose response was lost may still hold, so keep what was known before.
+					bindingOutcome = prior;
 					return;
 				}
 				const binding = schemas.bound.parse(reply);
