@@ -390,6 +390,9 @@ same order, before anything reaches Slack:
 A sent reply writes the same diary records to `contradictionary.jsonl` as a
 Discord send: one per `auto` rewrite, one per `log` and `celebrate` tier the
 sent text matches, and the override when `no_rly` releases a held reply.
+Discord and Slack write them by one rule: a complete send writes every
+record, a partial send that a held handle resumes writes them when the rest
+lands, and a partial direct `slack_reply` writes only its `auto` records.
 Slack does not add the `celebrate` tier's ✨ reaction. The Slack design defers
 reactions to a later extension, so Dione neither adds nor receives them on
 Slack; the `celebrate` record is still written.

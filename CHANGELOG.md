@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.91.0]
+
+### Changed
+
+- Discord and Slack hold, release and rephrase replies and write their diary
+  records through one platform-independent owner in `no_rly` (#833). One rule
+  decides what a send records: a complete send writes every record, a partial
+  send that a held handle resumes writes nothing until the rest lands, and a
+  partial send that nothing resumes writes only its `auto` records. A Slack
+  held reply that a clean `auto` rewrite posts in part now records those
+  `auto` records when the rest lands, as Discord does. A Slack direct reply
+  that is rewritten and then held now keeps its `auto` diary records, as
+  Discord's does; before, they were lost. The log line for a held reply no
+  longer names the Discord channel.
+- Breaking library API: `dione::no_rly::delivery::PostedMessages` is generic
+  over the message ID, defaulting to Discord's `MessageId`, so existing uses
+  compile unchanged. `DeliveryProgress::Slack` now carries
+  `Box<PostedMessages<SlackTs>>` in place of `Vec<SlackTs>`, so a partly
+  posted Slack reply always names its first chunk.
+- No Slack code remains under `src/discord` (#843). Access requests, which
+  Discord and Slack share, move from `discord::access` to a crate-level
+  `access` module, and the `no_rly` and `rephrase` results for held replies
+  move to `no_rly`. Behaviour and tool output are unchanged.
+
 ## [0.90.1]
 
 ### Fixed

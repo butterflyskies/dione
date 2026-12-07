@@ -15,6 +15,7 @@
 use crate::core::{ModuleSlotId, ProviderId};
 pub use crate::tracing_channel::TraceLevelController;
 use crate::{
+    access::AccessCtx,
     attention::{
         delivery::AttentionGuardFailure,
         types::{Admission, DeliveryState},
@@ -27,7 +28,6 @@ use crate::{
     },
     delivery_buffer::BufferResult,
     discord::{
-        access::AccessCtx,
         events::{MessageEvent, NotificationEvent},
         messaging::MessagingCtx,
         presence::PresenceCapability,
@@ -42,8 +42,9 @@ use crate::{
         tool_registry::{RegisteredTool, RegistrationError, ToolNameError, ToolRegistry},
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
-    no_rly::consent::ConsentGate,
+    no_rly::{consent::ConsentGate, outbound::Platforms},
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
+    slack::outbound::SlackHeld,
 };
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
@@ -245,9 +246,20 @@ impl DioneServer {
     }
 
     pub(crate) fn messaging_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> MessagingCtx {
-        self.discord
-            .messaging_ctx(config)
-            .with_slack(self.slack.clone())
+        self.discord.messaging_ctx(config)
+    }
+
+    /// Sends a held reply to its own platform: Discord through `ctx`, Slack
+    /// through this server's bridge when one runs.
+    pub(crate) fn held_platforms<'a>(
+        &'a self,
+        ctx: &'a MessagingCtx,
+    ) -> Platforms<'a, MessagingCtx> {
+        let slack = self
+            .slack
+            .as_deref()
+            .map(|bridge| SlackHeld::new(bridge, ctx.consent()));
+        Platforms::new(ctx, slack)
     }
 
     pub(crate) fn no_rly_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> NoRlyCtx {

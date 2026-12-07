@@ -3,8 +3,9 @@ use crate::{
     config_store::{ConfigStore, DiscordId},
     discord::{
         messaging::{
-            LinkPreviews, edit_message_with_embed_control, react as discord_react, release_held,
-            rephrase_held, send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
+            LinkPreviews, edit_message_with_embed_control, react as discord_react,
+            release_held_through, rephrase_held_through, send_dm_with_evidence_and_hook_overrides,
+            send_file_with_hook_overrides,
         },
         messaging_wire,
         tool_arguments::{
@@ -92,17 +93,25 @@ pub(crate) async fn call_tool(
             // Messaging
             "no_rly" => {
                 let ctx = server.messaging_ctx(config.clone());
+                let deliver = server.held_platforms(&ctx);
                 let handle = HoldHandle::new(parse_str(&args, "handle")?);
-                messaging_wire::release(&handle, release_held(&ctx, &handle).await)
+                messaging_wire::release(
+                    &handle,
+                    release_held_through(&ctx, &deliver, &handle).await,
+                )
             }
             "rephrase" => {
                 let ctx = server.messaging_ctx(config.clone());
+                let deliver = server.held_platforms(&ctx);
                 let handle = HoldHandle::new(parse_str(&args, "handle")?);
                 let content = args
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing content".to_string())?;
-                messaging_wire::rephrase(&handle, rephrase_held(&ctx, &handle, content).await)
+                messaging_wire::rephrase(
+                    &handle,
+                    rephrase_held_through(&ctx, &deliver, &handle, content).await,
+                )
             }
             "no_rly_stats" => {
                 let ctx = server.no_rly_ctx(config.clone());

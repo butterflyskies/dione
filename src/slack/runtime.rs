@@ -13,6 +13,7 @@ use crate::{
     config::LoadedConfig,
     delivery::{Admission, Inbox},
     discord::chunk_preserving_fences,
+    no_rly::delivery::PostedMessages,
     queue::{AccessQueue, AccessRequest, AccessRequester},
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
 };
@@ -55,10 +56,8 @@ const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 pub struct SlackReplyReceipt {
     pub(crate) channel_id: super::SlackChannelId,
     pub(crate) thread_ts: SlackTs,
-    /// The first chunk's timestamp.
-    pub(crate) message_ts: SlackTs,
     /// Every posted chunk's timestamp, in order, the first included.
-    pub(crate) chunk_ts: Vec<SlackTs>,
+    pub(crate) chunk_ts: PostedMessages<SlackTs>,
     /// Set when a later chunk failed after earlier ones posted.
     pub(crate) unsent: Option<SlackUnsent>,
 }
@@ -104,12 +103,17 @@ impl PartialEq for SlackPartialFailure {
 impl Eq for SlackPartialFailure {}
 
 impl SlackReplyReceipt {
+    /// The first chunk's timestamp.
+    pub(crate) fn message_ts(&self) -> SlackTs {
+        self.chunk_ts.first()
+    }
+
     /// The fields `slack_reply`, `no_rly` and `rephrase` report for a send.
     pub(crate) fn to_json(&self) -> Value {
         let mut value = json!({
             "channel_id": self.channel_id,
             "thread_ts": self.thread_ts,
-            "message_ts": self.message_ts,
+            "message_ts": self.message_ts(),
         });
         if self.chunk_ts.len() > 1 || self.unsent.is_some() {
             value["chunk_ts"] = json!(self.chunk_ts);
@@ -492,7 +496,7 @@ impl SlackBridge {
         .into_iter()
         .map(|chunk| chunk.rendered)
         .collect();
-        self.post_chunks(destination, Vec::new(), chunks).await
+        self.post_chunks(destination, None, chunks).await
     }
 
     /// Finishes a reply that posted only `posted`: posts `chunks`, the rendered
@@ -502,14 +506,14 @@ impl SlackBridge {
     pub(crate) async fn resume_reply(
         &self,
         handle: &SlackReplyHandle,
-        posted: Vec<SlackTs>,
+        posted: PostedMessages<SlackTs>,
         chunks: Vec<String>,
     ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
         if chunks.iter().all(|chunk| chunk.trim().is_empty()) {
             return Err(SlackRuntimeErrorKind::EmptyReply.into());
         }
         let destination = self.authorize(handle)?;
-        self.post_chunks(destination, posted, chunks).await
+        self.post_chunks(destination, Some(posted), chunks).await
     }
 
     /// Posts `chunks` in order after the `posted` ones. Nothing posted yet
@@ -518,45 +522,47 @@ impl SlackBridge {
     async fn post_chunks(
         &self,
         destination: SlackDestination,
-        posted: Vec<SlackTs>,
-        chunks: Vec<String>,
+        posted: Option<PostedMessages<SlackTs>>,
+        mut chunks: Vec<String>,
     ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
         let api = self.api.clone();
         let threads = self.threads.clone();
         let task = self.sends.spawn(async move {
-            let mut chunk_ts = posted;
+            let mut chunk_ts = match posted {
+                Some(posted) => posted,
+                None => {
+                    if chunks.is_empty() {
+                        return Err(SlackRuntimeError::from(SlackRuntimeErrorKind::EmptyReply));
+                    }
+                    let first = chunks.remove(0);
+                    let ts = match api.post_message(&destination, &first).await {
+                        Ok(ts) => ts,
+                        Err(error) => return Err(SlackRuntimeError::from(error)),
+                    };
+                    remember_thread(&threads, &destination).await;
+                    PostedMessages::new(ts, Vec::new())
+                }
+            };
+            let mut unsent = None;
             for (index, chunk) in chunks.iter().enumerate() {
                 match api.post_message(&destination, chunk).await {
-                    Ok(ts) => {
-                        if chunk_ts.is_empty() {
-                            remember_thread(&threads, &destination).await;
-                        }
-                        chunk_ts.push(ts);
-                    }
-                    Err(error) if chunk_ts.is_empty() => return Err(error.into()),
+                    Ok(ts) => chunk_ts.push(ts),
                     Err(error) => {
-                        let unsent = SlackUnsent {
+                        unsent = Some(SlackUnsent {
                             failure: SlackPartialFailure {
                                 error: Arc::new(error),
                             },
                             remaining: chunks[index..].to_vec(),
-                        };
-                        return Ok(SlackReplyReceipt {
-                            channel_id: destination.channel_id,
-                            thread_ts: destination.thread_ts,
-                            message_ts: chunk_ts[0].clone(),
-                            chunk_ts,
-                            unsent: Some(unsent),
                         });
+                        break;
                     }
                 }
             }
             Ok(SlackReplyReceipt {
                 channel_id: destination.channel_id,
                 thread_ts: destination.thread_ts,
-                message_ts: chunk_ts[0].clone(),
                 chunk_ts,
-                unsent: None,
+                unsent,
             })
         });
         task.await

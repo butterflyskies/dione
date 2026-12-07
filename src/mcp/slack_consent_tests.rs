@@ -348,3 +348,72 @@ async fn a_partly_posted_release_resumes_the_rest_and_never_reposts_a_chunk() {
     assert!(replay["error"].is_string(), "{replay}");
     assert_eq!(thread.slack.posts().len(), posted.len());
 }
+
+/// Every diary line across the outbound and release state directories.
+fn all_diary(thread: &Thread) -> Vec<(String, bool)> {
+    let mut lines = diary(&thread.state);
+    lines.extend(diary(&thread.server_dir));
+    lines
+}
+
+/// A clean rewritten replacement that posts only partly owes its records
+/// once, when the send that finishes it lands, as on Discord.
+#[tokio::test]
+async fn a_partly_posted_rephrase_records_its_diary_once_the_rest_lands() {
+    let thread = thread().await;
+    let held = thread.reply("the service is degraded").await;
+    let handle = held["held"]["handle"].clone();
+    assert!(handle.is_string(), "{held}");
+    assert_eq!(all_diary(&thread), [("block".to_owned(), false)]);
+
+    thread.slack.script_posts([
+        crate::slack::test_support::PostReply::Posts,
+        crate::slack::test_support::PostReply::Rejected("msg_too_long"),
+    ]);
+    let replacement = format!(
+        "we utilize it and shipped {}{}",
+        "x".repeat(39_980),
+        "y".repeat(5_000)
+    );
+    let partial = thread
+        .call(
+            "rephrase",
+            json!({"handle": handle, "content": replacement}),
+        )
+        .await;
+    assert_eq!(partial["partially_delivered"], true, "{partial}");
+    assert_eq!(
+        all_diary(&thread),
+        [("block".to_owned(), false)],
+        "a partial send its hold resumes owes nothing yet"
+    );
+
+    let released = thread.call("no_rly", json!({"handle": handle})).await;
+    assert_eq!(released["ok"], true, "{released}");
+    assert_eq!(
+        all_diary(&thread),
+        [
+            ("block".to_owned(), false),
+            ("auto".to_owned(), false),
+            ("log".to_owned(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_partly_posted_direct_slack_reply_records_only_its_auto_rewrite() {
+    let thread = thread().await;
+    thread.slack.script_posts([
+        crate::slack::test_support::PostReply::Posts,
+        crate::slack::test_support::PostReply::Rejected("msg_too_long"),
+    ]);
+    let text = format!(
+        "we utilize it and shipped {}{}",
+        "x".repeat(39_980),
+        "y".repeat(5_000)
+    );
+    let sent = thread.reply(&text).await;
+    assert_eq!(sent["partially_delivered"], true, "{sent}");
+    assert_eq!(thread.posted_texts().len(), 1);
+    assert_eq!(all_diary(&thread), [("auto".to_owned(), false)]);
+}
