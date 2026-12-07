@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.91.1]
+
+### Security
+
+- Update `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650.
+
 ## [0.91.0]
 
 ### Changed
