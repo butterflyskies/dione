@@ -23,7 +23,7 @@ Two options exist. This note records which one the receipts support.
 
 - Repository: <https://forgejo.svc.echoes/synscott/songbird>. Reading it needs a Forgejo sign-in.
 - Branch: `dione/dave-receive`, based on upstream `current` at `957e17fc` (v0.6.1).
-- Pinned rev: `4296dfc86b4590adf72a2d02651ab154fee34dbb`. `tools/voice-probe/Cargo.toml` pins this exact rev.
+- Pinned rev: `9e788e642800ff43bfd8fb6084e242d9b2d77cbd`. `tools/voice-probe/Cargo.toml` pins this exact rev.
 
 ### What went in
 
@@ -46,7 +46,9 @@ Resolution of #319. The commit's `Cargo.toml` context assumes dependency bumps f
 
 ### Fork-only changes
 
-Three changes exist only in the fork, so the probe can see failures that stock songbird hides:
+Four changes exist only in the fork. The first is a fix; the other three let the probe see failures that stock songbird hides:
+
+- The fork applies DAVE transition 0 as soon as a welcome or commit carries it. Discord uses transition 0 when the group forms, as in a one-on-one call, and sends no execute message for it. Stock songbird waits for one, so the session never becomes ready and every frame is dropped in both directions. Found and fixed on 2026-12-07: before the fix a one-on-one call never became ready; after it, DAVE was ready in 816 ms, 1426 frames were decoded with no errors, and syn heard the clip.
 
 - The fork logs every DAVE decrypt failure and every dropped frame at `debug`. #314 had removed the failure paths' logging entirely.
 - The fork restores the Opus decode `error!` and `warn!` lines that #314 deleted.
