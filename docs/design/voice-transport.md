@@ -2,7 +2,7 @@
 
 Card [#854](https://forgejo.svc.echoes/lacuna/dione/issues/854), part of epic [#853](https://forgejo.svc.echoes/lacuna/dione/issues/853).
 
-Status: the probe and the patched songbird fork are built. The live run has not happened. The decision below stays open until syn runs the probe and the receipts are read.
+Status: decided 2026-12-07. Dione uses the patched songbird fork. One-on-one calls are proven live; calls with three or more people wait until they come up.
 
 ## The question
 
@@ -145,14 +145,14 @@ Reading a failure against #310:
 
 ## Decision
 
-Open. Fill this in from the receipts.
-
 | | |
 |---|---|
-| Run date | |
-| Joins run, clean joins | |
-| #310 modes seen | |
-| Choice | patched songbird fork, or thin transport on `davey` |
-| Reason | |
+| Run date | 2026-12-07 |
+| Joins run, clean joins | 10 one-on-one joins: all decoded syn's audio with no errors, all sent the clip, and syn heard it each time. The pass rule's mid-call joiner clause was not run (see Scope). |
+| #310 modes seen | Send stall before ready and receive stall, both caused by transition 0 never being applied. Fixed in the fork (see Fork-only changes). Neither showed again after the fix. |
+| Choice | Patched songbird fork |
+| Reason | The one failure was a fix of a few lines in the fork. Owning a transport on `davey` would cost far more than carrying it. |
 
-Choose the fork if ten of ten joins are clean. If any #310 mode hits, record which one and weigh the cost of carrying the fork against the cost of owning a transport. Receipts that fail only at `heard_by_human` point at the send path. Receipts that fail at `decoded_frames` point at the receive path. Either result is data for the choice.
+Scope. syn's call (2026-12-07): the work targets one person talking to a construct, so one-on-one evidence is enough to build on. A member joining a call of three or more partway through (the MLS Append path, #310's third mode) is not tested. If it fails in use, the probe reproduces it and #889 adds a scripted joiner.
+
+Earlier smoke runs (2026-12-06) did show a call of three working with the fork before the fix: DAVE was ready in 849 ms, and audio decoded.
