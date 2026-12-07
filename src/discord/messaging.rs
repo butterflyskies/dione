@@ -7,9 +7,7 @@ pub(crate) mod search;
 mod types;
 use crate::{
     config::{ChunkMode, DmPolicy, LoadedConfig},
-    contradictionary::{
-        Action, AutoRewrite, AutoRewritten, BlockOutcome, DiaryRecord, append_diary_record,
-    },
+    contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, Coordinator},
     discord::{chunk, chunk_preserving_fences_with_context, events::NotificationEvent},
     evidence::{
@@ -21,9 +19,10 @@ use crate::{
     no_rly::{
         consent::{
             ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
-            Released, Rephrased, Replacement, ReplyRequest, SlackReplyRequest,
+            Released, Rephrased, ReplyRequest,
         },
-        judge::{AlwaysClear, OutboundJudge, Verdict},
+        judge::{OutboundJudge, Verdict},
+        outbound::{Consent, Landed, due},
         queue::HoldHandle,
     },
     pre_send::{
@@ -44,7 +43,7 @@ use serenity::{
         id::{ChannelId, MessageId, UserId},
     },
 };
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 pub use types::{
     DeliveryReceipt, DmDeliveryRoute, DmOutcome, LinkPreviews, MessagingError, MessagingErrorKind,
@@ -374,8 +373,6 @@ pub struct MessagingCtx {
     pub no_rly: Arc<ConsentGate>,
     pub event_tx: Option<mpsc::Sender<NotificationEvent>>,
     pub ingress_ledger: Arc<IngressLedger>,
-    /// Sends Slack replies the consent gate held, on release or rephrase.
-    slack: Option<Arc<crate::slack::SlackBridge>>,
 }
 
 impl MessagingCtx {
@@ -403,14 +400,12 @@ impl MessagingCtx {
             no_rly,
             event_tx: None,
             ingress_ledger,
-            slack: None,
         }
     }
 
-    /// Lets release and rephrase send Slack replies the consent gate held.
-    pub(crate) fn with_slack(mut self, slack: Option<Arc<crate::slack::SlackBridge>>) -> Self {
-        self.slack = slack;
-        self
+    /// Consent holds and diary records under this context's configuration.
+    pub(crate) fn consent(&self) -> Consent<'_> {
+        Consent::new(&self.no_rly, &self.config, &self.state_dir)
     }
 
     #[cfg(test)]
@@ -1055,7 +1050,9 @@ async fn deliver_prepared_text(
     // A rewritten send owes its `auto` records alongside the usual send-side
     // ones, all written once every chunk lands.
     let pending_diary_records = match auto {
-        Some(auto) => auto_send_records(ctx, &auto.rewrites, &auto.written, &content),
+        Some(auto) => ctx
+            .consent()
+            .rewrite_records(&auto.rewrites, &auto.written, &content),
         None => Vec::new(),
     };
     let request = ReplyRequest {
@@ -1076,26 +1073,7 @@ async fn deliver_prepared_text(
         {
             return Err(MessagingErrorKind::SentexCannotBeHeld.into());
         }
-        let ticket = ctx
-            .no_rly
-            .bounce(
-                request,
-                reason,
-                ctx.config.no_rly_hold_ttl(),
-                ctx.config.no_rly_max_pending(),
-                Instant::now(),
-            )
-            .await;
-        tracing::info!(
-            channel = %channel_id,
-            handle = %ticket.handle,
-            reason = %ticket.reason,
-            "contradictionary held outbound message"
-        );
-        // Record the hold in the durable diary — the gate firing is an
-        // evaluation, and every evaluation is recorded.
-        let pattern = ticket.reason.to_string();
-        append_diary_records(ctx, &[DiaryRecord::held_now(&pattern, &content)]);
+        let ticket = ctx.consent().hold(request, reason).await;
         return Ok(ReplyOutcome::Held(ticket));
     }
 
@@ -1138,12 +1116,8 @@ async fn deliver_prepared_text(
             if let Some(ref_id) = claimed {
                 report_reply_done(ctx, channel_id, ref_id, failure.sent.first()).await;
             }
-            let auto_records = failure
-                .diary
-                .into_iter()
-                .filter(|record| record.action == Action::Auto)
-                .collect::<Vec<_>>();
-            append_diary_records(ctx, &auto_records);
+            ctx.consent()
+                .record(&due(failure.diary, Landed::PartAbandoned));
             Ok(ReplyOutcome::PartiallyDelivered(PartialReceipt {
                 sent: failure.sent,
                 cause: failure.cause,
@@ -1188,56 +1162,6 @@ fn apply_auto_rewrites(ctx: &MessagingCtx, content: &str) -> Option<AutoRewritte
         .and_then(|contradictionary| contradictionary.apply_auto(content))
 }
 
-/// The diary records a rewritten send owes once it lands: one
-/// `action: "auto"` record per rewrite, then the send-side records for the
-/// sent text (see [`send_side_records`]). Carried as the request's
-/// `pending_diary_records`, which take the place of the send-side scan.
-fn auto_send_records(
-    ctx: &MessagingCtx,
-    rewrites: &[AutoRewrite],
-    written: &str,
-    sent: &str,
-) -> Vec<DiaryRecord> {
-    let mut records: Vec<DiaryRecord> = rewrites
-        .iter()
-        .map(|rewrite| DiaryRecord::auto_now(rewrite, written, sent))
-        .collect();
-    if let Some(ref contradictionary) = ctx.config.contradictionary {
-        records.extend(contradictionary.sent_records(sent));
-    }
-    records
-}
-
-/// The records a send of `content` owes the diary once every chunk lands:
-/// its `log`/`celebrate` hits, and the override when a held block is
-/// released.
-fn send_side_records(
-    contradictionary: &crate::contradictionary::Contradictionary,
-    hits: &[crate::contradictionary::Hit],
-    content: &str,
-) -> Vec<DiaryRecord> {
-    match contradictionary.evaluate_block(hits, content, true) {
-        BlockOutcome::Clear => Vec::new(),
-        BlockOutcome::Overridden(records) | BlockOutcome::Recorded(records) => records,
-        BlockOutcome::Rejected { .. } => {
-            // Should not happen with `no_rly` set — the judge already ruled.
-            Vec::new()
-        }
-    }
-}
-
-fn append_diary_records(ctx: &MessagingCtx, records: &[DiaryRecord]) {
-    for record in records {
-        if let Err(e) = append_diary_record(ctx.state_dir.as_std_path(), record) {
-            tracing::warn!(
-                error = %e,
-                action = ?record.action,
-                "failed to append contradictionary record to diary"
-            );
-        }
-    }
-}
-
 /// Send one [`ReplyRequest`] to Discord: typing indicator, chunking, reply
 /// threading, and post-send celebrate self-reacts. This is the path
 /// shared by judged sends and by release/rephrase — the outbound channel
@@ -1268,18 +1192,10 @@ async fn deliver_reply(
         .map(|c| c.check(content))
         .unwrap_or_default();
 
-    let pending_diary_records = if !request.pending_diary_records.is_empty() {
-        request.pending_diary_records.clone()
-    } else if let Some(ref contradictionary) = ctx.config.contradictionary {
-        // Hold send-side records until every chunk succeeds. Quiet tiers
-        // describe published text, and an override is only a crossing after
-        // publication. A partial delivery is intentionally not represented as
-        // a successful full-message record; a retry evaluates its remainder
-        // independently.
-        send_side_records(contradictionary, &contradictionary_hits, content)
-    } else {
-        Vec::new()
-    };
+    // Hold the records the send owes until every chunk succeeds (see
+    // `no_rly::outbound::due`). Quiet tiers describe published text, and an
+    // override is only a crossing after publication.
+    let pending_diary_records = ctx.consent().owed(&request.pending_diary_records, content);
 
     if !contradictionary_hits.is_empty() {
         let patterns: Vec<&str> = contradictionary_hits
@@ -1407,7 +1323,8 @@ async fn deliver_reply(
                 "contradictionary block override delivered"
             );
         }
-        append_diary_records(ctx, &pending_diary_records);
+        ctx.consent()
+            .record(&due(pending_diary_records, Landed::All));
     }
 
     // ── Contradictionary post-send: self-react on celebrate hits ───
@@ -1448,77 +1365,47 @@ impl DeliverReply for MessagingCtx {
     async fn deliver(&self, request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
         deliver_reply(self, request).await
     }
-
-    async fn deliver_slack(
-        &self,
-        request: &SlackReplyRequest,
-    ) -> Result<crate::slack::runtime::SlackReplyReceipt, DeliveryCause> {
-        let Some(slack) = &self.slack else {
-            return Err(DeliveryCause::SlackUnavailable);
-        };
-        let receipt = match &request.resume {
-            None => slack.reply(&request.handle, &request.content).await,
-            Some(resume) => {
-                slack
-                    .resume_reply(
-                        &request.handle,
-                        resume.posted.clone(),
-                        resume.chunks.clone(),
-                    )
-                    .await
-            }
-        }
-        .map_err(|error| DeliveryCause::Slack(Box::new(error)))?;
-        // As on Discord: a complete send writes what it owes, a partial one
-        // only its `auto` records, and the send that finishes a partial one
-        // the rest.
-        let owed = if !request.pending_diary_records.is_empty() {
-            request.pending_diary_records.clone()
-        } else {
-            self.config
-                .contradictionary
-                .as_ref()
-                .map(|contradictionary| contradictionary.sent_records(&request.content))
-                .unwrap_or_default()
-        };
-        let (partial, resumed) = (receipt.unsent.is_some(), request.resume.is_some());
-        let records: Vec<_> = owed
-            .into_iter()
-            .filter(|record| {
-                let auto = record.action == Action::Auto;
-                match (partial, resumed) {
-                    (false, false) => true,
-                    (true, false) => auto,
-                    (false, true) => !auto,
-                    (true, true) => false,
-                }
-            })
-            .collect();
-        append_diary_records(self, &records);
-        Ok(receipt)
-    }
 }
 
 // ── no_rly (release) and rephrase ────────────────────────────────────────────
 
-/// The `no_rly` tool: release a held message, sending the byte-identical
-/// queued text. The handle dies on success; a failed send leaves it live
-/// until expiry.
+/// The `no_rly` tool on Discord: release a held message, sending the
+/// byte-identical queued text. The handle dies on success; a failed send
+/// leaves it live until expiry.
 pub async fn release_held(
     ctx: &MessagingCtx,
     handle: &HoldHandle,
 ) -> Result<Released, RejectedHandle> {
-    let released = ctx.no_rly.release(ctx, handle, Instant::now()).await?;
-    tracing::info!(%handle, latency_ms = released.latency_ms, "no_rly released held message");
-    Ok(released)
+    release_held_through(ctx, ctx, handle).await
 }
 
-/// The `rephrase` tool: replace a held message's text. The replacement is
-/// re-judged — a clean verdict sends it (and journals the original, reason,
-/// and replacement as a triple); a re-bounce mints a new handle chained to
-/// the dead one.
+/// The `no_rly` tool: release a held message through `deliver`, which sends
+/// it to the platform it belongs to.
+pub(crate) async fn release_held_through<D: DeliverReply>(
+    ctx: &MessagingCtx,
+    deliver: &D,
+    handle: &HoldHandle,
+) -> Result<Released, RejectedHandle> {
+    ctx.consent().release(deliver, handle).await
+}
+
+/// The `rephrase` tool on Discord: replace a held message's text. The
+/// replacement is re-judged — a clean verdict sends it (and journals the
+/// original, reason, and replacement as a triple); a re-bounce mints a new
+/// handle chained to the dead one.
 pub async fn rephrase_held(
     ctx: &MessagingCtx,
+    handle: &HoldHandle,
+    content: &str,
+) -> Result<Report<Rephrased>, MessagingError> {
+    rephrase_held_through(ctx, ctx, handle, content).await
+}
+
+/// The `rephrase` tool: replace a held message's text, sending a clean
+/// replacement through `deliver` to the platform it belongs to.
+pub(crate) async fn rephrase_held_through<D: DeliverReply>(
+    ctx: &MessagingCtx,
+    deliver: &D,
     handle: &HoldHandle,
     content: &str,
 ) -> Result<Report<Rephrased>, MessagingError> {
@@ -1529,59 +1416,15 @@ pub async fn rephrase_held(
         return Err(MessagingErrorKind::EmptyRephrase.into());
     }
     reject_raw_sentex_locators(content)?;
-    let auto = apply_auto_rewrites(ctx, content);
-    let (replacement, auto_rewrites) = match auto {
-        Some(ref rewritten) => (
-            Replacement {
-                written: content,
-                send: &rewritten.content,
-                diary_records: auto_send_records(
-                    ctx,
-                    &rewritten.rewrites,
-                    content,
-                    &rewritten.content,
-                ),
-            },
-            rewritten.rewrites.as_slice(),
-        ),
-        None => (Replacement::from(content), &[][..]),
-    };
-    let ttl = ctx.config.no_rly_hold_ttl();
-    let now = Instant::now();
-
-    // A config reload can disable the contradictionary while a handle is in
-    // flight; the replacement then goes out unjudged rather than stranding.
-    let judge: &dyn OutboundJudge = match ctx.config.contradictionary {
-        Some(ref judge) => judge.as_ref(),
-        None => &AlwaysClear,
-    };
-    let result = ctx
-        .no_rly
-        .rephrase(ctx, judge, handle, replacement, ttl, now)
-        .await;
-
-    match result {
-        Ok(outcome) => {
-            match &outcome {
-                Rephrased::Sent { .. } => {
-                    tracing::info!(%handle, "rephrase sent replacement for held message")
-                }
-                Rephrased::ReBounced(ticket) => {
-                    tracing::info!(old_handle = %handle, new_handle = %ticket.handle, reason = %ticket.reason, "rephrase bounced again; chained new handle");
-                    append_diary_records(
-                        ctx,
-                        &[DiaryRecord::held_now(&ticket.reason.to_string(), content)],
-                    );
-                }
-            }
-            Ok(Report {
-                outcome,
-                auto_rewrites: auto_rewrites.to_vec(),
-            })
-        }
+    let report = ctx.consent().rephrase(deliver, handle, content).await;
+    match report.result {
+        Ok(outcome) => Ok(Report {
+            outcome,
+            auto_rewrites: report.auto_rewrites,
+        }),
         Err(error) => Err(MessagingError {
             kind: MessagingErrorKind::Handle(error),
-            auto_rewrites: auto_rewrites.to_vec(),
+            auto_rewrites: report.auto_rewrites,
         }),
     }
 }

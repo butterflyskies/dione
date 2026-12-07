@@ -180,7 +180,7 @@ Its continuation hint measures raw Discord result groups before filtering.
 The [Discord search adapter](src/discord/search_wire.rs) preserves argument parsing and
 response formatting, including the separate argument and tool-result errors.
 
-[Discord access requests](src/discord/access.rs) own complete listing, approval,
+[Access requests](src/access.rs) for Discord and Slack own complete listing, approval,
 and denial operations. Private receipts reuse configuration durability to describe
 approval outcomes. Unknown durability retains the pending request for retry.
 Queue persistence remains best effort, so durable configuration does not prove
@@ -212,6 +212,8 @@ mode. Observe records findings without changing or stopping output. Separately,
 the [no_rly consent gate](src/no_rly/consent.rs) can hold rejected message text
 for an explicit release or rephrase. Its pending handles are in memory, while
 resolved outcomes go to the journal. These are different mechanisms.
+[no_rly/outbound.rs](src/no_rly/outbound.rs) is the platform-independent owner
+that Discord and Slack both hold, release, and write diary records through.
 
 [permissions.rs](src/permissions.rs) relays Claude Code permission requests to
 configured Discord admins. Permission button responses are separate from

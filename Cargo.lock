@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "dione"
-version = "0.90.1"
+version = "0.91.0"
 dependencies = [
  "aho-corasick",
  "arc-swap",

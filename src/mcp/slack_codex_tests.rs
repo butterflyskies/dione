@@ -86,7 +86,7 @@ async fn slack_mention_reaches_bound_codex_resident_and_replies_in_thread() {
     assert_eq!(meta["is_admin"], false);
     let handle = SlackReplyHandle::parse(meta["reply_handle"].as_str().unwrap()).unwrap();
     let receipt = bridge.reply(&handle, "on it").await.unwrap();
-    assert_eq!(receipt.message_ts.as_str(), "1700000099.000900");
+    assert_eq!(receipt.message_ts().as_str(), "1700000099.000900");
     assert_eq!(
         slack.posts(),
         [(
