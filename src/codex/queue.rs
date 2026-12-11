@@ -2,20 +2,23 @@
 use super::{
     AttentionInvalidation, AttentionInvalidationResult, CodexQueueError, CodexThreadId, ConsumerId,
     ConsumerRegistrationResult, DeliveryToken, HandoffResult, LeasedEvent, LegacyDiscordScope,
-    LiveQueueError, MAX_ATTENTION_DEFER, MAX_CONSUMER_TTL, MAX_LEASE, MAX_WAIT,
+    LiveQueueError, LiveQueueErrorKind, MAX_ATTENTION_DEFER, MAX_CONSUMER_TTL, MAX_LEASE, MAX_WAIT,
     MIN_ATTENTION_DEFER, QueueStatus,
     queue_codec::{LegacyPayload, LegacyQueueCodec, LegacyReplayIdentity},
 };
 use crate::{
-    delivery::ProviderEventKey,
+    delivery::{
+        Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
+    },
     durable::{
-        self, Admission, AdmissionOutcome, DurableQueue, EndpointId, QueueErrorKind, QueueOptions,
+        self, AdmissionOutcome, DurableQueue, EndpointId, QueueErrorKind, QueueOptions,
         ResidentHandle,
     },
 };
 use camino::Utf8Path;
 use chrono::TimeDelta;
-use serde_json::Value;
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -110,24 +113,37 @@ impl CodexEventQueue {
                 let replay_key = LegacyReplayIdentity::from_payload(&value);
                 let payload = LegacyPayload::new(value, &scope)?;
                 let deferrable = payload.attention().is_some();
-                Ok(Admission {
+                Ok(durable::Admission {
                     payload,
                     replay_key,
                     deferrable,
+                    deliver_after: None,
                 })
             })
             .await
     }
+    #[cfg(test)]
     pub(crate) async fn enqueue_live(
         &self,
         value: Value,
         key: ProviderEventKey,
+    ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
+        self.enqueue_live_after(value, key, None).await
+    }
+    /// Like [`Self::enqueue_live`], holding the event from the thread until
+    /// `deliver_after`.
+    pub(crate) async fn enqueue_live_after(
+        &self,
+        value: Value,
+        key: ProviderEventKey,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
         let scope = self.scope.clone();
         match self
             .inner
             .enqueue_resident_with::<LiveQueueError>(
                 Some(LegacyReplayIdentity::Provider(key)),
+                deliver_after,
                 move || {
                     let payload = LegacyPayload::new(value, &scope)?;
                     let deferrable = payload.attention().is_some();
@@ -388,5 +404,51 @@ impl CodexBindingController {
             .bind_and_publish(thread.map(endpoint).transpose()?, binding.clone())
             .await
             .map_err(Into::into)
+    }
+}
+
+/// Codex stores each resident event as its rendered channel notification, so
+/// `codex-inbox.json` keeps the shape it had before the shared contract.
+impl ResidentInbox for CodexEventQueue {
+    fn admit(
+        &self,
+        event: InboxEvent,
+        deliver_after: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> BoxFuture<'_, Result<Admission, InboxError>> {
+        Box::pin(async move {
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel",
+                "params": { "content": event.content(), "meta": event.meta() },
+            });
+            admission(
+                self.enqueue_live_after(notification, event.key().clone(), deliver_after)
+                    .await,
+            )
+        })
+    }
+}
+
+/// Maps one Codex live admission onto the shared facts, keeping the cause.
+pub(super) fn admission(
+    result: Result<LiveAdmissionOutcome, LiveQueueError>,
+) -> Result<Admission, InboxError> {
+    match result {
+        Ok(LiveAdmissionOutcome::Committed) => Ok(Admission::Committed),
+        Ok(LiveAdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
+        Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(error)) => {
+            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
+        }
+        Ok(LiveAdmissionOutcome::CompletionUnknown(error)) => {
+            Ok(Admission::CompletionUnknown(Box::new(error)))
+        }
+        Err(error) => {
+            let kind = match &error.kind {
+                LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
+                LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,
+                LiveQueueErrorKind::Queue(_) => InboxErrorKind::Storage,
+            };
+            Err(InboxError::new(kind, error))
+        }
     }
 }

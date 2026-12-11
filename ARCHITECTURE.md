@@ -2,8 +2,9 @@
 
 Dione is a Rust communication bridge for Claude Code, Codex, and Oh My Pi.
 The agent host owns generative inference and conversation state. Dione owns
-Discord access policy, event delivery, and MCP tools. Optional Teams ingress
-and event-bound replies support Codex and saved Oh My Pi sessions.
+Discord, Slack, and Teams access policy, event delivery, and MCP tools.
+Optional Slack and Teams ingress and event-bound replies support Claude Code,
+Codex, and saved Oh My Pi sessions.
 
 This map describes the implementation assembled by [startup.rs](src/startup.rs).
 The executable [main.rs](src/main.rs) installs error reporting and calls the
@@ -59,6 +60,15 @@ direct attention policy and exposes ordinary tools without Claude permission
 relay. Generic Discord notifications have no durable inbox, acknowledgment,
 or replay guarantee.
 
+Optional [Slack ingress](src/slack/runtime.rs) holds one Socket Mode
+connection, applies the [default-deny policy](src/slack/event.rs), and hands
+each admitted message to the same Claude Code, Codex, or OMP inbox as Teams. Slack and Teams
+build one shared event and hosts store it, through the
+[resident inbox](src/delivery.rs) contract; neither side names the other. See
+the [resident inbox design](docs/design/resident-inbox.md). Slack reply handles
+are sealed with a state-directory key and carry their destination; see
+[Slack](docs/slack.md).
+
 Optional Teams ingress uses the [OMP session owner](src/harness/omp_session.rs)
 with a durable inbox and private Unix controls. The
 [Teams extension bridge](extensions/oh-my-pi/teams.ts) binds an exact saved main
@@ -75,7 +85,12 @@ initial binding, the queue, and the existing reconnect worker. Its delivery
 cancellation remains independent while process ingress and replies drain.
 Shutdown joins the worker before releasing the retained connection.
 
-In Claude Code mode, accepted events become channel notifications on stdout.
+In Claude Code mode, accepted Discord events become channel notifications on
+stdout. With Slack or Teams enabled, the
+[Claude inbox](src/harness/claude_inbox.rs) stores their events in
+`claude-inbox.json` and writes them to stdout after `notifications/initialized`.
+It settles each event once the write succeeds, because Claude Code does not
+acknowledge channel notifications.
 In Codex mode, the notification sink writes events to the local inbox.
 [app_server.rs](src/codex/app_server.rs) leases events and sends them to an
 explicit thread through a WebSocket over the local app-server Unix socket.
@@ -165,7 +180,7 @@ Its continuation hint measures raw Discord result groups before filtering.
 The [Discord search adapter](src/discord/search_wire.rs) preserves argument parsing and
 response formatting, including the separate argument and tool-result errors.
 
-[Discord access requests](src/discord/access.rs) own complete listing, approval,
+[Access requests](src/access.rs) for Discord and Slack own complete listing, approval,
 and denial operations. Private receipts reuse configuration durability to describe
 approval outcomes. Unknown durability retains the pending request for retry.
 Queue persistence remains best effort, so durable configuration does not prove
@@ -197,6 +212,8 @@ mode. Observe records findings without changing or stopping output. Separately,
 the [no_rly consent gate](src/no_rly/consent.rs) can hold rejected message text
 for an explicit release or rephrase. Its pending handles are in memory, while
 resolved outcomes go to the journal. These are different mechanisms.
+[no_rly/outbound.rs](src/no_rly/outbound.rs) is the platform-independent owner
+that Discord and Slack both hold, release, and write diary records through.
 
 [permissions.rs](src/permissions.rs) relays Claude Code permission requests to
 configured Discord admins. Permission button responses are separate from
@@ -225,6 +242,9 @@ not imply that all writes have the same durability guarantee.
 |-------|--------------------------|
 | Configuration | [ConfigRuntime](src/config.rs) serializes mutations and publishes immutable snapshots through ArcSwap. TOML, last-known-good, and quarantine files support recovery. [ConfigStore](src/config_store.rs) edits TOML without owning persistence. |
 | Access requests | [AccessQueue](src/queue.rs) keeps requests in memory and writes `queue.json` through a temporary file and rename. Persistence errors are logged after memory changes. |
+| Claude Code delivery | [ClaudeInbox](src/harness/claude_inbox.rs) stores Slack and Teams events in `claude-inbox.json` on the shared [durable owner](src/durable/queue.rs) and holds `claude-inbox.lock` for its lifetime. |
+| OMP delivery | The [OMP session owner](src/harness/omp_session.rs) stores Slack and Teams events in `omp-inbox.json` (version 2; version 1 still loads) and holds `omp-inbox.lock` for its lifetime. |
+| Slack | [SlackReplyKey](src/slack/reply_handle.rs) keeps the reply-handle key in `slack-reply.key` (mode 0600, linked into place after a synchronized write). [SlackThreads](src/slack/threads.rs) keeps the threads Dione posted in, `slack-threads.json`, through a temporary file and rename. Slack access requests share `queue.json`. |
 | Codex delivery | [CodexEventQueue](src/codex/queue.rs) adapts the shared [durable owner](src/durable/queue.rs); its [legacy codec](src/codex/queue_codec.rs) preserves pending events, leases, consumers, and bindings in `codex-inbox.json`. The [store](src/durable/store.rs) holds `codex-inbox.lock` for its lifetime to exclude a second owner. |
 | Guild mutes | [MuteStore](src/mute_store.rs) rebuilds state from `guild_mute_receipts.jsonl`. Receipt append precedes snapshot publication. |
 | Attention | [AttentionRuntime](src/attention/runtime.rs) uses `attention/records.json` through the [attention store](src/attention/store.rs), plus `attention-status.json` for health reporting. |
@@ -265,15 +285,17 @@ describe the repository's code-change checks.
 ## Task ownership and shutdown limits
 
 [startup.rs](src/startup.rs) retains handles for Discord, MCP, Teams ingress,
-resident control, and mute expiry. The running harness session owns the Codex
-delivery worker or optional OMP Teams session actor. Config watching, trace forwarding, coordination
+Slack Socket Mode, resident control, and mute expiry. The running harness
+session owns the Claude inbox pump, the Codex delivery worker, or the OMP
+session actor. Config watching, trace forwarding, coordination
 forwarding, and access-request pruning also run as background tasks.
 The trace channel is bounded by [tracing_channel.rs](src/tracing_channel.rs).
 
 SIGINT, SIGTERM, or internal cancellation starts shutdown. Startup cancels the
-shared token, aborts Discord and mute expiry, joins Teams ingress, resident
-control, and MCP, then drains accepted Teams replies. The harness session
-then cancels and joins delivery before releasing its retained connection.
+shared token, aborts Discord and mute expiry, joins Teams ingress, Slack
+Socket Mode, resident control, and MCP, then drains accepted Teams and Slack
+replies. The harness session then cancels and joins delivery, including the
+Claude inbox pump, before releasing its retained connection.
 These outer joins have no deadline. MCP separately gives its notification and consent sweep tasks
 500 milliseconds each. The notification task attempts a final buffer flush;
 the consent sweeper resolves pending holds as expired.

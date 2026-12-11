@@ -6,6 +6,7 @@ use crate::{
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
     pre_send::ConstructId,
+    slack::{SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
 };
@@ -106,6 +107,231 @@ pub struct TeamsConfig {
     pub allowed_conversations: BTreeSet<ConversationId>,
 }
 
+/// Slack access policy; tokens remain in the environment.
+///
+/// Every list starts empty, which denies every Slack sender.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields, try_from = "RawSlackConfig")]
+pub struct SlackConfig {
+    /// Channels where a mention of the bot is answered.
+    allowed_channels: BTreeSet<SlackChannelId>,
+    /// Allowed channels where every message from an allowed user is answered, mentioned or not.
+    free_response_channels: BTreeSet<SlackChannelId>,
+    /// Users who may be the DM user, and bots and external senders answered
+    /// in allowed channels. Bots are listed by their Slack user ID.
+    allowed_users: BTreeSet<SlackUserId>,
+    /// Users treated as allowed users, marked as admins to the host.
+    admins: BTreeSet<SlackUserId>,
+    /// Allowed users and admins whose DMs are answered. Unset, every one of them.
+    direct_message_users: Option<BTreeSet<SlackUserId>>,
+    /// What happens to a DM from anyone but the DM user, with Discord's
+    /// `access.dm_policy` values. `disabled` also turns off the DM user's DMs.
+    dm_policy: DmPolicy,
+    /// Senders never answered, whatever the other lists say.
+    ignore_from: BTreeSet<SlackUserId>,
+    /// Per-channel sender lists, as `[[channels]]` gives Discord.
+    channels: Vec<SlackChannelConfig>,
+    /// Whether Slack Connect channels and external senders can be answered.
+    external_users: SlackExternalUsers,
+    /// Largest reply chunk in bytes, as `[delivery] text_chunk_limit` is for
+    /// Discord. Unset, Slack's 40000.
+    text_chunk_limit: Option<usize>,
+    /// How a long reply splits, as `[delivery] chunk_mode` is for Discord.
+    chunk_mode: ChunkMode,
+}
+
+/// Slack's limit on one message, which also caps `[slack] text_chunk_limit`.
+pub const SLACK_MAX_CHUNK: usize = 40_000;
+
+/// One `[[slack.channels]]` entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackChannelConfig {
+    /// The allowed channel this entry narrows.
+    pub id: SlackChannelId,
+    /// When not empty, the only senders this channel answers, people and bots
+    /// alike, whether or not `allowed_users` lists them.
+    #[serde(default)]
+    pub allow_from: BTreeSet<SlackUserId>,
+    /// Coalescing delay for this channel's events, overriding
+    /// `[delivery] delivery_delay_ms`, as a Discord `[[channels]]` entry's does.
+    #[serde(default)]
+    pub delivery_delay_ms: Option<u64>,
+}
+
+/// `[slack]` as written, before the subset checks.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawSlackConfig {
+    allowed_channels: BTreeSet<SlackChannelId>,
+    free_response_channels: BTreeSet<SlackChannelId>,
+    allowed_users: BTreeSet<SlackUserId>,
+    admins: BTreeSet<SlackUserId>,
+    direct_message_users: Option<BTreeSet<SlackUserId>>,
+    dm_policy: DmPolicy,
+    ignore_from: BTreeSet<SlackUserId>,
+    channels: Vec<SlackChannelConfig>,
+    external_users: SlackExternalUsers,
+    text_chunk_limit: Option<usize>,
+    chunk_mode: ChunkMode,
+}
+
+/// Why `[slack]` was refused.
+#[derive(Debug, Error)]
+pub enum SlackConfigError {
+    /// A free-response channel is not an allowed channel.
+    #[error("slack.free_response_channels lists {0}, which is not in slack.allowed_channels")]
+    FreeResponseChannelNotAllowed(SlackChannelId),
+    /// A DM user is neither an allowed user nor an admin.
+    #[error(
+        "slack.direct_message_users lists {0}, which is not in slack.allowed_users or slack.admins"
+    )]
+    DirectMessageUserNotAllowed(SlackUserId),
+    /// `text_chunk_limit` is outside Slack's message size.
+    #[error("slack.text_chunk_limit is {0}; it must be between 1 and {SLACK_MAX_CHUNK}")]
+    TextChunkLimit(usize),
+    /// A `[[slack.channels]]` entry names a channel that is not allowed.
+    #[error("slack.channels lists {0}, which is not in slack.allowed_channels")]
+    ChannelNotAllowed(SlackChannelId),
+    /// Two `[[slack.channels]]` entries name one channel.
+    #[error("slack.channels lists {0} twice")]
+    DuplicateChannel(SlackChannelId),
+}
+
+impl TryFrom<RawSlackConfig> for SlackConfig {
+    type Error = SlackConfigError;
+
+    fn try_from(raw: RawSlackConfig) -> Result<Self, SlackConfigError> {
+        if let Some(channel) = raw
+            .free_response_channels
+            .difference(&raw.allowed_channels)
+            .next()
+        {
+            return Err(SlackConfigError::FreeResponseChannelNotAllowed(
+                channel.clone(),
+            ));
+        }
+        let sender =
+            |user: &SlackUserId| raw.allowed_users.contains(user) || raw.admins.contains(user);
+        if let Some(user) = raw
+            .direct_message_users
+            .iter()
+            .flatten()
+            .find(|user| !sender(user))
+        {
+            return Err(SlackConfigError::DirectMessageUserNotAllowed(user.clone()));
+        }
+        if let Some(limit) = raw.text_chunk_limit
+            && !(1..=SLACK_MAX_CHUNK).contains(&limit)
+        {
+            return Err(SlackConfigError::TextChunkLimit(limit));
+        }
+        let mut seen = BTreeSet::new();
+        for channel in &raw.channels {
+            if !raw.allowed_channels.contains(&channel.id) {
+                return Err(SlackConfigError::ChannelNotAllowed(channel.id.clone()));
+            }
+            if !seen.insert(&channel.id) {
+                return Err(SlackConfigError::DuplicateChannel(channel.id.clone()));
+            }
+        }
+        Ok(Self {
+            allowed_channels: raw.allowed_channels,
+            free_response_channels: raw.free_response_channels,
+            allowed_users: raw.allowed_users,
+            admins: raw.admins,
+            direct_message_users: raw.direct_message_users,
+            dm_policy: raw.dm_policy,
+            ignore_from: raw.ignore_from,
+            channels: raw.channels,
+            external_users: raw.external_users,
+            text_chunk_limit: raw.text_chunk_limit,
+            chunk_mode: raw.chunk_mode,
+        })
+    }
+}
+
+impl SlackConfig {
+    /// The reply chunk size in bytes.
+    pub fn text_chunk_limit(&self) -> usize {
+        self.text_chunk_limit.unwrap_or(SLACK_MAX_CHUNK)
+    }
+
+    /// How a long reply splits.
+    pub fn chunk_mode(&self) -> ChunkMode {
+        self.chunk_mode
+    }
+
+    /// The admission policy this configuration describes, without mention
+    /// patterns; [`LoadedConfig::slack_policy`] adds them.
+    ///
+    /// Every host gives one Dione process one context, so Slack DMs from two
+    /// users would share it. That configuration is refused. Only Slack DM
+    /// users are counted: Discord DMs and Teams personal chats on the same
+    /// process share that context too.
+    pub fn policy(&self) -> Result<SlackPolicy, SharedDirectMessages> {
+        let mut users = self.direct_message_users();
+        if users.len() > 1 {
+            return Err(SharedDirectMessages { users });
+        }
+        Ok(SlackPolicy {
+            allowed_channels: self.allowed_channels.clone(),
+            free_response_channels: self.free_response_channels.clone(),
+            allowed_users: self.allowed_users.clone(),
+            admins: self.admins.clone(),
+            direct_message_user: users.pop_first(),
+            dm_policy: if self.direct_messages_off() {
+                DmPolicy::Disabled
+            } else {
+                self.dm_policy
+            },
+            channel_allow_from: self
+                .channels
+                .iter()
+                .filter(|channel| !channel.allow_from.is_empty())
+                .map(|channel| (channel.id.clone(), channel.allow_from.clone()))
+                .collect(),
+            ignore_from: self.ignore_from.clone(),
+            external_users: self.external_users,
+            mention_patterns: None,
+        })
+    }
+}
+
+impl SlackConfig {
+    /// Whether DMs are off: `dm_policy = "disabled"`, or an empty
+    /// `direct_message_users`, which means the same.
+    pub fn direct_messages_off(&self) -> bool {
+        self.dm_policy == DmPolicy::Disabled
+            || self
+                .direct_message_users
+                .as_ref()
+                .is_some_and(BTreeSet::is_empty)
+    }
+
+    /// The users whose DMs this configuration admits: the listed DM users,
+    /// else every allowed user and admin, and nobody when DMs are off.
+    pub fn direct_message_users(&self) -> BTreeSet<SlackUserId> {
+        if self.direct_messages_off() {
+            return BTreeSet::new();
+        }
+        match &self.direct_message_users {
+            Some(users) => users.clone(),
+            None => self.allowed_users.union(&self.admins).cloned().collect(),
+        }
+    }
+}
+
+/// A Slack configuration that admits DMs from more than one user.
+#[derive(Debug, Error)]
+#[error(
+    "Slack DMs from {} would share this Dione process's one host context; set slack.direct_message_users to at most one user and run a separate Dione, with its own DIONE_STATE_DIR, for each other user. This limit counts Slack DM users only: Discord DMs and Teams personal chats on this Dione share the same context",
+    users.iter().map(SlackUserId::as_str).collect::<Vec<_>>().join(", ")
+)]
+pub struct SharedDirectMessages {
+    users: BTreeSet<SlackUserId>,
+}
+
 /// Top-level configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -117,6 +343,8 @@ pub struct Config {
     pub timezone: Option<String>,
     /// Teams conversation admission, applied at startup.
     pub teams: TeamsConfig,
+    /// Slack access policy, reread when the config reloads.
+    pub slack: SlackConfig,
     pub access: AccessConfig,
     pub channels: Vec<ChannelConfig>,
     pub mentions: MentionConfig,
@@ -1352,6 +1580,26 @@ impl LoadedConfig {
     /// Returns the process-monotonic generation of this exact parsed snapshot.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// How long a Slack channel's events wait before the host receives them:
+    /// the channel's `[[slack.channels]]` override, else `[delivery]`'s.
+    pub(crate) fn slack_delivery_delay_ms(&self, channel: &SlackChannelId) -> u64 {
+        self.raw
+            .slack
+            .channels
+            .iter()
+            .find(|entry| &entry.id == channel)
+            .and_then(|entry| entry.delivery_delay_ms)
+            .unwrap_or(self.raw.delivery.delivery_delay_ms)
+    }
+
+    /// The Slack admission policy, with the `[mentions]` patterns that direct
+    /// a channel message at the bot.
+    pub fn slack_policy(&self) -> Result<SlackPolicy, SharedDirectMessages> {
+        let mut policy = self.raw.slack.policy()?;
+        policy.mention_patterns = self.mention_patterns.clone();
+        Ok(policy)
     }
 
     /// O(1) check if a user is in the allowlist.
@@ -5820,5 +6068,40 @@ action = "celebrate"
         "#;
         let config: Config = toml::from_str(toml).expect("valid config");
         assert_eq!(config.bell_rings.providers[0].alias(), "personal");
+    }
+
+    #[test]
+    fn invalid_slack_sections_are_refused_with_a_typed_cause() {
+        let refused = |slack: RawSlackConfig| SlackConfig::try_from(slack).unwrap_err();
+        assert!(matches!(
+            refused(RawSlackConfig {
+                text_chunk_limit: Some(0),
+                ..RawSlackConfig::default()
+            }),
+            SlackConfigError::TextChunkLimit(0)
+        ));
+        let channel: SlackChannelId = "C1".parse().unwrap();
+        assert!(matches!(
+            refused(RawSlackConfig {
+                free_response_channels: [channel.clone()].into(),
+                ..RawSlackConfig::default()
+            }),
+            SlackConfigError::FreeResponseChannelNotAllowed(named) if named == channel
+        ));
+        let user: SlackUserId = "U1".parse().unwrap();
+        assert!(matches!(
+            refused(RawSlackConfig {
+                direct_message_users: Some([user.clone()].into()),
+                ..RawSlackConfig::default()
+            }),
+            SlackConfigError::DirectMessageUserNotAllowed(named) if named == user
+        ));
+        let config: Config = toml::from_str(
+            "[slack]
+allowed_channels = ['C1']
+text_chunk_limit = 12",
+        )
+        .unwrap();
+        assert_eq!(config.slack.text_chunk_limit(), 12);
     }
 }

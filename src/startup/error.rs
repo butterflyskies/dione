@@ -1,9 +1,10 @@
 //! Typed failures from process composition and offline commands.
 use crate::{
-    config::StartupConfigError,
+    config::{SharedDirectMessages, StartupConfigError},
     harness::HarnessSessionError,
     mcp::{RegistrationError, ToolNameError, server::ServerConstructionError},
     pre_send::PipelineError,
+    slack::{SlackApiError, SlackRuntimeError},
     teams::{edge::TeamsEdgeError, runtime::TeamsRuntimeError},
 };
 use camino::Utf8PathBuf;
@@ -90,7 +91,7 @@ pub enum StartupErrorKind {
     )]
     TeamsConversationsRequired,
     /// Teams delivery to OMP needs the private saved-session control channel.
-    #[error("--resident-control-socket is required for Teams in --mode oh-my-pi")]
+    #[error("--resident-control-socket is required for Teams or Slack in --mode oh-my-pi")]
     OmpControlRequired,
     /// The Teams tenant variable was unavailable.
     #[error("TEAMS_TENANT_ID is required when TEAMS_APP_ID is set")]
@@ -113,6 +114,24 @@ pub enum StartupErrorKind {
     /// Durable Teams reply authority could not be restored.
     #[error("failed to restore Teams reply authority")]
     TeamsRestore(#[source] TeamsRuntimeError),
+    /// Slack was enabled without its bot token.
+    #[error("SLACK_BOT_TOKEN is required when SLACK_APP_TOKEN is set")]
+    SlackBotToken(#[source] VarError),
+    /// Slack would admit DMs from several users into one host context.
+    #[error(transparent)]
+    SlackSharedDirectMessages(SharedDirectMessages),
+    /// The built-in Slack endpoint could not be parsed.
+    #[error("invalid Slack API endpoint")]
+    SlackEndpoint(#[source] url::ParseError),
+    /// The Slack HTTP client could not be built.
+    #[error("failed to build Slack HTTP client")]
+    SlackApi(#[source] SlackApiError),
+    /// The Slack installation could not be confirmed or its reply key loaded.
+    #[error("failed to start Slack")]
+    Slack(#[source] SlackRuntimeError),
+    /// The Slack ingress task failed to join.
+    #[error("Slack ingress task panicked during drain")]
+    SlackDrain(#[source] JoinError),
     /// The Discord client could not be constructed.
     #[error("failed to build Discord client")]
     Discord(#[source] Box<serenity::Error>),

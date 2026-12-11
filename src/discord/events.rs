@@ -451,7 +451,7 @@ impl EventHandler for Handler {
                     );
                     let sender_name = display_name(&msg);
                     let request = AccessRequest {
-                        user_id: sender_id,
+                        user_id: sender_id.into(),
                         username: sender_name.clone(),
                         message_preview: msg.content.clone(),
                         timestamp: chrono::Utc::now(),
@@ -2320,9 +2320,12 @@ fn is_direct_dm_transport(is_dm: bool, is_webhook: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AccessConfig, Config, DmPolicy, LoadedConfig};
-    use crate::discord::observation::{
-        DispatchOutcome, Exclusion, ObservationIngress, ObservationPolicy, RoomScope, SenderFilter,
+    use crate::{
+        config::{AccessConfig, Config, DmPolicy, LoadedConfig},
+        discord::observation::{
+            DispatchOutcome, Exclusion, ObservationIngress, ObservationPolicy, RoomScope,
+            SenderFilter,
+        },
     };
     use std::{collections::HashSet, num::NonZeroUsize};
 

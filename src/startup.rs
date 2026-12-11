@@ -7,6 +7,7 @@ use crate::{
         AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
     },
     mcp::server::DioneServer,
+    slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
     teams::{
         AdmissionPolicy, ChannelPolicy,
@@ -157,7 +158,12 @@ pub async fn run() -> Result<(), StartupError> {
         "dione starting"
     );
 
-    let token = crate::config::resolve_token(&config).ok_or(StartupErrorKind::DiscordToken)?;
+    let teams_enabled = env::var("TEAMS_APP_ID").is_ok();
+    let slack_enabled = env::var("SLACK_APP_TOKEN").is_ok();
+    let token = crate::config::resolve_token(&config);
+    if token.is_none() && !teams_enabled && !slack_enabled {
+        return Err(StartupErrorKind::DiscordToken.into());
+    }
 
     let cancel = CancellationToken::new();
     let state = Arc::new(RwLock::new(SharedState::new()));
@@ -175,10 +181,10 @@ pub async fn run() -> Result<(), StartupError> {
         crate::core::ProviderId::new("discord").map_err(StartupErrorKind::ModuleIdentity)?,
         crate::core::ModuleSlotId::new("primary").map_err(StartupErrorKind::ModuleIdentity)?,
     );
-    let teams_enabled = env::var("TEAMS_APP_ID").is_ok();
+    let resident_enabled = teams_enabled || slack_enabled;
     validate_teams_control(
         cli.mode,
-        teams_enabled,
+        resident_enabled,
         cli.resident_control_socket.as_deref(),
     )?;
     let session = cli
@@ -190,10 +196,14 @@ pub async fn run() -> Result<(), StartupError> {
                 cli.codex_thread_id,
                 crate::codex::LegacyDiscordScope::new(authority_module.clone()),
             ),
-            teams_enabled,
+            resident_enabled,
         )
         .await?;
     let teams = prepare_teams(&session, &state_dir, &config.raw.teams, |key| env::var(key)).await?;
+    let slack = prepare_slack(&session, &state_dir, &config, queue.clone(), |key| {
+        env::var(key)
+    })
+    .await?;
 
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(crate::pronouns::PronounService::new(
@@ -242,11 +252,22 @@ pub async fn run() -> Result<(), StartupError> {
         ),
     };
 
-    let mut discord_client = crate::discord::client::build_client(&token, handler)
-        .await
-        .map_err(|source| StartupErrorKind::Discord(Box::new(source)))?;
-
-    let http = discord_client.http.clone();
+    let mut discord_client = match &token {
+        Some(token) => Some(
+            crate::discord::client::build_client(token, handler)
+                .await
+                .map_err(|source| StartupErrorKind::Discord(Box::new(source)))?,
+        ),
+        None => {
+            tracing::info!("no Discord token configured; running without Discord");
+            None
+        }
+    };
+    // Without Discord this handle never sends: the Discord tools are removed below.
+    let http = discord_client.as_ref().map_or_else(
+        || Arc::new(serenity::http::Http::new("")),
+        |client| client.http.clone(),
+    );
 
     let trace_controller = TraceLevelController::new(stderr_reload_handle, channel_reload_handle);
     let server = DioneServer::new(
@@ -264,7 +285,8 @@ pub async fn run() -> Result<(), StartupError> {
     )
     .await
     .map_err(StartupErrorKind::McpServer)?
-    .with_presence(server_presence);
+    .with_presence(server_presence)
+    .with_slack(slack.clone());
 
     let running_session = session
         .start(&config.delivery, server.attention.clone(), cancel.clone())
@@ -273,8 +295,17 @@ pub async fn run() -> Result<(), StartupError> {
         let authority: Arc<dyn TeamsReplyAuthority> = prepared.bridge.clone();
         authority
     });
-    let tools =
+    let mut tools =
         crate::teams::mcp_tools(teams_reply).map_err(StartupErrorKind::ModuleToolDefinition)?;
+    tools.extend(
+        crate::slack::mcp_tools(slack.clone(), server.no_rly().clone(), &state_dir)
+            .map_err(StartupErrorKind::ModuleToolDefinition)?,
+    );
+    let server = if discord_client.is_some() {
+        server
+    } else {
+        server.without_discord_tools()
+    };
     let server = Arc::new(
         server
             .with_module_tools(tools)
@@ -297,6 +328,18 @@ pub async fn run() -> Result<(), StartupError> {
     } else {
         None
     };
+
+    let slack_handle = slack.clone().map(|bridge| {
+        let ingress_cancel = cancel.clone();
+        let shutdown_on_failure = cancel.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::slack::runtime::run_socket_mode(bridge, ingress_cancel).await
+            {
+                tracing::error!(%error, "Slack Socket Mode failed");
+                shutdown_on_failure.cancel();
+            }
+        })
+    });
 
     let resident_control_handle = if let Some(socket_path) = cli.resident_control_socket {
         let control_server = server.clone();
@@ -368,12 +411,14 @@ pub async fn run() -> Result<(), StartupError> {
         }
     });
 
-    let cancel_discord = cancel.clone();
-    let discord_handle = tokio::spawn(async move {
-        if let Err(e) = discord_client.start().await {
-            tracing::error!(error = ?e, "discord client exited with error");
-            cancel_discord.cancel();
-        }
+    let discord_handle = discord_client.take().map(|mut client| {
+        let cancel_discord = cancel.clone();
+        tokio::spawn(async move {
+            if let Err(e) = client.start().await {
+                tracing::error!(error = ?e, "discord client exited with error");
+                cancel_discord.cancel();
+            }
+        })
     });
 
     let cancel_mcp = cancel.clone();
@@ -405,14 +450,20 @@ pub async fn run() -> Result<(), StartupError> {
     cancel.cancel();
 
     expiry_handle.abort();
-    discord_handle.abort();
+    if let Some(handle) = discord_handle {
+        handle.abort();
+    }
     drain_shutdown(
         teams_handle,
+        slack_handle,
         resident_control_handle,
         mcp_handle,
         async {
             if let Some(prepared) = teams {
                 prepared.bridge.drain_replies().await;
+            }
+            if let Some(bridge) = slack {
+                bridge.drain_replies().await;
             }
         },
         running_session.shutdown(),
@@ -425,6 +476,7 @@ pub async fn run() -> Result<(), StartupError> {
 
 async fn drain_shutdown(
     teams: Option<JoinHandle<()>>,
+    slack: Option<JoinHandle<()>>,
     resident_control: Option<JoinHandle<()>>,
     mcp: JoinHandle<()>,
     replies: impl Future<Output = ()>,
@@ -432,6 +484,10 @@ async fn drain_shutdown(
 ) -> Result<(), StartupError> {
     let teams_result = match teams {
         Some(handle) => handle.await.map_err(StartupErrorKind::TeamsDrain),
+        None => Ok(()),
+    };
+    let slack_result = match slack {
+        Some(handle) => handle.await.map_err(StartupErrorKind::SlackDrain),
         None => Ok(()),
     };
     let resident_result = match resident_control {
@@ -443,7 +499,13 @@ async fn drain_shutdown(
     let session_result = session.await.map_err(StartupErrorKind::Harness);
 
     let mut outcome = Ok(());
-    for result in [teams_result, resident_result, mcp_result, session_result] {
+    for result in [
+        teams_result,
+        slack_result,
+        resident_result,
+        mcp_result,
+        session_result,
+    ] {
         if let Err(error) = result {
             if outcome.is_ok() {
                 outcome = Err(error.into());
@@ -531,10 +593,10 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
 
 fn validate_teams_control(
     mode: HarnessSelection,
-    teams_enabled: bool,
+    resident_enabled: bool,
     socket: Option<&Utf8Path>,
 ) -> Result<(), StartupError> {
-    if matches!(mode, HarnessSelection::OhMyPi) && teams_enabled && socket.is_none() {
+    if matches!(mode, HarnessSelection::OhMyPi) && resident_enabled && socket.is_none() {
         return Err(StartupErrorKind::OmpControlRequired.into());
     }
     Ok(())
@@ -554,14 +616,7 @@ async fn prepare_teams(
     if teams_config.allowed_conversations.is_empty() {
         return Err(StartupErrorKind::TeamsConversationsRequired.into());
     }
-    let delivery = match session.resident_admission()? {
-        crate::harness::ResidentAdmission::Codex(queue) => {
-            crate::composition::teams_admission::from_codex(queue)
-        }
-        crate::harness::ResidentAdmission::Omp(admission) => {
-            crate::composition::teams_admission::from_omp(admission)
-        }
-    };
+    let inbox = session.resident_inbox()?;
     let tenant_id = environment("TEAMS_TENANT_ID").map_err(StartupErrorKind::TeamsTenant)?;
     let tenant_id =
         crate::teams::TenantId::parse(tenant_id).map_err(StartupErrorKind::TeamsIdentity)?;
@@ -603,11 +658,50 @@ async fn prepare_teams(
     )
     .map_err(StartupErrorKind::TeamsEdge)?;
     let bridge = Arc::new(
-        TeamsResidentBridge::new_durable(edge, delivery, state_dir)
+        TeamsResidentBridge::new_durable(edge, inbox, state_dir)
             .await
             .map_err(StartupErrorKind::TeamsRestore)?,
     );
     Ok(Some(PreparedTeams { bridge, listen }))
+}
+
+/// Builds the Slack bridge when `SLACK_APP_TOKEN` enables Slack.
+async fn prepare_slack(
+    session: &HarnessSession,
+    state_dir: &Utf8Path,
+    config: &crate::config::LoadedConfig,
+    access: Arc<tokio::sync::Mutex<crate::queue::AccessQueue>>,
+    environment: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<Arc<SlackBridge>>, StartupError> {
+    let Ok(app_token) = environment("SLACK_APP_TOKEN") else {
+        return Ok(None);
+    };
+    let bot_token = environment("SLACK_BOT_TOKEN").map_err(StartupErrorKind::SlackBotToken)?;
+    let policy = config
+        .slack_policy()
+        .map_err(StartupErrorKind::SlackSharedDirectMessages)?;
+    let answers_nothing =
+        policy.allowed_channels.is_empty() && policy.direct_message_user.is_none();
+    let reload_dir = state_dir.to_owned();
+    let policy = SlackPolicySource::live(config, policy, move || {
+        crate::config::load_config(&reload_dir)
+    });
+    let inbox = session.resident_inbox()?;
+    if answers_nothing {
+        tracing::warn!(
+            "slack.allowed_channels is empty and no Slack DM user is configured; Dione answers no Slack messages"
+        );
+    }
+    let api = SlackApi::new(
+        SlackEndpoints::production().map_err(StartupErrorKind::SlackEndpoint)?,
+        secrecy::SecretString::from(app_token),
+        secrecy::SecretString::from(bot_token),
+    )
+    .map_err(StartupErrorKind::SlackApi)?;
+    let bridge = SlackBridge::connect(api, policy, state_dir, inbox, access)
+        .await
+        .map_err(StartupErrorKind::Slack)?;
+    Ok(Some(Arc::new(bridge)))
 }
 
 #[cfg(test)]

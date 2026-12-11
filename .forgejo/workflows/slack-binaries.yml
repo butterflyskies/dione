@@ -1,0 +1,42 @@
+name: Slack integration binaries
+
+# Each push to the slack integration branch builds the release binaries and
+# uploads them as a run artifact, so peers can try the branch before it merges
+# to main. Pull requests into slack get no Forgejo CI; their checks run
+# locally. This workflow publishes nothing outside the run and never tags.
+on:
+  push:
+    branches: [slack]
+
+concurrency:
+  group: slack-binaries
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  binaries:
+    name: Slack release binaries
+    runs-on: docker
+    timeout-minutes: 120
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master (2026-03-27)
+        with:
+          toolchain: "1.98.0"
+      - name: Build release binaries
+        run: cargo build --release --workspace --bins --locked
+      - name: Check release binary
+        run: ./target/release/dione --version
+      - name: Upload binaries
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: dione-slack-${{ forgejo.sha }}-linux-x86_64
+          path: |
+            target/release/dione
+            target/release/dione-send
+          if-no-files-found: error
+          retention-days: 30

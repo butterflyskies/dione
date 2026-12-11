@@ -1,6 +1,8 @@
 #[cfg(unix)]
 use super::SecretEnvironmentError;
-use super::{StartupErrorKind, drain_shutdown, prepare_teams, validate_teams_control};
+use super::{
+    StartupErrorKind, drain_shutdown, prepare_slack, prepare_teams, validate_teams_control,
+};
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
     HarnessSessionErrorKind,
@@ -57,7 +59,7 @@ async fn assert_shutdown_drains(fail: bool) {
         session_gate.await.unwrap();
         if fail {
             Err(HarnessSessionError {
-                kind: HarnessSessionErrorKind::TeamsUnavailable,
+                kind: HarnessSessionErrorKind::ResidentUnavailable,
             })
         } else {
             Ok(())
@@ -65,6 +67,7 @@ async fn assert_shutdown_drains(fail: bool) {
     };
     let mut drain = tokio::spawn(drain_shutdown(
         Some(teams),
+        None,
         Some(resident),
         mcp,
         replies,
@@ -201,7 +204,7 @@ async fn startup_teams_capability_precedes_required_environment() {
     assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
     assert_eq!(
         error.to_string(),
-        "resident Teams ingress requires a prepared Codex or OMP session"
+        "resident Teams or Slack ingress requires a prepared Codex or OMP session"
     );
 }
 
@@ -413,4 +416,250 @@ fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
         )
         .is_ok()
     );
+}
+
+#[tokio::test]
+async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident_harness() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+    let config = crate::config::LoadedConfig::from_raw(crate::config::Config::default());
+    let absent = prepare_slack(
+        &HarnessSession::claude(),
+        &state,
+        &config,
+        crate::slack::test_support::access_queue(&state),
+        |key| {
+            assert_eq!(key, "SLACK_APP_TOKEN");
+            Err(VarError::NotPresent)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(absent.is_none());
+    let values = BTreeMap::from([("SLACK_APP_TOKEN", "xapp-test")]);
+    let missing = prepare_slack(
+        &HarnessSession::claude(),
+        &state,
+        &config,
+        crate::slack::test_support::access_queue(&state),
+        |key| environment(&values, key),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(missing.kind, StartupErrorKind::SlackBotToken(_)));
+    let values = BTreeMap::from([
+        ("SLACK_APP_TOKEN", "xapp-test"),
+        ("SLACK_BOT_TOKEN", "xoxb-test"),
+    ]);
+    let unsupported = prepare_slack(
+        &HarnessSession::claude(),
+        &state,
+        &config,
+        crate::slack::test_support::access_queue(&state),
+        |key| environment(&values, key),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(unsupported.kind, StartupErrorKind::Harness(_)));
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+}
+
+#[test]
+fn slack_free_response_channels_must_be_allowed_channels() {
+    let config: crate::config::Config =
+        toml::from_str("[slack]\nallowed_channels = ['C1', 'C2']\nfree_response_channels = ['C2']")
+            .unwrap();
+    assert_eq!(
+        config.slack.policy().unwrap().free_response_channels,
+        ["C2".parse().unwrap()].into()
+    );
+    let error = toml::from_str::<crate::config::Config>(
+        "[slack]\nallowed_channels = ['C1']\nfree_response_channels = ['C9']",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("C9"), "{error}");
+}
+
+#[tokio::test]
+async fn startup_refuses_slack_dms_from_two_users_into_one_host_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+    let values = BTreeMap::from([
+        ("SLACK_APP_TOKEN", "xapp-test"),
+        ("SLACK_BOT_TOKEN", "xoxb-test"),
+    ]);
+    for shared in [
+        "[slack]
+allowed_users = ['U1']
+admins = ['U2']",
+        "[slack]
+allowed_users = ['U1', 'U2']
+direct_message_users = ['U1', 'U2']",
+    ] {
+        let config = crate::config::LoadedConfig::from_raw(toml::from_str(shared).unwrap());
+        let error = prepare_slack(
+            &HarnessSession::claude(),
+            &state,
+            &config,
+            crate::slack::test_support::access_queue(&state),
+            |key| environment(&values, key),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error.kind, StartupErrorKind::SlackSharedDirectMessages(_)),
+            "{shared}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("U1, U2"), "{message}");
+        assert!(message.contains("slack.direct_message_users"), "{message}");
+    }
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+}
+
+#[test]
+fn slack_direct_message_users_pick_the_one_dm_user_among_allowed_senders() {
+    let policy = |text: &str| {
+        toml::from_str::<crate::config::Config>(text)
+            .unwrap()
+            .slack
+            .policy()
+            .unwrap()
+            .direct_message_user
+            .map(|user| user.as_str().to_owned())
+    };
+    assert_eq!(
+        policy(
+            "[slack]
+admins = ['U2']"
+        )
+        .as_deref(),
+        Some("U2")
+    );
+    assert_eq!(
+        policy(
+            "[slack]
+allowed_users = ['U1']
+admins = ['U2']
+direct_message_users = ['U2']"
+        )
+        .as_deref(),
+        Some("U2")
+    );
+    assert_eq!(
+        policy(
+            "[slack]
+allowed_users = ['U1', 'U2']
+direct_message_users = []"
+        ),
+        None
+    );
+    let error = toml::from_str::<crate::config::Config>(
+        "[slack]
+allowed_users = ['U1']
+direct_message_users = ['U9']",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("U9"), "{error}");
+}
+
+#[test]
+fn slack_config_keeps_native_ids_and_rejects_other_shapes() {
+    let config: crate::config::Config = toml::from_str(
+        "[slack]\nallowed_channels = ['C0123ABCD']\nallowed_users = ['U0123ABCD']\nadmins = ['W0456EFGH']\ndirect_message_users = ['W0456EFGH']",
+    )
+    .unwrap();
+    let policy = config.slack.policy().unwrap();
+    assert_eq!(
+        policy.allowed_channels.iter().next().unwrap().as_str(),
+        "C0123ABCD"
+    );
+    assert_eq!(
+        policy.allowed_users.iter().next().unwrap().as_str(),
+        "U0123ABCD"
+    );
+    assert_eq!(policy.admins.iter().next().unwrap().as_str(), "W0456EFGH");
+    assert!(
+        crate::config::Config::default()
+            .slack
+            .policy()
+            .unwrap()
+            .allowed_users
+            .is_empty()
+    );
+    for invalid in [
+        "[slack]\nallowed_channels = ['general']",
+        "[slack]\nallowed_users = [42]",
+        "[slack]\nallowed_user = ['U1']",
+        "[slack]\nallowed_channels = ['C1']\nfree_response_channels = ['C2']",
+    ] {
+        assert!(
+            toml::from_str::<crate::config::Config>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn slack_channel_sender_lists_ignore_and_external_users_load_and_validate() {
+    let config: crate::config::Config = toml::from_str(
+        "[slack]
+allowed_channels = ['C1', 'C2']
+allowed_users = ['U1']
+admins = ['U2']
+direct_message_users = ['U1']
+ignore_from = ['U9']
+external_users = 'allow_listed'
+[[slack.channels]]
+id = 'C1'
+allow_from = ['U2', 'U7']
+[[slack.channels]]
+id = 'C2'",
+    )
+    .unwrap();
+    let policy = config.slack.policy().unwrap();
+    assert_eq!(
+        policy.channel_allow_from,
+        [(
+            "C1".parse().unwrap(),
+            ["U2".parse().unwrap(), "U7".parse().unwrap()].into()
+        )]
+        .into()
+    );
+    assert_eq!(policy.ignore_from, ["U9".parse().unwrap()].into());
+    assert_eq!(
+        policy.external_users,
+        crate::slack::SlackExternalUsers::AllowListed
+    );
+    assert_eq!(
+        crate::config::Config::default()
+            .slack
+            .policy()
+            .unwrap()
+            .external_users,
+        crate::slack::SlackExternalUsers::Deny
+    );
+    for (invalid, named) in [
+        ("[[slack.channels]]\nid = 'C9'", "C9"),
+        (
+            "allowed_channels = ['C1']\n[[slack.channels]]\nid = 'C1'\n[[slack.channels]]\nid = 'C1'",
+            "twice",
+        ),
+        ("external_users = 'everyone'", "everyone"),
+        ("allowed_bots = ['B1']", "allowed_bots"),
+        (
+            "allowed_channels = ['C1']\n[[slack.channels]]\nid = 'C1'\nrequire_mention = false",
+            "require_mention",
+        ),
+    ] {
+        let error = toml::from_str::<crate::config::Config>(&format!("[slack]\n{invalid}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(named), "{invalid}: {error}");
+    }
 }

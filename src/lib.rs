@@ -1,3 +1,4 @@
+pub(crate) mod access;
 mod atomic_snapshot;
 pub mod attention;
 pub mod bell_rings;
@@ -30,12 +31,8 @@ pub mod principal_policy;
 pub mod pronouns;
 pub mod queue;
 pub mod rate_limiter;
-#[expect(
-    dead_code,
-    reason = "standalone receipt-gate fixture is runtime-wired in a follow-up PR"
-)]
-pub(crate) mod receipt_gate;
 pub mod rook;
+pub mod slack;
 pub mod state;
 pub(crate) mod status_lint;
 pub mod teams;
@@ -50,7 +47,5 @@ pub mod harness;
 /// Process composition and offline operator commands.
 pub mod startup;
 
-/// Explicit application composition adapters.
-pub mod composition;
 /// Generic durable queue ownership and adapter-selected storage.
 pub(crate) mod durable;

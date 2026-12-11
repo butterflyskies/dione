@@ -32,6 +32,8 @@ policy, event delivery and the MCP tools.
   events survive restarts.
 - Optional Microsoft Teams ingress with single-use reply handles, for harnesses
   that have a durable inbox.
+- Optional Slack ingress over Socket Mode with threaded replies, for the same
+  harnesses, with or without Discord (see [Slack](docs/slack.md)).
 - Configuration in one TOML file, reloaded when the file changes.
 - `dione-send`, a separate binary that posts one message without starting the
   gateway.
@@ -44,14 +46,16 @@ policy, event delivery and the MCP tools.
 
 Choose the harness with `--mode`. The default is `claude-code`.
 
-| `--mode` | Harness | Discord delivery | Teams | Permission relay |
+| `--mode` | Harness | Discord delivery | Teams and Slack | Permission relay |
 |----------|---------|------------------|-------|------------------|
-| `claude-code` | Claude Code | Channel notifications on the MCP connection; buffered in memory, not durable | No | Yes |
+| `claude-code` | Claude Code | Channel notifications on the MCP connection; buffered in memory, not durable | Yes, through a durable inbox | Yes |
 | `codex` | Codex | Written to a durable inbox, then injected into one bound thread through the Codex app-server | Yes | No |
 | `oh-my-pi` | Oh My Pi | Custom notifications handled by the bundled extension; no inbox, acknowledgement or replay | Yes, with `--resident-control-socket` | No |
 
-Teams needs a durable inbox, so Dione refuses to start Teams in `claude-code`
-mode or in `oh-my-pi` mode without `--resident-control-socket`.
+Teams and Slack need a durable inbox, so Dione refuses to start either in
+`oh-my-pi` mode without `--resident-control-socket`. In `claude-code` mode, give
+each session that receives Slack or Teams its own `DIONE_STATE_DIR`; see
+[Slack on Claude Code](docs/slack.md#run-with-claude-code).
 
 Dione uses Unix sockets and Unix signal handling, so it does not build for
 native Windows. CI builds and tests it on Linux.
@@ -181,6 +185,13 @@ Setting `TEAMS_APP_ID` enables Teams ingress. Dione then also requires:
 
 The listener binds `TEAMS_LISTEN_ADDR`, default `127.0.0.1:3978`. Each inbound
 Teams event carries a single-use reply handle for the `teams_reply` tool.
+
+### Slack
+
+Setting `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` enables Slack over Socket
+Mode. `[slack]` in the config file lists the allowed channels, users, and
+admins; empty lists deny everyone. Dione can run Slack without a Discord
+token. [Slack](docs/slack.md) has the app manifest, policy, and tools.
 
 ## Configuration
 

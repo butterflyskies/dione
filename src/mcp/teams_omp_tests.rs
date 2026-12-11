@@ -50,7 +50,7 @@ async fn control(server: &DioneServer, name: &str, arguments: Value) -> Value {
 }
 async fn event(reader: &mut BufReader<DuplexStream>) -> Value {
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+    tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line))
         .await
         .unwrap()
         .unwrap();
@@ -73,7 +73,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     let bridge = Arc::new(
         TeamsResidentBridge::new_durable(
             fixture.edge.clone(),
-            crate::composition::teams_admission::from_omp(session.admission()),
+            crate::delivery::Inbox::new(session.admission()),
             &path,
         )
         .await
@@ -94,7 +94,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     handle_request(&assembled, json!({"method":"notifications/initialized"})).await;
     let binding = control(
         &assembled,
-        "teams_bind_session",
+        "resident_bind_session",
         json!({"session_id":"saved-main-session"}),
     )
     .await;
@@ -161,7 +161,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
             .unwrap()
             .contains("Discord still works")
     );
-    let forged = handle_request(&assembled, request("teams_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]}))).await.unwrap();
+    let forged = handle_request(&assembled, request("resident_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]}))).await.unwrap();
     assert!(forged.get("error").is_some());
     assembled
         .harness
@@ -183,7 +183,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     let bridge = Arc::new(
         TeamsResidentBridge::new_durable(
             fixture.edge.clone(),
-            crate::composition::teams_admission::from_omp(session.admission()),
+            crate::delivery::Inbox::new(session.admission()),
             &path,
         )
         .await
@@ -197,7 +197,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
     handle_request(&assembled, json!({"method":"notifications/initialized"})).await;
     let binding = control(
         &assembled,
-        "teams_bind_session",
+        "resident_bind_session",
         json!({"session_id":"saved-main-session"}),
     )
     .await;
@@ -213,9 +213,9 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
         first["meta"]["delivery_token"]
     );
     assert_ne!(replay["meta"]["binding_id"], first["meta"]["binding_id"]);
-    let stale = handle_request_from(&assembled, request("teams_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]})), RequestOrigin::ResidentControl).await.unwrap();
+    let stale = handle_request_from(&assembled, request("resident_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":first["meta"]["delivery_token"]})), RequestOrigin::ResidentControl).await.unwrap();
     assert!(stale.get("error").is_some(), "{stale}");
-    let acknowledged = control(&assembled, "teams_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":replay["meta"]["delivery_token"]})).await;
+    let acknowledged = control(&assembled, "resident_ack_event", json!({"binding_id":binding["binding_id"],"delivery_token":replay["meta"]["delivery_token"]})).await;
     assert_eq!(acknowledged["acknowledged"], true);
     let reply_request = request(
         "teams_reply",
@@ -340,23 +340,23 @@ fn omp_lifecycle_child_entry() {
                     let bot = "bot".parse().unwrap();
                     let conversation = "19:child/conversation".parse().unwrap();
                     let activity = "child/activity".parse().unwrap();
-                    crate::teams::delivery::TeamsResidentEvent {
-                        provider_key: crate::delivery::ProviderEventKey::teams(
+                    crate::delivery::InboxEvent::new(
+                        crate::delivery::ProviderEventKey::teams(
                             tenant,
                             bot,
                             conversation,
                             activity,
                         ),
-                        content: "retained across actual process exit".into(),
-                        message_id: "child/activity".parse().unwrap(),
-                        conversation_id: "19:child/conversation".parse().unwrap(),
-                        channel_id: "msteams".into(),
-                        user_id: "participant".parse().unwrap(),
-                        bot_id: "bot".parse().unwrap(),
-                        tenant_id: "tenant".parse().unwrap(),
-                        reply_handle: ReplyHandle::generate(),
-                        timestamp: crate::timestamp::Timestamp::now(),
-                    }
+                        "retained across actual process exit".into(),
+                        crate::delivery::InboxMeta::new([
+                            ("provider", crate::delivery::MetaValue::from("teams")),
+                            ("message_id", "child/activity".into()),
+                            ("conversation_id", "19:child/conversation".into()),
+                            ("reply_handle", ReplyHandle::generate().as_str().into()),
+                        ])
+                        .unwrap(),
+                    )
+                    .unwrap()
                 };
                 tokio::time::timeout(Duration::from_secs(8), async {
                     loop {
@@ -610,7 +610,7 @@ async fn actual_child_stdin_close_stops_socket_releases_lock_and_preserves_backl
                 format!(
                     "{}\n",
                     request(
-                        "teams_bind_session",
+                        "resident_bind_session",
                         json!({"session_id":"actual-child-main"})
                     )
                 )

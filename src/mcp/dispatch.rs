@@ -3,8 +3,9 @@ use crate::{
     config_store::{ConfigStore, DiscordId},
     discord::{
         messaging::{
-            LinkPreviews, edit_message_with_embed_control, react as discord_react, release_held,
-            rephrase_held, send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
+            LinkPreviews, edit_message_with_embed_control, react as discord_react,
+            release_held_through, rephrase_held_through, send_dm_with_evidence_and_hook_overrides,
+            send_file_with_hook_overrides,
         },
         messaging_wire,
         tool_arguments::{
@@ -23,6 +24,20 @@ use crate::{
     no_rly::queue::HoldHandle,
 };
 use serde_json::{Value, json};
+
+/// The `user_id` of an access decision: a Discord user ID, which is all
+/// digits, or a Slack user ID such as `U0123ABCD`.
+fn parse_requester(args: &Value) -> Result<crate::queue::AccessRequester, String> {
+    if let Some(user) = args
+        .get("user_id")
+        .and_then(Value::as_str)
+        .filter(|raw| !raw.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|raw| crate::slack::SlackUserId::parse(raw.to_owned()).ok())
+    {
+        return Ok(crate::queue::AccessRequester::Slack(user));
+    }
+    Ok(parse_id(args, "user_id")?.user().into())
+}
 
 fn check_admin_gate(config: &crate::config::LoadedConfig) -> Result<(), String> {
     if config.access.admin_only_mutations {
@@ -78,17 +93,25 @@ pub(crate) async fn call_tool(
             // Messaging
             "no_rly" => {
                 let ctx = server.messaging_ctx(config.clone());
+                let deliver = server.held_platforms(&ctx);
                 let handle = HoldHandle::new(parse_str(&args, "handle")?);
-                messaging_wire::release(&handle, release_held(&ctx, &handle).await)
+                messaging_wire::release(
+                    &handle,
+                    release_held_through(&ctx, &deliver, &handle).await,
+                )
             }
             "rephrase" => {
                 let ctx = server.messaging_ctx(config.clone());
+                let deliver = server.held_platforms(&ctx);
                 let handle = HoldHandle::new(parse_str(&args, "handle")?);
                 let content = args
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing content".to_string())?;
-                messaging_wire::rephrase(&handle, rephrase_held(&ctx, &handle, content).await)
+                messaging_wire::rephrase(
+                    &handle,
+                    rephrase_held_through(&ctx, &deliver, &handle, content).await,
+                )
             }
             "no_rly_stats" => {
                 let ctx = server.no_rly_ctx(config.clone());
@@ -198,13 +221,13 @@ pub(crate) async fn call_tool(
             "approve_access" => {
                 check_admin_gate(&config)?;
                 let ctx = server.access_ctx(config.clone());
-                let user_id = parse_id(&args, "user_id")?.user();
+                let user_id = parse_requester(&args)?;
                 access_wire::approval(ctx.approve(user_id).await)
             }
             "deny_access" => {
                 check_admin_gate(&config)?;
                 let ctx = server.access_ctx(config.clone());
-                let user_id = parse_id(&args, "user_id")?.user();
+                let user_id = parse_requester(&args)?;
                 access_wire::denial(ctx.deny(user_id).await)
             }
 
@@ -600,6 +623,15 @@ mod tests {
                     })
                 );
             }
+            assert_eq!(
+                call_tool(&server, tool, json!({"user_id":"U0123ABCD"}))
+                    .await
+                    .unwrap(),
+                json!({
+                    "content":[{"type":"text","text":"{\"error\":\"no pending request for user U0123ABCD\"}"}],
+                    "isError":true
+                })
+            );
         }
     }
 

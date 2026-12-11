@@ -441,8 +441,8 @@ those checks.
 For public API changes, identify affected consumers and verify their builds and
 behavior. Keep the compile-fail tests that protect verified-action boundaries.
 
-Every PR requires an independent six-lens review and approval of the final
-candidate. Any member of `lacuna-constructs`, `friends-of-lacuna`, or
+Every PR into `main` requires an independent six-lens review and approval of
+the final candidate. Any member of `lacuna-constructs`, `friends-of-lacuna`, or
 `lacuna-blinkers` is an official reviewer and may review and approve a PR.
 The author of a PR cannot review or approve it. Once others have reviewed and
 approved, any member of `lacuna-blinkers` may merge, including the author or
@@ -452,6 +452,25 @@ merging. Verify the repository's current branch protection settings separately
 before claiming that the server enforces these requirements.
 For pre-PR review, consult the group's pinned design principles and review
 lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
+
+### Integration branches and versions
+
+A large feature lands through an integration branch named after it, such as
+`slack` or `teams`. Each slice opens a PR into that branch, and the branch
+reaches `main` through one PR. Forgejo runs no CI on integration branches or
+on PRs into them, so keep them out of the `pull_request` branch lists in
+`.forgejo/workflows/linux.yml` and `.forgejo/workflows/release-hygiene.yml`.
+Run the task-completion checklist locally before merging a slice. A branch
+that peers need to run can add a push-only workflow that builds and uploads its
+binaries, as `slack` does with `.forgejo/workflows/slack-binaries.yml`.
+
+A version number is not stable until it lands on `main`, because another PR
+can take it first. Until then, use a SemVer pre-release of the next `main`
+version that ends in the branch name and a counter, for example
+`0.87.4-teams.1`. Release hygiene still applies inside the branch: each slice
+that changes `src/` raises the counter above its base branch's version, and
+its `CHANGELOG.md` heading uses the same pre-release version. The PR that
+merges the integration branch into `main` sets the next stable version.
 
 ---
 

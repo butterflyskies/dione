@@ -536,14 +536,14 @@ async fn private_controls_require_transport_assigned_origin_and_remain_undiscove
     handle_request(&server, json!({"method": "notifications/initialized"})).await;
     let ready = handle_request_from(
         &server,
-        request("teams_bind_session", json!({})),
+        request("resident_bind_session", json!({})),
         RequestOrigin::ResidentControl,
     )
     .await
     .unwrap();
     assert_eq!(
         result_value(&ready),
-        json!({"name": "teams_bind_session", "ready": true})
+        json!({"name": "resident_bind_session", "ready": true})
     );
     server
         .harness
@@ -604,6 +604,18 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
 
 #[path = "teams_omp_tests.rs"]
 mod teams_omp_tests;
+
+#[path = "slack_omp_tests.rs"]
+mod slack_omp_tests;
+
+#[path = "slack_claude_tests.rs"]
+mod slack_claude_tests;
+
+#[path = "slack_codex_tests.rs"]
+mod slack_codex_tests;
+
+#[path = "slack_consent_tests.rs"]
+mod slack_consent_tests;
 
 #[tokio::test]
 async fn discord_introspection_registration_preserves_discovery_and_resident_authority() {

@@ -8,15 +8,15 @@ use crate::{
     evidence::SentexRole,
     no_rly::{
         consent::{BounceTicket, RejectedHandle, Released, Rephrased},
-        delivery::{DeliveryProgress, PostedMessages},
         queue::HoldHandle,
+        wire::{add_partial_receipt, delivered_json, rejected_handle_json},
     },
 };
 use serde_json::{Value, json};
 use serenity::model::id::MessageId;
 /// Make every `auto` rewrite visible to the sender: one
 /// `auto: <match> → <replace>` line each, under `auto_rewrites`.
-fn add_auto_rewrite_lines(response: &mut Value, rewrites: &[AutoRewrite]) {
+pub(crate) fn add_auto_rewrite_lines(response: &mut Value, rewrites: &[AutoRewrite]) {
     if !rewrites.is_empty() {
         response["auto_rewrites"] =
             json!(rewrites.iter().map(AutoRewrite::line).collect::<Vec<_>>());
@@ -42,39 +42,6 @@ pub(crate) fn bounce_json(ticket: &BounceTicket) -> Value {
         "error": format!("\u{26a0}\u{fe0f} held by contradictionary: {}", ticket.reason),
         "held": held,
     })
-}
-
-/// Map a handle rejection to the construct-facing error shape. A still-live
-/// handle (failed send) says so explicitly, so the construct knows a retry
-/// is possible.
-pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
-    match error {
-        RejectedHandle::SendFailed {
-            ref handle,
-            ref expires_in,
-            ref progress,
-            ..
-        } => {
-            let mut value = json!({
-                "error": error.to_string(),
-                "handle_still_live": handle,
-                "expires_in_secs": expires_in.as_secs(),
-            });
-            match progress {
-                DeliveryProgress::None => {}
-                DeliveryProgress::Partial(sent) => add_partial_receipt(&mut value, sent),
-            }
-            value
-        }
-        RejectedHandle::Unknown(_) | RejectedHandle::Expired { .. } => {
-            json!({ "error": error.to_string() })
-        }
-    }
-}
-
-fn add_partial_receipt(value: &mut Value, sent: &PostedMessages) {
-    value["partially_delivered"] = json!(true);
-    value["message_ids"] = json!(sent.iter().map(|id| id.get()).collect::<Vec<_>>());
 }
 
 fn receipt(delivery: DeliveryReceipt) -> Value {
@@ -210,7 +177,10 @@ pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
 pub(crate) fn release(handle: &HoldHandle, result: Result<Released, RejectedHandle>) -> Value {
     match result {
         Ok(released) => {
-            json!({"ok": true, "message_ids": released.message_ids.iter().map(|id| id.get()).collect::<Vec<_>>(), "released": handle, "latency_ms": released.latency_ms})
+            let mut value = delivered_json(&released.delivered);
+            value["released"] = json!(handle);
+            value["latency_ms"] = json!(released.latency_ms);
+            value
         }
         Err(cause) => rejected_handle_json(cause),
     }
@@ -222,8 +192,10 @@ pub(crate) fn rephrase(
     match result {
         Ok(report) => {
             let mut value = match report.outcome {
-                Rephrased::Sent { message_ids } => {
-                    json!({"ok": true, "message_ids": message_ids.iter().map(|id| id.get()).collect::<Vec<_>>(), "rephrased": handle})
+                Rephrased::Sent { delivered } => {
+                    let mut value = delivered_json(&delivered);
+                    value["rephrased"] = json!(handle);
+                    value
                 }
                 Rephrased::ReBounced(ticket) => bounce_json(&ticket),
             };

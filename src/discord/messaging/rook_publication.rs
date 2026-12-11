@@ -2,8 +2,8 @@
 
 use super::{
     MessagingCtx, MessagingErrorKind, OutboundDraft, OutboundSurface, PreSendOptions, TargetError,
-    TargetOperation, TargetPolicy, auto_send_records, channel_coordinator, check_outbound,
-    prepare_outbound, send_side_records, verify_message_target,
+    TargetOperation, TargetPolicy, channel_coordinator, check_outbound, prepare_outbound,
+    verify_message_target,
 };
 use crate::{
     contradictionary::{Action, DiaryRecord, append_diary_record},
@@ -210,15 +210,12 @@ impl DiscordPublicationProvider {
             .await;
             return Err(PublicationRejection::Policy);
         }
-        let records = match &prepared.auto {
-            Some(auto) => auto_send_records(&ctx, &auto.rewrites, &auto.written, &prepared.text),
-            None => match &ctx.config.contradictionary {
-                Some(judge) => {
-                    send_side_records(judge, &judge.check(&prepared.text), &prepared.text)
-                }
-                None => Vec::new(),
-            },
+        let consent = ctx.consent();
+        let pending = match &prepared.auto {
+            Some(auto) => consent.rewrite_records(&auto.rewrites, &auto.written, &prepared.text),
+            None => Vec::new(),
         };
+        let records = consent.owed(&pending, &prepared.text);
         let wire = WireMessage::new(channel, reply, prepared.text, request.mentions())?;
         let payload = serde_json::to_vec(&PreparedText {
             generation: ctx.config.generation(),
@@ -893,8 +890,7 @@ mod tests {
     }
 
     mod policy_tests {
-        use super::Fixture;
-        use super::*;
+        use super::{Fixture, *};
         use crate::{
             contradictionary::{Entry, MatchMode},
             pre_send::{

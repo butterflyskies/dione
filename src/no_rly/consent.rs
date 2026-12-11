@@ -36,6 +36,7 @@ use crate::{
         judge::{OutboundJudge, RejectReason, Verdict},
         queue::{ClaimError, Held, HoldHandle, HoldQueue},
     },
+    slack::{SlackReplyHandle, SlackTs, runtime::SlackReplyReceipt},
 };
 use camino::Utf8Path;
 use serenity::model::id::{ChannelId, MessageId};
@@ -111,18 +112,201 @@ impl ReplyRequest {
     }
 }
 
+/// A held Slack reply: the sealed handle that names its thread, and the text.
+/// Release sends exactly this, and rephrase replaces only `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackReplyRequest {
+    pub(crate) handle: SlackReplyHandle,
+    pub(crate) content: String,
+    /// What a rewritten replacement owes the diary once it lands. Empty, the
+    /// send scans its own text, as a Discord release does.
+    pub(crate) pending_diary_records: Vec<DiaryRecord>,
+    /// Set after a send posted only some chunks: the next attempt posts just
+    /// the rest, so no chunk Slack accepted posts twice.
+    pub(crate) resume: Option<SlackResume>,
+}
+
+/// Where a partly posted Slack reply stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackResume {
+    /// The chunks already in the thread, in order.
+    pub(crate) posted: PostedMessages<SlackTs>,
+    /// The rendered chunks still to post, in order.
+    pub(crate) chunks: Vec<String>,
+}
+
+impl SlackReplyRequest {
+    pub(crate) fn new(handle: SlackReplyHandle, content: String) -> Self {
+        Self {
+            handle,
+            content,
+            pending_diary_records: Vec::new(),
+            resume: None,
+        }
+    }
+}
+
+/// One held message and the platform its addressing belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldReply {
+    Discord(ReplyRequest),
+    Slack(SlackReplyRequest),
+}
+
+impl HeldReply {
+    pub(crate) fn content(&self) -> &str {
+        match self {
+            Self::Discord(request) => &request.content,
+            Self::Slack(request) => &request.content,
+        }
+    }
+
+    /// The same addressing with new text and the diary records that text owes.
+    fn with_content(&self, content: String, diary: Vec<DiaryRecord>) -> Self {
+        match self {
+            Self::Discord(request) => Self::Discord(ReplyRequest {
+                channel_id: request.channel_id,
+                content,
+                reply_to_message_id: request.reply_to_message_id,
+                suppress_ping: request.suppress_ping,
+                suppress_embeds: request.suppress_embeds,
+                pending_diary_records: diary,
+                fence_context: ReplyFenceContext::default(),
+            }),
+            Self::Slack(request) => Self::Slack(SlackReplyRequest {
+                handle: request.handle.clone(),
+                content,
+                pending_diary_records: diary,
+                resume: None,
+            }),
+        }
+    }
+
+    /// What a partial send left to deliver. Discord keeps the fence state the
+    /// attempt recorded, so the retry renders the remainder the same way.
+    fn with_remainder(&self, remainder: String, diary: Vec<DiaryRecord>) -> Self {
+        match self {
+            Self::Discord(request) => Self::Discord(ReplyRequest {
+                content: remainder,
+                pending_diary_records: diary,
+                ..request.clone()
+            }),
+            Self::Slack(_) => self.with_content(remainder, diary),
+        }
+    }
+
+    fn diary(&self) -> &[DiaryRecord] {
+        match self {
+            Self::Discord(request) => &request.pending_diary_records,
+            Self::Slack(request) => &request.pending_diary_records,
+        }
+    }
+}
+
+impl From<ReplyRequest> for HeldReply {
+    fn from(request: ReplyRequest) -> Self {
+        Self::Discord(request)
+    }
+}
+
+impl From<SlackReplyRequest> for HeldReply {
+    fn from(request: SlackReplyRequest) -> Self {
+        Self::Slack(request)
+    }
+}
+
+/// What a released or rephrased message became on its platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivered {
+    /// Discord message IDs of the sent chunks.
+    Discord(Vec<MessageId>),
+    /// The Slack reply.
+    Slack(SlackReplyReceipt),
+}
+
+impl Delivered {
+    /// Puts chunks an earlier partial attempt posted ahead of this attempt's.
+    fn after(self, earlier: &[MessageId]) -> Self {
+        match self {
+            Self::Discord(ids) => Self::Discord(earlier.iter().copied().chain(ids).collect()),
+            Self::Slack(receipt) => Self::Slack(receipt),
+        }
+    }
+}
+
 pub use super::delivery::{DeliverError, DeliveryCause, DeliveryProgress, PostedMessages};
 
-/// The delivery seam: sends a [`ReplyRequest`] to Discord and returns the
-/// sent message IDs. Implemented by the real messaging context and by test
-/// doubles.
+/// The delivery seam: sends a held message to its platform. Implemented by
+/// the real messaging context and by test doubles.
 pub trait DeliverReply: Send + Sync {
-    /// Attempt the send. `Err` carries the failure plus any partial progress
-    /// (see [`DeliverError`]).
+    /// Attempt the Discord send. `Err` carries the failure plus any partial
+    /// progress (see [`DeliverError`]).
     fn deliver(
         &self,
         request: &ReplyRequest,
     ) -> impl Future<Output = Result<Vec<MessageId>, DeliverError>> + Send;
+
+    /// Attempt the Slack send. A deliverer without Slack refuses it.
+    fn deliver_slack(
+        &self,
+        _request: &SlackReplyRequest,
+    ) -> impl Future<Output = Result<SlackReplyReceipt, DeliveryCause>> + Send {
+        async { Err(DeliveryCause::SlackUnavailable) }
+    }
+}
+
+/// Why a held reply did not land in full.
+enum HeldFailure {
+    /// A Discord send failed, or a Slack send posted nothing.
+    Deliver(DeliverError),
+    /// A Slack send posted some chunks. `remainder` posts only the rest.
+    SlackPartial {
+        cause: DeliveryCause,
+        posted: PostedMessages<SlackTs>,
+        remainder: Box<HeldReply>,
+    },
+}
+
+impl HeldFailure {
+    fn progress(&self) -> DeliveryProgress {
+        match self {
+            Self::Deliver(failure) => failure.progress(),
+            Self::SlackPartial { posted, .. } => DeliveryProgress::Slack(Box::new(posted.clone())),
+        }
+    }
+}
+
+async fn deliver_held<D: DeliverReply>(
+    deliver: &D,
+    request: &HeldReply,
+) -> Result<Delivered, HeldFailure> {
+    match request {
+        HeldReply::Discord(request) => deliver
+            .deliver(request)
+            .await
+            .map(Delivered::Discord)
+            .map_err(HeldFailure::Deliver),
+        HeldReply::Slack(request) => {
+            let receipt = deliver
+                .deliver_slack(request)
+                .await
+                .map_err(|cause| HeldFailure::Deliver(DeliverError::total(cause)))?;
+            let Some(unsent) = &receipt.unsent else {
+                return Ok(Delivered::Slack(receipt));
+            };
+            Err(HeldFailure::SlackPartial {
+                cause: DeliveryCause::SlackPartial(unsent.failure.clone()),
+                posted: receipt.chunk_ts.clone(),
+                remainder: Box::new(HeldReply::Slack(SlackReplyRequest {
+                    resume: Some(SlackResume {
+                        posted: receipt.chunk_ts.clone(),
+                        chunks: unsent.remaining.clone(),
+                    }),
+                    ..request.clone()
+                })),
+            })
+        }
+    }
 }
 
 /// What a bounce hands back to the construct: the single-use handle, the
@@ -142,8 +326,8 @@ pub struct BounceTicket {
 /// A successful release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Released {
-    /// Discord message IDs of the sent chunks.
-    pub message_ids: Vec<MessageId>,
+    /// What the platform recorded for the send.
+    pub delivered: Delivered,
     /// Bounce-to-release latency in milliseconds.
     pub latency_ms: u64,
 }
@@ -154,8 +338,8 @@ pub struct Released {
 pub enum Rephrased {
     /// The replacement passed judgment and was sent.
     Sent {
-        /// Discord message IDs of the sent chunks.
-        message_ids: Vec<MessageId>,
+        /// What the platform recorded for the send.
+        delivered: Delivered,
     },
     /// The replacement bounced too. The old handle is dead; the new ticket
     /// chains to it.
@@ -228,7 +412,7 @@ pub enum RejectedHandle {
 /// in-flight reservation.
 #[derive(Debug)]
 pub struct ConsentGate {
-    queue: Mutex<HoldQueue<ReplyRequest>>,
+    queue: Mutex<HoldQueue<HeldReply>>,
     journal: JournalHandle,
 }
 
@@ -260,7 +444,7 @@ impl ConsentGate {
     /// queue without bound between sweeps.
     pub async fn bounce(
         &self,
-        request: ReplyRequest,
+        request: impl Into<HeldReply>,
         reason: RejectReason,
         ttl: Duration,
         max_pending: usize,
@@ -277,7 +461,7 @@ impl ConsentGate {
             );
             self.journal_expired(&evicted_handle, &entry, now);
         }
-        let handle = queue.hold(request, reason.clone(), None, ttl, now);
+        let handle = queue.hold(request.into(), reason.clone(), None, ttl, now);
         BounceTicket {
             handle,
             reason,
@@ -306,35 +490,31 @@ impl ConsentGate {
             self.reserve_live(&mut queue, handle, now)?
         };
 
-        match deliver.deliver(&entry.payload).await {
-            Ok(ids) => {
+        match deliver_held(deliver, &entry.payload).await {
+            Ok(delivered) => {
                 {
                     let mut queue = self.queue.lock().await;
                     queue.settle(handle);
                 }
                 let latency_ms = entry.latency(now).as_millis() as u64;
-                let mut message_ids = entry.sent_ids.clone();
-                message_ids.extend(ids);
                 self.journal_release(handle, &entry, latency_ms);
                 Ok(Released {
-                    message_ids,
+                    delivered: delivered.after(&entry.sent_ids),
                     latency_ms,
                 })
             }
             Err(failure) => {
                 let progress = failure.progress();
                 let mut queue = self.queue.lock().await;
+                let full = entry
+                    .original_message
+                    .clone()
+                    .unwrap_or_else(|| entry.payload.content().to_owned());
                 let cause = match failure {
-                    DeliverError::Partial(failure) => {
-                        let full = entry
-                            .original_message
-                            .clone()
-                            .unwrap_or_else(|| entry.payload.content.clone());
-                        let remainder_req = ReplyRequest {
-                            content: failure.remainder,
-                            pending_diary_records: failure.diary,
-                            ..entry.payload.clone()
-                        };
+                    HeldFailure::Deliver(DeliverError::Partial(failure)) => {
+                        let remainder_req = entry
+                            .payload
+                            .with_remainder(failure.remainder, failure.diary);
                         queue.record_partial(
                             handle,
                             remainder_req,
@@ -343,7 +523,13 @@ impl ConsentGate {
                         );
                         failure.cause
                     }
-                    DeliverError::Total(failure) => {
+                    HeldFailure::SlackPartial {
+                        cause, remainder, ..
+                    } => {
+                        queue.record_partial(handle, *remainder, Vec::new(), full);
+                        cause
+                    }
+                    HeldFailure::Deliver(DeliverError::Total(failure)) => {
                         queue.release_reservation(handle);
                         failure.cause
                     }
@@ -390,60 +576,62 @@ impl ConsentGate {
             self.reserve_live(&mut queue, handle, now)?
         };
 
-        // Build field-by-field: only the content changes, so there is no
-        // reason to clone the original content string just to overwrite it.
-        let as_written = ReplyRequest {
-            channel_id: entry.payload.channel_id,
-            content: replacement.written.to_string(),
-            reply_to_message_id: entry.payload.reply_to_message_id,
-            suppress_ping: entry.payload.suppress_ping,
-            suppress_embeds: entry.payload.suppress_embeds,
-            pending_diary_records: entry.payload.pending_diary_records.clone(),
-            fence_context: ReplyFenceContext::default(),
-        };
-        let mut request = as_written.clone();
-        request.content = replacement.send.to_string();
-        request
-            .pending_diary_records
-            .extend(replacement.diary_records);
+        // Only the content changes; the addressing carries over.
+        let as_written = entry.payload.with_content(
+            replacement.written.to_string(),
+            entry.payload.diary().to_vec(),
+        );
+        let mut diary = entry.payload.diary().to_vec();
+        diary.extend(replacement.diary_records);
+        let request = entry
+            .payload
+            .with_content(replacement.send.to_string(), diary);
 
         match judge.judge(replacement.send) {
-            Verdict::Clear => match deliver.deliver(&request).await {
-                Ok(ids) => {
+            Verdict::Clear => match deliver_held(deliver, &request).await {
+                Ok(delivered) => {
                     {
                         let mut queue = self.queue.lock().await;
                         queue.settle(handle);
                     }
                     let latency_ms = entry.latency(now).as_millis() as u64;
-                    let mut message_ids = entry.sent_ids.clone();
-                    message_ids.extend(ids);
                     self.journal_rephrase(handle, &entry, replacement.send, latency_ms);
-                    Ok(Rephrased::Sent { message_ids })
+                    Ok(Rephrased::Sent {
+                        delivered: delivered.after(&entry.sent_ids),
+                    })
                 }
                 Err(failure) => {
                     let progress = failure.progress();
                     let original = entry
                         .withdrawn_original
                         .clone()
-                        .unwrap_or_else(|| entry.payload.content.clone());
+                        .unwrap_or_else(|| entry.payload.content().to_owned());
                     let mut queue = self.queue.lock().await;
                     queue.set_withdrawn_original(handle, original);
                     let cause = match failure {
-                        DeliverError::Partial(failure) => {
-                            let remainder_req = ReplyRequest {
-                                content: failure.remainder,
-                                pending_diary_records: failure.diary,
-                                ..request.clone()
-                            };
+                        HeldFailure::Deliver(DeliverError::Partial(failure)) => {
+                            let remainder_req =
+                                request.with_remainder(failure.remainder, failure.diary);
                             queue.record_partial(
                                 handle,
                                 remainder_req,
                                 failure.sent.iter().collect(),
-                                request.content,
+                                request.content().to_owned(),
                             );
                             failure.cause
                         }
-                        DeliverError::Total(failure) => {
+                        HeldFailure::SlackPartial {
+                            cause, remainder, ..
+                        } => {
+                            queue.record_partial(
+                                handle,
+                                *remainder,
+                                Vec::new(),
+                                request.content().to_owned(),
+                            );
+                            cause
+                        }
+                        HeldFailure::Deliver(DeliverError::Total(failure)) => {
                             queue.update_payload(handle, as_written);
                             queue.release_reservation(handle);
                             failure.cause
@@ -513,10 +701,10 @@ impl ConsentGate {
     /// failure, journaling lazy expiry.
     fn reserve_live(
         &self,
-        queue: &mut HoldQueue<ReplyRequest>,
+        queue: &mut HoldQueue<HeldReply>,
         handle: &HoldHandle,
         now: Instant,
-    ) -> Result<Held<ReplyRequest>, RejectedHandle> {
+    ) -> Result<Held<HeldReply>, RejectedHandle> {
         match queue.reserve(handle, now) {
             Ok(entry) => Ok(entry),
             Err(ClaimError::Unknown) => Err(RejectedHandle::Unknown(handle.clone())),
@@ -533,11 +721,11 @@ impl ConsentGate {
     /// Journal a plain release. If the entry carries a withdrawn original (a
     /// prior rephrase moved consent to the replacement), record it as the
     /// (original, reason, replacement) triple instead of losing the original.
-    fn journal_release(&self, handle: &HoldHandle, entry: &Held<ReplyRequest>, latency_ms: u64) {
+    fn journal_release(&self, handle: &HoldHandle, entry: &Held<HeldReply>, latency_ms: u64) {
         let sent = entry
             .original_message
             .as_deref()
-            .unwrap_or(entry.payload.content.as_str());
+            .unwrap_or(entry.payload.content());
         match entry.withdrawn_original.as_deref() {
             Some(original) => self.append_resolution(
                 handle,
@@ -559,7 +747,7 @@ impl ConsentGate {
     fn journal_rephrase(
         &self,
         handle: &HoldHandle,
-        entry: &Held<ReplyRequest>,
+        entry: &Held<HeldReply>,
         replacement: &str,
         latency_ms: u64,
     ) {
@@ -567,7 +755,7 @@ impl ConsentGate {
             .withdrawn_original
             .as_deref()
             .or(entry.original_message.as_deref())
-            .unwrap_or(entry.payload.content.as_str());
+            .unwrap_or(entry.payload.content());
         self.append_resolution(
             handle,
             entry,
@@ -578,7 +766,7 @@ impl ConsentGate {
         );
     }
 
-    fn journal_expired(&self, handle: &HoldHandle, entry: &Held<ReplyRequest>, now: Instant) {
+    fn journal_expired(&self, handle: &HoldHandle, entry: &Held<HeldReply>, now: Instant) {
         let latency_ms = entry.latency(now).as_millis() as u64;
         // Record the full held text that was abandoned — the replacement if a
         // rephrase moved consent, the remainder-preserving full text if a
@@ -586,7 +774,7 @@ impl ConsentGate {
         let message = entry
             .original_message
             .as_deref()
-            .unwrap_or(entry.payload.content.as_str());
+            .unwrap_or(entry.payload.content());
         self.append_resolution(handle, entry, Outcome::Expired, message, None, latency_ms);
     }
 
@@ -596,7 +784,7 @@ impl ConsentGate {
     fn append_resolution(
         &self,
         handle: &HoldHandle,
-        entry: &Held<ReplyRequest>,
+        entry: &Held<HeldReply>,
         outcome: Outcome,
         message: &str,
         replacement: Option<&str>,
@@ -750,7 +938,10 @@ mod tests {
             .release(&deliver, &ticket.handle, now + Duration::from_secs(2))
             .await
             .expect("release must succeed");
-        assert_eq!(released.message_ids, vec![MessageId::new(1001)]);
+        assert_eq!(
+            released.delivered,
+            Delivered::Discord(vec![MessageId::new(1001)])
+        );
         assert_eq!(released.latency_ms, 2000);
         assert_eq!(
             deliver.requests(),
@@ -840,7 +1031,10 @@ mod tests {
             .release(&deliver, &ticket.handle, now + Duration::from_secs(5))
             .await
             .expect("retry within the TTL must work");
-        assert_eq!(released.message_ids, vec![MessageId::new(1002)]);
+        assert_eq!(
+            released.delivered,
+            Delivered::Discord(vec![MessageId::new(1002)])
+        );
 
         let bounces = journal_bounces(&gate).await;
         assert_eq!(bounces.len(), 1, "exactly one outcome per bounce");
@@ -877,7 +1071,10 @@ mod tests {
             .release(&deliver, &ticket.handle, now + Duration::from_secs(5))
             .await
             .expect("retry within the TTL must work");
-        assert_eq!(released.message_ids, vec![MessageId::new(1003)]);
+        assert_eq!(
+            released.delivered,
+            Delivered::Discord(vec![MessageId::new(1003)])
+        );
 
         let sent = deliver.requests();
         assert_eq!(sent.len(), 2, "the failed attempt and the retry");
@@ -1036,7 +1233,10 @@ mod tests {
             .release(&deliver, &new_ticket.handle, now + Duration::from_secs(1))
             .await
             .expect("chained handle releases the replacement text");
-        assert_eq!(released.message_ids, vec![MessageId::new(1001)]);
+        assert_eq!(
+            released.delivered,
+            Delivered::Discord(vec![MessageId::new(1001)])
+        );
         assert_eq!(
             deliver.requests().last().unwrap().content,
             "still a straightforward plan"
@@ -1391,8 +1591,8 @@ mod tests {
         );
         assert_eq!(sent[1].pending_diary_records, expected_diary);
         assert_eq!(
-            released.message_ids,
-            vec![MessageId::new(100), MessageId::new(101)],
+            released.delivered,
+            Delivered::Discord(vec![MessageId::new(100), MessageId::new(101)]),
             "the released IDs fold the earlier partial chunk with the resumed one"
         );
 
@@ -1790,12 +1990,12 @@ mod tests {
         }
         let released = gate.release(&deliver, &ticket.handle, now).await.unwrap();
         assert_eq!(
-            released.message_ids,
-            [
+            released.delivered,
+            Delivered::Discord(vec![
                 MessageId::new(100),
                 MessageId::new(101),
                 MessageId::new(102)
-            ]
+            ])
         );
         let requests = deliver.requests.lock().unwrap().clone();
         assert_eq!(

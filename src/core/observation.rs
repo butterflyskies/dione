@@ -1,11 +1,10 @@
 //! Source occurrences independent of attention and delivery order.
 
-use chrono::{DateTime, Utc};
-
 use super::{
     MessageRef,
     context::{Availability, ContextObservation},
 };
+use chrono::{DateTime, Utc};
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum MessageOccurrence {

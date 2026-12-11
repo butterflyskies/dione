@@ -22,11 +22,13 @@ pub mod consent;
 pub mod delivery;
 pub mod journal;
 pub mod judge;
+pub(crate) mod outbound;
 pub mod queue;
+pub(crate) mod wire;
 
 pub use consent::{
-    BounceTicket, ConsentGate, DeliverReply, RejectedHandle, Released, Rephrased, Replacement,
-    ReplyRequest,
+    BounceTicket, ConsentGate, DeliverReply, Delivered, HeldReply, RejectedHandle, Released,
+    Rephrased, Replacement, ReplyRequest, SlackReplyRequest,
 };
 pub use journal::{BounceRecord, Journal, JournalRecord, Outcome, SummaryRecord};
 pub use judge::{OutboundJudge, ReasonEntry, RejectReason, Verdict};
