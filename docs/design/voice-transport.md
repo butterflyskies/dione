@@ -21,7 +21,7 @@ Two options exist. This note records which one the receipts support.
 
 ## The fork
 
-- Repository: <https://forgejo.svc.echoes/synscott/songbird>. Reading it needs a Forgejo sign-in.
+- Repository: <https://forgejo.svc.echoes/lacuna/songbird>. Reading it needs a Forgejo sign-in.
 - Branch: `dione/dave-receive`, based on upstream `current` at `957e17fc` (v0.6.1).
 - Pinned rev: `9e788e642800ff43bfd8fb6084e242d9b2d77cbd`. `tools/voice-probe/Cargo.toml` pins this exact rev.
 
@@ -53,6 +53,17 @@ Four changes exist only in the fork. The first is a fix; the other three let the
 - The fork logs every DAVE decrypt failure and every dropped frame at `debug`. #314 had removed the failure paths' logging entirely.
 - The fork restores the Opus decode `error!` and `warn!` lines that #314 deleted.
 - The fork emits two events on target `songbird::dave`. `DAVE negotiated` carries the protocol version from the session description. `DAVE state` carries `protocol_version`, `ready`, and `can_encrypt` after each DAVE gateway message. songbird has no other signal for "DAVE is ready".
+
+### Keeping up with upstream
+
+Decision (2026-12-12): lacuna keeps its own forks of the serenity-rs crates it needs to change, makes the changes there, and follows upstream as closely as it can. It does not depend on changes being accepted upstream. Today the only fork is songbird. A fork of serenity or twilight is made only when a change to it is needed.
+
+- `current` is an exact copy of upstream `current`. It only ever fast-forwards.
+- `dione/dave-receive` is upstream plus the changes above.
+- When upstream `current` moves, fast-forward `current`, then merge `current` into `dione/dave-receive`. Never rebase or force-push `dione/dave-receive`: Dione pins commits on it by rev, and rewriting the branch would orphan them.
+- When upstream gains its own version of one of the fork's changes, the merge takes upstream's version, and the tables above say so.
+- After each merge, run the fork's tests and a one-on-one probe run before moving the pin in `tools/voice-probe/Cargo.toml`.
+- Check upstream when a voice card starts and whenever upstream publishes a release.
 
 ### Tests
 

@@ -3325,7 +3325,7 @@ dependencies = [
 [[package]]
 name = "songbird"
 version = "0.6.1"
-source = "git+https://forgejo.svc.echoes/synscott/songbird?rev=9e788e642800ff43bfd8fb6084e242d9b2d77cbd#9e788e642800ff43bfd8fb6084e242d9b2d77cbd"
+source = "git+https://forgejo.svc.echoes/lacuna/songbird?rev=9e788e642800ff43bfd8fb6084e242d9b2d77cbd#9e788e642800ff43bfd8fb6084e242d9b2d77cbd"
 dependencies = [
  "aead",
  "aes-gcm",

@@ -35,6 +35,6 @@ tests/public_package.rs	github:butterflyskies:superadmins
 tests/release_tag.rs	pale.clock3926@butterflysky.dev
 tests/fixtures/gaie-v11/README.md	butterflyskies/gaoie
 #
-# The patched songbird fork that tools/voice-probe pins by git rev (#854). Remove when the fork moves.
-docs/design/voice-transport.md	https://forgejo.svc.echoes/synscott/songbird
-tools/voice-probe/Cargo.toml	https://forgejo.svc.echoes/synscott/songbird
+# The patched songbird fork that tools/voice-probe pins by git rev (#854).
+docs/design/voice-transport.md	https://forgejo.svc.echoes/lacuna/songbird
+tools/voice-probe/Cargo.toml	https://forgejo.svc.echoes/lacuna/songbird
