@@ -926,9 +926,25 @@ fn entry(event: InboxEvent) -> crate::durable::state::Entry<InboxEvent, Provider
 
 #[test]
 fn every_platform_event_persists_and_renders_its_pinned_omp_frame() {
-    for platform in ["slack", "slack-dm", "teams"] {
+    for (source, platform) in [
+        ("slack", "slack"),
+        ("slack-dm", "slack-dm"),
+        ("teams", "teams"),
+        ("periapsis", "periapsis-heard"),
+        ("periapsis-played", "periapsis-played"),
+        ("periapsis-interrupted", "periapsis-interrupted"),
+        ("periapsis-played-timed-out", "periapsis-played-timed-out"),
+        (
+            "periapsis-played-timed-out-empty-notice",
+            "periapsis-played-timed-out-empty-notice",
+        ),
+        (
+            "periapsis-interrupted-timed-out",
+            "periapsis-interrupted-timed-out",
+        ),
+    ] {
         let event: InboxEvent =
-            serde_json::from_value(fixture(&format!("{platform}-event.json"))).unwrap();
+            serde_json::from_value(fixture(&format!("{source}-event.json"))).unwrap();
         let mut snapshot = crate::durable::QueueSnapshot::default();
         snapshot.entries.push_back(entry(event.clone()));
         let bytes = OmpCodec::new().encode(&snapshot).unwrap();
@@ -936,7 +952,7 @@ fn every_platform_event_persists_and_renders_its_pinned_omp_frame() {
         assert_eq!(stored["version"], 2);
         assert_eq!(
             stored["entries"][0]["event"],
-            fixture(&format!("{platform}-event.json"))
+            fixture(&format!("{source}-event.json"))
         );
         let restored = OmpCodec::new().decode(&bytes).unwrap();
         assert_eq!(restored.entries[0].payload, event);
