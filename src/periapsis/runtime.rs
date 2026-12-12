@@ -268,12 +268,24 @@ impl PeriapsisVoice {
                 () = sleep_until(wake.into()) => Input::Tick,
             };
             let mut outputs: VecDeque<Output> = session.step(input, Instant::now()).into();
+            // Whether this step answers the waiting call, and whether its
+            // `say` is already on the wire: once it is, a later failure
+            // leaves the outcome unknown, not unspoken.
+            let answering = outputs
+                .iter()
+                .any(|output| matches!(output, Output::SayAccepted { .. }));
+            let mut spoken = false;
             while let Some(output) = outputs.pop_front() {
                 match output {
                     Output::Send(frame) => {
+                        let says = matches!(frame, FromEndpoint::Say { .. });
                         if let Err(error) = send(&mut socket, &frame, self.write_timeout).await {
+                            if spoken && let Some(answer) = answer.take() {
+                                let _ = answer.send(Err(SayRefusal::OutcomeUnknown));
+                            }
                             return error.ending();
                         }
+                        spoken |= answering && says;
                     }
                     Output::AdmitHeard(event) => {
                         let next = match self.inbox.admit(event).await {

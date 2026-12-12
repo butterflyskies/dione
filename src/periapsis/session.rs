@@ -121,9 +121,17 @@ pub(crate) enum Output {
     Close,
 }
 
-/// Why a `periapsis_say` call did not speak.
+/// Why a `periapsis_say` call did not answer its turn, or could not confirm
+/// that it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum SayRefusal {
+    /// The `say` frame was written, but the connection failed before `done`
+    /// and `state idle` went out: the body may or may not have spoken it.
+    /// Calling again is refused, since the handle is spent.
+    #[error(
+        "the answer reached the voice connection, but it failed before the turn finished; it may or may not have been spoken"
+    )]
+    OutcomeUnknown,
     /// The handle names no turn on the current connection.
     #[error("the reply handle names no turn on the current voice connection")]
     UnknownHandle,
