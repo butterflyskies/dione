@@ -157,9 +157,15 @@ impl Default for RawPeriapsisConfig {
     }
 }
 
+/// The longest `[periapsis] timeout_notice`, in bytes.
+pub const MAX_TIMEOUT_NOTICE_BYTES: usize = 1024;
+
 /// Why `[periapsis]` was refused.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PeriapsisConfigError {
+    /// The timeout notice is longer than 1,024 bytes.
+    #[error("periapsis.timeout_notice exceeds {MAX_TIMEOUT_NOTICE_BYTES} bytes")]
+    TimeoutNoticeTooLong,
     /// The construct name is empty or blank.
     #[error("periapsis.construct must not be blank")]
     BlankConstruct,
@@ -178,6 +184,9 @@ impl TryFrom<RawPeriapsisConfig> for PeriapsisConfig {
             .is_some_and(|construct| construct.trim().is_empty())
         {
             return Err(PeriapsisConfigError::BlankConstruct);
+        }
+        if raw.timeout_notice.len() > MAX_TIMEOUT_NOTICE_BYTES {
+            return Err(PeriapsisConfigError::TimeoutNoticeTooLong);
         }
         Ok(Self {
             body: raw.body,
@@ -6178,6 +6187,22 @@ timeout_notice = 'Sorry, I lost my thread.'",
         );
         let config: Config = toml::from_str("[periapsis]\ntimeout_notice = ''").unwrap();
         assert_eq!(config.periapsis.timeout_notice, None);
+        let longest = "x".repeat(MAX_TIMEOUT_NOTICE_BYTES);
+        let config: Config =
+            toml::from_str(&format!("[periapsis]\ntimeout_notice = '{longest}'")).unwrap();
+        assert_eq!(config.periapsis.timeout_notice, Some(longest.clone()));
+        let refused = RawPeriapsisConfig {
+            timeout_notice: format!("{longest}x"),
+            ..RawPeriapsisConfig::default()
+        };
+        assert_eq!(
+            PeriapsisConfig::try_from(refused).unwrap_err(),
+            PeriapsisConfigError::TimeoutNoticeTooLong
+        );
+        assert!(
+            toml::from_str::<Config>(&format!("[periapsis]\ntimeout_notice = '{longest}x'"))
+                .is_err()
+        );
         for refused in [
             "[periapsis]\nbody = 'Test Body'",
             "[periapsis]\nconstruct = ' '",

@@ -29,7 +29,7 @@ admins = []
 # construct = "MyConstruct"
 # Seconds the seat has to answer one turn, 1 to 3600.
 turn_timeout_secs = 60
-# Spoken when a turn times out. Empty times out in silence.
+# Spoken when a turn times out, at most 1024 bytes. Empty times out in silence.
 timeout_notice = ""
 
 # GAIE archive jobs are explicit one-shot commands and never run in the daemon.

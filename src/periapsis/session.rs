@@ -545,7 +545,8 @@ impl Ready {
     ) {
         let Some(open) = self
             .open
-            .take_if(|open| open.conversation == closing.conversation && open.turn == closing.turn)
+            .as_ref()
+            .filter(|open| open.conversation == closing.conversation && open.turn == closing.turn)
         else {
             return bad_frame(
                 out,
@@ -556,14 +557,19 @@ impl Ready {
             Reply::TimedOut => TurnEnding::TimedOut,
             Reply::Admitting | Reply::Pending | Reply::Said | Reply::Away => TurnEnding::InTime,
         };
-        self.last_closed = Some(ClosedTurn {
-            handle: open.handle,
-            reply: open.reply,
-        });
-        match closing_event(&config.body, closing, kind, ending) {
-            Ok(event) => out.push(Output::Record(event)),
-            Err(error) => bad_frame(out, format!("{error}; the turn closed unrecorded")),
+        // A closing frame the inbox cannot hold is refused whole, and the
+        // turn stays open for a valid one, `end`, or a drop.
+        let event = match closing_event(&config.body, closing, kind, ending) {
+            Ok(event) => event,
+            Err(error) => return bad_frame(out, error.to_string()),
+        };
+        if let Some(open) = self.open.take() {
+            self.last_closed = Some(ClosedTurn {
+                handle: open.handle,
+                reply: open.reply,
+            });
         }
+        out.push(Output::Record(event));
     }
 
     fn end(&mut self, end: &End, out: &mut Vec<Output>) {
@@ -585,6 +591,7 @@ impl Ready {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delivery::MAX_CONTENT_BYTES;
     use serde_json::{Value, json};
 
     const CONVERSATION: &str = "00000000-0000-4000-8000-000000000001";
@@ -1073,6 +1080,18 @@ mod tests {
         assert_eq!(recorded(&out).len(), 1);
         let out = machine.close("played", 1, "twice");
         assert_eq!(error_codes(&out), [error("bad_frame")]);
+    }
+
+    #[test]
+    fn a_closing_frame_the_inbox_cannot_hold_leaves_the_turn_open() {
+        let mut machine = Machine::ready(None);
+        let handle = machine.thinking(1);
+        let out = machine.close("interrupt", 1, &"x".repeat(MAX_CONTENT_BYTES + 1));
+        assert_eq!(error_codes(&out), [error("bad_frame")]);
+        assert!(recorded(&out).is_empty());
+        assert!(accepted(&machine.say(&handle, "still open")));
+        let out = machine.close("played", 1, &"x".repeat(MAX_CONTENT_BYTES));
+        assert_eq!(only_record(&out).content().len(), MAX_CONTENT_BYTES);
     }
 
     #[test]

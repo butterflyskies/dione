@@ -2,6 +2,7 @@
 //! of the module sees only validated frames.
 
 use super::{BodyName, ConversationId, TurnNumber};
+use crate::delivery::MAX_CONTENT_BYTES;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -90,14 +91,29 @@ enum RawToEndpoint {
 
 /// A text frame that is not a valid contract frame.
 #[derive(Debug, Error)]
-#[error("{0}")]
-pub(crate) struct FrameError(#[source] serde_json::Error);
+pub(crate) enum FrameError {
+    #[error("{0}")]
+    Malformed(#[source] serde_json::Error),
+    /// Text longer than any inbox event may hold. It is refused whole,
+    /// never truncated.
+    #[error("{field} exceeds {MAX_CONTENT_BYTES} bytes")]
+    TooLong { field: &'static str },
+}
+
+/// Refuses `value` when it is longer than [`MAX_CONTENT_BYTES`].
+fn bounded(field: &'static str, value: String) -> Result<String, FrameError> {
+    if value.len() > MAX_CONTENT_BYTES {
+        return Err(FrameError::TooLong { field });
+    }
+    Ok(value)
+}
 
 impl ToEndpoint {
     /// Parses one text frame. Unknown fields are ignored, so `confidence`
-    /// and `audience` pass through unread.
+    /// and `audience` pass through unread. `heard.text` and `spoken` are
+    /// bounded by the inbox's [`MAX_CONTENT_BYTES`].
     pub(crate) fn parse(text: &str) -> Result<Self, FrameError> {
-        let raw: RawToEndpoint = serde_json::from_str(text).map_err(FrameError)?;
+        let raw: RawToEndpoint = serde_json::from_str(text).map_err(FrameError::Malformed)?;
         Ok(match raw {
             RawToEndpoint::Hello { protocol, body } => Self::Hello(Hello {
                 protocol,
@@ -112,7 +128,7 @@ impl ToEndpoint {
                 conversation,
                 turn,
                 at,
-                text,
+                text: bounded("heard.text", text)?,
             }),
             RawToEndpoint::Played {
                 conversation,
@@ -123,7 +139,7 @@ impl ToEndpoint {
                 conversation,
                 turn,
                 at,
-                spoken,
+                spoken: bounded("played.spoken", spoken)?,
             }),
             RawToEndpoint::Interrupt {
                 conversation,
@@ -134,7 +150,7 @@ impl ToEndpoint {
                 conversation,
                 turn,
                 at,
-                spoken,
+                spoken: bounded("interrupt.spoken", spoken)?,
             }),
             RawToEndpoint::End { conversation, _at } => Self::End(End { conversation }),
             RawToEndpoint::Ping {} => Self::Ping,
@@ -293,6 +309,37 @@ mod tests {
             assert!(ToEndpoint::parse(&frame.to_string()).is_err(), "{frame}");
         }
         assert!(ToEndpoint::parse("not json").is_err());
+    }
+
+    #[test]
+    fn heard_text_and_spoken_are_bounded_by_the_inbox_content_limit() {
+        let frame = |kind: &str, field: &str, bytes: usize| {
+            let mut frame = json!({
+                "type": kind, "conversation": CONVERSATION, "turn": 1,
+                "at": "2026-11-30T02:14:07Z"
+            });
+            frame[field] = json!("x".repeat(bytes));
+            ToEndpoint::parse(&frame.to_string())
+        };
+        for (kind, field) in [
+            ("heard", "text"),
+            ("played", "spoken"),
+            ("interrupt", "spoken"),
+        ] {
+            let accepted = frame(kind, field, MAX_CONTENT_BYTES).unwrap();
+            let kept = match accepted {
+                ToEndpoint::Heard(heard) => heard.text,
+                ToEndpoint::Played(closing) | ToEndpoint::Interrupt(closing) => closing.spoken,
+                other => panic!("{kind} parsed as {other:?}"),
+            };
+            assert_eq!(kept.len(), MAX_CONTENT_BYTES, "{kind}");
+            let refused = frame(kind, field, MAX_CONTENT_BYTES + 1).unwrap_err();
+            assert!(matches!(refused, FrameError::TooLong { .. }), "{kind}");
+            assert_eq!(
+                refused.to_string(),
+                format!("{kind}.{field} exceeds 262144 bytes")
+            );
+        }
     }
 
     #[test]

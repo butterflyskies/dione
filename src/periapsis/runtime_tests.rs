@@ -330,6 +330,46 @@ async fn a_turn_round_trips_from_heard_to_idle_and_records_its_closing() {
 }
 
 #[tokio::test]
+async fn speech_beyond_the_inbox_content_limit_is_refused_whole() {
+    use crate::delivery::MAX_CONTENT_BYTES;
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let mut socket = endpoint.ready().await;
+    let mut oversized = heard(1);
+    oversized["text"] = json!("x".repeat(MAX_CONTENT_BYTES + 1));
+    send_frame(&mut socket, oversized).await;
+    let error = next_frame(&mut socket).await;
+    assert_eq!(error["code"], "bad_frame");
+    assert_eq!(error["message"], "heard.text exceeds 262144 bytes");
+    let mut largest = heard(1);
+    largest["text"] = json!("x".repeat(MAX_CONTENT_BYTES));
+    send_frame(&mut socket, largest).await;
+    let event = endpoint.next_event().await;
+    assert_eq!(event.content().len(), MAX_CONTENT_BYTES);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    let closing = |spoken: String| {
+        json!({"type": "played", "conversation": CONVERSATION, "turn": 1,
+               "at": "2026-01-01T00:00:08Z", "spoken": spoken})
+    };
+    send_frame(&mut socket, closing("x".repeat(MAX_CONTENT_BYTES + 1))).await;
+    let error = next_frame(&mut socket).await;
+    assert_eq!(error["code"], "bad_frame");
+    assert_eq!(error["message"], "played.spoken exceeds 262144 bytes");
+    let voice = endpoint.voice.clone();
+    let handle = handle_of(&event);
+    let said = tokio::spawn(async move { voice.say(&handle, "still open").await });
+    assert_eq!(next_frame(&mut socket).await["type"], "say");
+    assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_eq!(next_frame(&mut socket).await, state("idle", 1));
+    assert!(said.await.unwrap().is_ok());
+    send_frame(&mut socket, closing("x".repeat(MAX_CONTENT_BYTES))).await;
+    assert_eq!(
+        endpoint.next_event().await.content().len(),
+        MAX_CONTENT_BYTES
+    );
+    endpoint.stop().await;
+}
+
+#[tokio::test]
 async fn the_deadline_speaks_the_notice_and_a_late_say_is_expired() {
     let mut endpoint =
         Endpoint::start(settings(1, Some("Sorry, I lost my thread.")), committed).await;
