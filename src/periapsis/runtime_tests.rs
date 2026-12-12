@@ -1,0 +1,409 @@
+//! Bridge connections over loopback WebSockets against a recording inbox.
+
+use super::*;
+use crate::delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox};
+use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{client::IntoClientRequest, http::HeaderValue},
+};
+
+const TOKEN: &str = "test-body-token";
+const CONVERSATION: &str = "00000000-0000-4000-8000-000000000001";
+
+struct RecordingSink {
+    events: mpsc::UnboundedSender<InboxEvent>,
+    outcome: fn() -> Result<Admission, InboxError>,
+}
+
+impl ResidentInbox for RecordingSink {
+    fn admit(
+        &self,
+        event: InboxEvent,
+        _deliver_after: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'_, Result<Admission, InboxError>> {
+        let _ = self.events.send(event);
+        let outcome = (self.outcome)();
+        Box::pin(async move { outcome })
+    }
+}
+
+fn committed() -> Result<Admission, InboxError> {
+    Ok(Admission::Committed)
+}
+
+fn no_seat() -> Result<Admission, InboxError> {
+    Err(InboxError::new(InboxErrorKind::Unavailable, "no seat"))
+}
+
+fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSettings {
+    PeriapsisSettings {
+        body: "test-body".parse().unwrap(),
+        construct: "TestConstruct".into(),
+        turn_timeout: TurnTimeout::from_secs(turn_timeout).unwrap(),
+        timeout_notice: timeout_notice.map(str::to_owned),
+    }
+}
+
+struct Endpoint {
+    voice: Arc<PeriapsisVoice>,
+    address: SocketAddr,
+    events: mpsc::UnboundedReceiver<InboxEvent>,
+    cancel: CancellationToken,
+    server: JoinHandle<()>,
+}
+
+impl Endpoint {
+    async fn start(
+        settings: PeriapsisSettings,
+        outcome: fn() -> Result<Admission, InboxError>,
+    ) -> Self {
+        let (events, received) = mpsc::unbounded_channel();
+        let inbox = Inbox::new(RecordingSink { events, outcome });
+        let voice = Arc::new(PeriapsisVoice::new(
+            settings,
+            &SecretString::from(TOKEN.to_owned()),
+            inbox,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server = tokio::spawn(serve(voice.clone(), listener, cancel.clone()));
+        Self {
+            voice,
+            address,
+            events: received,
+            cancel,
+            server,
+        }
+    }
+
+    async fn connect(&self, authorization: Option<&str>) -> WebSocketStream<TcpStream> {
+        let stream = TcpStream::connect(self.address).await.unwrap();
+        let mut request = format!("ws://{}/", self.address)
+            .into_client_request()
+            .unwrap();
+        if let Some(authorization) = authorization {
+            request
+                .headers_mut()
+                .insert(AUTHORIZATION, HeaderValue::from_str(authorization).unwrap());
+        }
+        let (socket, _) = timeout(Duration::from_secs(15), client_async(request, stream))
+            .await
+            .unwrap()
+            .unwrap();
+        socket
+    }
+
+    /// A connection past `hello`.
+    async fn ready(&self) -> WebSocketStream<TcpStream> {
+        let mut socket = self.connect(Some(&format!("Bearer {TOKEN}"))).await;
+        send_frame(
+            &mut socket,
+            json!({"type": "hello", "protocol": 1, "body": "test-body"}),
+        )
+        .await;
+        assert_eq!(
+            next_frame(&mut socket).await,
+            json!({"type": "ready", "protocol": 1, "construct": "TestConstruct"})
+        );
+        socket
+    }
+
+    async fn next_event(&mut self) -> InboxEvent {
+        timeout(Duration::from_secs(15), self.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn stop(self) {
+        self.cancel.cancel();
+        timeout(Duration::from_secs(15), self.server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+async fn send_frame(socket: &mut WebSocketStream<TcpStream>, frame: Value) {
+    socket.send(Message::Text(frame.to_string())).await.unwrap();
+}
+
+async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
+    loop {
+        match timeout(Duration::from_secs(15), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => {}
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+}
+
+/// Waits until the endpoint closes the connection.
+async fn assert_closed(socket: &mut WebSocketStream<TcpStream>) {
+    loop {
+        match timeout(Duration::from_secs(15), socket.next())
+            .await
+            .unwrap()
+        {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(other)) => panic!("expected a close, got {other:?}"),
+        }
+    }
+}
+
+fn heard(turn: u32) -> Value {
+    json!({
+        "type": "heard", "conversation": CONVERSATION, "turn": turn,
+        "at": "2026-01-01T00:00:00Z", "text": "what are you working on today",
+        "confidence": 0.93, "audience": [{"name": "unknown"}]
+    })
+}
+
+fn meta(event: &InboxEvent, key: &str) -> Value {
+    serde_json::to_value(event.meta()).unwrap()[key].clone()
+}
+
+fn handle_of(event: &InboxEvent) -> ReplyHandle {
+    ReplyHandle::parse(meta(event, "reply_handle").as_str().unwrap()).unwrap()
+}
+
+fn state(state: &str, turn: u32) -> Value {
+    json!({"type": "state", "state": state, "conversation": CONVERSATION, "turn": turn})
+}
+
+fn done(turn: u32) -> Value {
+    json!({"type": "done", "conversation": CONVERSATION, "turn": turn})
+}
+
+#[tokio::test]
+async fn hello_with_the_body_token_is_answered_with_ready() {
+    let endpoint = Endpoint::start(settings(60, None), committed).await;
+    let mut socket = endpoint.connect(Some(&format!("bearer {TOKEN}"))).await;
+    send_frame(
+        &mut socket,
+        json!({"type": "hello", "protocol": 1, "body": "test-body"}),
+    )
+    .await;
+    assert_eq!(
+        next_frame(&mut socket).await,
+        json!({"type": "ready", "protocol": 1, "construct": "TestConstruct"})
+    );
+    send_frame(&mut socket, json!({"type": "ping"})).await;
+    send_frame(&mut socket, json!({"type": "heard"})).await;
+    let error = next_frame(&mut socket).await;
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["code"], "bad_frame");
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_or_wrong_token_is_told_unauthorized_and_closed() {
+    let endpoint = Endpoint::start(settings(60, None), committed).await;
+    for authorization in [
+        None,
+        Some("Bearer wrong-token".to_owned()),
+        Some(format!("Basic {TOKEN}")),
+        Some(format!("Bearer {TOKEN}x")),
+    ] {
+        let mut socket = endpoint.connect(authorization.as_deref()).await;
+        let error = next_frame(&mut socket).await;
+        assert_eq!(error["type"], "error", "{authorization:?}");
+        assert_eq!(error["code"], "unauthorized", "{authorization:?}");
+        assert_closed(&mut socket).await;
+    }
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, json!({"type": "ping"})).await;
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn hello_for_another_body_or_protocol_is_refused_and_closed() {
+    let endpoint = Endpoint::start(settings(60, None), committed).await;
+    for (hello, code) in [
+        (
+            json!({"type": "hello", "protocol": 1, "body": "other-body"}),
+            "wrong_body",
+        ),
+        (
+            json!({"type": "hello", "protocol": 2, "body": "test-body"}),
+            "unsupported_protocol",
+        ),
+    ] {
+        let mut socket = endpoint.connect(Some(&format!("Bearer {TOKEN}"))).await;
+        send_frame(&mut socket, hello).await;
+        let error = next_frame(&mut socket).await;
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["code"], code);
+        assert_closed(&mut socket).await;
+    }
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn a_turn_round_trips_from_heard_to_idle_and_records_its_closing() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let handle = ReplyHandle::generate().unwrap();
+    assert_eq!(
+        endpoint.voice.say(&handle, "nobody is here").await,
+        Err(SayRefusal::NoConnection)
+    );
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let event = endpoint.next_event().await;
+    assert_eq!(event.content(), "what are you working on today");
+    assert_eq!(meta(&event, "kind"), "heard");
+    assert_eq!(meta(&event, "body"), "test-body");
+    assert_eq!(meta(&event, "turn"), "1");
+    assert_eq!(meta(&event, "source"), "voice");
+    assert_eq!(meta(&event, "private"), true);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+
+    let handle = handle_of(&event);
+    let voice = endpoint.voice.clone();
+    let stranger = ReplyHandle::generate().unwrap();
+    assert_eq!(
+        voice.say(&stranger, "not mine").await,
+        Err(SayRefusal::UnknownHandle)
+    );
+    let said = {
+        let voice = voice.clone();
+        let handle = handle.clone();
+        tokio::spawn(async move { voice.say(&handle, "Today I am on the forge.").await })
+    };
+    assert_eq!(
+        next_frame(&mut socket).await,
+        json!({"type": "say", "conversation": CONVERSATION, "turn": 1, "text": "Today I am on the forge."})
+    );
+    assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_eq!(next_frame(&mut socket).await, state("idle", 1));
+    assert_eq!(
+        said.await.unwrap(),
+        Ok(SaidTurn {
+            conversation: CONVERSATION.parse().unwrap(),
+            turn: TurnNumber::new(1).unwrap(),
+        })
+    );
+    assert_eq!(
+        voice.say(&handle, "again").await,
+        Err(SayRefusal::AlreadyAnswered)
+    );
+
+    send_frame(
+        &mut socket,
+        json!({"type": "played", "conversation": CONVERSATION, "turn": 1,
+               "at": "2026-01-01T00:00:08Z", "spoken": "Today I am on the forge."}),
+    )
+    .await;
+    let closing = endpoint.next_event().await;
+    assert_eq!(closing.content(), "Today I am on the forge.");
+    assert_eq!(meta(&closing, "kind"), "played");
+    assert_eq!(meta(&closing, "reply_handle"), Value::Null);
+
+    socket.close(None).await.unwrap();
+    drop(socket);
+    timeout(Duration::from_secs(15), async {
+        while voice.say(&handle, "after drop").await != Err(SayRefusal::NoConnection) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn the_deadline_speaks_the_notice_and_a_late_say_is_expired() {
+    let mut endpoint =
+        Endpoint::start(settings(1, Some("Sorry, I lost my thread.")), committed).await;
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    assert_eq!(
+        next_frame(&mut socket).await,
+        json!({"type": "say", "conversation": CONVERSATION, "turn": 1, "text": "Sorry, I lost my thread."})
+    );
+    assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_eq!(next_frame(&mut socket).await, state("idle", 1));
+    assert_eq!(
+        endpoint.voice.say(&handle, "too late").await,
+        Err(SayRefusal::Expired)
+    );
+    send_frame(
+        &mut socket,
+        json!({"type": "played", "conversation": CONVERSATION, "turn": 1,
+               "at": "2026-01-01T00:00:08Z", "spoken": "Sorry, I lost my thread."}),
+    )
+    .await;
+    let closing = endpoint.next_event().await;
+    assert_eq!(closing.content(), "");
+    assert_eq!(meta(&closing, "timed_out"), true);
+    assert_eq!(meta(&closing, "notice_spoken"), "Sorry, I lost my thread.");
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_notice_times_out_with_done_alone() {
+    let mut endpoint = Endpoint::start(settings(1, None), committed).await;
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_eq!(next_frame(&mut socket).await, state("idle", 1));
+    assert_eq!(
+        endpoint.voice.say(&handle, "too late").await,
+        Err(SayRefusal::Expired)
+    );
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn a_heard_no_seat_takes_is_answered_away_and_done() {
+    let mut endpoint = Endpoint::start(settings(60, None), no_seat).await;
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("away", 1));
+    assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_eq!(
+        endpoint.voice.say(&handle, "late").await,
+        Err(SayRefusal::TurnClosed)
+    );
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn a_newer_connection_replaces_the_older_one() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let mut older = endpoint.ready().await;
+    send_frame(&mut older, heard(1)).await;
+    let old_handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut older).await, state("thinking", 1));
+    let mut newer = endpoint.ready().await;
+    assert_closed(&mut older).await;
+    assert_eq!(
+        endpoint.voice.say(&old_handle, "stale").await,
+        Err(SayRefusal::UnknownHandle)
+    );
+    send_frame(&mut newer, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut newer).await, state("thinking", 1));
+    let voice = endpoint.voice.clone();
+    let said = tokio::spawn(async move { voice.say(&handle, "").await });
+    assert_eq!(next_frame(&mut newer).await, done(1));
+    assert_eq!(next_frame(&mut newer).await, state("idle", 1));
+    assert!(said.await.unwrap().is_ok());
+    endpoint.stop().await;
+}

@@ -129,6 +129,24 @@ pub enum StartupErrorKind {
     /// The Slack installation could not be confirmed or its reply key loaded.
     #[error("failed to start Slack")]
     Slack(#[source] SlackRuntimeError),
+    /// The Periapsis body token was not Unicode.
+    #[error("PERIAPSIS_BODY_TOKEN is unreadable")]
+    PeriapsisToken(#[source] SecretEnvironmentError),
+    /// The Periapsis body token was empty.
+    #[error("PERIAPSIS_BODY_TOKEN is empty")]
+    PeriapsisTokenEmpty,
+    /// Periapsis was enabled without a body.
+    #[error("periapsis.body is required when PERIAPSIS_BODY_TOKEN is set")]
+    PeriapsisBodyRequired,
+    /// Periapsis was enabled without a construct name.
+    #[error("periapsis.construct is required when PERIAPSIS_BODY_TOKEN is set")]
+    PeriapsisConstructRequired,
+    /// The Periapsis listener address was invalid.
+    #[error("PERIAPSIS_LISTEN_ADDR is invalid")]
+    PeriapsisListen(#[source] AddrParseError),
+    /// The Periapsis listener task failed to join.
+    #[error("Periapsis listener task panicked during drain")]
+    PeriapsisDrain(#[source] JoinError),
     /// The Slack ingress task failed to join.
     #[error("Slack ingress task panicked during drain")]
     SlackDrain(#[source] JoinError),
