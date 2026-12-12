@@ -6,6 +6,7 @@
 
 use crate::{
     durable::{AdmissionOutcome, QueueErrorKind},
+    periapsis::{self, BodyName, TurnNumber},
     slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs},
     teams::{ActivityId, BotId, ConversationId, TenantId},
 };
@@ -321,6 +322,25 @@ pub(crate) enum ProviderEventKey {
         message_ts: SlackTs,
         revision: SlackRevision,
     },
+    /// One thing a voice body reported for one turn of one conversation.
+    Periapsis {
+        body: BodyName,
+        conversation: periapsis::ConversationId,
+        turn: TurnNumber,
+        kind: PeriapsisEventKind,
+    },
+}
+
+/// Which of a voice turn's frames an event records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PeriapsisEventKind {
+    /// A person finished saying something; the turn opened.
+    Heard,
+    /// The body stopped playing the reply for a reason other than speech.
+    Played,
+    /// The person spoke before the turn finished.
+    Interrupted,
 }
 
 impl ProviderEventKey {
@@ -418,6 +438,50 @@ mod tests {
         let mut float = serde_json::to_value(key("C1", SlackRevision::Posted)).unwrap();
         float["id"]["message_ts"] = json!(1700000000.0001);
         assert!(serde_json::from_value::<ProviderEventKey>(float).is_err());
+    }
+
+    #[test]
+    fn periapsis_keys_round_trip_and_separate_kinds_and_turns() {
+        let key = |turn: u32, kind: PeriapsisEventKind| ProviderEventKey::Periapsis {
+            body: "test-body".parse().unwrap(),
+            conversation: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            turn: TurnNumber::new(turn).unwrap(),
+            kind,
+        };
+        let heard = key(3, PeriapsisEventKind::Heard);
+        let wire = json!({
+            "provider": "periapsis",
+            "id": {
+                "body": "test-body",
+                "conversation": "00000000-0000-4000-8000-000000000001",
+                "turn": 3,
+                "kind": "heard"
+            }
+        });
+        assert_eq!(serde_json::to_value(&heard).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ProviderEventKey>(wire.clone()).unwrap(),
+            heard
+        );
+        assert_ne!(heard, key(3, PeriapsisEventKind::Played));
+        assert_ne!(heard, key(4, PeriapsisEventKind::Heard));
+        assert_ne!(
+            key(3, PeriapsisEventKind::Played),
+            key(3, PeriapsisEventKind::Interrupted)
+        );
+        for (field, invalid) in [
+            ("body", json!("Test Body")),
+            ("conversation", json!("not-a-uuid")),
+            ("turn", json!(0)),
+            ("kind", json!("ended")),
+        ] {
+            let mut value = wire.clone();
+            value["id"][field] = invalid;
+            assert!(
+                serde_json::from_value::<ProviderEventKey>(value).is_err(),
+                "{field}"
+            );
+        }
     }
 
     fn teams_key() -> ProviderEventKey {
