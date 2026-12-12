@@ -1183,8 +1183,22 @@ mod tests {
             machine.session.next_wake(),
             Some(start + Duration::from_secs(5))
         );
-        machine.say(&handle, "answer");
+        assert!(accepted(&machine.say(&handle, "answer")));
         assert_eq!(machine.session.next_wake(), Some(start + PING_AFTER));
+    }
+
+    #[test]
+    fn a_say_one_second_before_the_deadline_is_accepted() {
+        let mut machine = Machine::ready(Some("Sorry, I lost my thread."));
+        let handle = machine.thinking(1);
+        machine.wait(Duration::from_secs(59));
+        let out = machine.say(&handle, "just in time");
+        assert!(accepted(&out), "{out:?}");
+        assert_eq!(refusal(&out), None);
+        assert_eq!(
+            frames(&out),
+            [say_frame(1, "just in time"), done(1), state("idle", 1)]
+        );
     }
 
     #[test]
