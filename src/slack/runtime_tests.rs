@@ -290,7 +290,7 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
 
     let handle = reply_handle(&event);
     let receipt = bridge_a.reply(&handle, "on it").await.unwrap();
-    assert_eq!(receipt.message_ts.as_str(), "1700000099.000900");
+    assert_eq!(receipt.message_ts().as_str(), "1700000099.000900");
     assert_eq!(receipt.thread_ts.as_str(), "1600000000.000001");
     assert_eq!(
         slack.posts(),

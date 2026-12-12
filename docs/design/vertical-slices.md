@@ -234,7 +234,7 @@ LaTeX rendering was removed in #776. R1 separated it into `src/rendering.rs`,
 
 ## Access-request ownership
 
-`discord::access` owns complete listing, approval, and denial operations on a
+`access` (formerly `discord::access`) owns complete listing, approval, and denial operations on a
 private context. Stored IDs have a separate observation type that preserves all
 historical values, including zero. Commands use validated `UserId` values.
 Private approval receipts reuse `ConfigDurability`; MCP derives warning presence

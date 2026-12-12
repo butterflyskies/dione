@@ -4,7 +4,7 @@ mod api;
 mod event;
 mod identities;
 mod live_policy;
-mod outbound;
+pub(crate) mod outbound;
 mod projection;
 mod reply_handle;
 pub mod runtime;
