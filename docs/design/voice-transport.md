@@ -17,7 +17,7 @@ Discord has required DAVE end-to-end encryption on voice since 2026-03-01. The p
 Two options exist. This note records which one the receipts support.
 
 1. **Patched songbird fork.** Keep songbird and carry the four PRs ourselves.
-2. **Thin transport on `davey`.** Write a small voice transport in Dione and use `davey` for DAVE directly. Callisto's Python sidecar already shows that `davey` through discord.py works.
+2. **Thin transport on `davey`.** Write a small voice transport in Dione and use `davey` for DAVE directly. An earlier Python sidecar already showed that `davey` through discord.py works.
 
 ## The fork
 
@@ -48,7 +48,7 @@ Resolution of #319. The commit's `Cargo.toml` context assumes dependency bumps f
 
 Four changes exist only in the fork. The first is a fix; the other three let the probe see failures that stock songbird hides:
 
-- The fork applies DAVE transition 0 as soon as a welcome or commit carries it. Discord uses transition 0 when the group forms, as in a one-on-one call, and sends no execute message for it. Stock songbird waits for one, so the session never becomes ready and every frame is dropped in both directions. Found and fixed on 2026-12-07: before the fix a one-on-one call never became ready; after it, DAVE was ready in 816 ms, 1426 frames were decoded with no errors, and syn heard the clip.
+- The fork applies DAVE transition 0 as soon as a welcome or commit carries it. Discord uses transition 0 when the group forms, as in a one-on-one call, and sends no execute message for it. Stock songbird waits for one, so the session never becomes ready and every frame is dropped in both directions. Found and fixed on 2026-12-07: before the fix a one-on-one call never became ready; after it, DAVE was ready in 816 ms, 1426 frames were decoded with no errors, and the listener heard the clip.
 
 - The fork logs every DAVE decrypt failure and every dropped frame at `debug`. #314 had removed the failure paths' logging entirely.
 - The fork restores the Opus decode `error!` and `warn!` lines that #314 deleted.
@@ -86,13 +86,13 @@ Run this from the repository root:
 ```sh
 cargo run --release --manifest-path tools/voice-probe/Cargo.toml -- \
 	--token-file "$DIONE_TOKEN_FILE" \
-	--channel 1514800583025098782 \
-	--authorized-user "$SYN_USER_ID" \
+	--channel "$VOICE_CHANNEL_ID" \
+	--authorized-user "$SPEAKER_USER_ID" \
 	--joins 10 --window-secs 45 \
 	--out ../dione-854-receipts
 ```
 
-`--guild` is optional. When you omit it, the probe asks Discord (`GET /channels/{id}`) which guild owns the channel, and writes the answer into every receipt as `guild_id` with `guild_resolved_from_channel: true`. `$DIONE_TOKEN_FILE` is a file that holds the bot token. The probe reads it once and never prints it. `$SYN_USER_ID` is the authorized speaker's Discord user ID. Repeat `--authorized-user` for more speakers. `--clip <wav>` replaces the default three 440 Hz beeps with a 16-bit PCM WAV file.
+`--guild` is optional. When you omit it, the probe asks Discord (`GET /channels/{id}`) which guild owns the channel, and writes the answer into every receipt as `guild_id` with `guild_resolved_from_channel: true`. `$DIONE_TOKEN_FILE` is a file that holds the bot token. The probe reads it once and never prints it. `$VOICE_CHANNEL_ID` is the private test channel. `$SPEAKER_USER_ID` is the authorized speaker's Discord user ID. Repeat `--authorized-user` for more speakers. `--clip <wav>` replaces the default three 440 Hz beeps with a 16-bit PCM WAV file.
 
 For each of the ten joins, do this while the probe prompts in its log:
 
@@ -148,11 +148,11 @@ Reading a failure against #310:
 | | |
 |---|---|
 | Run date | 2026-12-07 |
-| Joins run, clean joins | 10 one-on-one joins: all decoded syn's audio with no errors, all sent the clip, and syn heard it each time. The pass rule's mid-call joiner clause was not run (see Scope). |
+| Joins run, clean joins | 10 one-on-one joins: all decoded the listener's audio with no errors, all sent the clip, and the listener heard it each time. The pass rule's mid-call joiner clause was not run (see Scope). |
 | #310 modes seen | Send stall before ready and receive stall, both caused by transition 0 never being applied. Fixed in the fork (see Fork-only changes). Neither showed again after the fix. |
 | Choice | Patched songbird fork |
 | Reason | The one failure was a fix of a few lines in the fork. Owning a transport on `davey` would cost far more than carrying it. |
 
-Scope. syn's call (2026-12-07): the work targets one person talking to a construct, so one-on-one evidence is enough to build on. A member joining a call of three or more partway through (the MLS Append path, #310's third mode) is not tested. If it fails in use, the probe reproduces it and #889 adds a scripted joiner.
+Scope. Decided 2026-12-07: the work targets one person talking to a construct, so one-on-one evidence is enough to build on. A member joining a call of three or more partway through (the MLS Append path, #310's third mode) is not tested. If it fails in use, the probe reproduces it and #889 adds a scripted joiner.
 
 Earlier smoke runs (2026-12-06) did show a call of three working with the fork before the fix: DAVE was ready in 849 ms, and audio decoded.
