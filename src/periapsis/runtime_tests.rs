@@ -483,6 +483,83 @@ async fn a_newer_connection_replaces_the_older_one() {
 }
 
 #[tokio::test]
+async fn an_empty_interrupt_while_thinking_records_interrupted_and_sends_no_done() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    send_frame(
+        &mut socket,
+        json!({"type": "interrupt", "conversation": CONVERSATION, "turn": 1,
+               "at": "2026-01-01T00:00:03Z", "spoken": ""}),
+    )
+    .await;
+    let closing = endpoint.next_event().await;
+    assert_eq!(meta(&closing, "kind"), "interrupted");
+    assert_eq!(closing.content(), "");
+    assert_eq!(meta(&closing, "timed_out"), Value::Null);
+    // The task records the closing before it takes the next input, so the
+    // turn is closed by now.
+    assert_eq!(
+        endpoint.voice.say(&handle, "too late").await,
+        Err(SayRefusal::TurnClosed)
+    );
+    // The next frame on the wire belongs to turn 2: no done went out for 1.
+    send_frame(&mut socket, heard(2)).await;
+    endpoint.next_event().await;
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 2));
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn end_closes_the_turn_and_a_new_conversation_is_accepted() {
+    const NEXT_CONVERSATION: &str = "00000000-0000-4000-8000-000000000002";
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let old_handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    send_frame(
+        &mut socket,
+        json!({"type": "end", "conversation": CONVERSATION}),
+    )
+    .await;
+    // A heard in another conversation is a bad frame while turn 1 is open,
+    // so its event and `thinking` show that `end` closed the turn.
+    let mut next = heard(1);
+    next["conversation"] = json!(NEXT_CONVERSATION);
+    send_frame(&mut socket, next).await;
+    let event = endpoint.next_event().await;
+    assert_eq!(meta(&event, "kind"), "heard");
+    assert_eq!(meta(&event, "conversation_id"), NEXT_CONVERSATION);
+    assert_eq!(
+        next_frame(&mut socket).await,
+        json!({"type": "state", "state": "thinking", "conversation": NEXT_CONVERSATION, "turn": 1})
+    );
+    assert_eq!(
+        endpoint.voice.say(&old_handle, "too late").await,
+        Err(SayRefusal::TurnClosed)
+    );
+    let voice = endpoint.voice.clone();
+    let handle = handle_of(&event);
+    let said = tokio::spawn(async move { voice.say(&handle, "a new conversation").await });
+    assert_eq!(
+        next_frame(&mut socket).await,
+        json!({"type": "say", "conversation": NEXT_CONVERSATION, "turn": 1,
+               "text": "a new conversation"})
+    );
+    assert_eq!(
+        said.await.unwrap(),
+        Ok(SaidTurn {
+            conversation: NEXT_CONVERSATION.parse().unwrap(),
+            turn: TurnNumber::new(1).unwrap(),
+        })
+    );
+    endpoint.stop().await;
+}
+
+#[tokio::test]
 async fn a_bridge_that_stops_reading_cannot_park_a_say_or_shutdown() {
     let bound = Duration::from_millis(200);
     let mut endpoint = Endpoint::start_bounded(settings(60, None), committed, bound).await;
