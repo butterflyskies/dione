@@ -33,3 +33,4 @@ tests/public_package.rs	github:butterflyskies:lacuna-blinkers
 tests/public_package.rs	github:butterflyskies:superadmins
 tests/release_tag.rs	pale.clock3926@butterflysky.dev
 tests/fixtures/gaie-v11/README.md	butterflyskies/gaoie
+.forgejo/workflows/greenshift.yml	https://github.com/paceheart/greenshift
