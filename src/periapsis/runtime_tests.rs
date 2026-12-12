@@ -525,7 +525,7 @@ async fn end_closes_the_turn_and_a_new_conversation_is_accepted() {
     assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
     send_frame(
         &mut socket,
-        json!({"type": "end", "conversation": CONVERSATION}),
+        json!({"type": "end", "conversation": CONVERSATION, "at": "2026-01-01T00:00:05Z"}),
     )
     .await;
     // A heard in another conversation is a bad frame while turn 1 is open,
