@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.92.0]
+
+### Added
+
+- Periapsis voice endpoint (#928, step 1). `PERIAPSIS_BODY_TOKEN` enables a
+  WebSocket listener on `PERIAPSIS_LISTEN_ADDR` (default `127.0.0.1:3979`)
+  that speaks for the one body named in `[periapsis] body`, under the voice
+  endpoint contract's protocol 1. Each `heard` becomes a resident inbox event
+  with a single-use reply handle; the new resident tool `periapsis_say`
+  answers it once, and Dione sends `say`, `done` and `state idle`. A turn the
+  seat does not answer within `turn_timeout_secs` (default 60) speaks
+  `timeout_notice`, if set, and ends. `played` and `interrupt` become inbox
+  events too; every voice event carries `source: voice` and `private: true`.
+  Turn state lives in the connection's task, so a drop or restart ends the
+  turn. A queue holding a Periapsis event cannot be read by an older Dione.
+
 ## [0.91.1]
 
 ### Security
