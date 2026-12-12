@@ -209,8 +209,10 @@ speaks plain WebSocket: put TLS in front of it. The bridge sends the token as
 `Authorization: Bearer`. Each `heard` reaches the seat with a single-use reply
 handle for `periapsis_say`, which expires after `turn_timeout_secs` (default
 60). At the deadline Dione speaks `timeout_notice`, if set, and ends the turn.
-Voice events are marked `private`; Dione can run Periapsis without a Discord
-token.
+Voice events are marked `private`, which is advisory: it asks the seat not
+to repost them, and Dione enforces nothing with it. What was heard and played
+is written to the resident inbox on disk and stays there until the seat
+acknowledges it. Dione can run Periapsis without a Discord token.
 
 ## Configuration
 
