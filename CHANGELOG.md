@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   events too; every voice event carries `source: voice` and `private: true`.
   Turn state lives in the connection's task, so a drop or restart ends the
   turn. A queue holding a Periapsis event cannot be read by an older Dione.
+  Startup refuses `PERIAPSIS_BODY_TOKEN` in `--mode oh-my-pi` until the
+  extension can consume voice events (#929).
 - Periapsis bounds: `heard.text` and the `spoken` of `played` and `interrupt`
   are capped at the inbox content limit, `MAX_CONTENT_BYTES` (262,144 bytes).
   A longer frame is refused whole with `error bad_frame`, never truncated, and

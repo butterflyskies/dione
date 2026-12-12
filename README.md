@@ -201,7 +201,8 @@ requires:
 
 - `body` and `construct` in `[periapsis]` in the config file (changes need a
   restart);
-- a harness with a durable inbox, as in the table above.
+- `--mode claude-code` or `--mode codex`. Dione refuses Periapsis in
+  `--mode oh-my-pi` for now: the extension cannot consume voice events yet.
 
 The listener binds `PERIAPSIS_LISTEN_ADDR`, default `127.0.0.1:3979`, and
 speaks plain WebSocket: put TLS in front of it. The bridge sends the token as

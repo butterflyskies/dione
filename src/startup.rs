@@ -191,7 +191,8 @@ pub async fn run() -> Result<(), StartupError> {
     let resident_enabled = teams_enabled || slack_enabled || periapsis_enabled;
     validate_teams_control(
         cli.mode,
-        resident_enabled,
+        teams_enabled || slack_enabled,
+        periapsis_enabled,
         cli.resident_control_socket.as_deref(),
     )?;
     let session = cli
@@ -627,12 +628,21 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
         .map_err(|source| StartupErrorKind::LogFilter(source).into())
 }
 
+/// Refuses resident modules the selected harness cannot carry.
+///
+/// Periapsis is refused under Oh My Pi whatever the socket: the extension
+/// cannot consume voice events yet (lacuna/dione#929), so every one would be
+/// redelivered. Teams and Slack under Oh My Pi need the control socket.
 fn validate_teams_control(
     mode: HarnessSelection,
-    resident_enabled: bool,
+    teams_or_slack_enabled: bool,
+    periapsis_enabled: bool,
     socket: Option<&Utf8Path>,
 ) -> Result<(), StartupError> {
-    if matches!(mode, HarnessSelection::OhMyPi) && resident_enabled && socket.is_none() {
+    if matches!(mode, HarnessSelection::OhMyPi) && periapsis_enabled {
+        return Err(StartupErrorKind::PeriapsisOmpUnsupported.into());
+    }
+    if matches!(mode, HarnessSelection::OhMyPi) && teams_or_slack_enabled && socket.is_none() {
         return Err(StartupErrorKind::OmpControlRequired.into());
     }
     Ok(())

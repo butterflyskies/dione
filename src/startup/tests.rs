@@ -406,18 +406,44 @@ fn oh_my_pi_cli_selection_preserves_existing_default() {
 }
 #[test]
 fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
-    let error = validate_teams_control(HarnessSelection::OhMyPi, true, None).unwrap_err();
+    let error = validate_teams_control(HarnessSelection::OhMyPi, true, false, None).unwrap_err();
     assert!(matches!(error.kind, StartupErrorKind::OmpControlRequired));
-    assert!(validate_teams_control(HarnessSelection::OhMyPi, false, None).is_ok());
-    assert!(validate_teams_control(HarnessSelection::Codex, true, None).is_ok());
+    assert!(validate_teams_control(HarnessSelection::OhMyPi, false, false, None).is_ok());
+    assert!(validate_teams_control(HarnessSelection::Codex, true, false, None).is_ok());
     assert!(
         validate_teams_control(
             HarnessSelection::OhMyPi,
             true,
+            false,
             Some(Utf8Path::new("/private/control.sock"))
         )
         .is_ok()
     );
+}
+
+#[test]
+fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket() {
+    let socket = Utf8Path::new("/private/control.sock");
+    for (teams_or_slack, socket) in [
+        (false, None),
+        (false, Some(socket)),
+        (true, None),
+        (true, Some(socket)),
+    ] {
+        let error = validate_teams_control(HarnessSelection::OhMyPi, teams_or_slack, true, socket)
+            .unwrap_err();
+        assert!(
+            matches!(error.kind, StartupErrorKind::PeriapsisOmpUnsupported),
+            "teams_or_slack={teams_or_slack} socket={socket:?}: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "PERIAPSIS_BODY_TOKEN is not supported in --mode oh-my-pi yet; use --mode claude-code or --mode codex"
+        );
+    }
+    for mode in [HarnessSelection::ClaudeCode, HarnessSelection::Codex] {
+        assert!(validate_teams_control(mode, false, true, None).is_ok());
+    }
 }
 
 #[tokio::test]

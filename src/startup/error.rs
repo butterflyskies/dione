@@ -90,9 +90,16 @@ pub enum StartupErrorKind {
         "teams.allowed_conversations must contain at least one native conversation ID when TEAMS_APP_ID is set"
     )]
     TeamsConversationsRequired,
-    /// Teams delivery to OMP needs the private saved-session control channel.
+    /// Teams or Slack delivery to OMP needs the private saved-session control
+    /// channel. Periapsis is refused under OMP before this is checked.
     #[error("--resident-control-socket is required for Teams or Slack in --mode oh-my-pi")]
     OmpControlRequired,
+    /// Periapsis was enabled under OMP, whose extension cannot consume voice
+    /// events yet.
+    #[error(
+        "PERIAPSIS_BODY_TOKEN is not supported in --mode oh-my-pi yet; use --mode claude-code or --mode codex"
+    )]
+    PeriapsisOmpUnsupported,
     /// The Teams tenant variable was unavailable.
     #[error("TEAMS_TENANT_ID is required when TEAMS_APP_ID is set")]
     TeamsTenant(#[source] VarError),
