@@ -204,6 +204,13 @@ async fn hello_with_the_body_token_is_answered_with_ready() {
     let error = next_frame(&mut socket).await;
     assert_eq!(error["type"], "error");
     assert_eq!(error["code"], "bad_frame");
+    let mut uppercase = heard(1);
+    uppercase["conversation"] = json!(CONVERSATION.to_uppercase());
+    send_frame(&mut socket, uppercase).await;
+    let error = next_frame(&mut socket).await;
+    assert_eq!(error["code"], "bad_frame");
+    send_frame(&mut socket, heard(1)).await;
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
     endpoint.stop().await;
 }
 

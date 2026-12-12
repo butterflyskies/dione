@@ -13,8 +13,9 @@ use uuid::Uuid;
 const MAX_BODY_NAME_BYTES: usize = 64;
 const HANDLE_PREFIX: &str = "periapsis-";
 const HANDLE_RANDOM_BYTES: usize = 32;
-/// A hyphenated UUID, the one spelling the contract's bridge sends.
-const HYPHENATED_UUID_BYTES: usize = 36;
+/// Where the hyphens fall in the canonical 8-4-4-4-12 UUID spelling.
+const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
+const UUID_BYTES: usize = 36;
 
 /// The Periapsis coordinate whose syntax was invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,8 +53,9 @@ pub enum IdentityErrorKind {
     /// A body name holds only lowercase ASCII letters, digits, and hyphens.
     #[error("identity holds a byte other than a-z, 0-9, or a hyphen")]
     InvalidCharacter,
-    /// A conversation is a hyphenated UUID.
-    #[error("identity is not a hyphenated UUID")]
+    /// A conversation is a UUID in its canonical spelling: lowercase hex,
+    /// hyphenated 8-4-4-4-12.
+    #[error("identity is not a lowercase hyphenated UUID")]
     NotUuid,
     /// Turns start at 1.
     #[error("turn is zero")]
@@ -125,19 +127,30 @@ impl fmt::Display for BodyName {
     }
 }
 
-/// The conversation UUID the bridge created, in the spelling it sent.
+/// The conversation UUID the bridge created, in its one canonical
+/// spelling: lowercase hex, hyphenated 8-4-4-4-12.
 ///
-/// The spelling is kept so that every frame Dione sends back names the
-/// conversation exactly as the bridge does.
+/// Any other spelling of the same UUID is refused, not normalised, so one
+/// conversation has one key and every frame Dione sends back names it
+/// exactly as the bridge did.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ConversationId(String);
 
 impl ConversationId {
-    /// Accepts a hyphenated UUID in either case.
+    /// Accepts only the canonical spelling: lowercase hex, hyphenated
+    /// 8-4-4-4-12.
     pub fn parse(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
-        if value.len() != HYPHENATED_UUID_BYTES || Uuid::try_parse(&value).is_err() {
+        let canonical = value.len() == UUID_BYTES
+            && value.bytes().enumerate().all(|(index, byte)| {
+                if UUID_HYPHENS.contains(&index) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                }
+            });
+        if !canonical || Uuid::try_parse(&value).is_err() {
             return Err(invalid(
                 IdentityKind::Conversation,
                 IdentityErrorKind::NotUuid,
@@ -319,10 +332,10 @@ mod tests {
     }
 
     #[test]
-    fn conversations_are_hyphenated_uuids_kept_in_the_bridge_spelling() {
+    fn conversations_are_canonical_lowercase_hyphenated_uuids() {
         for spelling in [
             "6f1c0000-0000-4000-8000-000000000001",
-            "6F1C0000-0000-4000-8000-00000000000A",
+            "6f1c0000-0000-4000-8000-00000000000a",
         ] {
             let conversation = ConversationId::parse(spelling).unwrap();
             assert_eq!(conversation.as_str(), spelling);
@@ -337,6 +350,10 @@ mod tests {
             "6f1c00000000400080000000000000001",
             "{6f1c0000-0000-4000-8000-000000000001}",
             "6f1c0000-0000-4000-8000-00000000000g",
+            "6F1C0000-0000-4000-8000-00000000000A",
+            "6f1c0000-0000-4000-8000-00000000000A",
+            "6f1c00000-000-4000-8000-000000000001",
+            "urn:uuid:6f1c0000-0000-4000-8000-000000000001",
         ] {
             let error = ConversationId::parse(spelling).unwrap_err();
             assert_eq!(error.kind, IdentityErrorKind::NotUuid, "{spelling:?}");

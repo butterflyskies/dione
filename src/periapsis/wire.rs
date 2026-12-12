@@ -281,6 +281,7 @@ mod tests {
         for frame in [
             json!({"type": "heard", "conversation": CONVERSATION, "at": "2026-11-30T02:14:07Z", "text": "x"}),
             json!({"type": "heard", "conversation": "6f1c", "turn": 1, "at": "2026-11-30T02:14:07Z", "text": "x"}),
+            json!({"type": "heard", "conversation": "00000000-0000-4000-8000-00000000000A", "turn": 1, "at": "2026-11-30T02:14:07Z", "text": "x"}),
             json!({"type": "heard", "conversation": CONVERSATION, "turn": 0, "at": "2026-11-30T02:14:07Z", "text": "x"}),
             json!({"type": "heard", "conversation": CONVERSATION, "turn": 1, "at": "yesterday", "text": "x"}),
             json!({"type": "played", "conversation": CONVERSATION, "turn": 1, "at": "2026-11-30T02:14:07Z"}),
