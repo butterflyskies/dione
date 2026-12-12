@@ -204,10 +204,17 @@ async fn hello_with_the_body_token_is_answered_with_ready() {
     let error = next_frame(&mut socket).await;
     assert_eq!(error["type"], "error");
     assert_eq!(error["code"], "bad_frame");
+    let uppercase_conversation = "0000000A-0000-4000-8000-00000000000B";
+    assert_ne!(
+        uppercase_conversation,
+        uppercase_conversation.to_lowercase(),
+        "the refused spelling must hold uppercase hex"
+    );
     let mut uppercase = heard(1);
-    uppercase["conversation"] = json!(CONVERSATION.to_uppercase());
+    uppercase["conversation"] = json!(uppercase_conversation);
     send_frame(&mut socket, uppercase).await;
     let error = next_frame(&mut socket).await;
+    assert_eq!(error["type"], "error");
     assert_eq!(error["code"], "bad_frame");
     send_frame(&mut socket, heard(1)).await;
     assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
