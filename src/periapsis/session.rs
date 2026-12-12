@@ -348,12 +348,12 @@ impl Session {
             }
             Input::Played(closing) => {
                 if let Some(ready) = ready_for_frame(&mut self.phase, &mut out) {
-                    ready.close_turn(&self.config, &closing, ClosingKind::Played, &mut out);
+                    ready.close_turn(&self.config, closing, ClosingKind::Played, &mut out);
                 }
             }
             Input::Interrupt(closing) => {
                 if let Some(ready) = ready_for_frame(&mut self.phase, &mut out) {
-                    ready.close_turn(&self.config, &closing, ClosingKind::Interrupted, &mut out);
+                    ready.close_turn(&self.config, closing, ClosingKind::Interrupted, &mut out);
                 }
             }
             Input::End(end) => {
@@ -450,17 +450,18 @@ impl Ready {
             );
         }
         let expires_at = received + config.turn_timeout.delta();
-        let event = match heard_event(&config.body, &heard, &handle, expires_at) {
+        let (conversation, turn) = (heard.conversation.clone(), heard.turn);
+        let event = match heard_event(&config.body, heard, &handle, expires_at) {
             Ok(event) => event,
             Err(error) => return bad_frame(out, error.to_string()),
         };
         self.current = Some(CurrentConversation {
-            conversation: heard.conversation.clone(),
-            last_turn: heard.turn,
+            conversation: conversation.clone(),
+            last_turn: turn,
         });
         self.open = Some(OpenTurn {
-            conversation: heard.conversation,
-            turn: heard.turn,
+            conversation,
+            turn,
             handle,
             deadline: now + config.turn_timeout.duration(),
             reply: Reply::Admitting,
@@ -540,7 +541,7 @@ impl Ready {
     fn close_turn(
         &mut self,
         config: &PeriapsisSettings,
-        closing: &Closing,
+        closing: Closing,
         kind: ClosingKind,
         out: &mut Vec<Output>,
     ) {

@@ -110,7 +110,11 @@ impl PeriapsisVoice {
 
     /// Speaks `text` as the one answer to the turn `handle` names, then
     /// sends `done` and `state idle`. Empty text answers with silence.
-    pub async fn say(&self, handle: &ReplyHandle, text: &str) -> Result<SaidTurn, SayRefusal> {
+    pub async fn say(
+        &self,
+        handle: &ReplyHandle,
+        text: impl Into<String>,
+    ) -> Result<SaidTurn, SayRefusal> {
         let requests = self
             .current
             .lock()
@@ -122,7 +126,7 @@ impl PeriapsisVoice {
         requests
             .send(SayRequest {
                 handle: handle.clone(),
-                text: text.to_owned(),
+                text: text.into(),
                 answer,
             })
             .await

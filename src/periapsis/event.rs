@@ -70,7 +70,7 @@ fn base_meta(
 /// time the handle expires.
 pub(crate) fn heard_event(
     body: &BodyName,
-    heard: &Heard,
+    heard: Heard,
     handle: &ReplyHandle,
     expires_at: DateTime<Utc>,
 ) -> Result<InboxEvent, InboxEventError> {
@@ -80,11 +80,11 @@ pub(crate) fn heard_event(
     InboxEvent::new(
         ProviderEventKey::Periapsis {
             body: body.clone(),
-            conversation: heard.conversation.clone(),
+            conversation: heard.conversation,
             turn: heard.turn,
             kind: PeriapsisEventKind::Heard,
         },
-        heard.text.clone(),
+        heard.text,
         meta,
     )
 }
@@ -96,7 +96,7 @@ pub(crate) fn heard_event(
 /// to `notice_spoken`, kept even when it is empty.
 pub(crate) fn closing_event(
     body: &BodyName,
-    closing: &Closing,
+    closing: Closing,
     kind: ClosingKind,
     ending: TurnEnding,
 ) -> Result<InboxEvent, InboxEventError> {
@@ -108,7 +108,7 @@ pub(crate) fn closing_event(
         closing.at,
     )?;
     let content = match ending {
-        TurnEnding::InTime => closing.spoken.clone(),
+        TurnEnding::InTime => closing.spoken,
         TurnEnding::TimedOut => {
             meta.insert("timed_out", true)?;
             meta.insert("notice_spoken", closing.spoken.as_str())?;
@@ -118,7 +118,7 @@ pub(crate) fn closing_event(
     InboxEvent::new(
         ProviderEventKey::Periapsis {
             body: body.clone(),
-            conversation: closing.conversation.clone(),
+            conversation: closing.conversation,
             turn: closing.turn,
             kind: kind.event_kind(),
         },
@@ -168,7 +168,7 @@ mod tests {
         let handle = ReplyHandle::parse(format!("periapsis-{}", "ab".repeat(32))).unwrap();
         let event = heard_event(
             &body(),
-            &heard(),
+            heard(),
             &handle,
             "2026-01-01T00:01:00Z".parse().unwrap(),
         )
@@ -216,7 +216,7 @@ mod tests {
                 TurnEnding::TimedOut,
             ),
         ] {
-            let event = closing_event(&body(), &closing(spoken), kind, ending).unwrap();
+            let event = closing_event(&body(), closing(spoken), kind, ending).unwrap();
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
                 fixture(name),
@@ -231,7 +231,7 @@ mod tests {
     fn a_timed_out_closing_keeps_its_notice_out_of_the_content() {
         let in_time = closing_event(
             &body(),
-            &closing("the construct's words"),
+            closing("the construct's words"),
             ClosingKind::Interrupted,
             TurnEnding::InTime,
         )
@@ -244,7 +244,7 @@ mod tests {
 
         let timed_out = closing_event(
             &body(),
-            &closing("the notice"),
+            closing("the notice"),
             ClosingKind::Interrupted,
             TurnEnding::TimedOut,
         )
@@ -265,13 +265,13 @@ mod tests {
                 &"x".repeat(MAX_CONTENT_BYTES),
             ] {
                 let event =
-                    closing_event(&body(), &closing(spoken), kind, TurnEnding::TimedOut).unwrap();
+                    closing_event(&body(), closing(spoken), kind, TurnEnding::TimedOut).unwrap();
                 assert_eq!(event.content(), "", "{kind:?}");
                 let meta = serde_json::to_value(event.meta()).unwrap();
                 assert_eq!(meta["notice_spoken"], json!(spoken));
                 assert_eq!(meta["timed_out"], json!(true));
                 let in_time =
-                    closing_event(&body(), &closing(spoken), kind, TurnEnding::InTime).unwrap();
+                    closing_event(&body(), closing(spoken), kind, TurnEnding::InTime).unwrap();
                 assert_eq!(in_time.content(), spoken, "{kind:?}");
             }
         }
@@ -280,10 +280,10 @@ mod tests {
     #[test]
     fn every_event_is_marked_private_voice_and_heard_alone_carries_a_handle() {
         let handle = ReplyHandle::generate().unwrap();
-        let opened = heard_event(&body(), &heard(), &handle, Utc::now()).unwrap();
+        let opened = heard_event(&body(), heard(), &handle, Utc::now()).unwrap();
         let played = closing_event(
             &body(),
-            &closing(""),
+            closing(""),
             ClosingKind::Played,
             TurnEnding::InTime,
         )
@@ -306,10 +306,10 @@ mod tests {
         let handle = ReplyHandle::generate().unwrap();
         let mut long = heard();
         long.text = "x".repeat(MAX_CONTENT_BYTES);
-        assert!(heard_event(&body(), &long, &handle, Utc::now()).is_ok());
+        assert!(heard_event(&body(), long.clone(), &handle, Utc::now()).is_ok());
         long.text.push('x');
         assert!(matches!(
-            heard_event(&body(), &long, &handle, Utc::now()),
+            heard_event(&body(), long, &handle, Utc::now()),
             Err(InboxEventError::ContentTooLong)
         ));
     }

@@ -68,7 +68,7 @@ impl McpTool for SayTool {
                 })?;
             let said = self
                 .voice
-                .say(&handle, &request.content)
+                .say(&handle, request.content)
                 .await
                 .map_err(|refusal| ToolCallError {
                     kind: ToolCallErrorKind::Execution(Box::new(refusal)),
