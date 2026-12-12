@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     delivery::{Admission, Inbox, InboxError, InboxEvent, ResidentInbox},
-    periapsis::{PeriapsisSettings, PeriapsisVoice, TurnTimeout, runtime::serve},
+    periapsis::{ConstructName, PeriapsisSettings, PeriapsisVoice, TurnTimeout, runtime::serve},
 };
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -77,7 +77,7 @@ async fn periapsis_say_is_resident_refuses_bad_arguments_and_speaks_once() {
     let voice = Arc::new(PeriapsisVoice::new(
         PeriapsisSettings {
             body: "test-body".parse().unwrap(),
-            construct: "TestConstruct".into(),
+            construct: ConstructName::new("TestConstruct").unwrap(),
             turn_timeout: TurnTimeout::DEFAULT,
             timeout_notice: None,
         },

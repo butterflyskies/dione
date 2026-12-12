@@ -8,7 +8,7 @@
 //! refused admission, or by the turn closing, whichever comes first.
 
 use super::{
-    BodyName, ConversationId, ReplyHandle, TurnNumber,
+    ConversationId, PeriapsisSettings, ReplyHandle, TurnNumber,
     event::{ClosingKind, TurnEnding, closing_event, heard_event},
     wire::{Closing, End, ErrorCode, FromEndpoint, Heard, Hello, PROTOCOL, VoiceState},
 };
@@ -52,18 +52,6 @@ impl TurnTimeout {
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("periapsis.turn_timeout_secs must be from 1 to 3600")]
 pub struct TurnTimeoutError;
-
-/// What one connection serves.
-#[derive(Debug, Clone)]
-pub(crate) struct SessionConfig {
-    /// The one body this endpoint speaks for.
-    pub(crate) body: BodyName,
-    /// The construct name sent in `ready`.
-    pub(crate) construct: String,
-    pub(crate) turn_timeout: TurnTimeout,
-    /// Spoken when a turn times out. `None` times out in silence.
-    pub(crate) timeout_notice: Option<String>,
-}
 
 /// One thing that happened to the connection.
 #[derive(Debug)]
@@ -186,13 +174,13 @@ struct OpenTurn {
 }
 
 impl OpenTurn {
-    fn time_out(&mut self, config: &SessionConfig, out: &mut Vec<Output>) {
+    fn time_out(&mut self, config: &PeriapsisSettings, out: &mut Vec<Output>) {
         self.reply = Reply::TimedOut;
         if let Some(notice) = &config.timeout_notice {
             out.push(Output::Send(FromEndpoint::Say {
                 conversation: self.conversation.clone(),
                 turn: self.turn,
-                text: notice.clone(),
+                text: notice.as_str().to_owned(),
             }));
         }
         self.finish(out);
@@ -245,7 +233,7 @@ enum Phase {
 /// One connection's protocol state.
 #[derive(Debug)]
 pub(crate) struct Session {
-    config: SessionConfig,
+    config: PeriapsisSettings,
     phase: Phase,
     last_received: Instant,
     last_sent: Instant,
@@ -271,7 +259,7 @@ fn ready_for_frame<'a>(phase: &'a mut Phase, out: &mut Vec<Output>) -> Option<&'
 }
 
 impl Session {
-    pub(crate) fn new(config: SessionConfig, now: Instant) -> Self {
+    pub(crate) fn new(config: PeriapsisSettings, now: Instant) -> Self {
         Self {
             config,
             phase: Phase::AwaitingHello,
@@ -391,7 +379,7 @@ impl Session {
         } else {
             out.push(Output::Send(FromEndpoint::Ready {
                 protocol: PROTOCOL,
-                construct: self.config.construct.clone(),
+                construct: self.config.construct.as_str().to_owned(),
             }));
             self.phase = Phase::Ready(Ready::default());
         }
@@ -420,7 +408,7 @@ impl Session {
 impl Ready {
     fn heard(
         &mut self,
-        config: &SessionConfig,
+        config: &PeriapsisSettings,
         heard: Heard,
         handle: ReplyHandle,
         received: DateTime<Utc>,
@@ -491,7 +479,7 @@ impl Ready {
 
     fn say(
         &mut self,
-        config: &SessionConfig,
+        config: &PeriapsisSettings,
         handle: &ReplyHandle,
         text: String,
         now: Instant,
@@ -538,7 +526,7 @@ impl Ready {
 
     fn close_turn(
         &mut self,
-        config: &SessionConfig,
+        config: &PeriapsisSettings,
         closing: &Closing,
         kind: ClosingKind,
         out: &mut Vec<Output>,
@@ -591,18 +579,21 @@ impl Ready {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delivery::MAX_CONTENT_BYTES;
+    use crate::{
+        delivery::MAX_CONTENT_BYTES,
+        periapsis::{ConstructName, TimeoutNotice},
+    };
     use serde_json::{Value, json};
 
     const CONVERSATION: &str = "00000000-0000-4000-8000-000000000001";
     const OTHER_CONVERSATION: &str = "00000000-0000-4000-8000-000000000002";
 
-    fn config(notice: Option<&str>) -> SessionConfig {
-        SessionConfig {
+    fn config(notice: Option<&str>) -> PeriapsisSettings {
+        PeriapsisSettings {
             body: "test-body".parse().unwrap(),
-            construct: "TestConstruct".into(),
+            construct: ConstructName::new("TestConstruct").unwrap(),
             turn_timeout: TurnTimeout::DEFAULT,
-            timeout_notice: notice.map(str::to_owned),
+            timeout_notice: notice.map(|notice| TimeoutNotice::new(notice).unwrap()),
         }
     }
 
@@ -1165,7 +1156,7 @@ mod tests {
         let now = Instant::now();
         let mut machine = Machine {
             session: Session::new(
-                SessionConfig {
+                PeriapsisSettings {
                     turn_timeout: TurnTimeout::from_secs(5).unwrap(),
                     ..config(None)
                 },

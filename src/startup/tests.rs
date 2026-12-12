@@ -695,7 +695,7 @@ id = 'C2'",
 fn periapsis_config() -> crate::config::PeriapsisConfig {
     crate::config::PeriapsisConfig {
         body: Some("test-body".parse().unwrap()),
-        construct: Some("TestConstruct".to_owned()),
+        construct: Some(crate::periapsis::ConstructName::new("TestConstruct").unwrap()),
         ..crate::config::PeriapsisConfig::default()
     }
 }

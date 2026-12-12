@@ -7,8 +7,8 @@
 //! call reaches it over a channel and waits for its answer.
 
 use super::{
-    BodyName, ConversationId, ReplyHandle, TurnNumber,
-    session::{Input, Output, SayRefusal, Session, SessionConfig, TurnTimeout},
+    ConversationId, PeriapsisSettings, ReplyHandle, TurnNumber,
+    session::{Input, Output, SayRefusal, Session},
     wire::{ErrorCode, FromEndpoint, ToEndpoint},
 };
 use crate::delivery::{Admission, Inbox};
@@ -58,19 +58,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// before they are aborted.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
-/// What a Periapsis endpoint serves. Secrets are not part of it.
-#[derive(Debug, Clone)]
-pub struct PeriapsisSettings {
-    /// The one body this endpoint speaks for.
-    pub body: BodyName,
-    /// The construct name sent to the bridge in `ready`.
-    pub construct: String,
-    /// How long the seat has to answer a turn.
-    pub turn_timeout: TurnTimeout,
-    /// Spoken when a turn times out. `None` times out in silence.
-    pub timeout_notice: Option<String>,
-}
-
 /// The turn a `periapsis_say` call answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaidTurn {
@@ -94,7 +81,7 @@ struct CurrentConnection {
 /// The voice endpoint for one body: its listener state and the route from
 /// `periapsis_say` to the current connection.
 pub struct PeriapsisVoice {
-    config: SessionConfig,
+    config: PeriapsisSettings,
     /// SHA-256 of the body token, so the token itself is not kept and
     /// comparison time says nothing about it.
     token_digest: [u8; 32],
@@ -112,12 +99,7 @@ fn digest(token: &str) -> [u8; 32] {
 impl PeriapsisVoice {
     pub(crate) fn new(settings: PeriapsisSettings, token: &SecretString, inbox: Inbox) -> Self {
         Self {
-            config: SessionConfig {
-                body: settings.body,
-                construct: settings.construct,
-                turn_timeout: settings.turn_timeout,
-                timeout_notice: settings.timeout_notice,
-            },
+            config: settings,
             token_digest: digest(token.expose_secret()),
             inbox,
             current: Mutex::new(None),

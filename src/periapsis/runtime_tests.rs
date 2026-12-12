@@ -1,7 +1,10 @@
 //! Bridge connections over loopback WebSockets against a recording inbox.
 
 use super::*;
-use crate::delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox};
+use crate::{
+    delivery::{InboxError, InboxErrorKind, InboxEvent, ResidentInbox},
+    periapsis::{ConstructName, TimeoutNotice, TurnTimeout},
+};
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -42,9 +45,9 @@ fn no_seat() -> Result<Admission, InboxError> {
 fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSettings {
     PeriapsisSettings {
         body: "test-body".parse().unwrap(),
-        construct: "TestConstruct".into(),
+        construct: ConstructName::new("TestConstruct").unwrap(),
         turn_timeout: TurnTimeout::from_secs(turn_timeout).unwrap(),
-        timeout_notice: timeout_notice.map(str::to_owned),
+        timeout_notice: timeout_notice.map(|notice| TimeoutNotice::new(notice).unwrap()),
     }
 }
 

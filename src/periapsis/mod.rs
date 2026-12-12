@@ -14,6 +14,7 @@ mod event;
 mod identities;
 pub mod runtime;
 mod session;
+mod settings;
 mod tools;
 mod wire;
 
@@ -21,6 +22,10 @@ pub use identities::{
     BodyName, ConversationId, HandleMintError, IdentityError, IdentityErrorKind, IdentityKind,
     ReplyHandle, TurnNumber,
 };
-pub use runtime::{PeriapsisSettings, PeriapsisVoice, SaidTurn};
+pub use runtime::{PeriapsisVoice, SaidTurn};
 pub use session::{SayRefusal, TurnTimeout, TurnTimeoutError};
+pub use settings::{
+    BlankConstructName, ConstructName, MAX_TIMEOUT_NOTICE_BYTES, PeriapsisSettings, TimeoutNotice,
+    TimeoutNoticeError,
+};
 pub use tools::mcp_tools;

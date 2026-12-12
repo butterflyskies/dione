@@ -5,7 +5,10 @@ use crate::{
     contradictionary::{Contradictionary, ContradictionaryConfig, Entry, load_sidecar_entries},
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
-    periapsis::{BodyName, TurnTimeout, TurnTimeoutError},
+    periapsis::{
+        BlankConstructName, BodyName, ConstructName, TimeoutNotice, TimeoutNoticeError,
+        TurnTimeout, TurnTimeoutError,
+    },
     pre_send::ConstructId,
     slack::{SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
@@ -117,12 +120,12 @@ pub struct PeriapsisConfig {
     pub body: Option<BodyName>,
     /// The construct name sent to the bridge in `ready`. Required when
     /// Periapsis is on.
-    pub construct: Option<String>,
+    pub construct: Option<ConstructName>,
     /// How long the seat has to answer a turn.
     pub turn_timeout: TurnTimeout,
     /// Spoken when a turn times out. `None`, from an empty value, times out
     /// in silence.
-    pub timeout_notice: Option<String>,
+    pub timeout_notice: Option<TimeoutNotice>,
 }
 
 impl Default for PeriapsisConfig {
@@ -157,18 +160,15 @@ impl Default for RawPeriapsisConfig {
     }
 }
 
-/// The longest `[periapsis] timeout_notice`, in bytes.
-pub const MAX_TIMEOUT_NOTICE_BYTES: usize = 1024;
-
 /// Why `[periapsis]` was refused.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PeriapsisConfigError {
     /// The timeout notice is longer than 1,024 bytes.
-    #[error("periapsis.timeout_notice exceeds {MAX_TIMEOUT_NOTICE_BYTES} bytes")]
-    TimeoutNoticeTooLong,
+    #[error(transparent)]
+    TimeoutNotice(TimeoutNoticeError),
     /// The construct name is empty or blank.
-    #[error("periapsis.construct must not be blank")]
-    BlankConstruct,
+    #[error(transparent)]
+    Construct(BlankConstructName),
     /// The turn timeout is out of range.
     #[error(transparent)]
     TurnTimeout(TurnTimeoutError),
@@ -178,22 +178,23 @@ impl TryFrom<RawPeriapsisConfig> for PeriapsisConfig {
     type Error = PeriapsisConfigError;
 
     fn try_from(raw: RawPeriapsisConfig) -> Result<Self, PeriapsisConfigError> {
-        if raw
+        let construct = raw
             .construct
-            .as_deref()
-            .is_some_and(|construct| construct.trim().is_empty())
-        {
-            return Err(PeriapsisConfigError::BlankConstruct);
-        }
-        if raw.timeout_notice.len() > MAX_TIMEOUT_NOTICE_BYTES {
-            return Err(PeriapsisConfigError::TimeoutNoticeTooLong);
-        }
+            .map(ConstructName::new)
+            .transpose()
+            .map_err(PeriapsisConfigError::Construct)?;
+        // An empty notice is written as no notice: a turn times out in silence.
+        let timeout_notice = Some(raw.timeout_notice)
+            .filter(|notice| !notice.is_empty())
+            .map(TimeoutNotice::new)
+            .transpose()
+            .map_err(PeriapsisConfigError::TimeoutNotice)?;
         Ok(Self {
             body: raw.body,
-            construct: raw.construct,
+            construct,
             turn_timeout: TurnTimeout::from_secs(raw.turn_timeout_secs)
                 .map_err(PeriapsisConfigError::TurnTimeout)?,
-            timeout_notice: Some(raw.timeout_notice).filter(|notice| !notice.is_empty()),
+            timeout_notice,
         })
     }
 }
@@ -6179,25 +6180,43 @@ timeout_notice = 'Sorry, I lost my thread.'",
         .unwrap();
         let periapsis = config.periapsis;
         assert_eq!(periapsis.body, Some("test-body".parse().unwrap()));
-        assert_eq!(periapsis.construct.as_deref(), Some("TestConstruct"));
+        assert_eq!(
+            periapsis.construct.as_ref().map(ConstructName::as_str),
+            Some("TestConstruct")
+        );
         assert_eq!(periapsis.turn_timeout, TurnTimeout::from_secs(5).unwrap());
         assert_eq!(
-            periapsis.timeout_notice.as_deref(),
+            periapsis.timeout_notice.as_ref().map(TimeoutNotice::as_str),
             Some("Sorry, I lost my thread.")
         );
         let config: Config = toml::from_str("[periapsis]\ntimeout_notice = ''").unwrap();
         assert_eq!(config.periapsis.timeout_notice, None);
-        let longest = "x".repeat(MAX_TIMEOUT_NOTICE_BYTES);
+        let longest = "x".repeat(crate::periapsis::MAX_TIMEOUT_NOTICE_BYTES);
         let config: Config =
             toml::from_str(&format!("[periapsis]\ntimeout_notice = '{longest}'")).unwrap();
-        assert_eq!(config.periapsis.timeout_notice, Some(longest.clone()));
+        assert_eq!(
+            config
+                .periapsis
+                .timeout_notice
+                .as_ref()
+                .map(TimeoutNotice::as_str),
+            Some(longest.as_str())
+        );
         let refused = RawPeriapsisConfig {
             timeout_notice: format!("{longest}x"),
             ..RawPeriapsisConfig::default()
         };
         assert_eq!(
             PeriapsisConfig::try_from(refused).unwrap_err(),
-            PeriapsisConfigError::TimeoutNoticeTooLong
+            PeriapsisConfigError::TimeoutNotice(TimeoutNoticeError::TooLong)
+        );
+        let blank = RawPeriapsisConfig {
+            construct: Some(" ".to_owned()),
+            ..RawPeriapsisConfig::default()
+        };
+        assert_eq!(
+            PeriapsisConfig::try_from(blank).unwrap_err(),
+            PeriapsisConfigError::Construct(BlankConstructName)
         );
         assert!(
             toml::from_str::<Config>(&format!("[periapsis]\ntimeout_notice = '{longest}x'"))
