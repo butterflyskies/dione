@@ -154,7 +154,7 @@ impl Default for RawPeriapsisConfig {
         Self {
             body: None,
             construct: None,
-            turn_timeout_secs: 60,
+            turn_timeout_secs: TurnTimeout::DEFAULT.as_secs(),
             timeout_notice: String::new(),
         }
     }

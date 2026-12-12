@@ -39,6 +39,11 @@ impl TurnTimeout {
         u32::try_from(secs).map(Self).map_err(|_| TurnTimeoutError)
     }
 
+    /// The timeout in whole seconds, as written in the config.
+    pub const fn as_secs(self) -> u64 {
+        self.0 as u64
+    }
+
     fn duration(self) -> Duration {
         Duration::from_secs(u64::from(self.0))
     }
@@ -1203,6 +1208,7 @@ mod tests {
     #[test]
     fn turn_timeouts_are_bounded() {
         assert_eq!(TurnTimeout::from_secs(60).unwrap(), TurnTimeout::DEFAULT);
+        assert_eq!(TurnTimeout::DEFAULT.as_secs(), 60);
         assert!(TurnTimeout::from_secs(1).is_ok());
         assert!(TurnTimeout::from_secs(3600).is_ok());
         assert!(TurnTimeout::from_secs(0).is_err());
