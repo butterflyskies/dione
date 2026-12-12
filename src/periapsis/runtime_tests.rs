@@ -61,13 +61,20 @@ impl Endpoint {
         settings: PeriapsisSettings,
         outcome: fn() -> Result<Admission, InboxError>,
     ) -> Self {
+        Self::start_bounded(settings, outcome, WRITE_TIMEOUT).await
+    }
+
+    /// An endpoint whose writes to the bridge are bounded by `write_timeout`.
+    async fn start_bounded(
+        settings: PeriapsisSettings,
+        outcome: fn() -> Result<Admission, InboxError>,
+        write_timeout: Duration,
+    ) -> Self {
         let (events, received) = mpsc::unbounded_channel();
         let inbox = Inbox::new(RecordingSink { events, outcome });
-        let voice = Arc::new(PeriapsisVoice::new(
-            settings,
-            &SecretString::from(TOKEN.to_owned()),
-            inbox,
-        ));
+        let mut voice = PeriapsisVoice::new(settings, &SecretString::from(TOKEN.to_owned()), inbox);
+        voice.write_timeout = write_timeout;
+        let voice = Arc::new(voice);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
@@ -83,6 +90,14 @@ impl Endpoint {
 
     async fn connect(&self, authorization: Option<&str>) -> WebSocketStream<TcpStream> {
         let stream = TcpStream::connect(self.address).await.unwrap();
+        self.handshake(stream, authorization).await
+    }
+
+    async fn handshake(
+        &self,
+        stream: TcpStream,
+        authorization: Option<&str>,
+    ) -> WebSocketStream<TcpStream> {
         let mut request = format!("ws://{}/", self.address)
             .into_client_request()
             .unwrap();
@@ -100,7 +115,12 @@ impl Endpoint {
 
     /// A connection past `hello`.
     async fn ready(&self) -> WebSocketStream<TcpStream> {
-        let mut socket = self.connect(Some(&format!("Bearer {TOKEN}"))).await;
+        let socket = self.connect(Some(&format!("Bearer {TOKEN}"))).await;
+        Self::hello(socket).await
+    }
+
+    /// Sends `hello` on an authorized socket and expects `ready`.
+    async fn hello(mut socket: WebSocketStream<TcpStream>) -> WebSocketStream<TcpStream> {
         send_frame(
             &mut socket,
             json!({"type": "hello", "protocol": 1, "body": "test-body"}),
@@ -460,4 +480,36 @@ async fn a_newer_connection_replaces_the_older_one() {
     assert_eq!(next_frame(&mut newer).await, state("idle", 1));
     assert!(said.await.unwrap().is_ok());
     endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn a_bridge_that_stops_reading_cannot_park_a_say_or_shutdown() {
+    let bound = Duration::from_millis(200);
+    let mut endpoint = Endpoint::start_bounded(settings(60, None), committed, bound).await;
+    // A tiny receive buffer, and a say far larger than any loopback send
+    // buffer, so the endpoint's write cannot complete while nobody reads.
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    client.set_recv_buffer_size(4096).unwrap();
+    let stream = client.connect(endpoint.address).await.unwrap();
+    let socket = endpoint
+        .handshake(stream, Some(&format!("Bearer {TOKEN}")))
+        .await;
+    let mut socket = Endpoint::hello(socket).await;
+    send_frame(&mut socket, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    // From here the bridge stays connected and never reads again.
+    let large = "x".repeat(32 * 1024 * 1024);
+    let said = timeout(Duration::from_secs(5), endpoint.voice.say(&handle, &large))
+        .await
+        .expect("a say to a bridge that stopped reading must not hang");
+    assert!(said.is_err(), "{said:?}");
+    assert_eq!(
+        timeout(Duration::from_secs(5), endpoint.voice.say(&handle, "later"))
+            .await
+            .unwrap(),
+        Err(SayRefusal::NoConnection)
+    );
+    endpoint.stop().await;
+    drop(socket);
 }

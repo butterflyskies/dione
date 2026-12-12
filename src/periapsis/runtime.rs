@@ -50,6 +50,13 @@ const MAX_CONNECTIONS: usize = 8;
 /// No contract frame comes near this; the inbox bounds content at 256 KiB.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// Every write and close to the bridge must finish within this time, or the
+/// connection ends: a bridge that stays connected but stops reading must not
+/// park its task.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// After shutdown is requested, connection tasks get this long to finish
+/// before they are aborted.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
 /// What a Periapsis endpoint serves. Secrets are not part of it.
 #[derive(Debug, Clone)]
@@ -94,6 +101,8 @@ pub struct PeriapsisVoice {
     inbox: Inbox,
     current: Mutex<Option<CurrentConnection>>,
     next_id: AtomicU64,
+    /// The bound on each write and close; [`WRITE_TIMEOUT`] outside tests.
+    write_timeout: Duration,
 }
 
 fn digest(token: &str) -> [u8; 32] {
@@ -113,6 +122,7 @@ impl PeriapsisVoice {
             inbox,
             current: Mutex::new(None),
             next_id: AtomicU64::new(0),
+            write_timeout: WRITE_TIMEOUT,
         }
     }
 
@@ -219,8 +229,8 @@ impl PeriapsisVoice {
                 ErrorCode::Unauthorized,
                 "the bearer token is missing or wrong",
             );
-            if send(&mut socket, &frame).await.is_ok() {
-                let _ = socket.close(None).await;
+            if send(&mut socket, &frame, self.write_timeout).await.is_ok() {
+                close(&mut socket, self.write_timeout).await;
             }
             return;
         }
@@ -247,7 +257,7 @@ impl PeriapsisVoice {
             let input = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
-                    let _ = socket.close(None).await;
+                    close(&mut socket, self.write_timeout).await;
                     return Ending::Shutdown;
                 }
                 message = socket.next() => match message {
@@ -256,8 +266,8 @@ impl PeriapsisVoice {
                     Some(Ok(message)) => match self.input(message) {
                         Ok(input) => input,
                         Err(frame) => {
-                            if send(&mut socket, &frame).await.is_err() {
-                                return Ending::Dropped;
+                            if let Err(error) = send(&mut socket, &frame, self.write_timeout).await {
+                                return error.ending();
                             }
                             Input::Traffic
                         }
@@ -269,7 +279,7 @@ impl PeriapsisVoice {
                         Input::Say { handle: request.handle, text: request.text }
                     }
                     None => {
-                        let _ = socket.close(None).await;
+                        close(&mut socket, self.write_timeout).await;
                         return Ending::Replaced;
                     }
                 },
@@ -279,8 +289,8 @@ impl PeriapsisVoice {
             while let Some(output) = outputs.pop_front() {
                 match output {
                     Output::Send(frame) => {
-                        if send(&mut socket, &frame).await.is_err() {
-                            return Ending::Dropped;
+                        if let Err(error) = send(&mut socket, &frame, self.write_timeout).await {
+                            return error.ending();
                         }
                     }
                     Output::AdmitHeard(event) => {
@@ -313,7 +323,7 @@ impl PeriapsisVoice {
                         }
                     }
                     Output::Close => {
-                        let _ = socket.close(None).await;
+                        close(&mut socket, self.write_timeout).await;
                         return Ending::Closed;
                     }
                 }
@@ -362,6 +372,8 @@ enum Ending {
     Closed,
     /// The bridge closed it, or the socket failed.
     Dropped,
+    /// A write to the bridge did not finish within the write bound.
+    WriteTimedOut,
     /// A newer connection passed `hello`.
     Replaced,
     /// Dione is shutting down.
@@ -386,17 +398,37 @@ enum SendError {
     Encode(#[source] serde_json::Error),
     #[error("failed to send a Periapsis frame")]
     Socket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
+    #[error("sending a Periapsis frame did not finish in time")]
+    TimedOut,
 }
 
+impl SendError {
+    fn ending(&self) -> Ending {
+        match self {
+            Self::TimedOut => Ending::WriteTimedOut,
+            Self::Encode(_) | Self::Socket(_) => Ending::Dropped,
+        }
+    }
+}
+
+/// Sends one frame, bounded by `bound`. On any error the connection must
+/// end: a write cut off by the bound may leave half a frame on the wire.
 async fn send(
     socket: &mut WebSocketStream<TcpStream>,
     frame: &FromEndpoint,
+    bound: Duration,
 ) -> Result<(), SendError> {
     let text = frame.to_text().map_err(SendError::Encode)?;
-    socket
-        .send(Message::Text(text))
+    timeout(bound, socket.send(Message::Text(text)))
         .await
+        .map_err(|_| SendError::TimedOut)?
         .map_err(|error| SendError::Socket(Box::new(error)))
+}
+
+/// Starts the closing handshake, bounded by `bound`. The caller drops the
+/// socket afterwards whatever the outcome.
+async fn close(socket: &mut WebSocketStream<TcpStream>, bound: Duration) {
+    let _ = timeout(bound, socket.close(None)).await;
 }
 
 /// Serves bridge connections on `listener` until `cancel` fires, then
@@ -423,7 +455,14 @@ pub async fn serve(voice: Arc<PeriapsisVoice>, listener: TcpListener, cancel: Ca
             },
         }
     }
-    while connections.join_next().await.is_some() {}
+    let drained = timeout(SHUTDOWN_GRACE, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!("Periapsis connections did not finish in time; aborting them");
+        connections.shutdown().await;
+    }
 }
 
 /// Binds `listen` and serves bridge connections until `cancel` fires.
