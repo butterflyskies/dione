@@ -1,15 +1,20 @@
 # Records dione's past Forgejo Actions test runs in the greenshift history at
 # refs/greenshift/history, by hand only (workflow_dispatch).
 #
-# `greenshift backfill` reads the logs that dione's pushed CI runs left
-# behind (nextest prints every test), from before greenshift ran here, and
-# records each as a history run with source `backfill`. Running it again adds
-# only runs not yet recorded. It reads runs only; it changes no workflow.
+# `greenshift backfill` reads the logs of every pushed Actions run the forge
+# still lists (nextest prints every test) and records each as a history run
+# with source `backfill`; a run greenshift recorded itself is skipped. Running
+# it again adds only runs not yet recorded. It reads runs only; it changes no
+# workflow.
 #
 # The job restores the canonical history, backfills into it, and publishes it
-# with the same pinned, checksummed greenshift release and the same publish
-# concurrency group as greenshift.yml, so it never races a default-branch
-# publish. The Actions API is read with the job's own token.
+# with the same pinned, checksummed greenshift release as greenshift.yml. Its
+# job-level concurrency group is greenshift.yml's default-branch publish
+# group, which has no effect on Forgejo: Forgejo follows `concurrency` only
+# for a whole workflow (see the top of greenshift.yml). `history publish`
+# updates the history ref by compare-and-swap; when another publish wins
+# every attempt, it fails: re-run the job then. The Actions API is read with
+# the job's own token.
 name: greenshift backfill
 on:
   workflow_dispatch:
