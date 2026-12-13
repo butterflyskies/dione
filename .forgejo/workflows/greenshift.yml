@@ -184,11 +184,12 @@ jobs:
             echo "::warning::greenshift history restore exited $?; selecting from what is there"
           # greenshift strips its token from the tests it runs; so does this.
           unset GREENSHIFT_HISTORY_TOKEN
-          # A filterset name matcher ends at `)` or `,`, and `\` starts an
-          # escape: escape all three so each name matches only itself.
+          # A filterset name matcher ends at `)` or `,`: escape both so each
+          # name matches only itself. select prints a `\` (and a control
+          # character) in a name already escaped, as Rust's {:?} does, so a
+          # name with a `\` in it is skipped below rather than escaped again.
           fs_escape() {
-            local s=${1//\\/\\\\}
-            s=${s//)/\\)}
+            local s=${1//)/\\)}
             printf '%s' "${s//,/\\,}"
           }
           # Every source, not only `nextest`: the backfilled runs hold the
@@ -197,7 +198,7 @@ jobs:
           if selection=$("$RUNNER_TEMP/greenshift" select --db "$db" --min-runs 3); then
             while IFS=$'\t' read -r class _ _ binary_id name; do
               [[ $class == rich ]] || continue
-              if [[ -z $binary_id || -z $name || $binary_id$name =~ [[:space:][:cntrl:]] ]]; then
+              if [[ -z $binary_id || -z $name || $binary_id$name =~ [[:space:][:cntrl:]] || $binary_id$name == *\\* ]]; then
                 echo "::notice::not a nextest binary ID and test name, skipped: $binary_id $name"
               else
                 terms+=("binary_id(=$(fs_escape "$binary_id")) & test(=$(fs_escape "$name"))")
