@@ -7,6 +7,7 @@ use crate::{
         AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
     },
     mcp::server::DioneServer,
+    periapsis::{PeriapsisSettings, PeriapsisVoice},
     slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
     teams::{
@@ -72,6 +73,11 @@ struct Cli {
     /// Metadata commands require exclusive store ownership; use MCP while the daemon runs.
     #[arg(long)]
     attention_command: Option<Utf8PathBuf>,
+}
+
+struct PreparedPeriapsis {
+    voice: Arc<PeriapsisVoice>,
+    listen: SocketAddr,
 }
 
 struct PreparedTeams {
@@ -160,8 +166,9 @@ pub async fn run() -> Result<(), StartupError> {
 
     let teams_enabled = env::var("TEAMS_APP_ID").is_ok();
     let slack_enabled = env::var("SLACK_APP_TOKEN").is_ok();
+    let periapsis_enabled = env::var_os("PERIAPSIS_BODY_TOKEN").is_some();
     let token = crate::config::resolve_token(&config);
-    if token.is_none() && !teams_enabled && !slack_enabled {
+    if token.is_none() && !teams_enabled && !slack_enabled && !periapsis_enabled {
         return Err(StartupErrorKind::DiscordToken.into());
     }
 
@@ -181,10 +188,11 @@ pub async fn run() -> Result<(), StartupError> {
         crate::core::ProviderId::new("discord").map_err(StartupErrorKind::ModuleIdentity)?,
         crate::core::ModuleSlotId::new("primary").map_err(StartupErrorKind::ModuleIdentity)?,
     );
-    let resident_enabled = teams_enabled || slack_enabled;
+    let resident_enabled = teams_enabled || slack_enabled || periapsis_enabled;
     validate_teams_control(
         cli.mode,
-        resident_enabled,
+        teams_enabled || slack_enabled,
+        periapsis_enabled,
         cli.resident_control_socket.as_deref(),
     )?;
     let session = cli
@@ -204,6 +212,7 @@ pub async fn run() -> Result<(), StartupError> {
         env::var(key)
     })
     .await?;
+    let periapsis = prepare_periapsis(&session, &config.raw.periapsis, |key| env::var(key))?;
 
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(crate::pronouns::PronounService::new(
@@ -301,6 +310,10 @@ pub async fn run() -> Result<(), StartupError> {
         crate::slack::mcp_tools(slack.clone(), server.no_rly().clone(), &state_dir)
             .map_err(StartupErrorKind::ModuleToolDefinition)?,
     );
+    tools.extend(
+        crate::periapsis::mcp_tools(periapsis.as_ref().map(|prepared| prepared.voice.clone()))
+            .map_err(StartupErrorKind::ModuleToolDefinition)?,
+    );
     let server = if discord_client.is_some() {
         server
     } else {
@@ -336,6 +349,23 @@ pub async fn run() -> Result<(), StartupError> {
             if let Err(error) = crate::slack::runtime::run_socket_mode(bridge, ingress_cancel).await
             {
                 tracing::error!(%error, "Slack Socket Mode failed");
+                shutdown_on_failure.cancel();
+            }
+        })
+    });
+
+    let periapsis_handle = periapsis.map(|prepared| {
+        let ingress_cancel = cancel.clone();
+        let shutdown_on_failure = cancel.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::periapsis::runtime::run_listener(
+                prepared.voice,
+                prepared.listen,
+                ingress_cancel,
+            )
+            .await
+            {
+                tracing::error!(%error, "Periapsis listener failed");
                 shutdown_on_failure.cancel();
             }
         })
@@ -456,6 +486,7 @@ pub async fn run() -> Result<(), StartupError> {
     drain_shutdown(
         teams_handle,
         slack_handle,
+        periapsis_handle,
         resident_control_handle,
         mcp_handle,
         async {
@@ -477,6 +508,7 @@ pub async fn run() -> Result<(), StartupError> {
 async fn drain_shutdown(
     teams: Option<JoinHandle<()>>,
     slack: Option<JoinHandle<()>>,
+    periapsis: Option<JoinHandle<()>>,
     resident_control: Option<JoinHandle<()>>,
     mcp: JoinHandle<()>,
     replies: impl Future<Output = ()>,
@@ -488,6 +520,10 @@ async fn drain_shutdown(
     };
     let slack_result = match slack {
         Some(handle) => handle.await.map_err(StartupErrorKind::SlackDrain),
+        None => Ok(()),
+    };
+    let periapsis_result = match periapsis {
+        Some(handle) => handle.await.map_err(StartupErrorKind::PeriapsisDrain),
         None => Ok(()),
     };
     let resident_result = match resident_control {
@@ -502,6 +538,7 @@ async fn drain_shutdown(
     for result in [
         teams_result,
         slack_result,
+        periapsis_result,
         resident_result,
         mcp_result,
         session_result,
@@ -591,12 +628,21 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
         .map_err(|source| StartupErrorKind::LogFilter(source).into())
 }
 
+/// Refuses resident modules the selected harness cannot carry.
+///
+/// Periapsis is refused under Oh My Pi whatever the socket: the extension
+/// cannot consume voice events yet (lacuna/dione#929), so every one would be
+/// redelivered. Teams and Slack under Oh My Pi need the control socket.
 fn validate_teams_control(
     mode: HarnessSelection,
-    resident_enabled: bool,
+    teams_or_slack_enabled: bool,
+    periapsis_enabled: bool,
     socket: Option<&Utf8Path>,
 ) -> Result<(), StartupError> {
-    if matches!(mode, HarnessSelection::OhMyPi) && resident_enabled && socket.is_none() {
+    if matches!(mode, HarnessSelection::OhMyPi) && periapsis_enabled {
+        return Err(StartupErrorKind::PeriapsisOmpUnsupported.into());
+    }
+    if matches!(mode, HarnessSelection::OhMyPi) && teams_or_slack_enabled && socket.is_none() {
         return Err(StartupErrorKind::OmpControlRequired.into());
     }
     Ok(())
@@ -663,6 +709,45 @@ async fn prepare_teams(
             .map_err(StartupErrorKind::TeamsRestore)?,
     );
     Ok(Some(PreparedTeams { bridge, listen }))
+}
+
+/// Builds the voice endpoint when `PERIAPSIS_BODY_TOKEN` enables Periapsis.
+fn prepare_periapsis(
+    session: &HarnessSession,
+    periapsis_config: &crate::config::PeriapsisConfig,
+    environment: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<PreparedPeriapsis>, StartupError> {
+    let token = match environment("PERIAPSIS_BODY_TOKEN") {
+        Ok(token) => secrecy::SecretString::from(token),
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(error) => return Err(StartupErrorKind::PeriapsisToken(error.into()).into()),
+    };
+    if secrecy::ExposeSecret::expose_secret(&token).is_empty() {
+        return Err(StartupErrorKind::PeriapsisTokenEmpty.into());
+    }
+    let body = periapsis_config
+        .body
+        .clone()
+        .ok_or(StartupErrorKind::PeriapsisBodyRequired)?;
+    let construct = periapsis_config
+        .construct
+        .clone()
+        .ok_or(StartupErrorKind::PeriapsisConstructRequired)?;
+    let inbox = session.resident_inbox()?;
+    let listen: SocketAddr = environment("PERIAPSIS_LISTEN_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:3979".to_owned())
+        .parse()
+        .map_err(StartupErrorKind::PeriapsisListen)?;
+    let settings = PeriapsisSettings {
+        body,
+        construct,
+        turn_timeout: periapsis_config.turn_timeout,
+        timeout_notice: periapsis_config.timeout_notice.clone(),
+    };
+    Ok(Some(PreparedPeriapsis {
+        voice: Arc::new(PeriapsisVoice::new(settings, &token, inbox)),
+        listen,
+    }))
 }
 
 /// Builds the Slack bridge when `SLACK_APP_TOKEN` enables Slack.
