@@ -221,6 +221,10 @@ jobs:
             filter=$(printf ' | %s' "${terms[@]}")
             filter=${filter# | }
             printf 'rich: %s\n' "${terms[@]}"
+            # Build first, untimed, so nextest_ms counts test time alone, as the
+            # full suite below runs on the binaries this build leaves.
+            cargo nextest run --no-run "${args[@]}" ||
+              echo "::warning::cargo nextest run --no-run exited $?; nextest_ms includes the build"
             nextest_start=$(date +%s%3N)
             # --no-tests=warn: a test since renamed or deleted matches nothing.
             cargo nextest run --no-fail-fast --no-tests=warn "${args[@]}" -E "$filter" || status=$?
