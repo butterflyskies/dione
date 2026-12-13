@@ -76,11 +76,14 @@ jobs:
             backfill_rc=0
             "$gs" backfill --ci forgejo --api-url "${{ github.server_url }}/api/v1" \
               --repo "${{ github.repository }}" --db "$db" || backfill_rc=$?
-            if "$gs" history publish --remote "$HISTORY_REMOTE" \
-              --db "$db" --default-branch "$DEFAULT_BRANCH"; then
+            # history publish can exit 0 without publishing when Git rejects
+            # the update, so only a printed commit id counts as published.
+            oid=$("$gs" history publish --remote "$HISTORY_REMOTE" \
+              --db "$db" --default-branch "$DEFAULT_BRANCH") || oid=""
+            if [[ "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
               exit "$backfill_rc"
             fi
-            echo "::warning::history publish failed on attempt $attempt; restoring and retrying"
+            echo "::warning::history was not published on attempt $attempt; restoring and retrying"
           done
           echo "::error::history publish failed on all three attempts"
           exit 1
