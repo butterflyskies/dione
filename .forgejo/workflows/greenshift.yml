@@ -178,7 +178,7 @@ jobs:
           set -uo pipefail
           start_ms=$(date +%s%3N)
           db="$RUNNER_TEMP/greenshift-select.sqlite"
-          terms=() args=() nextest_ms=0 status=0
+          terms=() bins=() args=() nextest_ms=0 status=0 dropped=0
           "$RUNNER_TEMP/greenshift" history restore --remote "$HISTORY_REMOTE" \
             --db "$db" --cache-dir .greenshift/cache ||
             echo "::warning::greenshift history restore exited $?; selecting from what is there"
@@ -201,6 +201,7 @@ jobs:
                 echo "::notice::not a nextest binary ID and test name, skipped: $binary_id $name"
               else
                 terms+=("binary_id(=$(fs_escape "$binary_id")) & test(=$(fs_escape "$name"))")
+                bins+=("$binary_id")
               fi
             done <<< "$selection"
             [[ ${#terms[@]} -gt 0 ]] || echo '::notice::no rich test on record; running nothing extra'
@@ -218,13 +219,34 @@ jobs:
             else
               echo "::warning::$args_file is not readable; running the rich tests with no arguments of its own"
             fi
+            # Build first, untimed, so nextest_ms counts test time alone, as the
+            # full suite below runs on the binaries this build leaves. The
+            # listing names the binaries there are now: a binary_id() naming
+            # none fails the whole filterset, so a rich test of a binary since
+            # renamed or deleted is left out.
+            if binaries=$(cargo nextest list --color never --list-type binaries-only "${args[@]}"); then
+              declare -A known=()
+              while IFS= read -r bin; do
+                [[ -z $bin ]] || known[$bin]=1
+              done <<< "$binaries"
+              kept=()
+              for i in "${!terms[@]}"; do
+                if [[ -n ${known[${bins[i]}]-} ]]; then
+                  kept+=("${terms[i]}")
+                else
+                  echo "::notice::no test binary ${bins[i]} now; left out: ${terms[i]}"
+                  dropped=$(( dropped + 1 ))
+                fi
+              done
+              terms=("${kept[@]}")
+            else
+              echo "::warning::cargo nextest list exited $?; nextest_ms includes the build"
+            fi
+          fi
+          if [[ ${#terms[@]} -gt 0 ]]; then
             filter=$(printf ' | %s' "${terms[@]}")
             filter=${filter# | }
             printf 'rich: %s\n' "${terms[@]}"
-            # Build first, untimed, so nextest_ms counts test time alone, as the
-            # full suite below runs on the binaries this build leaves.
-            cargo nextest run --no-run "${args[@]}" ||
-              echo "::warning::cargo nextest run --no-run exited $?; nextest_ms includes the build"
             nextest_start=$(date +%s%3N)
             # --no-tests=warn: a test since renamed or deleted matches nothing.
             cargo nextest run --no-fail-fast --no-tests=warn "${args[@]}" -E "$filter" || status=$?
@@ -232,7 +254,7 @@ jobs:
             [[ $status -eq 0 ]] ||
               echo "::warning::rich tests exited $status; the full suite runs next all the same"
           fi
-          echo "greenshift-timing: rich-first ms=$(( $(date +%s%3N) - start_ms )) nextest_ms=$nextest_ms requested=${#terms[@]} exit=$status"
+          echo "greenshift-timing: rich-first ms=$(( $(date +%s%3N) - start_ms )) nextest_ms=$nextest_ms requested=${#terms[@]} dropped=$dropped exit=$status"
           exit "$status"
       - name: Run tests and export data
         shell: bash
@@ -260,7 +282,9 @@ jobs:
             exit 1
           fi
           # Timed for the comparison with the rich tests above; the step still
-          # fails as the tests do.
+          # fails as the tests do. The time is greenshift's whole run: its
+          # history restore, listing and recording too, and the build when
+          # the rich step selected no test (requested=0 dropped=0).
           start_ms=$(date +%s%3N) status=0
           "$RUNNER_TEMP/greenshift" run nextest --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
