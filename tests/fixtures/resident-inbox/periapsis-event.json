@@ -1,0 +1,24 @@
+{
+  "key": {
+    "provider": "periapsis",
+    "id": {
+      "body": "test-body",
+      "conversation": "00000000-0000-4000-8000-000000000001",
+      "turn": 3,
+      "kind": "heard"
+    }
+  },
+  "content": "what are you working on today",
+  "meta": {
+    "body": "test-body",
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "expires_at": "2026-01-01T00:01:00+00:00",
+    "kind": "heard",
+    "private": true,
+    "provider": "periapsis",
+    "reply_handle": "periapsis-abababababababababababababababababababababababababababababababab",
+    "source": "voice",
+    "timestamp": "2026-01-01T00:00:00+00:00",
+    "turn": "3"
+  }
+}
