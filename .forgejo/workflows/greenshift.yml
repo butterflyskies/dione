@@ -249,13 +249,21 @@ jobs:
             filter=${filter# | }
             printf 'rich: %s\n' "${terms[@]}"
             nextest_start=$(date +%s%3N)
+            out="$RUNNER_TEMP/greenshift-rich.log"
             # --no-tests=warn: a test since renamed or deleted matches nothing.
-            cargo nextest run --no-fail-fast --no-tests=warn "${args[@]}" -E "$filter" || status=$?
+            # In a `||` list, bash -e does not stop on the pipeline, so its status is kept.
+            { cargo nextest run --no-fail-fast --no-tests=warn "${args[@]}" -E "$filter" 2>&1 | tee "$out"
+              status=${PIPESTATUS[0]}; } || true
             nextest_ms=$(( $(date +%s%3N) - nextest_start ))
+            # test_ms: the test time nextest itself reports (its Summary line),
+            # without process start or listing; the full suite's test_ms below
+            # is the same measure, summed over its runs.
+            test_ms=$({ grep -oE 'Summary \[ *[0-9]+\.[0-9]+s\]' "$out" || true; } |
+              awk '{ gsub(/[^0-9.]/, ""); t += $0 } END { printf "%d", t * 1000 }')
             [[ $status -eq 0 ]] ||
               echo "::warning::rich tests exited $status; the full suite runs next all the same"
           fi
-          echo "greenshift-timing: rich-first ms=$(( $(date +%s%3N) - start_ms )) nextest_ms=$nextest_ms requested=${#terms[@]} dropped=$dropped exit=$status"
+          echo "greenshift-timing: rich-first ms=$(( $(date +%s%3N) - start_ms )) nextest_ms=$nextest_ms test_ms=${test_ms:-0} requested=${#terms[@]} dropped=$dropped exit=$status"
           exit "$status"
       - name: Run tests and export data
         shell: bash
@@ -286,12 +294,18 @@ jobs:
           # fails as the tests do. The time is greenshift's whole run: its
           # history restore, listing and recording too, and the build when
           # the rich step selected no test (requested=0 dropped=0).
-          start_ms=$(date +%s%3N) status=0
+          # test_ms is nextest's own Summary time, summed over every nextest run
+          # greenshift makes: the measure the rich step's test_ms takes, and the
+          # pair the 20% bar compares.
+          start_ms=$(date +%s%3N) out="$RUNNER_TEMP/greenshift-full.log"
           "$RUNNER_TEMP/greenshift" run nextest --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
             --history-artifact-mode delta \
-            --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}" || status=$?
-          echo "greenshift-timing: full-suite ms=$(( $(date +%s%3N) - start_ms )) exit=$status"
+            --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}" 2>&1 | tee "$out"
+          status=${PIPESTATUS[0]}
+          test_ms=$({ grep -oE 'Summary \[ *[0-9]+\.[0-9]+s\]' "$out" || true; } |
+            awk '{ gsub(/[^0-9.]/, ""); t += $0 } END { printf "%d", t * 1000 }')
+          echo "greenshift-timing: full-suite ms=$(( $(date +%s%3N) - start_ms )) test_ms=$test_ms exit=$status"
           exit "$status"
       - name: Upload SQLite data only
         if: ${{ !cancelled() }}
