@@ -297,12 +297,14 @@ jobs:
           # test_ms is nextest's own Summary time, summed over every nextest run
           # greenshift makes: the measure the rich step's test_ms takes, and the
           # pair the 20% bar compares.
-          start_ms=$(date +%s%3N) out="$RUNNER_TEMP/greenshift-full.log"
-          "$RUNNER_TEMP/greenshift" run nextest --history-remote "$HISTORY_REMOTE" \
+          start_ms=$(date +%s%3N) out="$RUNNER_TEMP/greenshift-full.log" status=0
+          # In a `||` list, bash -eo pipefail does not stop on the pipeline, so
+          # the timing line prints on a red run too and the step still exits red.
+          { "$RUNNER_TEMP/greenshift" run nextest --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
             --history-artifact-mode delta \
             --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}" 2>&1 | tee "$out"
-          status=${PIPESTATUS[0]}
+            status=${PIPESTATUS[0]}; } || true
           test_ms=$({ grep -oE 'Summary \[ *[0-9]+\.[0-9]+s\]' "$out" || true; } |
             awk '{ gsub(/[^0-9.]/, ""); t += $0 } END { printf "%d", t * 1000 }')
           echo "greenshift-timing: full-suite ms=$(( $(date +%s%3N) - start_ms )) test_ms=$test_ms exit=$status"
