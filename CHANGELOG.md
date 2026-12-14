@@ -40,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- claim-once no longer tells the losing seat "no reply needed" (#968). The
+  `done` push and the busy error now say: don't repeat that answer, add
+  anything new by replying to the winner's reply, and if the message invites
+  the room, send your own voice without `reply_to`. The oh-my-pi event
+  preamble drops "reply when appropriate" for the same rule: answers that want
+  one reply are deduplicated; ordinary conversation is company.
+
 - Discord and Slack hold, release and rephrase replies and write their diary
   records through one platform-independent owner in `no_rly` (#833). One rule
   decides what a send records: a complete send writes every record, a partial

@@ -1643,7 +1643,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             output,
-            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"claim-once: 111 replied to message 1001 in channel 1550955234304466985 (reply 2001); no reply needed","meta":{"type":"coordination","event":"done","chat_id":CHANNEL,"message_id":MSG,"by":BOT_A,"reply_message_id":REPLY}}})
+            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"claim-once: 111 answered message 1001 in channel 1550955234304466985 (reply 2001). Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, your own voice is still welcome without reply_to","meta":{"type":"coordination","event":"done","chat_id":CHANNEL,"message_id":MSG,"by":BOT_A,"reply_message_id":REPLY}}})
         );
     }
 }
