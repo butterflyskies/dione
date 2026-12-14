@@ -259,7 +259,7 @@ jobs:
             # without process start or listing; the full suite's test_ms below
             # is the same measure, summed over its runs.
             test_ms=$({ grep -oE 'Summary \[ *[0-9]+\.[0-9]+s\]' "$out" || true; } |
-              awk '{ gsub(/[^0-9.]/, ""); t += $0 } END { printf "%d", t * 1000 }')
+              awk '{ gsub(/[^0-9.]/, ""); t += $0 } END { printf "%.0f", t * 1000 }')
             [[ $status -eq 0 ]] ||
               echo "::warning::rich tests exited $status; the full suite runs next all the same"
           fi
@@ -306,7 +306,7 @@ jobs:
             --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}" 2>&1 | tee "$out"
             status=${PIPESTATUS[0]}; } || true
           test_ms=$({ grep -oE 'Summary \[ *[0-9]+\.[0-9]+s\]' "$out" || true; } |
-            awk '{ gsub(/[^0-9.]/, ""); t += $0 } END { printf "%d", t * 1000 }')
+            awk '{ gsub(/[^0-9.]/, ""); t += $0 } END { printf "%.0f", t * 1000 }')
           echo "greenshift-timing: full-suite ms=$(( $(date +%s%3N) - start_ms )) test_ms=$test_ms exit=$status"
           exit "$status"
       - name: Upload SQLite data only
