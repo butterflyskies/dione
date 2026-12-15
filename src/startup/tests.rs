@@ -1,7 +1,8 @@
 #[cfg(unix)]
 use super::SecretEnvironmentError;
 use super::{
-    StartupErrorKind, drain_shutdown, prepare_slack, prepare_teams, validate_teams_control,
+    StartupErrorKind, drain_shutdown, prepare_periapsis, prepare_slack, prepare_teams,
+    validate_teams_control,
 };
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
@@ -67,6 +68,7 @@ async fn assert_shutdown_drains(fail: bool) {
     };
     let mut drain = tokio::spawn(drain_shutdown(
         Some(teams),
+        None,
         None,
         Some(resident),
         mcp,
@@ -404,18 +406,44 @@ fn oh_my_pi_cli_selection_preserves_existing_default() {
 }
 #[test]
 fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
-    let error = validate_teams_control(HarnessSelection::OhMyPi, true, None).unwrap_err();
+    let error = validate_teams_control(HarnessSelection::OhMyPi, true, false, None).unwrap_err();
     assert!(matches!(error.kind, StartupErrorKind::OmpControlRequired));
-    assert!(validate_teams_control(HarnessSelection::OhMyPi, false, None).is_ok());
-    assert!(validate_teams_control(HarnessSelection::Codex, true, None).is_ok());
+    assert!(validate_teams_control(HarnessSelection::OhMyPi, false, false, None).is_ok());
+    assert!(validate_teams_control(HarnessSelection::Codex, true, false, None).is_ok());
     assert!(
         validate_teams_control(
             HarnessSelection::OhMyPi,
             true,
+            false,
             Some(Utf8Path::new("/private/control.sock"))
         )
         .is_ok()
     );
+}
+
+#[test]
+fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket() {
+    let socket = Utf8Path::new("/private/control.sock");
+    for (teams_or_slack, socket) in [
+        (false, None),
+        (false, Some(socket)),
+        (true, None),
+        (true, Some(socket)),
+    ] {
+        let error = validate_teams_control(HarnessSelection::OhMyPi, teams_or_slack, true, socket)
+            .unwrap_err();
+        assert!(
+            matches!(error.kind, StartupErrorKind::PeriapsisOmpUnsupported),
+            "teams_or_slack={teams_or_slack} socket={socket:?}: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "PERIAPSIS_BODY_TOKEN is not supported in --mode oh-my-pi yet; use --mode claude-code or --mode codex"
+        );
+    }
+    for mode in [HarnessSelection::ClaudeCode, HarnessSelection::Codex] {
+        assert!(validate_teams_control(mode, false, true, None).is_ok());
+    }
 }
 
 #[tokio::test]
@@ -662,4 +690,116 @@ id = 'C2'",
             .to_string();
         assert!(error.contains(named), "{invalid}: {error}");
     }
+}
+
+fn periapsis_config() -> crate::config::PeriapsisConfig {
+    crate::config::PeriapsisConfig {
+        body: Some("test-body".parse().unwrap()),
+        construct: Some(crate::periapsis::ConstructName::new("TestConstruct").unwrap()),
+        ..crate::config::PeriapsisConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn startup_periapsis_is_off_without_its_token_and_refuses_an_unusable_one() {
+    let session = HarnessSession::claude();
+    assert!(
+        prepare_periapsis(&session, &periapsis_config(), |_| Err(VarError::NotPresent))
+            .unwrap()
+            .is_none()
+    );
+    let error = prepare_periapsis(&session, &periapsis_config(), |_| {
+        Err(VarError::NotUnicode(OsString::from("opaque")))
+    })
+    .err()
+    .unwrap();
+    assert!(matches!(error.kind, StartupErrorKind::PeriapsisToken(_)));
+    let error = prepare_periapsis(&session, &periapsis_config(), |key| {
+        assert_eq!(key, "PERIAPSIS_BODY_TOKEN");
+        Ok(String::new())
+    })
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "PERIAPSIS_BODY_TOKEN is empty");
+}
+
+#[tokio::test]
+async fn startup_periapsis_requires_body_construct_and_a_resident_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+    let token = |key: &str| {
+        if key == "PERIAPSIS_BODY_TOKEN" {
+            Ok("token".to_owned())
+        } else {
+            Err(VarError::NotPresent)
+        }
+    };
+    let claude = HarnessSession::claude();
+    for (config, message) in [
+        (
+            crate::config::PeriapsisConfig {
+                body: None,
+                ..periapsis_config()
+            },
+            "periapsis.body is required when PERIAPSIS_BODY_TOKEN is set",
+        ),
+        (
+            crate::config::PeriapsisConfig {
+                construct: None,
+                ..periapsis_config()
+            },
+            "periapsis.construct is required when PERIAPSIS_BODY_TOKEN is set",
+        ),
+    ] {
+        let error = prepare_periapsis(&claude, &config, token).err().unwrap();
+        assert_eq!(error.to_string(), message);
+    }
+    let error = prepare_periapsis(&claude, &periapsis_config(), token)
+        .err()
+        .unwrap();
+    assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
+
+    let codex = HarnessSession::codex(
+        &state,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .await
+    .unwrap();
+    let prepared = prepare_periapsis(&codex, &periapsis_config(), token)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prepared.listen,
+        "127.0.0.1:3979".parse::<SocketAddr>().unwrap()
+    );
+    let error = prepare_periapsis(&codex, &periapsis_config(), |key| {
+        if key == "PERIAPSIS_LISTEN_ADDR" {
+            Ok("invalid".to_owned())
+        } else {
+            token(key)
+        }
+    })
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "PERIAPSIS_LISTEN_ADDR is invalid");
+    let prepared = prepare_periapsis(&codex, &periapsis_config(), |key| {
+        if key == "PERIAPSIS_LISTEN_ADDR" {
+            Ok("127.0.0.1:0".to_owned())
+        } else {
+            token(key)
+        }
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        prepared.listen,
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap()
+    );
 }

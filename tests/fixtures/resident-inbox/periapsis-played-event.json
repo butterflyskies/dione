@@ -1,0 +1,22 @@
+{
+  "key": {
+    "provider": "periapsis",
+    "id": {
+      "body": "test-body",
+      "conversation": "00000000-0000-4000-8000-000000000001",
+      "turn": 3,
+      "kind": "played"
+    }
+  },
+  "content": "Today I am mostly on the forge migration.",
+  "meta": {
+    "body": "test-body",
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "kind": "played",
+    "private": true,
+    "provider": "periapsis",
+    "source": "voice",
+    "timestamp": "2026-01-01T00:00:08+00:00",
+    "turn": "3"
+  }
+}

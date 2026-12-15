@@ -877,13 +877,25 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
         .expect("required checks must precede release tagging")
         .0;
     assert!(required.starts_with("\n    name: Required checks\n"));
-    assert!(required.contains("needs: [hygiene, format, lint, test, package, msrv, build, audit]"));
+    assert!(
+        required.contains(
+            "needs: [hygiene, format, lint, test, package, msrv, build, audit, extension]"
+        )
+    );
     assert!(required.contains("if: ${{ always() }}"));
     assert!(
         required.contains("run: |\n          sh .forgejo/scripts/require-successful-checks.sh")
     );
     for job in [
-        "hygiene", "format", "lint", "test", "package", "msrv", "build", "audit",
+        "hygiene",
+        "format",
+        "lint",
+        "test",
+        "package",
+        "msrv",
+        "build",
+        "audit",
+        "extension",
     ] {
         assert_eq!(
             required
@@ -910,7 +922,7 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
     assert!(release_tag.contains("fetch-depth: 0"));
     assert!(release_tag.contains("ref: ${{ forgejo.sha }}"));
     assert_eq!(workflow.matches("persist-credentials: true").count(), 0);
-    assert_eq!(workflow.matches("persist-credentials: false").count(), 11);
+    assert_eq!(workflow.matches("persist-credentials: false").count(), 12);
     assert!(release_tag.contains("persist-credentials: false"));
     assert!(!release_tag.contains("token:"));
     assert!(!release_tag.contains("contents: write"));
@@ -1096,7 +1108,15 @@ fn forgejo_workflows_reject_ignored_permissions_fields() {
 fn forgejo_required_check_rejects_failed_skipped_and_missing_jobs() {
     let script = ".forgejo/scripts/require-successful-checks.sh";
     let jobs = [
-        "hygiene", "format", "lint", "test", "package", "msrv", "build", "audit",
+        "hygiene",
+        "format",
+        "lint",
+        "test",
+        "package",
+        "msrv",
+        "build",
+        "audit",
+        "extension",
     ];
     let mut results = jobs.map(|job| format!("{job}=success"));
     let run = |values: &[String]| {
@@ -1120,7 +1140,7 @@ fn forgejo_required_check_rejects_failed_skipped_and_missing_jobs() {
         }
         results[index] = format!("{job}=success");
     }
-    assert!(!run(&results[..7]).status.success());
+    assert!(!run(&results[..8]).status.success());
     let unknown = jobs.map(|_| "x=success".to_owned());
     assert!(!run(&unknown).status.success(), "job names must be checked");
 }

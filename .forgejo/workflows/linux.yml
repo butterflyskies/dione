@@ -4,7 +4,7 @@ name: Forgejo Linux CI
 # release tag remains a trusted-main job and is guarded at the job boundary.
 # This mirrors the Linux build from GitHub CI, but omits GitHub's macOS runner,
 # release creation, and package publishing. The main-only tag job follows the
-# eight checks and checks the version and changelog bump before tagging.
+# nine checks and checks the version and changelog bump before tagging.
 on:
   push:
     branches: [main]
@@ -209,6 +209,40 @@ jobs:
         with:
           command: check
 
+  extension:
+    name: OMP extension tests
+    runs-on: docker
+    timeout-minutes: 20
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Bun
+        run: |
+          curl --fail --silent --show-error --location \
+            --connect-timeout 5 --max-time 120 --retry 3 --retry-all-errors \
+            "https://github.com/oven-sh/bun/releases/download/bun-v1.4.2/bun-linux-x64.zip" \
+            -o /tmp/bun.zip
+          echo "36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913  /tmp/bun.zip" | sha256sum -c -
+          python3 -m zipfile -e /tmp/bun.zip /tmp/bun
+          install -m 0755 /tmp/bun/bun-linux-x64/bun /usr/local/bin/bun
+          bun --version
+      # The extension README's proof setup: the pinned OMP package in a directory
+      # outside the checkout, with the extension and its tests copied in.
+      - name: Install the pinned Oh My Pi package
+        run: |
+          mkdir /tmp/omp-proof
+          cd /tmp/omp-proof
+          bun add --ignore-scripts --exact @oh-my-pi/pi-coding-agent@18.10.0
+      - name: Run the extension tests
+        run: |
+          checkout=$PWD
+          cp extensions/oh-my-pi/*.ts /tmp/omp-proof/
+          cd /tmp/omp-proof
+          DIONE_RESIDENT_FIXTURES="$checkout/tests/fixtures/resident-inbox" \
+            DIONE_EXTENSION_PATH=/tmp/omp-proof/dione.ts \
+            bun test ./teams.test.ts ./dione.test.ts
+
   # Not yet a required check: main still carries names until the cleanup PRs land. Add it to
   # `required` and require-successful-checks.sh once this job is green on main.
   identities:
@@ -227,7 +261,7 @@ jobs:
 
   required:
     name: Required checks
-    needs: [hygiene, format, lint, test, package, msrv, build, audit]
+    needs: [hygiene, format, lint, test, package, msrv, build, audit, extension]
     if: ${{ always() }}
     runs-on: docker
     timeout-minutes: 5
@@ -245,7 +279,8 @@ jobs:
             "package=${{ needs.package.result }}" \
             "msrv=${{ needs.msrv.result }}" \
             "build=${{ needs.build.result }}" \
-            "audit=${{ needs.audit.result }}"
+            "audit=${{ needs.audit.result }}" \
+            "extension=${{ needs.extension.result }}"
 
   release-tag:
     name: Annotated release tag

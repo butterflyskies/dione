@@ -69,6 +69,13 @@ the [resident inbox design](docs/design/resident-inbox.md). Slack reply handles
 are sealed with a state-directory key and carry their destination; see
 [Slack](docs/slack.md).
 
+Optional [Periapsis voice](src/periapsis/runtime.rs) serves one voice body's
+bridge over WebSocket. Each connection's task drives a pure
+[session machine](src/periapsis/session.rs) that owns the open turn in memory:
+a drop or restart ends it. Each `heard` becomes one resident inbox event with a
+single-use reply handle, which `periapsis_say` answers through the current
+connection's task.
+
 Optional Teams ingress uses the [OMP session owner](src/harness/omp_session.rs)
 with a durable inbox and private Unix controls. The
 [Teams extension bridge](extensions/oh-my-pi/teams.ts) binds an exact saved main

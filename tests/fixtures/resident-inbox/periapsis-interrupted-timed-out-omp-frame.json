@@ -1,0 +1,24 @@
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/dione/event",
+  "params": {
+    "version": 1,
+    "content": "",
+    "meta": {
+      "binding_id": "00000000-0000-4000-8000-0000000000b1",
+      "body": "test-body",
+      "conversation_id": "00000000-0000-4000-8000-000000000001",
+      "delivery_token": "lease",
+      "event_id": "7",
+      "kind": "interrupted",
+      "mcp_session_id": "saved-one",
+      "notice_spoken": "Sorry, I lost",
+      "private": true,
+      "provider": "periapsis",
+      "source": "voice",
+      "timed_out": true,
+      "timestamp": "2026-01-01T00:00:08+00:00",
+      "turn": "3"
+    }
+  }
+}

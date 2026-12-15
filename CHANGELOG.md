@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.92.2]
+
+### Fixed
+
+- Periapsis: a `heard` the inbox already holds (same body, conversation and
+  turn) is answered `state away` and `done` at once. The voice contract never
+  resends a turn, so only a misbehaving bridge produces this, and Dione now
+  logs it as a warning. Before, the inbox stored nothing new, so the seat
+  never saw the fresh reply handle and the person waited a whole turn
+  timeout. The wire contract is unchanged (#1030).
+
+## [0.92.1]
+
+### Changed
+
+- claim-once no longer tells the losing seat "no reply needed" (#968). The
+  `done` push and the busy error now say: don't repeat that answer, add
+  anything new by replying to the winner's reply, and if the message invites
+  the room, send your own voice without `reply_to`. The oh-my-pi event
+  preamble drops "reply when appropriate" for the same rule: answers that want
+  one reply are deduplicated; ordinary conversation is company.
+
+## [0.92.0]
+
+### Added
+
+- Periapsis voice endpoint (#928, step 1). `PERIAPSIS_BODY_TOKEN` enables a
+  WebSocket listener on `PERIAPSIS_LISTEN_ADDR` (default `127.0.0.1:3979`)
+  that speaks for the one body named in `[periapsis] body`, under the voice
+  endpoint contract's protocol 1. Each `heard` becomes a resident inbox event
+  with a single-use reply handle; the new resident tool `periapsis_say`
+  answers it once, and Dione sends `say`, `done` and `state idle`. A turn the
+  seat does not answer within `turn_timeout_secs` (default 60) speaks
+  `timeout_notice`, if set, and ends. `played` and `interrupt` become inbox
+  events too; every voice event carries `source: voice` and `private: true`.
+  Turn state lives in the connection's task, so a drop or restart ends the
+  turn. A queue holding a Periapsis event cannot be read by an older Dione.
+  Startup refuses `PERIAPSIS_BODY_TOKEN` in `--mode oh-my-pi` until the
+  extension can consume voice events (#929).
+- Periapsis bounds: `heard.text` and the `spoken` of `played` and `interrupt`
+  are capped at the inbox content limit, `MAX_CONTENT_BYTES` (262,144 bytes).
+  A longer frame is refused whole with `error bad_frame`, never truncated, and
+  an open turn stays open. `[periapsis] timeout_notice` is capped at 1,024
+  bytes when the config loads. Conversation ids must be canonical lowercase
+  hyphenated UUIDs; any other spelling is `bad_frame`.
+
 ## [0.91.1]
 
 ### Security

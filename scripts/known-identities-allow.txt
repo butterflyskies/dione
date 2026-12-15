@@ -34,6 +34,8 @@ tests/public_package.rs	github:butterflyskies:lacuna-blinkers
 tests/public_package.rs	github:butterflyskies:superadmins
 tests/release_tag.rs	pale.clock3926@butterflysky.dev
 tests/fixtures/gaie-v11/README.md	butterflyskies/gaoie
+.forgejo/workflows/greenshift.yml	https://github.com/paceheart/greenshift
+.forgejo/workflows/greenshift-backfill.yml	https://github.com/paceheart/greenshift
 #
 # The patched songbird fork that tools/voice-probe pins by git rev (#854).
 docs/design/voice-transport.md	https://forgejo.svc.echoes/lacuna/songbird
