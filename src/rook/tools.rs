@@ -7,7 +7,10 @@ use super::{
     },
     model::AuthenticatedRecipient,
 };
-use crate::core::{ConversationRef, MessageRef, SourceEventIdentity};
+use crate::{
+    core::{ConversationRef, MessageRef, SourceEventIdentity},
+    mcp::tool_registry::{ToolDefinition, ToolName},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -46,14 +49,22 @@ impl ContextTools {
         let mut definitions = Vec::new();
         let defs = identity_definitions();
         if capabilities.exact {
-            definitions.push(json!({"name":"rook_get_message","description":"Read the current original by exact ID within an admitted event conversation. Returns authoritative common and native metadata, not the event preview.","inputSchema":{
-                "type":"object","additionalProperties":false,"required":["event","target"],"properties":{"event":{"$ref":"#/$defs/event"},"target":{"$ref":"#/$defs/message"}},"$defs":defs.clone()
-            }}));
+            definitions.push(json!(ToolDefinition::new(
+                const { ToolName::fixed("rook_get_message") },
+                "Read the current original by exact ID within an admitted event conversation. Returns authoritative common and native metadata, not the event preview.",
+                json!({
+                    "type":"object","additionalProperties":false,"required":["event","target"],"properties":{"event":{"$ref":"#/$defs/event"},"target":{"$ref":"#/$defs/message"}},"$defs":defs.clone()
+                }),
+            )));
         }
         if capabilities.history && capabilities.max_page_size > 0 {
-            definitions.push(json!({"name":"rook_get_context","description":"Read an oldest-first page in the admitted event conversation. Before/after anchors are exclusive; has_more_hint is not a completeness guarantee.","inputSchema":{
-                "type":"object","additionalProperties":false,"required":["event","room","direction","limit"],"properties":{"event":{"$ref":"#/$defs/event"},"room":{"$ref":"#/$defs/room"},"direction":{"$ref":"#/$defs/direction"},"limit":{"type":"integer","minimum":1,"maximum":capabilities.max_page_size.min(100)}},"$defs":defs
-            }}));
+            definitions.push(json!(ToolDefinition::new(
+                const { ToolName::fixed("rook_get_context") },
+                "Read an oldest-first page in the admitted event conversation. Before/after anchors are exclusive; has_more_hint is not a completeness guarantee.",
+                json!({
+                    "type":"object","additionalProperties":false,"required":["event","room","direction","limit"],"properties":{"event":{"$ref":"#/$defs/event"},"room":{"$ref":"#/$defs/room"},"direction":{"$ref":"#/$defs/direction"},"limit":{"type":"integer","minimum":1,"maximum":capabilities.max_page_size.min(100)}},"$defs":defs
+                }),
+            )));
         }
         definitions
     }

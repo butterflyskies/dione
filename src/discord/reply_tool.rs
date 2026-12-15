@@ -7,8 +7,8 @@ use super::{
     },
     messaging_wire,
     tool_arguments::{
-        ArgumentError, ArgumentErrorKind, parse_enabled_sentex_handles, parse_hook_overrides,
-        parse_id, parse_optional_bool, parse_optional_id, sentex_handles_schema,
+        ArgumentError, parse_enabled_sentex_handles, parse_hook_overrides, parse_id,
+        parse_optional_bool, parse_optional_id, with_evidence_handles,
     },
 };
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     ingress_ledger::IngressLedger,
     mcp::tool_registry::{
         McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition,
-        ToolDiscoveryContext, ToolName, ToolNameError,
+        ToolDiscoveryContext, ToolName, required_str,
     },
     no_rly::consent::ConsentGate,
     pre_send::HookName,
@@ -94,44 +94,32 @@ impl ReplyServices {
 
 const DESCRIPTION: &str = "Send a reply to a Discord channel or DM. A contradictionary block-tier match does not send: the message is held under a single-use handle and the error names the matched pattern(s) plus the handle. Act on it with no_rly (send verbatim), rephrase (replacement, re-checked), or ignore it to let it expire. An auto-tier match is rewritten to its replacement and sent; the result lists each rewrite under auto_rewrites (`auto: <match> → <replace>`).";
 
-pub(crate) fn definition(evidence_markers_enabled: bool, version: EvidenceMarkerVersion) -> Value {
-    let mut definition = crate::mcp::protocol::tool(
-        "reply",
+pub(crate) fn definition(
+    evidence_markers_enabled: bool,
+    version: EvidenceMarkerVersion,
+) -> ToolDefinition {
+    let schema = json!({
+        "type": "object",
+        "required": ["channel_id", "content"],
+        "properties": {
+            "suppress_embeds": { "type": "boolean", "description": "Suppress Discord link previews (default: false)" },
+            "channel_id": { "type": "string", "description": "Discord channel ID" },
+            "content": { "type": "string", "description": "Message content" },
+            "reply_to_message_id": { "type": "string", "description": "Optional message ID to reply to" },
+            "suppress_ping": { "type": "boolean", "description": "When true, the reply will not ping the user being replied to (default: false)" },
+            "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass for this send. Every bypass is audited. This does not bypass the contradictionary; use the no_rly(handle) tool for that." }
+        }
+    });
+    ToolDefinition::new(
+        const { ToolName::fixed("reply") },
         DESCRIPTION,
-        json!({
-            "type": "object",
-            "required": ["channel_id", "content"],
-            "properties": {
-                "suppress_embeds": { "type": "boolean", "description": "Suppress Discord link previews (default: false)" },
-                "channel_id": { "type": "string", "description": "Discord channel ID" },
-                "content": { "type": "string", "description": "Message content" },
-                "reply_to_message_id": { "type": "string", "description": "Optional message ID to reply to" },
-                "suppress_ping": { "type": "boolean", "description": "When true, the reply will not ping the user being replied to (default: false)" },
-                "no_rly_hooks": { "type": "array", "items": { "type": "string" }, "description": "Names individual pre-send hooks to bypass for this send. Every bypass is audited. This does not bypass the contradictionary; use the no_rly(handle) tool for that." },
-                "claim_handles": sentex_handles_schema("Claims asserted by this message", version),
-                "citation_handles": sentex_handles_schema("Claims cited as support or context", version)
-            }
-        }),
-    );
-    if !evidence_markers_enabled
-        && let Some(properties) = definition["inputSchema"]["properties"].as_object_mut()
-    {
-        properties.remove("claim_handles");
-        properties.remove("citation_handles");
-    }
-    definition
+        with_evidence_handles(schema, evidence_markers_enabled, version),
+    )
+    .with_resident_access()
 }
 
-pub(crate) fn registration(services: Arc<ReplyServices>) -> Result<RegisteredTool, ToolNameError> {
-    Ok(RegisteredTool::new(
-        ToolDefinition::new(
-            ToolName::new("reply")?,
-            DESCRIPTION,
-            definition(true, EvidenceMarkerVersion::default())["inputSchema"].clone(),
-        ),
-        services,
-    )
-    .with_resident_access())
+pub(crate) fn registration(services: Arc<ReplyServices>) -> RegisteredTool {
+    RegisteredTool::new(definition(true, EvidenceMarkerVersion::default()), services)
 }
 
 impl McpTool for ReplyServices {
@@ -140,10 +128,10 @@ impl McpTool for ReplyServices {
         _definition: &ToolDefinition,
         context: ToolDiscoveryContext,
     ) -> Value {
-        self::definition(
+        json!(self::definition(
             context.evidence_markers_enabled,
             context.evidence_marker_version,
-        )
+        ))
     }
     fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move {
@@ -192,10 +180,7 @@ impl<'a> ReplyRequest<'a> {
         version: EvidenceMarkerVersion,
     ) -> Result<Self, ArgumentError> {
         let channel = parse_id(arguments, "channel_id")?.channel();
-        let content = arguments
-            .get("content")
-            .and_then(Value::as_str)
-            .ok_or(ArgumentErrorKind::Missing("content"))?;
+        let content = required_str(arguments, "content")?;
         let reply_to = parse_optional_id(arguments, "reply_to_message_id")?
             .map(crate::discord::ids::Snowflake::message);
         let ping = ReplyPing::from_suppressed(

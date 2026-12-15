@@ -60,8 +60,12 @@ impl HarnessProtocol for ThirdAdapter {
     fn capabilities(&self) -> Value {
         json!({"tools": {}, "experimental": {"third/inbound": {}}})
     }
-    fn tools(&self) -> Vec<Value> {
-        vec![json!({"name": "third_echo", "inputSchema": {"type": "object"}})]
+    fn tools(&self) -> Vec<crate::mcp::tool_registry::ToolDefinition> {
+        vec![crate::mcp::tool_registry::ToolDefinition::new(
+            const { crate::mcp::tool_registry::ToolName::fixed("third_echo") },
+            "Echo a message",
+            json!({"type": "object"}),
+        )]
     }
     fn resident_control(&self) -> bool {
         false
@@ -130,7 +134,9 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
             .unwrap()
             .iter()
             .find(|tool| tool["name"] == "third_echo"),
-        Some(&json!({"name": "third_echo", "inputSchema": {"type": "object"}}))
+        Some(
+            &json!({"name": "third_echo", "description": "Echo a message", "inputSchema": {"type": "object"}})
+        )
     );
     assert_eq!(
         dispatch(

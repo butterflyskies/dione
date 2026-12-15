@@ -144,6 +144,18 @@ async fn load_config_fixture(state_dir: &camino::Utf8PathBuf, toml: &str) -> Con
     }
 }
 
+/// The `tools/list` result a host receives from a server over `state_dir`.
+async fn served_tools_list(state_dir: &camino::Utf8PathBuf) -> serde_json::Value {
+    let server = make_server(state_dir).await;
+    let response = test_helpers::dispatch_request(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await
+    .expect("tools/list response");
+    response["result"].clone()
+}
+
 async fn make_server(state_dir: &camino::Utf8PathBuf) -> DioneServer {
     make_server_with_http(
         state_dir,
@@ -602,7 +614,8 @@ async fn test_initialize_unknown_protocol_falls_back_to_latest_supported() {
 
 #[tokio::test]
 async fn test_tools_list_contains_expected_tools() {
-    let list = test_helpers::get_tools_list();
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
 
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -699,9 +712,10 @@ async fn test_tools_list_contains_expected_tools() {
 
 /// Wire contract: every tool schema must declare `type: "object"` — a strict
 /// MCP client (Claude Code) rejects the entire tool list otherwise.
-#[test]
-fn test_every_tool_schema_is_object_typed() {
-    let list = test_helpers::get_tools_list();
+#[tokio::test]
+async fn test_every_tool_schema_is_object_typed() {
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
@@ -715,9 +729,10 @@ fn test_every_tool_schema_is_object_typed() {
 /// The `no_rly` arg is gone from reply — the handle queue replaced the
 /// resend-with-a-flag override, and a leftover schema property would invite
 /// pre-emptive overrides the design exists to kill.
-#[test]
-fn test_reply_schema_has_no_no_rly_arg() {
-    let list = test_helpers::get_tools_list();
+#[tokio::test]
+async fn test_reply_schema_has_no_no_rly_arg() {
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
     let reply_tool = tools
         .iter()
@@ -1952,9 +1967,10 @@ async fn test_no_rly_condense_and_vacuum_empty_journal() {
     assert_eq!(parsed["kept"], 0);
 }
 
-#[test]
-fn test_reply_tool_schema_includes_suppress_ping() {
-    let list = test_helpers::get_tools_list();
+#[tokio::test]
+async fn test_reply_tool_schema_includes_suppress_ping() {
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
 
     let reply_tool = tools
@@ -1970,9 +1986,12 @@ fn test_reply_tool_schema_includes_suppress_ping() {
     insta::assert_json_snapshot!(props["suppress_ping"]);
 }
 
-#[test]
-fn evidence_handle_schema_is_role_separated_and_bounded_on_send_surfaces_only() {
-    let list = test_helpers::get_tools_list_with_evidence();
+#[tokio::test]
+async fn evidence_handle_schema_is_role_separated_and_bounded_on_send_surfaces_only() {
+    let (_dir, state_dir) = temp_state_dir();
+    let _config =
+        load_config_fixture(&state_dir, "[delivery]\nevidence_markers_enabled = true\n").await;
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools array");
     let send_surfaces = ["reply", "send_dm"];
     for name in send_surfaces {

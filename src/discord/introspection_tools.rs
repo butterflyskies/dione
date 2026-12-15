@@ -2,19 +2,19 @@
 
 use super::{
     audience,
-    ids::Snowflake,
+    ids::{Snowflake, SnowflakeError},
     introspection::{self, IntrospectionCtx, IntrospectionOperation},
     introspection_wire,
     reply_tool::ReplyServices,
     tool_arguments::{ArgumentError, ArgumentErrorKind, parse_id},
-    visibility::{MAX_CAN_VIEW_USER_IDS, VisibilityRequest, VisibilityRequestError},
+    visibility::{MAX_CAN_VIEW_USER_IDS, VisibilityRequest},
     visibility_read,
 };
 use crate::{
     config::load_config,
     mcp::tool_registry::{
-        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
-        ToolNameError,
+        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolName, ToolSet,
+        resident_registrations,
     },
 };
 use futures_util::future::BoxFuture;
@@ -34,8 +34,8 @@ enum MetadataTool {
     Audience,
 }
 
-impl MetadataTool {
-    const ALL: [Self; 9] = [
+impl ToolSet for MetadataTool {
+    const ALL: &'static [Self] = &[
         Self::Guilds,
         Self::Channels,
         Self::Channel,
@@ -47,17 +47,17 @@ impl MetadataTool {
         Self::Audience,
     ];
 
-    fn name(self) -> &'static str {
+    fn name(self) -> ToolName {
         match self {
-            Self::Guilds => "list_guilds",
-            Self::Channels => "list_channels",
-            Self::Channel => "get_channel",
-            Self::User => "get_user",
-            Self::Member => "get_member",
-            Self::Roles => "list_roles",
-            Self::Emojis => "list_emojis",
-            Self::Visibility => "can_view_channel",
-            Self::Audience => "channel_effective_audience",
+            Self::Guilds => const { ToolName::fixed("list_guilds") },
+            Self::Channels => const { ToolName::fixed("list_channels") },
+            Self::Channel => const { ToolName::fixed("get_channel") },
+            Self::User => const { ToolName::fixed("get_user") },
+            Self::Member => const { ToolName::fixed("get_member") },
+            Self::Roles => const { ToolName::fixed("list_roles") },
+            Self::Emojis => const { ToolName::fixed("list_emojis") },
+            Self::Visibility => const { ToolName::fixed("can_view_channel") },
+            Self::Audience => const { ToolName::fixed("channel_effective_audience") },
         }
     }
 
@@ -111,7 +111,9 @@ impl MetadataTool {
             }),
         }
     }
+}
 
+impl MetadataTool {
     fn parse(self, arguments: &Value) -> Result<IntrospectionOperation, ArgumentError> {
         Ok(match self {
             Self::Guilds => IntrospectionOperation::Guilds,
@@ -146,26 +148,13 @@ struct IntrospectionTool {
 }
 
 /// Builds the complete Discord metadata registrations with their resident policy.
-pub(crate) fn registrations(
-    services: Arc<ReplyServices>,
-) -> Result<Vec<RegisteredTool>, ToolNameError> {
-    MetadataTool::ALL
-        .into_iter()
-        .map(|operation| {
-            Ok(RegisteredTool::new(
-                ToolDefinition::new(
-                    ToolName::new(operation.name())?,
-                    operation.description(),
-                    operation.schema(),
-                ),
-                Arc::new(IntrospectionTool {
-                    operation,
-                    services: services.clone(),
-                }),
-            )
-            .with_resident_access())
+pub(crate) fn registrations(services: Arc<ReplyServices>) -> Vec<RegisteredTool> {
+    resident_registrations(|operation: MetadataTool| {
+        Arc::new(IntrospectionTool {
+            operation,
+            services: services.clone(),
         })
-        .collect()
+    })
 }
 
 impl McpTool for IntrospectionTool {
@@ -221,39 +210,22 @@ fn parse_visibility_request(arguments: &Value) -> Result<VisibilityRequest, Argu
         .ok_or(ArgumentErrorKind::Missing("user_ids"))?
         .as_array()
         .ok_or(ArgumentErrorKind::UserIdsArray)?;
-    if values.is_empty() {
-        return Err(ArgumentErrorKind::VisibilityRequest(VisibilityRequestError::Empty).into());
-    }
-    if values.len() > MAX_CAN_VIEW_USER_IDS {
-        return Err(ArgumentErrorKind::VisibilityRequest(VisibilityRequestError::TooMany).into());
-    }
+    VisibilityRequest::check_count(values.len()).map_err(ArgumentErrorKind::VisibilityRequest)?;
     let users = values
         .iter()
-        .map(|value| {
-            let id = match value {
-                Value::Number(number) => number.as_u64(),
-                Value::String(string) => string.parse::<u64>().ok(),
-                _ => None,
-            }
-            .ok_or(ArgumentErrorKind::UserIdItem)?;
-            Snowflake::new(id)
-                .map(Snowflake::user)
-                .ok_or_else(|| ArgumentErrorKind::UserIdZero.into())
+        .map(|value| match Snowflake::from_json(value) {
+            Ok(id) => Ok(id.user()),
+            Err(SnowflakeError::Zero) => Err(ArgumentErrorKind::UserIdZero.into()),
+            Err(
+                SnowflakeError::Null
+                | SnowflakeError::Empty
+                | SnowflakeError::Decimal(_)
+                | SnowflakeError::Type,
+            ) => Err(ArgumentErrorKind::UserIdItem.into()),
         })
         .collect::<Result<Vec<_>, ArgumentError>>()?;
     VisibilityRequest::new(channel, users)
         .map_err(|error| ArgumentErrorKind::VisibilityRequest(error).into())
-}
-
-/// Returns metadata definitions for the protocol contract fixtures.
-pub(crate) fn definitions() -> impl Iterator<Item = Value> {
-    MetadataTool::ALL.into_iter().map(|operation| {
-        crate::mcp::protocol::tool(
-            operation.name(),
-            operation.description(),
-            operation.schema(),
-        )
-    })
 }
 
 #[cfg(test)]

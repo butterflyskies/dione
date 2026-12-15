@@ -3,13 +3,12 @@
 use super::{ReplyHandle, runtime::TeamsReplyAuthority};
 use crate::mcp::tool_registry::{
     McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
-    ToolNameError,
+    ToolNameError, typed_arguments,
 };
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use thiserror::Error;
 
 /// Builds MCP tools backed by the supplied event-bound Teams reply authority.
 /// An absent authority contributes no tools.
@@ -30,11 +29,12 @@ pub fn mcp_tools(
                 "content": { "type": "string", "description": "Reply text" }
             }
         }),
-    );
-    Ok(vec![
-        RegisteredTool::new(definition, Arc::new(TeamsReplyTool { authority }))
-            .with_resident_access(),
-    ])
+    )
+    .with_resident_access();
+    Ok(vec![RegisteredTool::new(
+        definition,
+        Arc::new(TeamsReplyTool { authority }),
+    )])
 }
 
 struct TeamsReplyTool {
@@ -47,22 +47,10 @@ struct ReplyArguments<'a> {
     content: &'a str,
 }
 
-#[derive(Debug, Error)]
-#[error("expected an object")]
-struct ExpectedReplyArgumentsObject;
-
 impl McpTool for TeamsReplyTool {
     fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move {
-            if !arguments.is_object() {
-                return Err(ToolCallError {
-                    kind: ToolCallErrorKind::Arguments(Box::new(ExpectedReplyArgumentsObject)),
-                });
-            }
-            let request: ReplyArguments<'_> =
-                serde_path_to_error::deserialize(arguments).map_err(|error| ToolCallError {
-                    kind: ToolCallErrorKind::Arguments(Box::new(error)),
-                })?;
+            let request: ReplyArguments<'_> = typed_arguments(arguments)?;
             let handle =
                 ReplyHandle::parse(request.reply_handle).map_err(|error| ToolCallError {
                     kind: ToolCallErrorKind::Arguments(Box::new(error)),

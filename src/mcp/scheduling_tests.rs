@@ -55,7 +55,7 @@ impl HarnessProtocol for FailSecondSend {
     fn capabilities(&self) -> Value {
         json!({})
     }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<crate::mcp::tool_registry::ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {

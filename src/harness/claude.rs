@@ -2,11 +2,10 @@
 use super::{
     AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
     claude_inbox::ClaudeLink,
-    codex::{ToolArgumentError, recognizes},
 };
 use crate::{
     core::{MessageRef, delivery::Delivery, events::PermissionDecision},
-    mcp::harness_wire::HarnessProtocol,
+    mcp::{harness_wire::HarnessProtocol, tool_registry::ToolDefinition},
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -96,7 +95,7 @@ impl HarnessProtocol for ClaudeAdapter {
     fn capabilities(&self) -> Value {
         json!({"tools": {}, "experimental": {"claude/channel": {}, "claude/channel/permission": {}}})
     }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {
@@ -104,19 +103,6 @@ impl HarnessProtocol for ClaudeAdapter {
     }
     fn permission_relay(&self) -> bool {
         true
-    }
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        _args: &'a Value,
-    ) -> BoxFuture<'a, Option<Result<Value, HarnessError>>> {
-        Box::pin(async move {
-            recognizes(name).then(|| {
-                Err(HarnessError::source(ToolArgumentError(format!(
-                    "{name} is only available in Codex mode"
-                ))))
-            })
-        })
     }
 }
 

@@ -21,7 +21,7 @@ use crate::{
         types::{Admission, DeliveryState},
     },
     bell_rings::{BellEvaluator, render_bells},
-    config::{BellMode, EvidenceMarkerVersion},
+    config::BellMode,
     core::{
         ModuleInstanceId,
         delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
@@ -34,12 +34,12 @@ use crate::{
         scheduling::DeliveryBuffer,
         typing::TypingCtx,
     },
-    harness::{AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput},
+    harness::{AttentionPolicy, CodexTool, HarnessConnection, HarnessError, ProtocolOutput},
     mcp::{
         dispatch::call_tool,
         harness_wire::{PRIVATE_CONTROL_TOOLS, RequestOrigin},
-        protocol::{initialize_response, tools_list},
-        tool_registry::{RegisteredTool, RegistrationError, ToolNameError, ToolRegistry},
+        protocol::{builtin_resident, initialize_response, tools_list},
+        tool_registry::{RegisteredTool, RegistrationError, ToolRegistry},
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
     no_rly::{consent::ConsentGate, outbound::Platforms},
@@ -65,7 +65,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 #[derive(Debug, Error)]
 #[error("{kind}")]
 pub struct ServerConstructionError {
-    /// The definition or registration failure with its original cause.
+    /// The registration failure with its original cause.
     #[source]
     pub kind: ServerConstructionErrorKind,
 }
@@ -73,21 +73,12 @@ pub struct ServerConstructionError {
 /// The stage that prevented the server from accepting requests.
 #[derive(Debug, Error)]
 pub enum ServerConstructionErrorKind {
-    /// An owner supplied an invalid tool name.
-    #[error("invalid module tool definition: {0}")]
-    Definition(#[source] ToolNameError),
     /// Two callable tools would share a name.
     #[error("invalid module tool registration: {0}")]
     Registration(#[source] RegistrationError),
 }
 
 impl ServerConstructionError {
-    fn definition(source: ToolNameError) -> Self {
-        Self {
-            kind: ServerConstructionErrorKind::Definition(source),
-        }
-    }
-
     fn registration(source: RegistrationError) -> Self {
         Self {
             kind: ServerConstructionErrorKind::Registration(source),
@@ -176,23 +167,15 @@ impl DioneServer {
             ingress_ledger,
             event_tx,
         ));
-        let mut discord_tools = crate::discord::introspection_tools::registrations(discord.clone())
-            .map_err(ServerConstructionError::definition)?;
-        discord_tools.extend(
-            crate::discord::query_tools::registrations(
-                discord.clone(),
-                attention.authority_module().clone(),
-            )
-            .map_err(ServerConstructionError::definition)?,
-        );
-        discord_tools.extend(
-            crate::discord::management_tools::registrations(discord.clone())
-                .map_err(ServerConstructionError::definition)?,
-        );
-        discord_tools.push(
-            crate::discord::reply_tool::registration(discord.clone())
-                .map_err(ServerConstructionError::definition)?,
-        );
+        let mut discord_tools = crate::discord::introspection_tools::registrations(discord.clone());
+        discord_tools.extend(crate::discord::query_tools::registrations(
+            discord.clone(),
+            attention.authority_module().clone(),
+        ));
+        discord_tools.extend(crate::discord::management_tools::registrations(
+            discord.clone(),
+        ));
+        discord_tools.push(crate::discord::reply_tool::registration(discord.clone()));
         let module_tools = ToolRegistry::new(&harness, discord_tools.clone())
             .map_err(ServerConstructionError::registration)?;
         Ok(Self {
@@ -755,14 +738,6 @@ async fn run_with_input(
     Ok(())
 }
 
-const RESIDENT_QUEUE_TOOLS: &[&str] = &[
-    "register_event_consumer",
-    "handoff_event_consumer",
-    "next_event",
-    "ack_event",
-    "event_queue_status",
-];
-const RESIDENT_SOCIAL_TOOLS: &[&str] = &["react", "edit_message", "send_file"];
 const RESIDENT_MAX_FRAME_BYTES: usize = 1024 * 1024;
 const RESIDENT_MAX_CONNECTIONS: usize = 4;
 const RESIDENT_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -775,8 +750,8 @@ fn resident_request_allowed(registry: &ToolRegistry, request: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|name| {
                 PRIVATE_CONTROL_TOOLS.contains(&name)
-                    || RESIDENT_QUEUE_TOOLS.contains(&name)
-                    || RESIDENT_SOCIAL_TOOLS.contains(&name)
+                    || CodexTool::from_name(name).is_some_and(CodexTool::resident)
+                    || builtin_resident(name)
                     || registry.resident_allowed(name)
             }),
         _ => false,
@@ -1034,7 +1009,7 @@ async fn dispatch(
                     .await
                     .ok_or_else(|| "private control is unavailable for this harness".to_owned())?
                     .map_err(|error| error.to_string())?;
-                return Ok(json!({"content": [{"type": "text", "text": result.to_string()}]}));
+                return Ok(super::dispatch::tool_result(&result));
             }
             call_tool(server, tool_name, arguments).await
         }
@@ -1264,40 +1239,6 @@ pub mod test_helpers {
         )?))
     }
 
-    fn complete_tools_list(harness: &HarnessConnection, evidence: bool) -> Value {
-        let mut response =
-            crate::mcp::protocol::tools_list(harness, evidence, EvidenceMarkerVersion::V3);
-        response["tools"].as_array_mut().expect("tools array").push(
-            crate::discord::reply_tool::definition(evidence, EvidenceMarkerVersion::V3),
-        );
-        response["tools"]
-            .as_array_mut()
-            .expect("tools array")
-            .extend(crate::discord::introspection_tools::definitions());
-        response["tools"]
-            .as_array_mut()
-            .unwrap()
-            .extend(crate::discord::query_tools::definitions());
-        response["tools"]
-            .as_array_mut()
-            .expect("tools array")
-            .extend(crate::discord::management_tools::definitions());
-        response
-    }
-
-    /// Exposes `tools_list` for unit testing tool discovery.
-    pub fn get_tools_list() -> Value {
-        complete_tools_list(&HarnessConnection::claude(), false)
-    }
-
-    pub fn get_tools_list_with_evidence() -> Value {
-        complete_tools_list(&HarnessConnection::claude(), true)
-    }
-
-    pub fn get_codex_tools_list(harness: &HarnessConnection) -> Value {
-        complete_tools_list(harness, false)
-    }
-
     /// Exposes `initialize_response` for unit testing the handshake.
     pub fn get_initialize_response() -> Value {
         crate::mcp::protocol::initialize_response(&HarnessConnection::claude(), None)
@@ -1318,7 +1259,7 @@ pub mod test_helpers {
 mod tests {
     use super::*;
     use crate::{
-        config::{ChannelConfig, Config, LoadedConfig},
+        config::{ChannelConfig, Config, EvidenceMarkerVersion, LoadedConfig},
         delivery_buffer::BufferResult,
         discord::scheduling::DeliveryBuffer,
         harness::test_support::FixtureNotification,
@@ -1328,6 +1269,15 @@ mod tests {
     };
     use serenity::model::id::{ChannelId, MessageId, UserId};
     use std::collections::HashMap;
+
+    const RESIDENT_QUEUE_TOOLS: &[&str] = &[
+        "register_event_consumer",
+        "handoff_event_consumer",
+        "next_event",
+        "ack_event",
+        "event_queue_status",
+    ];
+    const RESIDENT_SOCIAL_TOOLS: &[&str] = &["react", "edit_message", "send_file"];
 
     #[test]
     fn resident_control_allows_only_bounded_tools() {
@@ -1345,11 +1295,21 @@ mod tests {
                 "{name} must be allowed"
             );
         }
-        let denied = json!({
-            "method": "tools/call",
-            "params": { "name": "reload_config", "arguments": {} }
-        });
-        assert!(!resident_request_allowed(&ToolRegistry::default(), &denied));
+        for name in [
+            "reload_config",
+            "send_dm",
+            "bind_codex_thread",
+            "claim_event_consumer",
+        ] {
+            let denied = json!({
+                "method": "tools/call",
+                "params": { "name": name, "arguments": {} }
+            });
+            assert!(
+                !resident_request_allowed(&ToolRegistry::default(), &denied),
+                "{name} must be refused"
+            );
+        }
         assert!(!resident_request_allowed(
             &ToolRegistry::default(),
             &json!({ "method": "tools/list" })
@@ -1358,10 +1318,13 @@ mod tests {
 
     #[test]
     fn resident_social_tools_are_the_exact_closed_bridge_surface() {
-        assert_eq!(
-            RESIDENT_SOCIAL_TOOLS,
-            &["react", "edit_message", "send_file"]
-        );
+        let resident: Vec<String> =
+            crate::mcp::protocol::builtin_definitions(true, EvidenceMarkerVersion::V3)
+                .iter()
+                .filter(|definition| definition.resident())
+                .map(|definition| definition.name().to_string())
+                .collect();
+        assert_eq!(resident, RESIDENT_SOCIAL_TOOLS);
     }
 
     #[tokio::test]

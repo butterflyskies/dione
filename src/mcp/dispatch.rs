@@ -17,6 +17,7 @@ use crate::{
     mcp::{
         access_wire, presence_wire,
         server::DioneServer,
+        tool_registry::required_str,
         tools::{
             diagnostics::{get_version, set_stderr_level, set_trace_level},
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
@@ -104,7 +105,7 @@ pub(crate) async fn call_tool(
             "no_rly" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let deliver = server.held_platforms(&ctx);
-                let handle = HoldHandle::new(parse_str(&args, "handle")?);
+                let handle = HoldHandle::new(required_str(&args, "handle")?);
                 messaging_wire::release(
                     &handle,
                     release_held_through(&ctx, &deliver, &handle).await,
@@ -113,11 +114,8 @@ pub(crate) async fn call_tool(
             "rephrase" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let deliver = server.held_platforms(&ctx);
-                let handle = HoldHandle::new(parse_str(&args, "handle")?);
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing content".to_string())?;
+                let handle = HoldHandle::new(required_str(&args, "handle")?);
+                let content = required_str(&args, "content")?;
                 messaging_wire::rephrase(
                     &handle,
                     rephrase_held_through(&ctx, &deliver, &handle, content).await,
@@ -128,9 +126,9 @@ pub(crate) async fn call_tool(
                 // A present-but-wrong-type filter arg is a caller error, not a
                 // silent "no filter" — otherwise `since_days: "7"` returns all-time
                 // stats presented as if filtered.
-                let since_days = optional_u64(&args, "since_days")?;
-                let outcome = optional_str(&args, "outcome")?;
-                let pattern = optional_str(&args, "pattern")?;
+                let since_days = optional(&args, "since_days", Value::as_u64, "an integer")?;
+                let outcome = optional(&args, "outcome", Value::as_str, "a string")?;
+                let pattern = optional(&args, "pattern", Value::as_str, "a string")?;
                 no_rly_stats(&ctx, since_days, outcome, pattern).await
             }
             "no_rly_condense" => {
@@ -147,20 +145,14 @@ pub(crate) async fn call_tool(
                 let ctx = server.messaging_ctx(config.clone());
                 let channel_id = parse_id(&args, "channel_id")?.channel();
                 let message_id = parse_id(&args, "message_id")?.message();
-                let emoji = args
-                    .get("emoji")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing emoji".to_string())?;
+                let emoji = required_str(&args, "emoji")?;
                 messaging_wire::unit(discord_react(&ctx, channel_id, message_id, emoji).await)
             }
             "edit_message" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let channel_id = parse_id(&args, "channel_id")?.channel();
                 let message_id = parse_id(&args, "message_id")?.message();
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing content".to_string())?;
+                let content = required_str(&args, "content")?;
                 let no_rly_hooks = parse_hook_overrides(&args)?;
                 messaging_wire::message(
                     edit_message_with_embed_control(
@@ -177,10 +169,7 @@ pub(crate) async fn call_tool(
             "send_file" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let channel_id = parse_id(&args, "channel_id")?.channel();
-                let file_path = args
-                    .get("file_path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing file_path".to_string())?;
+                let file_path = required_str(&args, "file_path")?;
                 let caption = args.get("caption").and_then(Value::as_str);
                 let no_rly_hooks = parse_hook_overrides(&args)?;
                 messaging_wire::message(
@@ -198,10 +187,7 @@ pub(crate) async fn call_tool(
             "send_dm" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let user_id = parse_id(&args, "user_id")?.user();
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing content".to_string())?;
+                let content = required_str(&args, "content")?;
                 let no_rly_hooks = parse_hook_overrides(&args)?;
                 let sentex_handles = parse_enabled_sentex_handles(
                     &args,
@@ -251,15 +237,8 @@ pub(crate) async fn call_tool(
                     let now = store.now();
                     let mutes: Vec<Value> = store
                         .list_muted()
-                        .into_iter()
-                        .map(|m| {
-                            json!({
-                                "guild_id": m.guild_id.to_string(),
-                                "muted_until": m.muted_until.to_rfc3339(),
-                                "remaining_seconds": m.remaining_seconds(now),
-                                "cutoff_event_id": m.cutoff_event_id,
-                            })
-                        })
+                        .iter()
+                        .map(|mute| mute_json(mute, now))
                         .collect();
                     if !mutes.is_empty() {
                         result["guild_mutes"] = json!(mutes);
@@ -283,7 +262,7 @@ pub(crate) async fn call_tool(
             // Config management — mutations (serialized through ConfigRuntime, admin-gated)
             "add_channel" => {
                 check_admin_gate(&config)?;
-                let id = parse_str(&args, "id")?.to_owned();
+                let id = required_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
                 parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
@@ -303,7 +282,7 @@ pub(crate) async fn call_tool(
             }
             "remove_channel" => {
                 check_admin_gate(&config)?;
-                let id = parse_str(&args, "id")?.to_owned();
+                let id = required_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
                 parse_snowflake(&id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
@@ -316,7 +295,7 @@ pub(crate) async fn call_tool(
             }
             "update_channel" => {
                 check_admin_gate(&config)?;
-                let id = parse_str(&args, "id")?.to_owned();
+                let id = required_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
                 parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
@@ -342,7 +321,7 @@ pub(crate) async fn call_tool(
             }
             "update_dm_policy" => {
                 check_admin_gate(&config)?;
-                let policy = parse_str(&args, "policy")?.to_owned();
+                let policy = required_str(&args, "policy")?.to_owned();
                 let response_policy = policy.clone();
                 if !matches!(policy.as_str(), "drop" | "queue" | "disabled") {
                     json!({ "error": format!("invalid dm_policy: {policy}; must be one of: drop, queue, disabled") })
@@ -361,7 +340,7 @@ pub(crate) async fn call_tool(
             }
             "add_allow_from" => {
                 check_admin_gate(&config)?;
-                let user_id = parse_str(&args, "user_id")?.to_owned();
+                let user_id = required_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
                 parse_snowflake(&user_id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
@@ -374,7 +353,7 @@ pub(crate) async fn call_tool(
             }
             "remove_allow_from" => {
                 check_admin_gate(&config)?;
-                let user_id = parse_str(&args, "user_id")?.to_owned();
+                let user_id = required_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
                 parse_snowflake(&user_id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
@@ -416,7 +395,7 @@ pub(crate) async fn call_tool(
             // Guild mute management (admin-gated)
             "mute_server" => {
                 check_admin_gate(&config)?;
-                let guild_id_str = parse_str(&args, "guild_id")?;
+                let guild_id_str = required_str(&args, "guild_id")?;
                 let guild_id = parse_snowflake(guild_id_str)?.get();
                 let ttl_minutes = args
                     .get("ttl_minutes")
@@ -438,19 +417,17 @@ pub(crate) async fn call_tool(
                     .mute_guild(guild_id, ttl_minutes, "admin".into(), reason)
                     .await
                 {
-                    Ok(mute) => json!({
-                        "ok": true,
-                        "guild_id": guild_id.to_string(),
-                        "muted_until": mute.muted_until.to_rfc3339(),
-                        "remaining_seconds": mute.remaining_seconds(store.now()),
-                        "cutoff_event_id": mute.cutoff_event_id,
-                    }),
+                    Ok(mute) => {
+                        let mut result = mute_json(&mute, store.now());
+                        result["ok"] = json!(true);
+                        result
+                    }
                     Err(e) => json!({ "error": e }),
                 }
             }
             "unmute_server" => {
                 check_admin_gate(&config)?;
-                let guild_id_str = parse_str(&args, "guild_id")?;
+                let guild_id_str = required_str(&args, "guild_id")?;
                 let guild_id = parse_snowflake(guild_id_str)?.get();
                 let store = crate::mute_store::global()
                     .ok_or_else(|| "mute store not initialized".to_string())?;
@@ -470,35 +447,25 @@ pub(crate) async fn call_tool(
                 let now = store.now();
                 let mutes: Vec<Value> = store
                     .list_muted()
-                    .into_iter()
-                    .map(|m| {
-                        json!({
-                            "guild_id": m.guild_id.to_string(),
-                            "muted_until": m.muted_until.to_rfc3339(),
-                            "muted_at": m.muted_at.to_rfc3339(),
-                            "muted_by": m.muted_by,
-                            "reason": m.reason,
-                            "remaining_seconds": m.remaining_seconds(now),
-                            "cutoff_event_id": m.cutoff_event_id,
-                        })
+                    .iter()
+                    .map(|mute| {
+                        let mut result = mute_json(mute, now);
+                        result["muted_at"] = json!(mute.muted_at.to_rfc3339());
+                        result["muted_by"] = json!(mute.muted_by);
+                        result["reason"] = json!(mute.reason);
+                        result
                     })
                     .collect();
                 json!({ "muted_servers": mutes })
             }
             "set_trace_level" => {
                 let ctx = server.diagnostics_ctx();
-                let filter = args
-                    .get("filter")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing filter".to_string())?;
+                let filter = required_str(&args, "filter")?;
                 set_trace_level(&ctx, filter).await
             }
             "set_stderr_level" => {
                 let ctx = server.diagnostics_ctx();
-                let filter = args
-                    .get("filter")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing filter".to_string())?;
+                let filter = required_str(&args, "filter")?;
                 set_stderr_level(&ctx, filter).await
             }
 
@@ -506,47 +473,45 @@ pub(crate) async fn call_tool(
         }
     };
 
-    // Wrap result in MCP tool result format.
-    // If the result contains an "error" key, set isError: true per MCP spec.
-    let is_error = result.get("error").is_some();
+    Ok(tool_result(&result))
+}
+
+/// The MCP tool result: one text item, with `isError` when the result has an `error` key.
+pub(super) fn tool_result(result: &Value) -> Value {
     let mut response = json!({
         "content": [
             { "type": "text", "text": result.to_string() }
         ]
     });
-    if is_error {
+    if result.get("error").is_some() {
         response["isError"] = json!(true);
     }
-    Ok(response)
+    response
 }
 
-fn parse_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("missing {key}"))
+/// One guild mute as the mute tools and `list_config_channels` report it.
+fn mute_json(mute: &crate::mute_store::GuildMute, now: chrono::DateTime<chrono::Utc>) -> Value {
+    json!({
+        "guild_id": mute.guild_id.to_string(),
+        "muted_until": mute.muted_until.to_rfc3339(),
+        "remaining_seconds": mute.remaining_seconds(now),
+        "cutoff_event_id": mute.cutoff_event_id,
+    })
 }
 
-/// An optional integer argument: absent or null yields `None`, a present value
+/// An optional argument: absent or null yields `None`, a present value
 /// of the wrong type is an error (rather than silently dropped).
-fn optional_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+fn optional<'a, T>(
+    args: &'a Value,
+    key: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+    expected: &str,
+) -> Result<Option<T>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
+        Some(value) => read(value)
             .map(Some)
-            .ok_or_else(|| format!("invalid {key}: expected an integer")),
-    }
-}
-
-/// An optional string argument: absent or null yields `None`, a present value
-/// of the wrong type is an error (rather than silently dropped).
-fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(Some)
-            .ok_or_else(|| format!("invalid {key}: expected a string")),
+            .ok_or_else(|| format!("invalid {key}: expected {expected}")),
     }
 }
 

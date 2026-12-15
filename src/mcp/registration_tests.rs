@@ -27,19 +27,17 @@ impl McpTool for FakeTool {
     }
 }
 fn fake(name: &str, resident: bool) -> RegisteredTool {
-    let tool = RegisteredTool::new(
-        ToolDefinition::new(
-            ToolName::new(name).expect("valid name"),
-            "Test tool",
-            json!({"type":"object"}),
-        ),
-        Arc::new(FakeTool),
+    let definition = ToolDefinition::new(
+        ToolName::new(name).expect("valid name"),
+        "Test tool",
+        json!({"type":"object"}),
     );
-    if resident {
-        tool.with_resident_access()
+    let definition = if resident {
+        definition.with_resident_access()
     } else {
-        tool
-    }
+        definition
+    };
+    RegisteredTool::new(definition, Arc::new(FakeTool))
 }
 async fn server(harness: HarnessConnection) -> (tempfile::TempDir, DioneServer) {
     server_with_http(harness, Arc::new(serenity::http::Http::new("fake"))).await
@@ -435,7 +433,7 @@ impl HarnessProtocol for PrivateControlFixture {
     fn capabilities(&self) -> Value {
         json!({"tools": {}})
     }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<crate::mcp::tool_registry::ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {

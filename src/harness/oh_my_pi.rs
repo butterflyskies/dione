@@ -1,13 +1,13 @@
 //! Oh My Pi event projection over the shared MCP writer.
 use super::{
     AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
-    codex::{ToolArgumentError, recognizes},
+    codex::ToolArgumentError,
     omp_session::{BindingId, OmpControl, SavedSessionId},
 };
 use crate::{
     core::{MessageRef, delivery::Delivery},
     durable::DeliveryToken,
-    mcp::harness_wire::HarnessProtocol,
+    mcp::{harness_wire::HarnessProtocol, tool_registry::ToolDefinition},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -128,10 +128,7 @@ impl HarnessDelivery for OhMyPiAdapter {
 }
 
 impl HarnessProtocol for OhMyPiAdapter {
-    fn capabilities(&self) -> Value {
-        json!({"tools": {}})
-    }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {
@@ -193,19 +190,6 @@ impl HarnessProtocol for OhMyPiAdapter {
                     Ok(json!({"acknowledged":acknowledged}))
                 }.await,
                 _ => return None,
-            })
-        })
-    }
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        _args: &'a Value,
-    ) -> BoxFuture<'a, Option<Result<Value, HarnessError>>> {
-        Box::pin(async move {
-            recognizes(name).then(|| {
-                Err(HarnessError::source(ToolArgumentError(format!(
-                    "{name} is only available in Codex mode"
-                ))))
             })
         })
     }

@@ -207,13 +207,19 @@ impl VisibilityRequest {
         channel: ChannelId,
         users: Vec<UserId>,
     ) -> Result<Self, VisibilityRequestError> {
-        if users.is_empty() {
+        Self::check_count(users.len())?;
+        Ok(Self { channel, users })
+    }
+
+    /// Refuses an empty or oversized user list; the tool parse runs this before reading items.
+    pub(crate) fn check_count(len: usize) -> Result<(), VisibilityRequestError> {
+        if len == 0 {
             return Err(VisibilityRequestError::Empty);
         }
-        if users.len() > MAX_CAN_VIEW_USER_IDS {
+        if len > MAX_CAN_VIEW_USER_IDS {
             return Err(VisibilityRequestError::TooMany);
         }
-        Ok(Self { channel, users })
+        Ok(())
     }
 
     pub(crate) fn channel(&self) -> ChannelId {

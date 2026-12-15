@@ -593,7 +593,7 @@ fn registry(ctx: &IntrospectionCtx, state_dir: &camino::Utf8Path) -> ToolRegistr
     ));
     ToolRegistry::new(
         &HarnessConnection::claude(),
-        introspection_tools::registrations(services).unwrap(),
+        introspection_tools::registrations(services),
     )
     .unwrap()
 }

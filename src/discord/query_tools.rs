@@ -13,12 +13,9 @@ use super::{
 use crate::{
     config::load_config,
     core::ModuleInstanceId,
-    mcp::{
-        protocol::tool,
-        tool_registry::{
-            McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
-            ToolNameError,
-        },
+    mcp::tool_registry::{
+        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolName, ToolSet,
+        resident_registrations,
     },
 };
 use futures_util::future::BoxFuture;
@@ -36,8 +33,8 @@ enum QueryTool {
     Message,
     Search,
 }
-impl QueryTool {
-    const ALL: [Self; 6] = [
+impl ToolSet for QueryTool {
+    const ALL: &'static [Self] = &[
         Self::Messages,
         Self::NewSince,
         Self::Pins,
@@ -45,121 +42,121 @@ impl QueryTool {
         Self::Message,
         Self::Search,
     ];
-    fn name(self) -> &'static str {
+    fn name(self) -> ToolName {
         match self {
-            Self::Messages => "fetch_messages",
-            Self::NewSince => "fetch_new_since",
-            Self::Pins => "fetch_pins",
-            Self::Download => "download_attachment",
-            Self::Message => "get_message",
-            Self::Search => "search_messages",
+            Self::Messages => const { ToolName::fixed("fetch_messages") },
+            Self::NewSince => const { ToolName::fixed("fetch_new_since") },
+            Self::Pins => const { ToolName::fixed("fetch_pins") },
+            Self::Download => const { ToolName::fixed("download_attachment") },
+            Self::Message => const { ToolName::fixed("get_message") },
+            Self::Search => const { ToolName::fixed("search_messages") },
         }
     }
-    fn specification(self) -> (&'static str, Value) {
+    fn description(self) -> &'static str {
         match self {
-            Self::Messages => (
-                "Fetch messages from a channel. Returns messages oldest-first. Without cursors, returns the most recent messages. With before/after, paginates through history; use the first returned id as the next before cursor (backward) or the last returned id as the next after cursor (forward). before and after are mutually exclusive. count and has_more (a hint, not a guarantee) are included when a cursor is provided.",
-                json!({
-                    "type": "object",
-                    "required": ["channel_id"],
-                    "properties": {
-                        "response_version": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Version 2 includes source-qualified context, native metadata, and explicit availability." },
-                        "channel_id": { "type": "string" },
-                        "before": { "type": "string", "description": "Discord message ID (snowflake); return messages older than this ID. Mutually exclusive with after." },
-                        "after": { "type": "string", "description": "Discord message ID (snowflake); return messages newer than this ID. Mutually exclusive with before." },
-                        "limit": { "type": "integer", "default": 20, "maximum": 100 }
-                    }
-                }),
-            ),
-            Self::NewSince => (
-                "Fetch only messages newer than a known message ID (cursor-based). Returns messages oldest-first with a count and a has_more pagination hint; the id of the last returned message is the next cursor.",
-                json!({
-                    "type": "object",
-                    "required": ["channel_id", "after_message_id"],
-                    "properties": {
-                        "channel_id": { "type": "string", "description": "Discord channel ID" },
-                        "after_message_id": { "type": "string", "description": "Discord message ID (snowflake); only messages after this ID are returned" },
-                        "limit": { "type": "integer", "default": 20, "maximum": 100 }
-                    }
-                }),
-            ),
-            Self::Pins => (
-                "Fetch every pinned message visible in a channel, oldest-first. Pins are retrieved explicitly and are not injected into context automatically.",
-                json!({
-                    "type": "object",
-                    "required": ["channel_id"],
-                    "properties": {
-                        "channel_id": { "type": "string", "description": "Discord channel ID" }
-                    }
-                }),
-            ),
-            Self::Download => (
-                "Download all attachments from a message to the inbox",
-                json!({
-                    "type": "object",
-                    "required": ["channel_id", "message_id"],
-                    "properties": {
-                        "channel_id": { "type": "string" },
-                        "message_id": { "type": "string" }
-                    }
-                }),
-            ),
-            Self::Message => (
-                "Retrieve a single message",
-                json!({
-                    "type": "object",
-                    "required": ["channel_id", "message_id"],
-                    "properties": {
-                        "response_version": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Version 2 includes source-qualified context, native metadata, and explicit availability." },
-                        "channel_id": { "type": "string" },
-                        "message_id": { "type": "string" }
-                    }
-                }),
-            ),
-            Self::Search => (
-                "Search messages in a guild. At least one filter required. Results filtered to configured channels.",
-                json!({
-                    "type": "object",
-                    "required": ["guild_id"],
-                    "properties": {
-                        "guild_id": { "type": "string", "description": "Discord guild (server) ID to search" },
-                        "content": { "type": "string", "description": "Text content to search for" },
-                        "author_id": {
-                            "description": "Filter by message author ID(s). Single string/number or array.",
-                            "oneOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
-                            ]
-                        },
-                        "mentions": {
-                            "description": "Filter by mentioned user ID(s). Single string/number or array.",
-                            "oneOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
-                            ]
-                        },
-                        "has": {
-                            "type": "array",
-                            "items": { "type": "string", "enum": ["link", "embed", "file", "video", "image", "sound", "sticker"] },
-                            "description": "Filter by attachment type"
-                        },
-                        "before": { "type": "string", "description": "ISO 8601 date (YYYY-MM-DD); return messages before this date" },
-                        "after": { "type": "string", "description": "ISO 8601 date (YYYY-MM-DD); return messages after this date" },
-                        "channel_id": {
-                            "description": "Filter to specific channel ID(s). Single string/number or array.",
-                            "oneOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
-                            ]
-                        },
-                        "pinned": { "type": "boolean", "description": "Filter to pinned (true) or unpinned (false) messages" },
-                        "sort_by": { "type": "string", "enum": ["timestamp", "relevance"], "description": "Sort field (default: timestamp)" },
-                        "sort_order": { "type": "string", "enum": ["asc", "desc"], "description": "Sort direction (default: desc)" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 25, "description": "Results per page (1-25)" },
-                        "offset": { "type": "integer", "minimum": 0, "maximum": 9975, "default": 0, "description": "Pagination offset (0-9975)" }
-                    }
-                }),
-            ),
+            Self::Messages => {
+                "Fetch messages from a channel. Returns messages oldest-first. Without cursors, returns the most recent messages. With before/after, paginates through history; use the first returned id as the next before cursor (backward) or the last returned id as the next after cursor (forward). before and after are mutually exclusive. count and has_more (a hint, not a guarantee) are included when a cursor is provided."
+            }
+            Self::NewSince => {
+                "Fetch only messages newer than a known message ID (cursor-based). Returns messages oldest-first with a count and a has_more pagination hint; the id of the last returned message is the next cursor."
+            }
+            Self::Pins => {
+                "Fetch every pinned message visible in a channel, oldest-first. Pins are retrieved explicitly and are not injected into context automatically."
+            }
+            Self::Download => "Download all attachments from a message to the inbox",
+            Self::Message => "Retrieve a single message",
+            Self::Search => {
+                "Search messages in a guild. At least one filter required. Results filtered to configured channels."
+            }
+        }
+    }
+    fn schema(self) -> Value {
+        match self {
+            Self::Messages => json!({
+                "type": "object",
+                "required": ["channel_id"],
+                "properties": {
+                    "response_version": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Version 2 includes source-qualified context, native metadata, and explicit availability." },
+                    "channel_id": { "type": "string" },
+                    "before": { "type": "string", "description": "Discord message ID (snowflake); return messages older than this ID. Mutually exclusive with after." },
+                    "after": { "type": "string", "description": "Discord message ID (snowflake); return messages newer than this ID. Mutually exclusive with before." },
+                    "limit": { "type": "integer", "default": 20, "maximum": 100 }
+                }
+            }),
+            Self::NewSince => json!({
+                "type": "object",
+                "required": ["channel_id", "after_message_id"],
+                "properties": {
+                    "channel_id": { "type": "string", "description": "Discord channel ID" },
+                    "after_message_id": { "type": "string", "description": "Discord message ID (snowflake); only messages after this ID are returned" },
+                    "limit": { "type": "integer", "default": 20, "maximum": 100 }
+                }
+            }),
+            Self::Pins => json!({
+                "type": "object",
+                "required": ["channel_id"],
+                "properties": {
+                    "channel_id": { "type": "string", "description": "Discord channel ID" }
+                }
+            }),
+            Self::Download => json!({
+                "type": "object",
+                "required": ["channel_id", "message_id"],
+                "properties": {
+                    "channel_id": { "type": "string" },
+                    "message_id": { "type": "string" }
+                }
+            }),
+            Self::Message => json!({
+                "type": "object",
+                "required": ["channel_id", "message_id"],
+                "properties": {
+                    "response_version": { "type": "integer", "enum": [1, 2], "default": 1, "description": "Version 2 includes source-qualified context, native metadata, and explicit availability." },
+                    "channel_id": { "type": "string" },
+                    "message_id": { "type": "string" }
+                }
+            }),
+            Self::Search => json!({
+                "type": "object",
+                "required": ["guild_id"],
+                "properties": {
+                    "guild_id": { "type": "string", "description": "Discord guild (server) ID to search" },
+                    "content": { "type": "string", "description": "Text content to search for" },
+                    "author_id": {
+                        "description": "Filter by message author ID(s). Single string/number or array.",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "mentions": {
+                        "description": "Filter by mentioned user ID(s). Single string/number or array.",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "has": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["link", "embed", "file", "video", "image", "sound", "sticker"] },
+                        "description": "Filter by attachment type"
+                    },
+                    "before": { "type": "string", "description": "ISO 8601 date (YYYY-MM-DD); return messages before this date" },
+                    "after": { "type": "string", "description": "ISO 8601 date (YYYY-MM-DD); return messages after this date" },
+                    "channel_id": {
+                        "description": "Filter to specific channel ID(s). Single string/number or array.",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "pinned": { "type": "boolean", "description": "Filter to pinned (true) or unpinned (false) messages" },
+                    "sort_by": { "type": "string", "enum": ["timestamp", "relevance"], "description": "Sort field (default: timestamp)" },
+                    "sort_order": { "type": "string", "enum": ["asc", "desc"], "description": "Sort direction (default: desc)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25, "default": 25, "description": "Results per page (1-25)" },
+                    "offset": { "type": "integer", "minimum": 0, "maximum": 9975, "default": 0, "description": "Pagination offset (0-9975)" }
+                }
+            }),
         }
     }
 }
@@ -314,31 +311,23 @@ struct QueryHandler {
 pub(crate) fn registrations(
     services: Arc<ReplyServices>,
     source: ModuleInstanceId,
-) -> Result<Vec<RegisteredTool>, ToolNameError> {
+) -> Vec<RegisteredTool> {
     registrations_with_search(services, source, search::SearchTransport::default())
 }
 fn registrations_with_search(
     services: Arc<ReplyServices>,
     source: ModuleInstanceId,
     search: search::SearchTransport,
-) -> Result<Vec<RegisteredTool>, ToolNameError> {
+) -> Vec<RegisteredTool> {
     let search = Arc::new(search);
-    QueryTool::ALL
-        .into_iter()
-        .map(|operation| {
-            let (description, schema) = operation.specification();
-            Ok(RegisteredTool::new(
-                ToolDefinition::new(ToolName::new(operation.name())?, description, schema),
-                Arc::new(QueryHandler {
-                    source: source.clone(),
-                    operation,
-                    services: services.clone(),
-                    search: search.clone(),
-                }),
-            )
-            .with_resident_access())
+    resident_registrations(|operation| {
+        Arc::new(QueryHandler {
+            source: source.clone(),
+            operation,
+            services: services.clone(),
+            search: search.clone(),
         })
-        .collect()
+    })
 }
 impl McpTool for QueryHandler {
     fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
@@ -399,13 +388,6 @@ impl McpTool for QueryHandler {
             })
         })
     }
-}
-/// Exposes owner definitions for protocol contract fixtures.
-pub(crate) fn definitions() -> impl Iterator<Item = Value> {
-    QueryTool::ALL.into_iter().map(|operation| {
-        let (description, schema) = operation.specification();
-        tool(operation.name(), description, schema)
-    })
 }
 #[cfg(test)]
 #[path = "query_tools_tests.rs"]

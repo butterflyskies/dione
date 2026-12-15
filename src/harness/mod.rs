@@ -19,7 +19,7 @@ pub use session::{
 };
 
 mod selection;
-pub(crate) use codex::TOOL_NAMES;
+pub(crate) use codex::CodexTool;
 pub(crate) use selection::HarnessSelection;
 
 pub(crate) mod presentation;
