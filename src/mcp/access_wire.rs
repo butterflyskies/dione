@@ -2,21 +2,23 @@
 
 use super::dispatch::mutation_receipt;
 use crate::{
-    access::{AccessApproval, AccessDenial, AccessError, AccessErrorKind, PendingAccessRequest},
+    access::{AccessApproval, AccessDenial, AccessError, AccessErrorKind},
     config::ConfigDurability,
+    queue::AccessRequest,
+    timestamp::Timestamp,
 };
 use serde_json::{Value, json};
 
-pub(super) fn requests(requests: Vec<PendingAccessRequest>) -> Value {
+pub(super) fn requests(requests: Vec<(AccessRequest, Timestamp)>) -> Value {
     let requests: Vec<Value> = requests
         .iter()
-        .map(|request| {
+        .map(|(request, timestamp)| {
             json!({
-                "platform": request.user_id().platform(),
-                "user_id": request.user_id().to_string(),
-                "username": request.username(),
-                "message_preview": request.message_preview(),
-                "timestamp": request.timestamp(),
+                "platform": request.user_id.platform(),
+                "user_id": request.user_id.to_string(),
+                "username": request.username,
+                "message_preview": request.message_preview,
+                "timestamp": timestamp,
             })
         })
         .collect();

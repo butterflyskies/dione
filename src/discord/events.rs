@@ -3,7 +3,6 @@ use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
     bell_rings::BellStatus,
     discord::{
-        messaging::create_dm_channel,
         presence::{
             ActivityType as PresenceActivityType, OnlineStatus as PresenceStatus, PresenceRequest,
             PresenceSink, SharedPresence, run_presence_commands,
@@ -441,33 +440,27 @@ impl EventHandler for Handler {
                     let cooldown = std::time::Duration::from_secs(
                         config.access_requests.notify_cooldown_seconds,
                     );
-                    let sender_name = display_name(&msg);
                     let request = AccessRequest {
                         user_id: sender_id.into(),
-                        username: sender_name.clone(),
+                        username: display_name(&msg),
                         message_preview: msg.content.clone(),
                         timestamp: chrono::Utc::now(),
                     };
 
-                    let should_notify = {
+                    let notice = {
                         let mut queue = self.queue.lock().await;
-                        let added = queue.enqueue(request, max_pending);
-                        if added && queue.should_notify_admin(cooldown) {
-                            queue.mark_notified();
-                            true
-                        } else {
-                            false
-                        }
+                        queue
+                            .request(request, max_pending, cooldown)
+                            .map(|request| request.admin_notice("**"))
                     };
 
-                    if should_notify {
+                    if let Some(notice) = notice {
                         for &admin_id in &config.admin_ids {
-                            notify_admin_dm(
+                            crate::permissions::dm_admin(
                                 &ctx.http,
                                 admin_id,
-                                &sender_name,
-                                sender_id,
-                                &msg.content,
+                                CreateMessage::new().content(&notice),
+                                "access notification",
                             )
                             .await;
                         }
@@ -2089,44 +2082,6 @@ pub(super) async fn resolve_thread_parent(
     }
 
     parent_id
-}
-
-/// Sends a DM to an admin about a pending access request.
-async fn notify_admin_dm(
-    http: &serenity::http::Http,
-    admin_id: u64,
-    requester_name: &str,
-    requester_id: u64,
-    message_preview: &str,
-) {
-    // Create DM channel with admin.
-    let Some(admin_uid) = crate::discord::ids::Snowflake::new(admin_id) else {
-        tracing::warn!(admin_id, "skipping admin DM notification: admin_id is zero");
-        return;
-    };
-    let channel = match create_dm_channel(http, admin_uid.user()).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                admin_id,
-                error = %e,
-                "failed to open DM with admin for access notification"
-            );
-            return;
-        }
-    };
-
-    let preview: String = message_preview.chars().take(100).collect();
-    let content = format!(
-        "**Access request** from `{requester_name}` (<@{requester_id}>)\n\
-         Preview: {preview}\n\
-         Use the `list_access_requests` MCP tool to review and approve/deny."
-    );
-
-    let msg = CreateMessage::new().content(content);
-    if let Err(e) = channel.id.send_message(http, msg).await {
-        tracing::warn!(admin_id, error = %e, "failed to send access notification DM");
-    }
 }
 
 /// Returns the attributed reactor for a gateway reaction, or `None` when the

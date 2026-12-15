@@ -356,33 +356,26 @@ impl SlackBridge {
             None => self.display_name(&user).await,
         }
         .unwrap_or_else(|| user.as_str().to_owned());
-        let text = message.text.clone().unwrap_or_default();
         let request = AccessRequest {
             user_id: AccessRequester::Slack(user.clone()),
-            username: name.clone(),
-            message_preview: text.clone(),
+            username: name,
+            message_preview: message.text.clone().unwrap_or_default(),
             timestamp: Utc::now(),
         };
-        let notify = {
+        let notice = {
             let mut queue = self.access.lock().await;
-            let added = queue.enqueue(request, config.access_requests.max_pending);
-            let due = added
-                && queue.should_notify_admin(Duration::from_secs(
-                    config.access_requests.notify_cooldown_seconds,
-                ));
-            if due {
-                queue.mark_notified();
-            }
-            due
+            queue
+                .request(
+                    request,
+                    config.access_requests.max_pending,
+                    Duration::from_secs(config.access_requests.notify_cooldown_seconds),
+                )
+                .map(|request| request.admin_notice("*"))
         };
-        tracing::info!(user_id = %user, notify, "Slack DM from an unknown sender queued for access");
-        if !notify {
+        tracing::info!(user_id = %user, notify = notice.is_some(), "Slack DM from an unknown sender queued for access");
+        let Some(notice) = notice else {
             return;
-        }
-        let preview: String = text.chars().take(100).collect();
-        let notice = format!(
-            "*Access request* from `{name}` (<@{user}>)\nPreview: {preview}\nUse the `list_access_requests` MCP tool to review and approve/deny."
-        );
+        };
         for admin in admins {
             let admin = admin.clone();
             let api = self.api.clone();

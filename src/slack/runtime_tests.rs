@@ -948,3 +948,33 @@ async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
     );
     assert_eq!(slack.posts().len(), 1);
 }
+
+#[tokio::test]
+async fn a_non_ascii_slack_dm_is_stored_and_announced_at_100_characters() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut queueing = policy();
+    queueing.admins = ["UADMIN".parse().unwrap()].into();
+    let (bridge, _events) = bridge(&slack, state(&temp), queueing, committed).await;
+    let text = "ж".repeat(150);
+    let dm = json!({"type":"event_callback","team_id":"T1","event":{
+        "type":"message","channel_type":"im","user":"USTRANGER","text":text,
+        "ts":"1700000001.000200","channel":"D1"}});
+    assert!(bridge.admit(dm, false).await);
+    bridge.drain_replies().await;
+
+    let cut = "ж".repeat(100);
+    let stored: Vec<_> = crate::queue::AccessQueue::load(state(&temp))
+        .list()
+        .iter()
+        .map(|request| request.message_preview.clone())
+        .collect();
+    assert_eq!(stored, std::slice::from_ref(&cut));
+    assert_eq!(
+        slack.posts(),
+        [(
+            "Bearer xoxb-test".to_owned(),
+            json!({"channel": "UADMIN", "text": format!("*Access request* from `USTRANGER` (<@USTRANGER>)\nPreview: {cut}\nUse the `list_access_requests` MCP tool to review and approve/deny.")})
+        )]
+    );
+}

@@ -79,6 +79,13 @@ pub(crate) fn phantom_canary_alert(
     });
 }
 
+/// Sends `text` through `alert` when a phantom canary channel is configured.
+fn canary_alert(config: &LoadedConfig, alert: impl FnOnce(ChannelId, String), text: String) {
+    if let Some(channel) = config.phantom_canary_channel {
+        alert(channel, text);
+    }
+}
+
 /// Canonical existence is sufficient for conversational targets, not for
 /// management operations that can change someone else's older message.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,17 +171,15 @@ async fn verify_message_target_with_mute_store(
                 operation = %operation,
                 "egress: unledgered management target blocked"
             );
-            if let Some(alert_ch) = config.phantom_canary_channel {
-                phantom_canary_alert(
-                    http,
-                    alert_ch,
-                    &format!(
-                        "⚠️ PHANTOM CANARY: {operation} target message {} in channel {} absent from ingress ledger; management blocked",
-                        message_id.get(),
-                        channel_id.get()
-                    ),
-                );
-            }
+            canary_alert(
+                config,
+                |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
+                format!(
+                    "⚠️ PHANTOM CANARY: {operation} target message {} in channel {} absent from ingress ledger; management blocked",
+                    message_id.get(),
+                    channel_id.get()
+                ),
+            );
             return Err(TargetError::IngressRequired);
         }
         let unrestricted = config
@@ -266,7 +271,7 @@ fn verify_message_target_with_alert(
     channel_id: ChannelId,
     operation: TargetOperation,
     own_send: bool,
-    mut alert: impl FnMut(ChannelId, String),
+    alert: impl FnOnce(ChannelId, String),
 ) -> Result<(), TargetError> {
     match verdict {
         crate::ingress_ledger::VerifyResult::Admitted { .. } => Ok(()),
@@ -290,16 +295,15 @@ fn verify_message_target_with_alert(
                 operation = %operation,
                 "egress: Discord confirmed Unknown Message after ingress miss"
             );
-            if let Some(alert_ch) = config.phantom_canary_channel {
-                alert(
-                    alert_ch,
-                    format!(
-                        "⚠️ PHANTOM CANARY: {operation} target message {msg} in channel {ch} returned Discord Unknown Message (10008)",
-                        msg = message_id.get(),
-                        ch = channel_id.get(),
-                    ),
-                );
-            }
+            canary_alert(
+                config,
+                alert,
+                format!(
+                    "⚠️ PHANTOM CANARY: {operation} target message {msg} in channel {ch} returned Discord Unknown Message (10008)",
+                    msg = message_id.get(),
+                    ch = channel_id.get(),
+                ),
+            );
             Err(TargetError::NotFound {
                 message: message_id,
                 channel: channel_id,
