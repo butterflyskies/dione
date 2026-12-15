@@ -141,10 +141,10 @@ for edits, deletes, reply context, and subsequent reads.
 
 Admitted events enter a Tokio channel with capacity 256. The notification task
 in [server.rs](src/mcp/server.rs) applies rate limits and optional attention
-evaluation, then buffers and coalesces ordinary delivery through
-[scheduling.rs](src/discord/scheduling.rs) and [delivery_buffer.rs](src/delivery_buffer.rs).
-[delivery.rs](src/discord/delivery.rs) constructs typed batches, and
-[presentation.rs](src/harness/presentation.rs) projects deliveries for each harness.
+evaluation, then converts each event once through [delivery.rs](src/discord/delivery.rs).
+Controls go to the harness at once. Ordinary events are buffered and coalesced per
+conversation in [delivery_buffer.rs](src/delivery_buffer.rs), and each flush becomes one
+typed batch. [presentation.rs](src/harness/presentation.rs) projects deliveries for each harness.
 The buffer is in memory;
 entering the gateway channel is not a durable inbox commit.
 

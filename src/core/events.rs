@@ -277,6 +277,15 @@ impl OrdinaryEvent {
             Self::ReactionAdded { .. } => None,
         }
     }
+    /// Whether the author offered evidence: the text ends in an exact
+    /// terminal locator marker.
+    pub(crate) fn offers_evidence(&self) -> bool {
+        match self {
+            Self::Message(message) => !message.content().locators().is_empty(),
+            Self::MessageEdited(edit) => !edit.content().locators().is_empty(),
+            Self::MessageDeleted { .. } | Self::ReactionAdded { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

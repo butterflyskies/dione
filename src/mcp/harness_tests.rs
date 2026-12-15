@@ -184,18 +184,18 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         "resident control is unavailable for this harness"
     );
     for (request_id, granted) in [("first", true), ("second", false)] {
-        deliver_flushed(
-            &connection,
-            &authority_module,
-            vec![NotificationEvent::PermissionResponse {
+        forward_ordinary(
+            NotificationEvent::PermissionResponse {
                 request_id: request_id.into(),
                 granted,
-            }],
-            None,
-            false,
+            },
+            &authority_module,
+            &crate::config::LoadedConfig::from_raw(crate::config::Config::default()),
+            &mut DeliveryBuffer::new(),
+            &Arc::new(BellEvaluator::new()),
+            &connection,
         )
         .await
-        .into_result()
         .unwrap();
         if granted {
             connection
@@ -489,4 +489,118 @@ async fn third_adapter_retains_opaque_scoped_records_and_unprojected_observation
         assert_eq!(message.attachments()[0].size_bytes(), 0);
         assert_eq!(message.attachments()[0].media_type().known(), None);
     }
+}
+
+/// A deadline flush presents its events with the configuration current at
+/// the flush, so a reload between buffering and the deadline applies.
+#[test]
+fn deadline_flush_uses_the_timezone_reloaded_after_buffering() {
+    let _configuration = crate::config::config_cache_guard();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+            let publish = |timezone: &str| {
+                let path = path.clone();
+                let text = format!("{timezone}[delivery]\ndelivery_delay_ms = 3000\n");
+                async move {
+                    std::fs::write(path.join("config.toml"), text).unwrap();
+                    let (_, warning) = crate::config::ConfigRuntime::new(path).reload().await;
+                    assert!(warning.is_none(), "{warning:?}");
+                }
+            };
+            publish("").await;
+            let received = Arc::new(StdMutex::new(Vec::new()));
+            let changed = Arc::new(tokio::sync::Notify::new());
+            let connection = HarnessConnection::from_adapter(
+                ThirdAdapter {
+                    received: received.clone(),
+                    changed: changed.clone(),
+                },
+                ProtocolOutput::new(tokio::io::sink()),
+            );
+            let server = Arc::new(
+                DioneServer::new(
+                    crate::state::new_state(),
+                    Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
+                    Arc::new(serenity::http::Http::new("fake")),
+                    path.clone(),
+                    mpsc::channel(1).0,
+                    TraceLevelController::noop(),
+                    connection,
+                    Arc::new(ConsentGate::new(&path)),
+                    Arc::new(crate::ingress_ledger::IngressLedger::new()),
+                    crate::harness::test_support::module(),
+                    None,
+                )
+                .await
+                .expect("Discord reply registration"),
+            );
+            let (events, receiver) = mpsc::channel(4);
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(run_with_input(
+                server,
+                receiver,
+                cancel.clone(),
+                StdioExitPolicy::DetachUntilCancellation,
+                tokio::io::empty(),
+            ));
+            let wait_for = |count: usize| {
+                let received = received.clone();
+                let changed = changed.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while received.lock().unwrap().len() < count {
+                            changed.notified().await;
+                        }
+                    })
+                    .await
+                    .expect("notification loop delivered");
+                }
+            };
+            for id in [20, 21] {
+                let NotificationEvent::Message(mut message) =
+                    super::tests::evidence_message_event(0)
+                else {
+                    unreachable!("evidence_message_event builds a message")
+                };
+                message.chat_id = ChannelId::new(10);
+                message.message_id = MessageId::new(id);
+                message.content = format!("buffered {id}");
+                events
+                    .send(NotificationEvent::Message(message))
+                    .await
+                    .unwrap();
+            }
+            // The control goes out at once, after the loop has buffered both
+            // messages under the first configuration.
+            events
+                .send(NotificationEvent::Trace {
+                    level: tracing::Level::INFO,
+                    target: "fixture".into(),
+                    message: "buffered".into(),
+                    fields: Vec::new(),
+                })
+                .await
+                .unwrap();
+            wait_for(1).await;
+            publish("timezone = \"America/Los_Angeles\"\n").await;
+            wait_for(2).await;
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let flushed = received.lock().unwrap()[1].snapshot();
+            let content = flushed["params"]["content"].as_str().unwrap();
+            assert!(
+                content.contains("tz=America/Los_Angeles"),
+                "flush must present the reloaded timezone: {content}"
+            );
+            assert!(content.contains("buffered 20") && content.contains("buffered 21"));
+        });
 }

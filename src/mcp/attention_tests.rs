@@ -21,7 +21,6 @@ use crate::{
     },
     codex::CodexEventQueue,
     config::ConfigRuntime,
-    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     discord::events::{MessageEvent, MessageTargeting},
 };
 use parking_lot::Mutex as SyncMutex;
@@ -414,10 +413,7 @@ impl Fixture {
             admissions: AdmissionController::default(),
             queue,
             consumer,
-            buffer: DeliveryBuffer::new(ModuleInstanceId::new(
-                ProviderId::new("discord").unwrap(),
-                ModuleSlotId::new("primary").unwrap(),
-            )),
+            buffer: DeliveryBuffer::new(),
             bells: Arc::new(BellEvaluator::new()),
         }
     }
@@ -489,6 +485,7 @@ impl Fixture {
         if let Some(event) = ordinary {
             forward_ordinary(
                 event,
+                self.attention.authority_module(),
                 &config,
                 &mut self.buffer,
                 &self.bells,
@@ -588,7 +585,6 @@ impl Fixture {
         let pending = self.buffer.flush_all();
         let flushed = deliver_flushed(
             &test_connection_for_queue(self.queue.clone()),
-            self.buffer.module(),
             pending,
             config.tz,
             config.delivery.evidence_markers_enabled,

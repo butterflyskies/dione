@@ -312,17 +312,13 @@ impl SlackBridge {
             .rate_limiter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if limiter.config_ref() != config.rate_limit_runtime() {
-            limiter.update_config(config.rate_limit_runtime().clone());
-        }
-        let now = Instant::now();
-        let decision = limiter.check_message(
+        let decision = limiter.admit_post(
+            config.rate_limit_runtime(),
             &ParticipantId::new(message.user_id.as_str()),
             &ChannelRef::new(message.channel_id.as_str()),
             &[],
-            now,
+            Instant::now(),
         );
-        limiter.prune_idle(now);
         match decision {
             RateLimitDecision::Allowed { .. } => None,
             RateLimitDecision::Denied { retry_after, .. } => Some(retry_after),

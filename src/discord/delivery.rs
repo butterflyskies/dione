@@ -4,13 +4,13 @@ use super::{
     events::{MessageEvent, NotificationEvent},
     ids::{actor_ref, conversation_ref, message_ref},
 };
+#[cfg(test)]
+use crate::core::delivery::{Delivery, PresentationContext};
 use crate::{
     coordination::CoordinationEvent,
     core::{
-        ActorId, ActorRef, Availability, ConversationId, ConversationRef, MessageId, MessageRef,
-        ModuleInstanceId, UnavailableReason,
+        Availability, ModuleInstanceId, UnavailableReason,
         context::SenderObservation,
-        delivery::{Delivery, PresentationContext},
         events::{
             BellObservation, ControlError, ControlEvent, CoordinationNotice, MessageCreated,
             MessageEdited, OrdinaryEvent, PermissionDecision, PermissionRequestId,
@@ -135,23 +135,17 @@ pub(crate) fn convert(
             })
         }
         NotificationEvent::Coordination(event) => {
-            let channel = ConversationRef::new(
-                module.clone(),
-                ConversationId::numeric(event.channel_id().into()),
-            );
-            let claimed = MessageRef::new(
-                channel.clone(),
-                MessageId::numeric(event.message_id().into()),
-            );
+            let claimed = message_ref(module, event.channel_id(), event.message_id());
             let notice = match event {
                 CoordinationEvent::Done {
+                    channel_id,
                     bot_id,
                     reply_message_id,
                     ..
                 } => CoordinationNotice::Done {
                     claimed,
-                    responder: ActorRef::new(module.clone(), ActorId::numeric(bot_id.into())),
-                    reply: MessageRef::new(channel, MessageId::numeric(reply_message_id.into())),
+                    responder: actor_ref(module, bot_id),
+                    reply: message_ref(module, channel_id, reply_message_id),
                 },
                 CoordinationEvent::Promoted { .. } => CoordinationNotice::Promoted { claimed },
             };
@@ -160,6 +154,8 @@ pub(crate) fn convert(
     })
 }
 
+/// Test fixture: one Discord event as the live path delivers it alone.
+#[cfg(test)]
 pub(crate) fn single(
     module: &ModuleInstanceId,
     event: NotificationEvent,
@@ -171,6 +167,9 @@ pub(crate) fn single(
     })
 }
 
+/// Test fixture: Discord events coalesced as the live path flushes them.
+/// A control never reaches a batch, so offering one is a fixture bug.
+#[cfg(test)]
 pub(crate) fn batch(
     module: &ModuleInstanceId,
     first: NotificationEvent,
@@ -182,9 +181,7 @@ pub(crate) fn batch(
     }
     let ordinary = |event| match convert(module, event)? {
         ConvertedEvent::Ordinary(event) => Ok(event),
-        ConvertedEvent::Control(_) => Err(DeliveryConversionError {
-            kind: DeliveryConversionErrorKind::MixedControl,
-        }),
+        ConvertedEvent::Control(_) => panic!("a control event cannot join an ordinary batch"),
     };
     let first = ordinary(first)?;
     let rest = rest
@@ -209,8 +206,6 @@ pub(crate) struct DeliveryConversionError {
 enum DeliveryConversionErrorKind {
     #[error(transparent)]
     Control(#[from] ControlError),
-    #[error("a control event cannot be included in an ordinary batch")]
-    MixedControl,
 }
 #[cfg(test)]
 #[path = "delivery_tests.rs"]

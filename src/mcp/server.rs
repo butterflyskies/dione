@@ -23,15 +23,16 @@ use crate::{
     bell_rings::{BellEvaluator, render_bells},
     config::BellMode,
     core::{
-        ModuleInstanceId,
-        delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
+        ConversationRef, ModuleInstanceId,
+        delivery::{Delivery, EvidenceVisibility, PresentationContext},
+        events::OrdinaryEvent,
     },
-    delivery_buffer::BufferResult,
+    delivery_buffer::{BufferResult, DeliveryBuffer},
     discord::{
+        delivery::{ConvertedEvent, convert},
         events::{MessageEvent, NotificationEvent},
         messaging::MessagingCtx,
         presence::PresenceCapability,
-        scheduling::DeliveryBuffer,
         typing::TypingCtx,
     },
     harness::{AttentionPolicy, CodexTool, HarnessConnection, HarnessError, ProtocolOutput},
@@ -304,19 +305,13 @@ async fn run_with_input(
 
     // Both rate limiter and delivery buffer configs are live-reloadable
     // via the ArcSwap config cache. Rate limiter config is refreshed per
-    // event; existing bucket state is preserved across config changes.
+    // new message; a bucket restarts when its resolved scope changes.
     let config = crate::config::load_config(server.state_dir());
     let mut rate_limiter = RateLimiter::new(config.rate_limit_runtime().clone());
-    let mut delivery_buffer = DeliveryBuffer::new(server.attention.authority_module().clone());
+    let mut delivery_buffer = DeliveryBuffer::new();
     let bell_evaluator = Arc::new(BellEvaluator::new());
 
     // Lazy-init: providers connect on first message, no pre-warming.
-
-    // Resolve timezone once at startup so `deliver_flushed` doesn't need to
-    // load config just for the tz. Updated opportunistically when we already
-    // load config per-event for the rate limiter.
-    let initial_tz = config.tz;
-    let initial_evidence_markers_enabled = config.delivery.evidence_markers_enabled;
 
     let state_dir_notif = server.state_dir().clone();
 
@@ -357,10 +352,6 @@ async fn run_with_input(
     let notice_event_tx = server.event_tx().clone();
     let notif_task = tokio::spawn(async move {
         let mut rx = event_rx;
-        let mut events_since_prune: u64 = 0;
-        let mut tz = initial_tz;
-        let mut evidence_markers_enabled = initial_evidence_markers_enabled;
-        const PRUNE_INTERVAL: u64 = 100;
         let mut admissions = crate::attention::admission::AdmissionController::default();
         let mut evaluations = tokio::task::JoinSet::new();
         let mut attention_config = crate::config::subscribe_config();
@@ -497,12 +488,12 @@ async fn run_with_input(
                 } => {
                     let now = tokio::time::Instant::now();
                     let flushed = delivery_buffer.flush_ready(now);
+                    let cfg = crate::config::load_config(&state_dir_notif);
                     let outcome = deliver_flushed(
                         &notification_sink,
-                        delivery_buffer.module(),
                         flushed,
-                        tz,
-                        evidence_markers_enabled,
+                        cfg.tz,
+                        cfg.delivery.evidence_markers_enabled,
                     ).await;
                     // Requeue undelivered events so flush_all picks them up.
                     delivery_buffer.requeue(outcome.undelivered);
@@ -520,25 +511,16 @@ async fn run_with_input(
                     // Reload config from ArcSwap (cheap Arc pointer load).
                     let cfg = crate::config::load_config(&state_dir_notif);
 
-                    // Keep tz in sync with config changes so flushes use
-                    // the current value without a separate config load.
-                    tz = cfg.tz;
-                    evidence_markers_enabled = cfg.delivery.evidence_markers_enabled;
-
-                    // Live-reload rate limiter config before the check so
-                    // changes apply to the current event, not the next one.
-                    let new_rl_config = cfg.rate_limit_runtime();
-                    if new_rl_config != rate_limiter.config_ref() {
-                        tracing::info!("rate limiter config changed, applying");
-                        rate_limiter.update_config(new_rl_config.clone());
-                    }
-
-
                     // MessageEvent.user_id is already the admitted effective
                     // participant, independent of transport.
                     if let Some(key) = message_rate_limit_key(&event) {
-                        let now = Instant::now();
-                        match rate_limiter.check_message(&key.participant, &key.channel, &[], now) {
+                        match rate_limiter.admit_post(
+                            cfg.rate_limit_runtime(),
+                            &key.participant,
+                            &key.channel,
+                            &[],
+                            Instant::now(),
+                        ) {
                             RateLimitDecision::Allowed { remaining, .. } => {
                                 tracing::trace!(
                                     user_id = key.user_id,
@@ -568,9 +550,10 @@ async fn run_with_input(
                         let source = crate::attention::types::SourceKey { channel_id: *chat_id, message_id: *message_id };
                         let ready = admissions.invalidate(source);
                         if let Err(error) = attention.invalidate(source).await { attention.unknown(error.to_string()); }
-                        let scoped_source = crate::core::MessageRef::new(
-                            crate::core::ConversationRef::new(attention.authority_module().clone(), crate::core::ConversationId::numeric(source.channel_id.into())),
-                            crate::core::MessageId::numeric(source.message_id.into()),
+                        let scoped_source = crate::discord::ids::message_ref(
+                            attention.authority_module(),
+                            source.channel_id,
+                            source.message_id,
                         );
                         if let Err(error) = notification_sink.invalidate_attention(scoped_source).await {
                             attention.unknown(error.to_string());
@@ -600,15 +583,8 @@ async fn run_with_input(
                         Submission::Saturated { event } => Some(event),
                     };
                     if let Some(event) = ordinary
-                        && let Err(error) = forward_ordinary(event, &cfg, &mut delivery_buffer, &bell_evaluator, &notification_sink).await {
+                        && let Err(error) = forward_ordinary(event, attention.authority_module(), &cfg, &mut delivery_buffer, &bell_evaluator, &notification_sink).await {
                         tracing::error!(%error, "inbound delivery failed; shutting down"); cancel_notif.cancel(); break;
-                    }
-
-                    // Periodically prune idle rate limiter buckets to bound memory.
-                    events_since_prune += 1;
-                    if events_since_prune >= PRUNE_INTERVAL {
-                        events_since_prune = 0;
-                        rate_limiter.prune_idle(Instant::now());
                     }
                 }
             }
@@ -623,12 +599,12 @@ async fn run_with_input(
 
         // Channel closed — flush any remaining buffered events.
         let remaining = delivery_buffer.flush_all();
+        let cfg = crate::config::load_config(&state_dir_notif);
         let outcome = deliver_flushed(
             &notification_sink,
-            delivery_buffer.module(),
             remaining,
-            tz,
-            evidence_markers_enabled,
+            cfg.tz,
+            cfg.delivery.evidence_markers_enabled,
         )
         .await;
         if !outcome.undelivered.is_empty() {
@@ -1067,7 +1043,7 @@ struct DeliverOutcome {
     error: Option<HarnessError>,
     /// Evidence events that could not be delivered due to a mid-FIFO sink
     /// error. The caller should re-buffer these to prevent silent drops.
-    undelivered: Vec<NotificationEvent>,
+    undelivered: Vec<OrdinaryEvent>,
 }
 
 impl DeliverOutcome {
@@ -1100,33 +1076,15 @@ fn presentation(tz: Option<chrono_tz::Tz>, evidence: bool) -> PresentationContex
 
 async fn deliver_flushed(
     sink: &HarnessConnection,
-    module: &ModuleInstanceId,
-    events: Vec<NotificationEvent>,
+    events: Vec<OrdinaryEvent>,
     tz: Option<chrono_tz::Tz>,
     evidence_markers_enabled: bool,
 ) -> DeliverOutcome {
-    let mut iterator = events.iter().cloned();
-    let Some(first) = iterator.next() else {
-        return DeliverOutcome::ok();
-    };
     let context = presentation(tz, evidence_markers_enabled);
-    let delivery = match crate::discord::delivery::batch(module, first, iterator.collect(), context)
-    {
-        Ok(delivery) => delivery,
-        Err(error) => {
-            return DeliverOutcome {
-                error: Some(HarnessError::source(error)),
-                undelivered: events,
-            };
-        }
-    };
-    if evidence_markers_enabled
-        && events.iter().any(NotificationEvent::has_offered_evidence)
-        && let DeliveryKind::Ordinary { first, rest } = delivery.kind()
-    {
+    if evidence_markers_enabled && events.iter().any(OrdinaryEvent::offers_evidence) {
         let mut events = events;
-        for (index, event) in std::iter::once(first).chain(rest).enumerate() {
-            let single = Delivery::single(event.clone(), context);
+        for index in 0..events.len() {
+            let single = Delivery::single(events[index].clone(), context);
             if let Err(error) = sink.deliver(&single).await {
                 let retry_from = if error.completion_is_unknown() {
                     index + 1
@@ -1141,7 +1099,14 @@ async fn deliver_flushed(
         }
         return DeliverOutcome::ok();
     }
-    match sink.deliver(&delivery).await {
+    let mut events = events.into_iter();
+    let Some(first) = events.next() else {
+        return DeliverOutcome::ok();
+    };
+    match sink
+        .deliver(&Delivery::batch(first, events.collect(), context))
+        .await
+    {
         Ok(()) => DeliverOutcome::ok(),
         Err(error) => DeliverOutcome {
             error: Some(error),
@@ -1174,25 +1139,16 @@ fn message_rate_limit_key(event: &NotificationEvent) -> Option<MessageRateLimitK
     })
 }
 
-/// Extracts the configured duration at the Discord configuration boundary.
-///
-/// Returns the configured delay for channel events (Message, MessageEdit,
-/// MessageDelete, Reaction). Control events have no delay.
-fn extract_delay(event: &NotificationEvent, config: &crate::config::LoadedConfig) -> Duration {
-    let channel_id = match event {
-        NotificationEvent::Message(msg) => Some(msg.chat_id.get()),
-        NotificationEvent::MessageEdit { chat_id, .. }
-        | NotificationEvent::MessageDelete { chat_id, .. }
-        | NotificationEvent::Reaction { chat_id, .. } => Some(chat_id.get()),
-        NotificationEvent::PermissionResponse { .. }
-        | NotificationEvent::Trace { .. }
-        | NotificationEvent::ConfigError { .. }
-        | NotificationEvent::Coordination(_) => None,
-    };
-    match channel_id {
-        Some(id) => Duration::from_millis(config.delivery_delay_ms(id)),
-        None => Duration::ZERO,
-    }
+/// The configured coalescing delay for a Discord conversation, whose local
+/// id is its numeric channel id.
+fn delivery_delay(
+    conversation: &ConversationRef,
+    config: &crate::config::LoadedConfig,
+) -> Duration {
+    Duration::from_millis(match conversation.local().as_numeric() {
+        Some(channel) => config.delivery_delay_ms(channel.get()),
+        None => config.delivery.delivery_delay_ms,
+    })
 }
 
 /// Test helpers that expose internal functions through the crate's public API.
@@ -1207,36 +1163,15 @@ pub mod test_helpers {
             crate::core::ProviderId::new("discord")?,
             crate::core::ModuleSlotId::new("fixture")?,
         );
-        let delivery = crate::discord::delivery::single(&module, event, presentation(None, true))?;
+        let context = presentation(None, true);
+        let delivery = match convert(&module, event)? {
+            ConvertedEvent::Ordinary(event) => Delivery::single(event, context),
+            ConvertedEvent::Control(event) => Delivery::control(event, context),
+        };
         Ok(crate::codex::legacy_delivery::encode(
             &delivery,
             &crate::codex::LegacyDiscordScope::new(module),
         )?)
-    }
-
-    /// Projects a nonempty batch through the current typed delivery and legacy codec.
-    pub fn make_batch(
-        events: Vec<NotificationEvent>,
-        tz: Option<chrono_tz::Tz>,
-    ) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut events = events.into_iter();
-        let Some(first) = events.next() else {
-            return Ok(None);
-        };
-        let module = crate::core::ModuleInstanceId::new(
-            crate::core::ProviderId::new("discord")?,
-            crate::core::ModuleSlotId::new("fixture")?,
-        );
-        let delivery = crate::discord::delivery::batch(
-            &module,
-            first,
-            events.collect(),
-            presentation(tz, true),
-        )?;
-        Ok(Some(crate::codex::legacy_delivery::encode(
-            &delivery,
-            &crate::codex::LegacyDiscordScope::new(module),
-        )?))
     }
 
     /// Exposes `initialize_response` for unit testing the handshake.
@@ -1260,9 +1195,6 @@ mod tests {
     use super::*;
     use crate::{
         config::{ChannelConfig, Config, EvidenceMarkerVersion, LoadedConfig},
-        delivery_buffer::BufferResult,
-        discord::scheduling::DeliveryBuffer,
-        harness::test_support::FixtureNotification,
         rate_limiter::{OverflowPolicy, RateLimitConfig, ScopeConfig},
         teams::ReplyHandle,
         timestamp::Timestamp,
@@ -1625,28 +1557,23 @@ mod tests {
         .unwrap();
         let sink = test_connection_for_queue(queue.clone());
         let (reached, release) = queue.pause_owned_completion_for_test(true);
-        let events = vec![evidence_message_event(0), evidence_message_event(1)];
+        let events = [evidence_message_event(0), evidence_message_event(1)]
+            .map(scheduling_tests::ordinary)
+            .to_vec();
         let producer =
-            tokio::spawn(async move { deliver_flushed(&sink, &module, events, None, true).await });
+            tokio::spawn(async move { deliver_flushed(&sink, events, None, true).await });
         reached.await.unwrap();
         release.send(()).unwrap();
         let outcome = producer.await.unwrap();
         assert!(outcome.error.as_ref().unwrap().completion_is_unknown());
         assert_eq!(outcome.undelivered.len(), 1);
-        let NotificationEvent::Message(tail) = &outcome.undelivered[0] else {
+        let OrdinaryEvent::Message(tail) = &outcome.undelivered[0] else {
             panic!("literal message tail")
         };
-        assert_eq!(tail.message_id, MessageId::new(101));
+        assert_eq!(tail.source().local().as_numeric().unwrap().get(), 101);
         assert_eq!(queue.status().await.queued, 1);
         let sink = test_connection_for_queue(queue.clone());
-        let recovered = deliver_flushed(
-            &sink,
-            queue.legacy_scope().module(),
-            outcome.undelivered,
-            None,
-            true,
-        )
-        .await;
+        let recovered = deliver_flushed(&sink, outcome.undelivered, None, true).await;
         assert!(recovered.error.is_none());
         assert_eq!(queue.status().await.queued, 2);
     }
@@ -1674,24 +1601,20 @@ mod tests {
             .unwrap()
             .consumer_id;
         let sink = test_connection_for_queue(queue.clone());
-        let mut buffer = DeliveryBuffer::new(ModuleInstanceId::new(
-            ProviderId::new("discord").unwrap(),
-            ModuleSlotId::new("primary").unwrap(),
-        ));
+        let mut buffer = DeliveryBuffer::new();
 
         for index in 0..6 {
-            match buffer.buffer_event(evidence_message_event(index), Duration::from_millis(500)) {
-                BufferResult::Immediate(event) => {
-                    sink.deliver(
-                        &crate::discord::delivery::single(
-                            buffer.module(),
-                            *event,
-                            presentation(None, true),
-                        )
-                        .unwrap(),
-                    )
-                    .await
-                    .unwrap();
+            let event = scheduling_tests::ordinary(evidence_message_event(index));
+            let immediate = event.offers_evidence();
+            match buffer.buffer_event(event, Duration::from_millis(500), immediate) {
+                BufferResult::Immediate { preceding, event } => {
+                    assert!(
+                        preceding.is_empty(),
+                        "one uninterrupted burst has no buffered predecessor recovery"
+                    );
+                    sink.deliver(&Delivery::single(*event, presentation(None, true)))
+                        .await
+                        .unwrap();
                 }
                 BufferResult::Buffered => {
                     assert!(index >= 4, "only budget overflow may be delayed");
@@ -1699,16 +1622,13 @@ mod tests {
                 BufferResult::Rejected { error, .. } => {
                     panic!("valid fixture delay rejected: {error}")
                 }
-                BufferResult::FlushThenImmediate { .. } => {
-                    panic!("one uninterrupted burst has no buffered predecessor recovery")
-                }
             }
         }
 
         tokio::time::advance(Duration::from_millis(500)).await;
         let overflow = buffer.flush_ready(tokio::time::Instant::now());
         assert_eq!(overflow.len(), 2);
-        let outcome = deliver_flushed(&sink, buffer.module(), overflow, None, true).await;
+        let outcome = deliver_flushed(&sink, overflow, None, true).await;
         assert!(outcome.undelivered.is_empty());
         outcome.into_result().unwrap();
 
@@ -1772,16 +1692,10 @@ mod tests {
             _ => unreachable!(),
         };
 
-        deliver_flushed(
-            &sink,
-            queue.legacy_scope().module(),
-            vec![event],
-            None,
-            false,
-        )
-        .await
-        .into_result()
-        .unwrap();
+        deliver_flushed(&sink, vec![scheduling_tests::ordinary(event)], None, false)
+            .await
+            .into_result()
+            .unwrap();
         let leased = queue
             .next_event(&consumer, Duration::ZERO, Duration::from_secs(60))
             .await
@@ -1801,11 +1715,18 @@ mod tests {
         );
     }
 
+    /// The delay `forward_ordinary` looks up for a Discord event: its
+    /// converted source conversation's channel setting.
+    fn event_delay(event: NotificationEvent, config: &LoadedConfig) -> Duration {
+        let event = scheduling_tests::ordinary(event);
+        delivery_delay(event.source().conversation(), config)
+    }
+
     #[test]
-    fn extract_delay_message_uses_channel_config() {
+    fn delivery_delay_message_uses_channel_config() {
         let config = config_with_channel_delay(42, 500);
         assert_eq!(
-            extract_delay(&message_event(42), &config),
+            event_delay(message_event(42), &config),
             Duration::from_millis(500)
         );
     }
@@ -1853,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_delay_reaction_uses_channel_config() {
+    fn delivery_delay_reaction_uses_channel_config() {
         let config = config_with_channel_delay(7, 200);
         let event = NotificationEvent::Reaction {
             chat_id: ChannelId::new(7),
@@ -1863,11 +1784,11 @@ mod tests {
             emoji: "👍".into(),
             self_react: false,
         };
-        assert_eq!(extract_delay(&event, &config), Duration::from_millis(200));
+        assert_eq!(event_delay(event, &config), Duration::from_millis(200));
     }
 
     #[test]
-    fn extract_delay_message_edit_uses_channel_config() {
+    fn delivery_delay_message_edit_uses_channel_config() {
         let config = config_with_channel_delay(99, 300);
         let event = NotificationEvent::MessageEdit {
             chat_id: ChannelId::new(99),
@@ -1879,49 +1800,72 @@ mod tests {
             thread_parent_id: None,
             reply_to_message_id: None,
         };
-        assert_eq!(extract_delay(&event, &config), Duration::from_millis(300));
+        assert_eq!(event_delay(event, &config), Duration::from_millis(300));
     }
 
     #[test]
-    fn extract_delay_message_delete_uses_channel_config() {
+    fn delivery_delay_message_delete_uses_channel_config() {
         let config = config_with_channel_delay(55, 100);
         let event = NotificationEvent::MessageDelete {
             chat_id: ChannelId::new(55),
             message_id: MessageId::new(1),
             thread_parent_id: None,
         };
-        assert_eq!(extract_delay(&event, &config), Duration::from_millis(100));
+        assert_eq!(event_delay(event, &config), Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn delivery_delay_never_holds_a_control_event() {
+        let config = config_with_global_delay(999);
+        let (writer, reader) = tokio::io::duplex(4096);
+        let sink = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let mut buffer = DeliveryBuffer::new();
+        forward_ordinary(
+            NotificationEvent::ConfigError {
+                error: "oops".into(),
+            },
+            &scheduling_tests::fixture_module(),
+            &config,
+            &mut buffer,
+            &Arc::new(BellEvaluator::new()),
+            &sink,
+        )
+        .await
+        .unwrap();
+        let line = tokio::io::AsyncBufReadExt::lines(BufReader::new(reader))
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap();
+        let notification: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(notification["params"]["meta"]["type"], "config_error");
+        assert!(buffer.next_flush_deadline().is_none());
     }
 
     #[test]
-    fn extract_delay_non_channel_event_is_zero() {
-        let config = config_with_channel_delay(1, 999);
-        let event = NotificationEvent::ConfigError {
-            error: "oops".into(),
-        };
-        assert_eq!(extract_delay(&event, &config), Duration::from_millis(0));
-    }
-
-    #[test]
-    fn extract_delay_unconfigured_channel_falls_back_to_global() {
+    fn delivery_delay_unconfigured_channel_falls_back_to_global() {
         let config = config_with_global_delay(750);
         assert_eq!(
-            extract_delay(&message_event(9999), &config),
+            event_delay(message_event(9999), &config),
             Duration::from_millis(750)
         );
     }
 
     #[test]
     fn immediate_buffer_result_dereferences_to_notification() {
-        let mut buf = DeliveryBuffer::new(ModuleInstanceId::new(
-            ProviderId::new("discord").unwrap(),
-            ModuleSlotId::new("primary").unwrap(),
-        ));
-        let result = buf.buffer_event(message_event(42), Duration::from_millis(0));
-        let notification = match result {
-            BufferResult::Immediate(event) => (*event).fixture_notification(),
-            BufferResult::FlushThenImmediate { .. } => {
-                panic!("delay=0 cannot require a preceding flush")
+        let mut buf = DeliveryBuffer::new();
+        let event = scheduling_tests::ordinary(message_event(42));
+        let notification = match buf.buffer_event(event, Duration::from_millis(0), false) {
+            BufferResult::Immediate { preceding, event } => {
+                assert!(
+                    preceding.is_empty(),
+                    "delay=0 cannot require a preceding flush"
+                );
+                crate::codex::legacy_delivery::encode(
+                    &Delivery::single(*event, presentation(None, true)),
+                    &crate::codex::LegacyDiscordScope::new(scheduling_tests::fixture_module()),
+                )
+                .unwrap()
             }
             BufferResult::Buffered => panic!("expected Immediate for delay=0"),
             BufferResult::Rejected { error, .. } => panic!("zero delay rejected: {error}"),
@@ -1965,6 +1909,7 @@ async fn prepare_bells(
 /// The same forwarding unit serves off, log, direct, and failure fallback paths.
 async fn forward_ordinary(
     event: NotificationEvent,
+    module: &ModuleInstanceId,
     cfg: &crate::config::LoadedConfig,
     buffer: &mut DeliveryBuffer,
     evaluator: &Arc<BellEvaluator>,
@@ -1972,41 +1917,22 @@ async fn forward_ordinary(
 ) -> Result<(), HarnessError> {
     let event = prepare_bells(event, cfg, evaluator).await;
     let evidence = cfg.delivery.evidence_markers_enabled;
-    let delay = extract_delay(&event, cfg);
-    match buffer.buffer_event_with_evidence(event, delay, evidence) {
-        BufferResult::Immediate(event) => {
-            let delivery = match crate::discord::delivery::single(
-                buffer.module(),
-                (*event).clone(),
-                presentation(cfg.tz, evidence),
-            ) {
-                Ok(delivery) => delivery,
-                Err(error) => {
-                    buffer.requeue(vec![*event]);
-                    return Err(HarnessError::source(error));
-                }
-            };
-            sink.deliver(&delivery).await
+    let context = presentation(cfg.tz, evidence);
+    let event = match convert(module, event).map_err(HarnessError::source)? {
+        ConvertedEvent::Control(control) => {
+            return sink.deliver(&Delivery::control(control, context)).await;
         }
-        BufferResult::FlushThenImmediate { preceding, event } => {
-            let outcome = deliver_flushed(sink, buffer.module(), preceding, cfg.tz, evidence).await;
-            buffer.requeue(outcome.undelivered);
-            if let Some(error) = outcome.error {
+        ConvertedEvent::Ordinary(event) => event,
+    };
+    let delay = delivery_delay(event.source().conversation(), cfg);
+    let immediate = evidence && event.offers_evidence();
+    match buffer.buffer_event(event, delay, immediate) {
+        BufferResult::Immediate { preceding, event } => {
+            if let Err(error) = deliver_preceding(sink, buffer, preceding, cfg).await {
                 buffer.requeue(vec![*event]);
                 return Err(error);
             }
-            let delivery = match crate::discord::delivery::single(
-                buffer.module(),
-                (*event).clone(),
-                presentation(cfg.tz, evidence),
-            ) {
-                Ok(delivery) => delivery,
-                Err(error) => {
-                    buffer.requeue(vec![*event]);
-                    return Err(HarnessError::source(error));
-                }
-            };
-            sink.deliver(&delivery).await
+            sink.deliver(&Delivery::single(*event, context)).await
         }
         BufferResult::Buffered => Ok(()),
         BufferResult::Rejected { event, error } => {
@@ -2014,6 +1940,25 @@ async fn forward_ordinary(
             Err(HarnessError::source(error))
         }
     }
+}
+
+/// Delivers a conversation's older events before one that must go out now.
+/// Requeues the undelivered tail and returns the first error.
+async fn deliver_preceding(
+    sink: &HarnessConnection,
+    buffer: &mut DeliveryBuffer,
+    preceding: Vec<OrdinaryEvent>,
+    cfg: &crate::config::LoadedConfig,
+) -> Result<(), HarnessError> {
+    let outcome = deliver_flushed(
+        sink,
+        preceding,
+        cfg.tz,
+        cfg.delivery.evidence_markers_enabled,
+    )
+    .await;
+    buffer.requeue(outcome.undelivered);
+    outcome.error.map_or(Ok(()), Err)
 }
 
 async fn forward_attention_results(
@@ -2076,48 +2021,26 @@ async fn forward_attention_results(
                 message.reply_to_content_preview = None;
                 let event =
                     prepare_bells(NotificationEvent::Message(message), &cfg, evaluator).await;
-                // Keep the managed envelope separate while draining older same-room
-                // ordinary work. Direct sink delivery would overtake its buffer.
-                let event = match buffer.buffer_event_with_evidence(
-                    event,
-                    Duration::from_millis(0),
-                    cfg.delivery.evidence_markers_enabled,
-                ) {
-                    BufferResult::Immediate(event) => *event,
-                    BufferResult::FlushThenImmediate { preceding, event } => {
-                        let outcome = deliver_flushed(
-                            sink,
-                            buffer.module(),
-                            preceding,
-                            cfg.tz,
-                            cfg.delivery.evidence_markers_enabled,
-                        )
-                        .await;
-                        buffer.requeue(outcome.undelivered);
-                        if let Some(error) = outcome.error {
-                            return Err(error);
-                        }
-                        *event
-                    }
-                    BufferResult::Buffered | BufferResult::Rejected { .. } => {
-                        unreachable!("zero-delay events are immediate")
-                    }
-                };
                 let NotificationEvent::Message(managed_message) = event else {
                     return Err(HarnessError::source(std::io::Error::other(
                         "managed attention delivery lost its source message",
                     )));
                 };
+                let managed_message = crate::discord::delivery::message(
+                    attention.authority_module(),
+                    managed_message,
+                );
+                // Keep the managed envelope separate while draining older same-room
+                // ordinary work. Direct sink delivery would overtake its buffer.
+                let preceding = buffer.take(managed_message.source().conversation());
+                deliver_preceding(sink, buffer, preceding, &cfg).await?;
                 let directive = if result.record.actual == Admission::Prompt {
                     crate::attention::delivery::AttentionDirective::Prompt
                 } else {
                     crate::attention::delivery::AttentionDirective::NextTurn
                 };
                 let notification = Delivery::managed(
-                    crate::discord::delivery::message(
-                        attention.authority_module(),
-                        managed_message,
-                    ),
+                    managed_message,
                     directive,
                     result.record.id.clone(),
                     presentation(cfg.tz, cfg.delivery.evidence_markers_enabled),
@@ -2155,6 +2078,7 @@ async fn forward_attention_results(
             Admission::Ordinary | Admission::Unknown => {
                 forward_ordinary(
                     NotificationEvent::Message(result.event),
+                    attention.authority_module(),
                     &cfg,
                     buffer,
                     evaluator,

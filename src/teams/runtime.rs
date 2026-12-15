@@ -350,16 +350,15 @@ pub(crate) fn inbox_event(
     let shape = |error: InboxEventError| {
         TeamsRuntimeError::from(TeamsRuntimeErrorKind::EventShape(Some(error)))
     };
-    let meta = InboxMeta::new([
-        ("provider", MetaValue::from("teams")),
-        ("message_id", key.activity_id.as_str().into()),
+    let mut meta = InboxMeta::platform("teams", timestamp.to_string(), Some(reply_handle.as_str()))
+        .map_err(shape)?;
+    meta.extend([
+        ("message_id", MetaValue::from(key.activity_id.as_str())),
         ("conversation_id", key.conversation_id.as_str().into()),
         ("channel_id", channel_id.into()),
         ("user_id", user_id.as_str().into()),
         ("bot_id", key.bot_id.as_str().into()),
         ("tenant_id", key.tenant_id.as_str().into()),
-        ("reply_handle", reply_handle.as_str().into()),
-        ("timestamp", timestamp.to_string().into()),
     ])
     .map_err(shape)?;
     let provider_key = ProviderEventKey::teams(

@@ -190,7 +190,7 @@ fn managed_descriptor_uses_the_retained_message_and_cannot_override_it() {
 }
 
 #[test]
-fn permission_is_a_control_and_mixed_batches_fail_before_any_projection() {
+fn permission_is_a_control_and_an_empty_request_is_refused() {
     let module = test_support::module();
     for granted in [true, false] {
         let delivery = single(
@@ -226,28 +226,6 @@ fn permission_is_a_control_and_mixed_batches_fail_before_any_projection() {
             test_support::context()
         )
         .is_err()
-    );
-    for controls_first in [true, false] {
-        let permission = NotificationEvent::PermissionResponse {
-            request_id: "valid".into(),
-            granted: true,
-        };
-        let ordinary = NotificationEvent::Message(fixture());
-        let (first, rest) = if controls_first {
-            (permission, ordinary)
-        } else {
-            (ordinary, permission)
-        };
-        assert!(batch(&module, first, vec![rest], test_support::context()).is_err());
-    }
-    assert!(
-        batch(
-            &module,
-            NotificationEvent::Message(fixture()),
-            vec![NotificationEvent::Message(fixture())],
-            test_support::context()
-        )
-        .is_ok()
     );
 }
 

@@ -11,7 +11,7 @@ pub mod contradictionary;
 pub mod coordination;
 pub mod core;
 pub(crate) mod delivery;
-pub mod delivery_buffer;
+pub(crate) mod delivery_buffer;
 pub mod discord;
 pub mod drop_ledger;
 pub(crate) mod evidence;
