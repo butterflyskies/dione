@@ -339,8 +339,7 @@ class PacketTests(unittest.TestCase):
             fixture = root / "wire.json"
             fixture.write_text(json.dumps(responses))
             fake = root / "tea"
-            fake.write_text('''#!/usr/bin/env python3
-import json, os, sys
+            fake.write_text("#!" + sys.executable + "\n" + '''import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 assert args[:6] == ['api', '--method', 'GET', '--include', '--repo', 'example/parcel']
@@ -354,8 +353,16 @@ print('X-Total-Count: ' + str(len(data) if isinstance(data, list) else 0), file=
 print(json.dumps(data))
 ''')
             fake.chmod(0o755)
-            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
-                       PACKET_CALLS=str(root / "calls"), PACKET_WIRE=str(fixture))
+            fallback = root / "fallback"
+            fallback.mkdir()
+            fallback_marker = root / "fallback-ran"
+            fallback_tea = fallback / "tea"
+            fallback_tea.write_text("#!" + sys.executable + "\nfrom pathlib import Path\n"
+                                    + f"Path({str(fallback_marker)!r}).touch()\nprint('{{}}')\n")
+            fallback_tea.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": str(fallback)}):
+                env = dict(os.environ, PATH=str(root),
+                           PACKET_CALLS=str(root / "calls"), PACKET_WIRE=str(fixture))
             argv = [sys.executable, str(Path(packet.__file__)), "--repo", REPO, "--pull", "7"]
             first = subprocess.run(argv, env=env, capture_output=True, timeout=10)
             self.assertEqual((0, b""), (first.returncode, first.stderr))
@@ -368,6 +375,13 @@ print(json.dumps(data))
             self.assertEqual(0, again.returncode, again.stderr)
             self.assertEqual([], json.loads(again.stdout)["previous"]["value"]["changes"])
             self.assertTrue((root / "calls").read_text())
+            calls = (root / "calls").read_bytes()
+            fake.chmod(0o644)
+            refused = subprocess.run(argv, env=env, capture_output=True, timeout=10)
+            self.assertFalse(fallback_marker.exists(), "non-executable stub must not fall through PATH")
+            self.assertEqual((2, b""), (refused.returncode, refused.stdout))
+            self.assertIn(b"tea-unavailable", refused.stderr)
+            self.assertEqual(calls, (root / "calls").read_bytes())
 
 
 if __name__ == "__main__":
