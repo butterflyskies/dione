@@ -5137,7 +5137,8 @@ mod tests {
             let error = coordinate_reply(&waiter, ChannelId::new(42), MessageId::new(8001))
                 .await
                 .unwrap_err();
-            assert_eq!(error.to_string(), expected);
+            const GUIDANCE: &str = ". Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, send your own voice without reply_to";
+            assert_eq!(error.to_string(), format!("{expected}{GUIDANCE}"));
             let MessagingErrorKind::CoordinationBusy { ahead, .. } = &error.kind else {
                 panic!("winner must refuse the second claimant");
             };

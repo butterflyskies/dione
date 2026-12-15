@@ -271,7 +271,7 @@ fn control(event: &ControlEvent) -> Presentation {
                 reply,
             } => {
                 let mut result = ChannelPresentation::new(format!(
-                    "claim-once: {} replied to message {} in channel {} (reply {}); no reply needed",
+                    "claim-once: {} answered message {} in channel {} (reply {}). Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, send your own voice without reply_to",
                     responder.local(),
                     claimed.local(),
                     claimed.conversation().local(),
