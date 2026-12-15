@@ -80,7 +80,8 @@ pub(crate) enum Input {
     BadFrame(String),
     /// The inbox took the last `heard` event, durably or not.
     Admitted,
-    /// The inbox refused the last `heard` event.
+    /// The inbox refused the last `heard` event, or already held it and so
+    /// stored no reply handle the seat could answer with.
     AdmitRefused,
     /// A `periapsis_say` call.
     Say {

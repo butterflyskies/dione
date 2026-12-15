@@ -293,6 +293,16 @@ impl PeriapsisVoice {
                     }
                     Output::AdmitHeard(event) => {
                         let next = match self.inbox.admit(event).await {
+                            // A duplicate stored nothing, so the seat never
+                            // receives this turn's reply handle. Waiting on it
+                            // would only end in the turn timeout.
+                            Ok(Admission::Duplicate) => {
+                                tracing::info!(
+                                    connection = id,
+                                    "Periapsis heard event was already admitted; the body shows away"
+                                );
+                                Input::AdmitRefused
+                            }
                             Ok(admission) => {
                                 log_admission(id, &admission);
                                 Input::Admitted
