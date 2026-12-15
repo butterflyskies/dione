@@ -43,6 +43,7 @@ pub(crate) enum Reason {
     NotPrivateThreadMember,
     PrivateThreadMembershipUnknown,
     MemberLookupFailed,
+    RolePermissionsMissing,
 }
 
 impl Reason {
@@ -61,6 +62,7 @@ impl Reason {
             Self::NotPrivateThreadMember => "not_private_thread_member",
             Self::PrivateThreadMembershipUnknown => "private_thread_membership_unknown",
             Self::MemberLookupFailed => "member_lookup_failed",
+            Self::RolePermissionsMissing => "role_permissions_missing",
         }
     }
 }
@@ -73,6 +75,12 @@ pub(crate) struct ViewVerdict {
 }
 
 impl ViewVerdict {
+    /// Missing role data prevents a verdict; it is never a denial.
+    pub(crate) const ROLE_PERMISSIONS_MISSING: Self = Self {
+        can_view: CanView::Unknown,
+        reason: Reason::RolePermissionsMissing,
+    };
+
     pub(crate) fn can_view(self) -> CanView {
         self.can_view
     }
@@ -95,21 +103,32 @@ pub(crate) enum ThreadAccess {
     Unknown,
 }
 
-/// Guild-wide facts shared by every user checked against one channel.
-pub(crate) struct ChannelPermissionContext<'a> {
+/// One observed channel and its guild's permission facts, shared by every user checked against it.
+pub(crate) struct PreparedVisibility {
     /// The guild ID, which is also the `@everyone` role ID.
-    pub(crate) guild_id: GuildId,
-    pub(crate) owner_id: UserId,
-    pub(crate) role_permissions: &'a HashMap<RoleId, Permissions>,
+    pub(crate) guild: GuildId,
+    pub(crate) owner: UserId,
+    pub(crate) roles: HashMap<RoleId, Permissions>,
     /// The overwrites of the channel, or of the parent channel for a thread.
-    pub(crate) overwrites: &'a [PermissionOverwrite],
+    pub(crate) overwrites: Vec<PermissionOverwrite>,
+    pub(crate) private_thread: bool,
+}
+
+impl PreparedVisibility {
+    pub(crate) fn initial_access(&self) -> ThreadAccess {
+        if self.private_thread {
+            ThreadAccess::Unknown
+        } else {
+            ThreadAccess::NotRequired
+        }
+    }
 }
 
 /// Decides whether `user_id` can view the channel described by `channel`.
 ///
 /// `member_roles` is `None` when the user is not a guild member.
 pub(crate) fn compute_can_view(
-    channel: &ChannelPermissionContext<'_>,
+    channel: &PreparedVisibility,
     user_id: UserId,
     member_roles: Option<&[RoleId]>,
     thread_access: ThreadAccess,
@@ -117,14 +136,14 @@ pub(crate) fn compute_can_view(
     let Some(member_roles) = member_roles else {
         return verdict(CanView::No, Reason::NotAMember);
     };
-    if user_id == channel.owner_id {
+    if user_id == channel.owner {
         return verdict(CanView::Yes, Reason::Owner);
     }
 
-    let everyone_role = channel.guild_id.everyone_role();
+    let everyone_role = channel.guild.everyone_role();
     let role_permissions = |role_id: &RoleId| {
         channel
-            .role_permissions
+            .roles
             .get(role_id)
             .copied()
             .unwrap_or_else(Permissions::empty)
@@ -284,11 +303,12 @@ mod tests {
             (RoleId::new(OTHER_ROLE), NONE),
             (RoleId::new(ADMIN_ROLE), Permissions::ADMINISTRATOR),
         ]);
-        let channel = ChannelPermissionContext {
-            guild_id: GuildId::new(GUILD),
-            owner_id: UserId::new(OWNER),
-            role_permissions: &role_permissions,
-            overwrites,
+        let channel = PreparedVisibility {
+            guild: GuildId::new(GUILD),
+            owner: UserId::new(OWNER),
+            roles: role_permissions,
+            overwrites: overwrites.to_vec(),
+            private_thread: false,
         };
         let member_roles: Vec<RoleId> = roles.iter().copied().map(RoleId::new).collect();
         let result = compute_can_view(
@@ -376,11 +396,12 @@ mod tests {
     #[test]
     fn non_member_cannot_view() {
         let role_permissions = HashMap::from([(RoleId::new(GUILD), VIEW)]);
-        let channel = ChannelPermissionContext {
-            guild_id: GuildId::new(GUILD),
-            owner_id: UserId::new(OWNER),
-            role_permissions: &role_permissions,
-            overwrites: &[],
+        let channel = PreparedVisibility {
+            guild: GuildId::new(GUILD),
+            owner: UserId::new(OWNER),
+            roles: role_permissions,
+            overwrites: Vec::new(),
+            private_thread: false,
         };
         let result = compute_can_view(&channel, UserId::new(USER), None, ThreadAccess::NotRequired);
         assert_eq!(

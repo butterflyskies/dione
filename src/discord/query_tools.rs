@@ -359,8 +359,8 @@ impl McpTool for QueryHandler {
                     channel,
                     after,
                     limit,
-                } => query_wire::new_since(
-                    queries::fetch_new_since(&ctx, channel, after, limit).await,
+                } => query_wire::fetched(
+                    queries::fetch_messages(&ctx, channel, None, Some(after), limit).await,
                 ),
                 QueryRequest::Pins(channel) => {
                     query_wire::pins(queries::fetch_pins(&ctx, channel).await)

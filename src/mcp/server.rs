@@ -31,9 +31,9 @@ use crate::{
     discord::{
         delivery::{ConvertedEvent, convert},
         events::{MessageEvent, NotificationEvent},
+        management::ManagementCtx,
         messaging::MessagingCtx,
         presence::PresenceCapability,
-        typing::TypingCtx,
     },
     harness::{AttentionPolicy, CodexTool, HarnessConnection, HarnessError, ProtocolOutput},
     mcp::{
@@ -257,8 +257,13 @@ impl DioneServer {
         AccessCtx::new(self.queue.clone(), config, self.state_dir().clone())
     }
 
-    pub(crate) fn typing_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> TypingCtx {
-        TypingCtx::new(self.http().clone(), self.state().clone(), config)
+    pub(crate) fn typing_ctx(&self, config: Arc<crate::config::LoadedConfig>) -> ManagementCtx {
+        ManagementCtx {
+            http: self.http().clone(),
+            state: self.state().clone(),
+            config,
+            ingress_ledger: self.ingress_ledger().clone(),
+        }
     }
 
     pub(crate) fn diagnostics_ctx(&self) -> DiagnosticsCtx<'_> {

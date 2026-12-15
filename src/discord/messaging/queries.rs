@@ -250,27 +250,14 @@ impl FetchedMessages {
         let channel_id = messages
             .first()
             .map_or(ChannelId::new(1), |message| message.channel_id);
-        Self::observed(
-            config,
-            messages,
+        Ok(Self {
+            messages: sorted_messages(config, messages, ObservationOrigin::History)?,
             limit,
-            DiscordHistoryQuery {
+            query: DiscordHistoryQuery {
                 channel_id,
                 direction: DiscordHistoryDirection::Recent,
                 limit: limit.unwrap_or(50),
             },
-        )
-    }
-    fn observed(
-        config: &LoadedConfig,
-        messages: Vec<Message>,
-        limit: Option<u8>,
-        query: DiscordHistoryQuery,
-    ) -> Result<Self, ObservationError> {
-        Ok(Self {
-            messages: sorted_messages(config, messages, ObservationOrigin::History)?,
-            limit,
-            query,
         })
     }
     /// Returns the messages in ascending ID order.
@@ -284,50 +271,6 @@ impl FetchedMessages {
     pub fn has_more(&self) -> Option<bool> {
         self.limit
             .map(|limit| limit > 0 && self.messages.len() == usize::from(limit))
-    }
-}
-
-/// Messages newer than the requested cursor, ordered from oldest to newest.
-#[derive(Debug)]
-pub struct NewMessages {
-    messages: Vec<MessageView>,
-    limit: u8,
-}
-impl NewMessages {
-    fn new(
-        config: &LoadedConfig,
-        messages: Vec<Message>,
-        limit: u8,
-    ) -> Result<Self, ObservationError> {
-        Ok(Self {
-            messages: sorted_messages(config, messages, ObservationOrigin::NewSince)?,
-            limit,
-        })
-    }
-    /// Returns the messages in ascending ID order.
-    pub fn messages(&self) -> &[MessageView] {
-        &self.messages
-    }
-    /// Returns whether the requested page is full and may have a successor.
-    pub fn has_more(&self) -> bool {
-        self.limit > 0 && self.messages.len() == usize::from(self.limit)
-    }
-}
-
-/// Pinned messages ordered from oldest to newest.
-#[derive(Debug)]
-pub struct PinnedMessages {
-    messages: Vec<MessageView>,
-}
-impl PinnedMessages {
-    fn new(config: &LoadedConfig, messages: Vec<Message>) -> Result<Self, ObservationError> {
-        Ok(Self {
-            messages: sorted_messages(config, messages, ObservationOrigin::Pins)?,
-        })
-    }
-    /// Returns the messages in ascending ID order.
-    pub fn messages(&self) -> &[MessageView] {
-        &self.messages
     }
 }
 
@@ -351,19 +294,21 @@ impl RetrievedMessage {
     }
 }
 
-fn resolve_pagination(
-    before: Option<MessageId>,
-    after: Option<MessageId>,
-) -> Result<Option<MessagePagination>, MessagingError> {
-    match (before, after) {
-        (Some(_), Some(_)) => Err(MessagingErrorKind::ConflictingPagination.into()),
-        (Some(id), None) => Ok(Some(MessagePagination::Before(id))),
-        (None, Some(id)) => Ok(Some(MessagePagination::After(id))),
-        (None, None) => Ok(None),
-    }
+/// Maps a page read's Discord failure, checks every message's channel, and sorts the page.
+fn read_page(
+    config: &LoadedConfig,
+    channel_id: ChannelId,
+    page: serenity::Result<Vec<Message>>,
+    origin: ObservationOrigin,
+) -> Result<Vec<MessageView>, MessagingError> {
+    let messages = page.map_err(|error| MessagingErrorKind::Discord(error.into()))?;
+    check_page_channel(&messages, channel_id)?;
+    Ok(sorted_messages(config, messages, origin)?)
 }
 
 /// Fetch a permitted channel in ascending message ID order.
+///
+/// `fetch_new_since` is this read with an `after` cursor.
 pub async fn fetch_messages(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
@@ -373,75 +318,31 @@ pub async fn fetch_messages(
 ) -> Result<FetchedMessages, MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
-    let pagination = resolve_pagination(before, after)?;
-    let paginating = before.is_some() || after.is_some();
-
-    match ctx
+    let direction = DiscordHistoryDirection::from_cursors(before, after)?;
+    let page = ctx
         .http
-        .get_messages(channel_id, pagination, Some(limit))
-        .await
-    {
-        Ok(messages) => {
-            check_page_channel(&messages, channel_id)?;
-            Ok(FetchedMessages::observed(
-                &ctx.config,
-                messages,
-                paginating.then_some(limit),
-                DiscordHistoryQuery {
-                    channel_id,
-                    direction: match (before, after) {
-                        (Some(id), _) => DiscordHistoryDirection::Before(id),
-                        (_, Some(id)) => DiscordHistoryDirection::After(id),
-                        _ => DiscordHistoryDirection::Recent,
-                    },
-                    limit,
-                },
-            )?)
-        }
-        Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
-    }
+        .get_messages(channel_id, direction.pagination(), Some(limit))
+        .await;
+    Ok(FetchedMessages {
+        messages: read_page(&ctx.config, channel_id, page, ObservationOrigin::History)?,
+        limit: (!direction.is_recent()).then_some(limit),
+        query: DiscordHistoryQuery {
+            channel_id,
+            direction,
+            limit,
+        },
+    })
 }
 
 /// Fetch all visible pins in ascending message ID order.
 pub async fn fetch_pins(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
-) -> Result<PinnedMessages, MessagingError> {
+) -> Result<Vec<MessageView>, MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
-    match ctx.http.get_pins(channel_id).await {
-        Ok(messages) => {
-            check_page_channel(&messages, channel_id)?;
-            Ok(PinnedMessages::new(&ctx.config, messages)?)
-        }
-        Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
-    }
-}
-
-/// Fetch messages newer than the cursor in ascending message ID order.
-pub async fn fetch_new_since(
-    ctx: &MessagingCtx,
-    channel_id: ChannelId,
-    after_message_id: MessageId,
-    limit: u8,
-) -> Result<NewMessages, MessagingError> {
-    check_outbound(ctx, channel_id).await?;
-
-    match ctx
-        .http
-        .get_messages(
-            channel_id,
-            Some(MessagePagination::After(after_message_id)),
-            Some(limit),
-        )
-        .await
-    {
-        Ok(messages) => {
-            check_page_channel(&messages, channel_id)?;
-            Ok(NewMessages::new(&ctx.config, messages, limit)?)
-        }
-        Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
-    }
+    let page = ctx.http.get_pins(channel_id).await;
+    read_page(&ctx.config, channel_id, page, ObservationOrigin::Pins)
 }
 
 /// Download each available attachment into the inbox, returning successful paths.
@@ -879,6 +780,29 @@ enum DiscordHistoryDirection {
     Recent,
     Before(MessageId),
     After(MessageId),
+}
+impl DiscordHistoryDirection {
+    fn from_cursors(
+        before: Option<MessageId>,
+        after: Option<MessageId>,
+    ) -> Result<Self, MessagingError> {
+        match (before, after) {
+            (Some(_), Some(_)) => Err(MessagingErrorKind::ConflictingPagination.into()),
+            (Some(id), None) => Ok(Self::Before(id)),
+            (None, Some(id)) => Ok(Self::After(id)),
+            (None, None) => Ok(Self::Recent),
+        }
+    }
+    fn pagination(&self) -> Option<MessagePagination> {
+        match *self {
+            Self::Recent => None,
+            Self::Before(id) => Some(MessagePagination::Before(id)),
+            Self::After(id) => Some(MessagePagination::After(id)),
+        }
+    }
+    fn is_recent(&self) -> bool {
+        matches!(self, Self::Recent)
+    }
 }
 #[derive(Debug)]
 struct DiscordHistoryQuery {
@@ -1587,10 +1511,10 @@ mod tests {
 
     #[test]
     fn new_since_sorts_oldest_first() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            20,
+            Some(20),
         )
         .unwrap()));
         let ids: Vec<&str> = resp["messages"]
@@ -1608,10 +1532,10 @@ mod tests {
 
     #[test]
     fn new_since_count_matches_returned_messages() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            20,
+            Some(20),
         )
         .unwrap()));
         assert_eq!(resp["count"], 3);
@@ -1623,10 +1547,10 @@ mod tests {
 
     #[test]
     fn new_since_has_more_set_at_exactly_limit() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            3,
+            Some(3),
         )
         .unwrap()));
         assert_eq!(
@@ -1638,10 +1562,10 @@ mod tests {
 
     #[test]
     fn new_since_has_more_unset_below_limit() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            4,
+            Some(4),
         )
         .unwrap()));
         assert_eq!(
@@ -1653,8 +1577,12 @@ mod tests {
 
     #[test]
     fn new_since_empty_when_caught_up() {
-        let resp =
-            query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 20).unwrap()));
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
+            &test_config(),
+            Vec::new(),
+            Some(20),
+        )
+        .unwrap()));
         assert_eq!(resp["messages"], json!([]));
         assert_eq!(resp["count"], 0);
         assert_eq!(resp["has_more"], json!(false));
@@ -1662,8 +1590,12 @@ mod tests {
 
     #[test]
     fn new_since_zero_limit_never_signals_more() {
-        let resp =
-            query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 0).unwrap()));
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
+            &test_config(),
+            Vec::new(),
+            Some(0),
+        )
+        .unwrap()));
         assert_eq!(resp["count"], 0);
         assert_eq!(
             resp["has_more"],
@@ -1689,7 +1621,9 @@ mod tests {
                 "width": null
             }])
         )]));
-        let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch, 20).unwrap()));
+        let resp = query_wire::fetched(Ok(
+            FetchedMessages::new(&test_config(), batch, Some(20)).unwrap()
+        ));
         let msg = &resp["messages"][0];
 
         let mut keys: Vec<&str> = msg
@@ -1873,11 +1807,18 @@ mod tests {
             json!({"messages":expected,"count":2,"has_more":true})
         );
         assert_eq!(
-            query_wire::new_since(Ok(NewMessages::new(&config, messages.clone(), 3).unwrap())),
+            query_wire::fetched(Ok(
+                FetchedMessages::new(&config, messages.clone(), Some(3)).unwrap()
+            )),
             json!({"messages":expected,"count":2,"has_more":false})
         );
         assert_eq!(
-            query_wire::pins(Ok(PinnedMessages::new(&config, messages).unwrap())),
+            query_wire::pins(Ok(sorted_messages(
+                &config,
+                messages,
+                ObservationOrigin::Pins
+            )
+            .unwrap())),
             json!({"messages":expected,"count":2})
         );
         assert_eq!(
@@ -1887,11 +1828,18 @@ mod tests {
             json!({"messages":[],"count":0,"has_more":false})
         );
         assert_eq!(
-            query_wire::new_since(Ok(NewMessages::new(&config, Vec::new(), 0).unwrap())),
+            query_wire::fetched(Ok(
+                FetchedMessages::new(&config, Vec::new(), Some(0)).unwrap()
+            )),
             json!({"messages":[],"count":0,"has_more":false})
         );
         assert_eq!(
-            query_wire::pins(Ok(PinnedMessages::new(&config, Vec::new()).unwrap())),
+            query_wire::pins(Ok(sorted_messages(
+                &config,
+                Vec::new(),
+                ObservationOrigin::Pins
+            )
+            .unwrap())),
             json!({"messages":[],"count":0})
         );
     }
@@ -2027,8 +1975,9 @@ mod tests {
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         );
 
-        let resp =
-            query_wire::new_since(fetch_new_since(&ctx, channel_id, after_message_id, 20).await);
+        let resp = query_wire::fetched(
+            fetch_messages(&ctx, channel_id, None, Some(after_message_id), 20).await,
+        );
         assert!(resp.get("error").is_none(), "live fetch failed: {resp}");
 
         let messages = resp["messages"].as_array().expect("messages array");
@@ -2075,7 +2024,7 @@ mod tests {
         proptest! {
             #[test]
             fn new_since_response_invariants(ids in ids_strategy(), limit in 0u8..=100) {
-                let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch_from_ids(&ids), limit).unwrap()));
+                let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), batch_from_ids(&ids), Some(limit)).unwrap()));
 
                 let msgs = resp["messages"].as_array().expect("messages array");
                 prop_assert_eq!(
@@ -2113,29 +2062,34 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pagination_neither_yields_none() {
-        assert!(resolve_pagination(None, None).unwrap().is_none());
+    fn from_cursors_neither_yields_none() {
+        let direction = DiscordHistoryDirection::from_cursors(None, None).unwrap();
+        assert!(direction.pagination().is_none());
     }
 
     #[test]
-    fn resolve_pagination_before_yields_before() {
+    fn from_cursors_before_yields_before() {
         let id = MessageId::new(1234);
-        let result = resolve_pagination(Some(id), None).unwrap();
+        let result = DiscordHistoryDirection::from_cursors(Some(id), None)
+            .unwrap()
+            .pagination();
         assert!(matches!(result, Some(MessagePagination::Before(m)) if m == id));
     }
 
     #[test]
-    fn resolve_pagination_after_yields_after() {
+    fn from_cursors_after_yields_after() {
         let id = MessageId::new(5678);
-        let result = resolve_pagination(None, Some(id)).unwrap();
+        let result = DiscordHistoryDirection::from_cursors(None, Some(id))
+            .unwrap()
+            .pagination();
         assert!(matches!(result, Some(MessagePagination::After(m)) if m == id));
     }
 
     #[test]
-    fn resolve_pagination_both_is_error() {
+    fn from_cursors_both_is_error() {
         let a = MessageId::new(1);
         let b = MessageId::new(2);
-        let result = resolve_pagination(Some(a), Some(b));
+        let result = DiscordHistoryDirection::from_cursors(Some(a), Some(b));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("cannot specify both"));
@@ -2157,9 +2111,10 @@ mod tests {
 
     #[test]
     fn build_pins_response_sorts_oldest_first_and_counts_messages() {
-        let resp = query_wire::pins(Ok(PinnedMessages::new(
+        let resp = query_wire::pins(Ok(sorted_messages(
             &test_config(),
             newest_first_batch(),
+            ObservationOrigin::Pins,
         )
         .unwrap()));
         let ids = resp["messages"]
@@ -2175,7 +2130,12 @@ mod tests {
 
     #[test]
     fn build_pins_response_handles_empty_channels() {
-        let resp = query_wire::pins(Ok(PinnedMessages::new(&test_config(), Vec::new()).unwrap()));
+        let resp = query_wire::pins(Ok(sorted_messages(
+            &test_config(),
+            Vec::new(),
+            ObservationOrigin::Pins,
+        )
+        .unwrap()));
 
         assert_eq!(resp["messages"], json!([]));
         assert_eq!(resp["count"], 0);
@@ -2298,8 +2258,7 @@ mod observation_tests {
             "invalid Discord observation for channel 1080000000000000001, message 7: timestamp cannot be formatted as RFC 3339"
         );
         assert!(FetchedMessages::new(&test_config(), vec![message.clone()], None).is_err());
-        assert!(NewMessages::new(&test_config(), vec![message.clone()], 20).is_err());
-        assert!(PinnedMessages::new(&test_config(), vec![message]).is_err());
+        assert!(sorted_messages(&test_config(), vec![message], ObservationOrigin::Pins).is_err());
     }
 }
 

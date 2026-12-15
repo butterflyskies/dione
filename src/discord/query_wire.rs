@@ -12,10 +12,7 @@ use crate::{
     discord::{
         messaging::{
             MessagingError, MessagingErrorKind,
-            queries::{
-                DiscordNativeObservation, FetchedMessages, MessageView, NewMessages,
-                PinnedMessages, RetrievedMessage,
-            },
+            queries::{DiscordNativeObservation, FetchedMessages, MessageView, RetrievedMessage},
         },
         messaging_wire,
     },
@@ -310,24 +307,12 @@ pub(crate) fn fetched(result: Result<FetchedMessages, MessagingError>) -> Value 
     }
 }
 
-/// Projects a forward history page and its pagination hint.
-pub(crate) fn new_since(result: Result<NewMessages, MessagingError>) -> Value {
-    match result {
-        Ok(result) => json!({
-            "messages": result.messages().iter().map(message).collect::<Vec<_>>(),
-            "count": result.messages().len(),
-            "has_more": result.has_more(),
-        }),
-        Err(error) => messaging_wire::error(error),
-    }
-}
-
 /// Projects pinned observations and their count.
-pub(crate) fn pins(result: Result<PinnedMessages, MessagingError>) -> Value {
+pub(crate) fn pins(result: Result<Vec<MessageView>, MessagingError>) -> Value {
     match result {
-        Ok(result) => json!({
-            "messages": result.messages().iter().map(message).collect::<Vec<_>>(),
-            "count": result.messages().len(),
+        Ok(messages) => json!({
+            "messages": messages.iter().map(message).collect::<Vec<_>>(),
+            "count": messages.len(),
         }),
         Err(error) => messaging_wire::error(error),
     }
