@@ -310,12 +310,13 @@ fn opaque_provider_batches_group_by_complete_scope_without_mutating_records() {
     else {
         panic!("channel");
     };
+    let (content, meta) = projected.into_parts();
     assert_eq!(
-        projected.content,
+        content,
         "[batch ch=room/x n=1 latest=message/x]\n[users actor/x=first]\n\nmessage/x|00:00|first|L=1\nexact\n\n[batch ch=room/x n=1 latest=message/x]\n[users actor/x=second]\n\nmessage/x|00:00|second|L=1\nexact\n"
     );
     assert_eq!(
-        serde_json::to_value(projected.meta).unwrap(),
+        serde_json::to_value(meta).unwrap(),
         json!({"chat_id":"room/x","type":"batch","format":"multi_channel"})
     );
     let OrdinaryEvent::Message(message) = head else {

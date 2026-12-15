@@ -1,7 +1,7 @@
 //! A fake Claude Code client reads the stdout side of the inbox's writer.
 use super::*;
 use crate::{
-    delivery::InboxMeta,
+    delivery::{InboxMeta, MetaValue},
     durable::{PersistFailure, QueueErrorKind},
     harness::{CodexSessionOptions, HarnessSelection, HarnessSessionErrorKind},
 };

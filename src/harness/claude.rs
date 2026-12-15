@@ -4,7 +4,7 @@ use super::{
     claude_inbox::ClaudeLink,
 };
 use crate::{
-    core::{MessageRef, delivery::Delivery, events::PermissionDecision},
+    core::{MessageRef, delivery::Delivery},
     mcp::{harness_wire::HarnessProtocol, tool_registry::ToolDefinition},
 };
 use futures_util::future::BoxFuture;
@@ -14,24 +14,11 @@ pub(super) const ATTENTION_POLICY: AttentionPolicy = AttentionPolicy::Direct;
 pub(crate) fn notification(delivery: &Delivery) -> Value {
     match super::presentation::project(delivery) {
         super::presentation::Presentation::Channel(channel) => {
-            let meta: serde_json::Map<String, Value> = channel
-                .meta
-                .into_iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        super::presentation::MetadataValue::Text(value) => value,
-                        super::presentation::MetadataValue::Flag(value) => value.to_string(),
-                        super::presentation::MetadataValue::Locators(value) => {
-                            json!(value).to_string()
-                        }
-                    };
-                    (key.to_owned(), Value::String(value))
-                })
-                .collect();
-            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":channel.content,"meta":meta}})
+            let (content, meta) = channel.into_parts();
+            super::frame::claude_channel(&content, meta)
         }
         super::presentation::Presentation::Permission { request, decision } => {
-            json!({"jsonrpc":"2.0","method":"notifications/claude/channel/permission","params":{"request_id":request,"behavior":match decision {PermissionDecision::Granted=>"allow",PermissionDecision::Denied=>"deny"}}})
+            super::frame::permission(&request, decision)
         }
     }
 }

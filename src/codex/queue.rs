@@ -14,7 +14,7 @@ use crate::{
 use camino::Utf8Path;
 use chrono::TimeDelta;
 use futures_util::future::BoxFuture;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -383,11 +383,7 @@ impl ResidentInbox for CodexEventQueue {
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> BoxFuture<'_, Result<Admission, InboxError>> {
         Box::pin(async move {
-            let notification = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/claude/channel",
-                "params": { "content": event.content(), "meta": event.meta() },
-            });
+            let notification = crate::harness::frame::channel(event.content(), event.meta());
             admission(
                 self.enqueue_live_after(notification, event.key().clone(), deliver_after)
                     .await,

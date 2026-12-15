@@ -10,8 +10,7 @@ use super::{
 };
 use crate::{
     delivery::{
-        Admission, InboxError, InboxErrorKind, InboxEvent, MetaValue, ProviderEventKey,
-        ResidentInbox,
+        Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
     durable::{
         BindingController, DurableQueue, EndpointId, IdentityError, LeasedEvent, QueueError,
@@ -20,7 +19,7 @@ use crate::{
 };
 use camino::Utf8Path;
 use futures_util::future::BoxFuture;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::task::{JoinError, JoinHandle};
@@ -216,22 +215,9 @@ impl Pump {
     }
 }
 
-/// Claude Code accepts only string channel attributes.
 fn notification(event: &InboxEvent) -> Value {
-    let meta: Map<String, Value> = event
-        .meta()
-        .iter()
-        .map(|(key, value)| {
-            let value = match value {
-                MetaValue::Text(value) => value.clone(),
-                MetaValue::Flag(value) => value.to_string(),
-            };
-            (key.to_owned(), Value::String(value))
-        })
-        .collect();
-    json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/claude/channel",
-        "params": { "content": event.content(), "meta": meta },
-    })
+    super::frame::claude_channel(
+        event.content(),
+        event.meta().iter().map(|(key, value)| (key, json!(value))),
+    )
 }

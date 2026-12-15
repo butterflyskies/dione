@@ -664,9 +664,7 @@ fn notification(frame: Frame) -> Value {
             ),
         ]);
     }
-    json!({ "jsonrpc": "2.0", "method": "notifications/dione/event", "params": {
-        "version": 1, "content": event.content(), "meta": meta,
-    }})
+    crate::harness::frame::omp_event(event.content(), meta)
 }
 async fn forward(
     output: ProtocolOutput,

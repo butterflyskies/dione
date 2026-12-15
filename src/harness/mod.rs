@@ -5,6 +5,7 @@ pub(crate) mod claude_inbox;
 mod codex;
 mod codex_session;
 mod connection;
+pub(crate) mod frame;
 mod inbox_codec;
 mod oh_my_pi;
 pub(crate) mod omp_session;

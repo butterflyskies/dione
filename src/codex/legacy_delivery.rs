@@ -127,10 +127,11 @@ pub(crate) fn encode(
     validate_delivery(delivery, scope)?;
     Ok(match crate::harness::presentation::project(delivery) {
         crate::harness::presentation::Presentation::Channel(channel) => {
-            serde_json::json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":channel.content,"meta":channel.meta}})
+            let (content, meta) = channel.into_parts();
+            crate::harness::frame::channel(&content, meta)
         }
         crate::harness::presentation::Presentation::Permission { request, decision } => {
-            serde_json::json!({"jsonrpc":"2.0","method":"notifications/claude/channel/permission","params":{"request_id":request,"behavior":match decision {crate::core::events::PermissionDecision::Granted=>"allow",crate::core::events::PermissionDecision::Denied=>"deny"}}})
+            crate::harness::frame::permission(&request, decision)
         }
     })
 }
