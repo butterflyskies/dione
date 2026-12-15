@@ -31,7 +31,7 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{Mutex, mpsc},
+    sync::Mutex,
     task::JoinHandle,
 };
 
@@ -187,13 +187,11 @@ async fn make_server_with_connection(
 ) -> DioneServer {
     let state = new_state();
     let queue = Arc::new(Mutex::new(AccessQueue::load(state_dir)));
-    let (tx, _rx) = mpsc::channel(4);
     DioneServer::new(
         state,
         queue,
         http,
         state_dir.clone(),
-        tx,
         TraceLevelController::noop(),
         harness,
         Arc::new(ConsentGate::new(state_dir)),

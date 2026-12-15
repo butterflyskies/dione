@@ -58,7 +58,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{Mutex, Semaphore, mpsc},
+    sync::{Mutex, mpsc},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -91,7 +91,6 @@ impl ServerConstructionError {
 #[derive(Clone)]
 pub struct DioneServer {
     pub queue: Arc<Mutex<crate::queue::AccessQueue>>,
-    pub notification_tx: mpsc::Sender<Value>,
     pub presence: PresenceCapability,
     pub trace_controller: TraceLevelController,
     harness: HarnessConnection,
@@ -139,7 +138,6 @@ impl DioneServer {
         queue: Arc<Mutex<crate::queue::AccessQueue>>,
         http: Arc<serenity::http::Http>,
         state_dir: Utf8PathBuf,
-        notification_tx: mpsc::Sender<Value>,
         trace_controller: TraceLevelController,
         harness: HarnessConnection,
         no_rly: Arc<ConsentGate>,
@@ -181,7 +179,6 @@ impl DioneServer {
             .map_err(ServerConstructionError::registration)?;
         Ok(Self {
             queue,
-            notification_tx,
             presence: PresenceCapability::Unavailable,
             trace_controller,
             harness,
@@ -288,7 +285,7 @@ pub async fn run(
     event_rx: mpsc::Receiver<NotificationEvent>,
     cancel: CancellationToken,
     stdio_exit_policy: StdioExitPolicy,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) {
     run_with_input(
         server,
         event_rx,
@@ -305,7 +302,7 @@ async fn run_with_input(
     cancel: CancellationToken,
     stdio_exit_policy: StdioExitPolicy,
     stdin: impl tokio::io::AsyncBufRead + Unpin,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) {
     let stdout = server.harness.output().clone();
 
     // Both rate limiter and delivery buffer configs are live-reloadable
@@ -652,11 +649,11 @@ async fn run_with_input(
                         match serde_json::from_str::<Value>(trimmed) {
                             Ok(req) => {
                                 let resp = handle_request(&server, req).await;
+                                // A failed write poisons the output, so the
+                                // next turn takes the output-failure arm.
                                 if let Some(resp_value) = resp
                                     && let Err(error) = stdout.write(&resp_value).await {
                                     tracing::error!(%error, "MCP response output failed");
-                                    cancel.cancel();
-                                    break;
                                 }
                             }
                             Err(e) => {
@@ -668,34 +665,21 @@ async fn run_with_input(
                                 });
                                 if let Err(error) = stdout.write(&err_resp).await {
                                     tracing::error!(%error, "MCP error response output failed");
-                                    cancel.cancel();
-                                    break;
                                 }
                             }
                         }
                     }
-                    Ok(None) => {
-                        // EOF — the MCP client closed the pipe. This is the
-                        // normal way the client dies, and it must trigger the
-                        // same graceful shutdown as Ctrl-C: fire the cancel so
-                        // the sweeper drains pending no_rly handles into the
-                        // journal instead of parking until the timeout.
+                    // EOF or a read error: the MCP client is gone. Unless the
+                    // policy detaches, this triggers the same graceful shutdown
+                    // as Ctrl-C, so the sweeper drains pending no_rly handles
+                    // into the journal instead of parking until the timeout.
+                    ended => {
+                        let error = ended.err();
                         if stdio_exit_policy == StdioExitPolicy::ShutdownProcess {
-                            tracing::info!("stdin EOF, MCP server shutting down");
+                            tracing::info!(?error, "stdin ended, MCP server shutting down");
                             cancel.cancel();
                         } else {
-                            tracing::info!("stdin EOF, stdio transport detached");
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        // A read error is also a terminal exit — cancel so the
-                        // background tasks run their drain paths.
-                        if stdio_exit_policy == StdioExitPolicy::ShutdownProcess {
-                            tracing::warn!(error = %e, "stdin read error, shutting down");
-                            cancel.cancel();
-                        } else {
-                            tracing::warn!(error = %e, "stdin read error, stdio transport detached");
+                            tracing::info!(?error, "stdin ended, stdio transport detached");
                         }
                         break;
                     }
@@ -713,10 +697,11 @@ async fn run_with_input(
     // Drain notification and sweeper tasks only after process cancellation.
     cancel.cancelled().await;
     drop(server);
-    let _ = tokio::time::timeout(Duration::from_millis(500), notif_task).await;
-    let _ = tokio::time::timeout(Duration::from_millis(500), sweep_task).await;
-
-    Ok(())
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        futures_util::future::join(notif_task, sweep_task),
+    )
+    .await;
 }
 
 const RESIDENT_MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -875,7 +860,6 @@ pub async fn run_resident_control(
         std::fs::Permissions::from_mode(0o600),
     )
     .await?;
-    let connections = Arc::new(Semaphore::new(RESIDENT_MAX_CONNECTIONS));
     let accepted_tasks = TaskTracker::new();
     loop {
         tokio::select! {
@@ -887,14 +871,14 @@ pub async fn run_resident_control(
                     tracing::warn!("rejected resident control connection from another user");
                     continue;
                 }
-                let Ok(permit) = connections.clone().try_acquire_owned() else {
+                // Only this loop spawns, so the count cannot overshoot.
+                if accepted_tasks.len() >= RESIDENT_MAX_CONNECTIONS {
                     drop(stream);
                     continue;
-                };
+                }
                 let connection_server = server.clone();
                 let connection_cancel = cancel.clone();
                 accepted_tasks.spawn(async move {
-                    let _permit = permit;
                     if let Err(error) = serve_resident_connection(connection_server, stream, connection_cancel).await {
                         tracing::warn!(error = %error, "resident control connection failed");
                     }
@@ -1372,14 +1356,12 @@ mod tests {
             release: std::sync::Mutex::new(Some(release_rx)),
             settled: settled.clone(),
         });
-        let (notification_tx, _notification_rx) = mpsc::channel(1);
         let (_queue_dir, harness) = test_codex_connection();
         let server = DioneServer::new(
             crate::state::new_state(),
             Arc::new(Mutex::new(crate::queue::AccessQueue::load(&state_dir))),
             Arc::new(serenity::http::Http::new("fake")),
             state_dir.clone(),
-            notification_tx,
             TraceLevelController::noop(),
             harness,
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
@@ -1452,6 +1434,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resident_control_closes_a_fifth_connection_while_four_are_open() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::TempDir::new().expect("private socket directory");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("owned mode-0700 socket directory");
+        let state_dir = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf())
+            .expect("UTF-8 fixture path");
+        let socket_path = state_dir.join("s");
+        let (_queue_dir, harness) = test_codex_connection();
+        let server = DioneServer::new(
+            crate::state::new_state(),
+            Arc::new(Mutex::new(crate::queue::AccessQueue::load(&state_dir))),
+            Arc::new(serenity::http::Http::new("fake")),
+            state_dir.clone(),
+            TraceLevelController::noop(),
+            harness,
+            Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
+            Arc::new(crate::ingress_ledger::IngressLedger::new()),
+            crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            ),
+            None,
+        )
+        .await
+        .expect("Discord reply registration");
+        let cancel = CancellationToken::new();
+        let listener = tokio::spawn(run_resident_control(
+            Arc::new(server),
+            socket_path.clone(),
+            cancel.clone(),
+        ));
+        let connect = || async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(stream) = UnixStream::connect(socket_path.as_std_path()).await {
+                        break stream;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("resident socket binds")
+        };
+        let mut open = Vec::new();
+        for id in 0..RESIDENT_MAX_CONNECTIONS {
+            let mut client = BufReader::new(connect().await);
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": "initialize"});
+            client
+                .get_mut()
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .expect("write initialize");
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(2), client.read_line(&mut response))
+                .await
+                .expect("open connection is served")
+                .expect("read initialize response");
+            let response: Value = serde_json::from_str(&response).expect("JSON response");
+            assert_eq!(response["id"], id);
+            open.push(client);
+        }
+
+        let mut fifth = connect().await;
+        let mut byte = [0_u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), fifth.read(&mut byte))
+            .await
+            .expect("fifth connection is closed")
+            .expect("closed connection reads end of stream");
+        assert_eq!(read, 0);
+
+        drop(open);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("resident server drains")
+            .expect("resident task joins")
+            .expect("resident server exits cleanly");
+    }
+
+    #[tokio::test]
     async fn messaging_context_uses_process_installed_pipeline() {
         let pipeline = crate::pre_send::configured_pipeline(true, Vec::new())
             .expect("configured pipeline")
@@ -1460,13 +1525,11 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
-        let (notification_tx, _notification_rx) = mpsc::channel(1);
         let server = DioneServer::new(
             crate::state::new_state(),
             Arc::new(Mutex::new(crate::queue::AccessQueue::load(&state_dir))),
             Arc::new(serenity::http::Http::new("fake")),
             state_dir.clone(),
-            notification_tx,
             TraceLevelController::noop(),
             HarnessConnection::claude(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),

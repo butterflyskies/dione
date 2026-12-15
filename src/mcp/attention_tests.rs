@@ -521,7 +521,6 @@ impl Fixture {
     }
 
     async fn rpc(&self, arguments: Value) -> Value {
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let mut server = super::DioneServer::new(
             self.attention.resolver.state.clone(),
             Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -529,7 +528,6 @@ impl Fixture {
             ))),
             self.network.http(),
             self.path.clone(),
-            tx,
             crate::tracing_channel::TraceLevelController::noop(),
             test_connection_for_queue(self.queue.clone()),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&self.path)),

@@ -474,10 +474,9 @@ personal chats included, into one context. #807 does not change Teams.
 
 Recommendation: not now. Revisit after #794 ships.
 
-Discord already reaches all three hosts through one trait, `HarnessDelivery`
-(`src/harness/connection.rs:59-63`), which `claude.rs:56`, `codex.rs:38`, and
-`oh_my_pi.rs:112` implement, so it is not one integration per platform and
-host pair today.
+Discord already reaches all three hosts through one trait, `HarnessProtocol`
+(`src/mcp/harness_wire.rs`), which `claude.rs`, `codex.rs`, and `oh_my_pi.rs`
+implement, so it is not one integration per platform and host pair today.
 
 Discord's Claude path writes straight to stdout through `ClaudeAdapter`
 (`src/harness/claude.rs:56-78`). Before that, the in-memory scheduler batches

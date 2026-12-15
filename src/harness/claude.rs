@@ -1,7 +1,6 @@
 //! Claude channel delivery over the shared MCP writer.
 use super::{
-    AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
-    claude_inbox::ClaudeLink,
+    AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput, claude_inbox::ClaudeLink,
 };
 use crate::{
     core::{MessageRef, delivery::Delivery},
@@ -52,7 +51,7 @@ impl HarnessConnection {
         )
     }
 }
-impl HarnessDelivery for ClaudeAdapter {
+impl HarnessProtocol for ClaudeAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
@@ -65,8 +64,6 @@ impl HarnessDelivery for ClaudeAdapter {
     fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-impl HarnessProtocol for ClaudeAdapter {
     fn stdio_initialized(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
         if let Some(inbox) = &self.inbox {
             inbox.initialized();

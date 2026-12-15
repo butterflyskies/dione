@@ -944,7 +944,6 @@ mod tests {
             ))),
             ctx.http.clone(),
             path.clone(),
-            tokio::sync::mpsc::channel(1).0,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&path)),

@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     core::{MessageRef, delivery::Delivery},
-    harness::{HarnessDelivery, HarnessError},
+    harness::HarnessError,
     mcp::harness_wire::HarnessProtocol,
 };
 use futures_util::future::BoxFuture;
@@ -31,7 +31,7 @@ struct ThirdAdapter {
     received: Arc<StdMutex<Vec<Received>>>,
     changed: Arc<tokio::sync::Notify>,
 }
-impl HarnessDelivery for ThirdAdapter {
+impl HarnessProtocol for ThirdAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         AttentionPolicy::Direct
     }
@@ -55,8 +55,6 @@ impl HarnessDelivery for ThirdAdapter {
             Ok(())
         })
     }
-}
-impl HarnessProtocol for ThirdAdapter {
     fn capabilities(&self) -> Value {
         json!({"tools": {}, "experimental": {"third/inbound": {}}})
     }
@@ -100,7 +98,6 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.clone(),
-        mpsc::channel(1).0,
         TraceLevelController::noop(),
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
@@ -244,7 +241,6 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
             Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
             Arc::new(serenity::http::Http::new("fake")),
             path.clone(),
-            mpsc::channel(1).0,
             TraceLevelController::noop(),
             connection,
             Arc::new(ConsentGate::new(&path)),
@@ -307,7 +303,6 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
     tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
     completed.expect("notification loop delivered the delete");
     assert_eq!(
@@ -337,7 +332,6 @@ async fn oh_my_pi_ordinary_mcp_tools_remain_available() {
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.clone(),
-        mpsc::channel(1).0,
         TraceLevelController::noop(),
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
@@ -528,7 +522,6 @@ fn deadline_flush_uses_the_timezone_reloaded_after_buffering() {
                     Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
                     Arc::new(serenity::http::Http::new("fake")),
                     path.clone(),
-                    mpsc::channel(1).0,
                     TraceLevelController::noop(),
                     connection,
                     Arc::new(ConsentGate::new(&path)),
@@ -592,7 +585,6 @@ fn deadline_flush_uses_the_timezone_reloaded_after_buffering() {
             cancel.cancel();
             tokio::time::timeout(Duration::from_secs(2), task)
                 .await
-                .unwrap()
                 .unwrap()
                 .unwrap();
             let flushed = received.lock().unwrap()[1].snapshot();

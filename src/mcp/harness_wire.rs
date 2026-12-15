@@ -1,6 +1,7 @@
 //! Harness-owned MCP capabilities and tool extensions.
 use crate::{
-    harness::{CodexTool, HarnessError},
+    core::{MessageRef, delivery::Delivery},
+    harness::{AttentionPolicy, CodexTool, HarnessError},
     mcp::tool_registry::ToolDefinition,
 };
 use futures_util::future::BoxFuture;
@@ -20,7 +21,11 @@ pub(super) enum RequestOrigin {
     ResidentControl,
 }
 
+/// One harness adapter: how it receives deliveries and what it serves over MCP.
 pub(crate) trait HarnessProtocol: Send + Sync {
+    fn attention_policy(&self) -> AttentionPolicy;
+    fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>>;
+    fn invalidate_attention(&self, source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>>;
     fn stdio_initialized(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }

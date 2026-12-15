@@ -76,9 +76,6 @@ pub enum StartupErrorKind {
     /// The mute store's existing loader returned a failure.
     #[error("failed to load guild mute store")]
     Mute(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// Global mute state was unavailable after initialization.
-    #[error("mute store unavailable after initialization")]
-    MuteUnavailable,
     /// No Discord token was configured.
     #[error("no Discord bot token found; set DISCORD_BOT_TOKEN or token in config.toml")]
     DiscordToken,

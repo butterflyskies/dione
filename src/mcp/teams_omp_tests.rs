@@ -428,11 +428,11 @@ fn omp_lifecycle_child_entry() {
                 json!({"fixture":"phase", "phase":"serving_drain_start"})
             );
             tokio::select! {
-                result = &mut serving => result.unwrap(),
+                () = &mut serving => {}
                 _ = sigterm.recv() => {
                     eprintln!("{}", json!({"fixture":"phase", "phase":"signal_received"}));
                     cancel.cancel();
-                    serving.await.unwrap();
+                    serving.await;
                 }
             }
             assert!(cancel.is_cancelled());

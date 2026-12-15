@@ -13,8 +13,8 @@ mod output;
 mod session;
 mod supervisor;
 pub use codex_session::CodexSessionOptions;
+pub(crate) use connection::HarnessError;
 pub use connection::{AttentionPolicy, HarnessConnection};
-pub(crate) use connection::{HarnessDelivery, HarnessError};
 pub(crate) use output::ProtocolOutput;
 pub use session::{
     HarnessSession, HarnessSessionError, HarnessSessionErrorKind, RunningHarnessSession,

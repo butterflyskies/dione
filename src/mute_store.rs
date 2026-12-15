@@ -668,9 +668,10 @@ impl MuteCore {
 /// Process-global mute store, initialized at startup.
 static MUTE_STORE: std::sync::OnceLock<Arc<MuteStore>> = std::sync::OnceLock::new();
 
-/// Initialize the global mute store. Called once at startup.
-pub fn init_global(store: MuteStore) {
-    MUTE_STORE.set(Arc::new(store)).ok();
+/// Initialize the global mute store and return it. Called once at startup;
+/// a later call keeps the first store.
+pub fn init_global(store: MuteStore) -> Arc<MuteStore> {
+    MUTE_STORE.get_or_init(|| Arc::new(store)).clone()
 }
 
 /// Load the global mute store. Returns `None` if not yet initialized.

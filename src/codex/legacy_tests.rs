@@ -1027,14 +1027,12 @@ async fn binding_server(
     crate::mcp::server::DioneServer,
     tokio::sync::watch::Receiver<Option<EndpointId>>,
 ) {
-    let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
     let (binding_tx, binding_rx) = tokio::sync::watch::channel(None);
     let server = crate::mcp::server::DioneServer::new(
         crate::state::new_state(),
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.to_owned(),
-        notification_tx,
         crate::tracing_channel::TraceLevelController::noop(),
         crate::harness::HarnessConnection::codex(queue.clone(), binding_tx),
         Arc::new(crate::no_rly::consent::ConsentGate::new(path)),

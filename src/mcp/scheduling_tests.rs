@@ -6,7 +6,7 @@ use crate::{
         MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId,
         delivery::{Delivery, DeliveryKind},
     },
-    harness::{HarnessDelivery, HarnessError},
+    harness::HarnessError,
     mcp::harness_wire::HarnessProtocol,
 };
 use futures_util::future::BoxFuture;
@@ -21,7 +21,7 @@ struct SinkState {
 
 struct FailSecondSend(Arc<StdMutex<SinkState>>);
 
-impl HarnessDelivery for FailSecondSend {
+impl HarnessProtocol for FailSecondSend {
     fn attention_policy(&self) -> AttentionPolicy {
         AttentionPolicy::Direct
     }
@@ -49,9 +49,6 @@ impl HarnessDelivery for FailSecondSend {
     fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-
-impl HarnessProtocol for FailSecondSend {
     fn capabilities(&self) -> Value {
         json!({})
     }
@@ -194,7 +191,7 @@ async fn failed_fifo_send_retains_failed_event_and_unattempted_tail_for_retry() 
 #[derive(Clone, Default)]
 struct Recorder(Arc<StdMutex<Vec<Delivery>>>);
 
-impl HarnessDelivery for Recorder {
+impl HarnessProtocol for Recorder {
     fn attention_policy(&self) -> AttentionPolicy {
         AttentionPolicy::Direct
     }
@@ -207,9 +204,6 @@ impl HarnessDelivery for Recorder {
     fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-
-impl HarnessProtocol for Recorder {
     fn capabilities(&self) -> Value {
         json!({})
     }

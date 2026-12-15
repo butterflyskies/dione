@@ -293,9 +293,12 @@ describe the repository's code-change checks.
 [startup.rs](src/startup.rs) retains handles for Discord, MCP, Teams ingress,
 Slack Socket Mode, resident control, and mute expiry. The running harness
 session owns the Claude inbox pump, the Codex delivery worker, or the OMP
-session actor. Config watching, trace forwarding, coordination
-forwarding, and access-request pruning also run as background tasks.
-The trace channel is bounded by [tracing_channel.rs](src/tracing_channel.rs).
+session actor. Config watching, coordination forwarding, and access-request
+pruning also run as background tasks. Trace events go straight onto the bounded
+notification event bus ([tracing_channel.rs](src/tracing_channel.rs)) and are
+dropped when it is full. A platform ingress that fails (a Teams or Periapsis
+listener, Slack Socket Mode, or the Discord client) logs its error and leaves
+the other platforms running. A resident control server failure stops the process.
 
 SIGINT, SIGTERM, or internal cancellation starts shutdown. Startup cancels the
 shared token, aborts Discord and mute expiry, joins Teams ingress, Slack
@@ -303,7 +306,7 @@ Socket Mode, resident control, and MCP, then drains accepted Teams and Slack
 replies. The harness session then cancels and joins delivery, including the
 Claude inbox pump, before releasing its retained connection.
 These outer joins have no deadline. MCP separately gives its notification and consent sweep tasks
-500 milliseconds each. The notification task attempts a final buffer flush;
+one shared 500 millisecond window. The notification task attempts a final buffer flush;
 the consent sweeper resolves pending holds as expired.
 
 OMP stdin EOF shuts down the child even when a resident control socket exists.

@@ -5656,7 +5656,6 @@ mod tests {
         .unwrap();
         assert!(crate::config::reload_config(&path).await.1.is_none());
         let (http, requests, peer) = fake_discord_http().await;
-        let (notifications, _rx) = tokio::sync::mpsc::channel(4);
         let server = crate::mcp::server::DioneServer::new(
             new_state(),
             Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -5664,7 +5663,6 @@ mod tests {
             ))),
             http,
             path.clone(),
-            notifications,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             Arc::new(ConsentGate::new(&path)),

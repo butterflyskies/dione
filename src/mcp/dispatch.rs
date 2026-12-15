@@ -935,7 +935,6 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
-        let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
         let server = DioneServer::new(
             crate::state::new_state(),
             std::sync::Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -943,7 +942,6 @@ mod tests {
             ))),
             http,
             state_dir.clone(),
-            notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             std::sync::Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
@@ -1171,7 +1169,6 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
-        let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
         let (gateway_handle, server_presence) = crate::discord::presence::wire_shared_presence();
         let crate::discord::presence::PresenceCapability::Direct(server_handle) = &server_presence
         else {
@@ -1185,7 +1182,6 @@ mod tests {
             ))),
             std::sync::Arc::new(serenity::http::Http::new("fake")),
             state_dir.clone(),
-            notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             std::sync::Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),

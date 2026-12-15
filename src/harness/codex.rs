@@ -1,5 +1,5 @@
 //! Durable Codex delivery and MCP extension.
-use super::{AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput};
+use super::{AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput};
 use crate::{
     codex::{
         CodexBindingController, CodexEventQueue, CodexThreadId, ConsumerId, DeliveryToken,
@@ -38,7 +38,7 @@ impl HarnessConnection {
         )
     }
 }
-impl HarnessDelivery for CodexAdapter {
+impl HarnessProtocol for CodexAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
@@ -92,8 +92,6 @@ impl HarnessDelivery for CodexAdapter {
                 .map_err(HarnessError::source)
         })
     }
-}
-impl HarnessProtocol for CodexAdapter {
     fn resident_control(&self) -> bool {
         true
     }

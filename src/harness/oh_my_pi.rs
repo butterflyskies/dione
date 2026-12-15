@@ -1,6 +1,6 @@
 //! Oh My Pi event projection over the shared MCP writer.
 use super::{
-    AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
+    AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput,
     codex::ToolArgumentError,
     omp_session::{BindingId, OmpControl, SavedSessionId},
 };
@@ -110,7 +110,7 @@ impl HarnessConnection {
     }
 }
 
-impl HarnessDelivery for OhMyPiAdapter {
+impl HarnessProtocol for OhMyPiAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
@@ -126,9 +126,6 @@ impl HarnessDelivery for OhMyPiAdapter {
     fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-
-impl HarnessProtocol for OhMyPiAdapter {
     fn tools(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
