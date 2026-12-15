@@ -95,12 +95,12 @@ impl PreparedCi {
         tokio::select! {
             result = &mut serving => result?,
             () = cancel.cancelled() => {
-                // Slow or incomplete unauthenticated HTTP requests must not keep
-                // the listener alive indefinitely. Bridge-owned accepted work is
-                // drained separately by run(), even if its HTTP caller is dropped.
+                // Bound the listener join, not the lifetime of axum's detached
+                // connection tasks. They may retain sockets until runtime shutdown.
+                // Bridge-owned accepted work is drained separately by run().
                 match tokio::time::timeout(std::time::Duration::from_secs(5), &mut serving).await {
                     Ok(result) => result?,
-                    Err(_) => tracing::warn!("CI listener connection drain deadline exceeded"),
+                    Err(_) => tracing::warn!("CI listener join deadline exceeded"),
                 }
             }
         }
@@ -264,7 +264,7 @@ mod tests {
         let _ = server.await;
     }
     #[tokio::test]
-    async fn cancelled_listener_bounds_a_stalled_unauthenticated_connection() {
+    async fn cancelled_listener_bounds_join_wait_for_a_stalled_unauthenticated_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let f = crate::ci::bridge::tests::fixture(true).await;
         let runtime = Arc::new(PreparedCi {

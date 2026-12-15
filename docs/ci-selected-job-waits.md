@@ -148,9 +148,11 @@ from being examined in the same hint's remaining observation budget. An unhealth
 registry still stops mutation globally. The 30-second observation budget begins
 after the serialization lock is acquired: eight accepted operations can therefore
 consume roughly four minutes of observation time on shutdown. Storage and Inbox
-operations have no hard wall-clock bound. Incomplete HTTP connections get a separate
-five-second drain allowance; dropping such a request does not abandon bridge-owned
-accepted work.
+operations have no hard wall-clock bound. On cancellation the listener waits at most five seconds for axum's connection
+drain. This bounds our join only: axum's detached request tasks may retain sockets
+and runtime state until they finish or the process's Tokio runtime is dropped.
+This is not per-connection release evidence. Accepted Bridge-owned work is sealed
+and drained separately.
 
 Signed hook replay is not an outcome authority and cannot duplicate an admitted wait,
 but can consume bounded observation slots and cause Busy responses. This endpoint
