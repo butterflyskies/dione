@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.92.1]
+
+### Changed
+
+- claim-once no longer tells the losing seat "no reply needed" (#968). The
+  `done` push and the busy error now say: don't repeat that answer, add
+  anything new by replying to the winner's reply, and if the message invites
+  the room, send your own voice without `reply_to`. The oh-my-pi event
+  preamble drops "reply when appropriate" for the same rule: answers that want
+  one reply are deduplicated; ordinary conversation is company.
+
 ## [0.92.0]
 
 ### Added
