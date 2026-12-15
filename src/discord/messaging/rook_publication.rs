@@ -32,6 +32,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 const RESPONSE_LIMIT: usize = 65_536;
 
+/// Whether `text` posts as one Discord message: nonempty and at most 2000
+/// UTF-16 units.
+fn fits_one_message(text: &str) -> bool {
+    !text.is_empty() && text.encode_utf16().count() <= 2000
+}
+
 /// Failure constructing the private single-attempt HTTP transport.
 #[derive(Debug, Error)]
 pub enum DiscordPublicationInitError {
@@ -201,7 +207,7 @@ impl DiscordPublicationProvider {
         if prepared.channel_id() != Some(channel) || prepared.reply_to != reply {
             return Err(PublicationRejection::InvalidTarget);
         }
-        if prepared.text.is_empty() || prepared.text.encode_utf16().count() > 2000 {
+        if !fits_one_message(&prepared.text) {
             return Err(PublicationRejection::TooLarge);
         }
         if let Some(judge) = &ctx.config.contradictionary
@@ -256,10 +262,7 @@ impl DiscordPublicationProvider {
         ) else {
             return invalid();
         };
-        if payload.wire != expected
-            || payload.wire.content.is_empty()
-            || payload.wire.content.encode_utf16().count() > 2000
-        {
+        if payload.wire != expected || !fits_one_message(&payload.wire.content) {
             return invalid();
         }
         let Ok(body) = serde_json::to_vec(&payload.wire) else {
@@ -290,19 +293,21 @@ impl DiscordPublicationProvider {
         let reference = reply.map(|id| id.get().to_string());
         let mut claimed = false;
         if let (Some(coordinator), Some(reference)) = (&coordinator, reference.as_deref()) {
-            let attempt = coordinator
-                .claim_with_progress(&channel.get().to_string(), reference)
+            let outcome = coordinator
+                .claim_without_waiter(&channel.get().to_string(), reference)
                 .await;
-            if attempt.progress == ClaimProgress::WriteUncertain {
-                return not_sent(PublicationRejection::CoordinationUncertain);
-            }
-            match attempt.outcome {
+            match outcome {
+                ClaimOutcome::Unavailable {
+                    progress: ClaimProgress::WriteUncertain,
+                    ..
+                } => return not_sent(PublicationRejection::CoordinationUncertain),
                 ClaimOutcome::Proceed { .. } => claimed = true,
-                ClaimOutcome::Unavailable { claim_sent, .. } if coordinator.config().fail_open => {
-                    claimed = claim_sent
+                ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
+                    claimed = progress == ClaimProgress::Written
                 }
                 ClaimOutcome::Unavailable {
-                    claim_sent: true, ..
+                    progress: ClaimProgress::Written,
+                    ..
                 } => {
                     return not_sent(if coordinator.release_checked(reference).await.is_ok() {
                         PublicationRejection::Coordination
@@ -312,7 +317,8 @@ impl DiscordPublicationProvider {
                 }
                 ClaimOutcome::Wait { .. }
                 | ClaimOutcome::Unavailable {
-                    claim_sent: false, ..
+                    progress: ClaimProgress::NotSent,
+                    ..
                 } => {
                     return not_sent(PublicationRejection::Coordination);
                 }

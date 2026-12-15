@@ -40,10 +40,7 @@ use crate::{
 };
 use camino::Utf8Path;
 use serenity::model::id::{ChannelId, MessageId};
-use std::{
-    sync::Mutex as StdMutex,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -66,50 +63,7 @@ pub struct ReplyRequest {
     /// partial chunked delivery. This is internal retry context, not wire data.
     pub(crate) pending_diary_records: Vec<DiaryRecord>,
     /// Fence state active before `content`, retained across a partial retry.
-    pub(crate) fence_context: ReplyFenceContext,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct ReplyFenceContext(StdMutex<Option<FenceContext>>);
-
-impl ReplyFenceContext {
-    fn get(&self) -> Option<FenceContext> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn set(&self, context: Option<FenceContext>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = context;
-    }
-}
-
-impl Clone for ReplyFenceContext {
-    fn clone(&self) -> Self {
-        Self(StdMutex::new(self.get()))
-    }
-}
-
-impl PartialEq for ReplyFenceContext {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other) || self.get() == other.get()
-    }
-}
-
-impl Eq for ReplyFenceContext {}
-
-impl ReplyRequest {
-    pub(crate) fn fence_context(&self) -> Option<FenceContext> {
-        self.fence_context.get()
-    }
-
-    pub(crate) fn set_fence_context(&self, context: Option<FenceContext>) {
-        self.fence_context.set(context);
-    }
+    pub(crate) fence_context: Option<FenceContext>,
 }
 
 /// A held Slack reply: the sealed handle that names its thread, and the text.
@@ -171,7 +125,7 @@ impl HeldReply {
                 suppress_ping: request.suppress_ping,
                 suppress_embeds: request.suppress_embeds,
                 pending_diary_records: diary,
-                fence_context: ReplyFenceContext::default(),
+                fence_context: None,
             }),
             Self::Slack(request) => Self::Slack(SlackReplyRequest {
                 handle: request.handle.clone(),
@@ -183,12 +137,18 @@ impl HeldReply {
     }
 
     /// What a partial send left to deliver. Discord keeps the fence state the
-    /// attempt recorded, so the retry renders the remainder the same way.
-    fn with_remainder(&self, remainder: String, diary: Vec<DiaryRecord>) -> Self {
+    /// failure reported, so the retry renders the remainder the same way.
+    fn with_remainder(
+        &self,
+        remainder: String,
+        diary: Vec<DiaryRecord>,
+        fence: Option<FenceContext>,
+    ) -> Self {
         match self {
             Self::Discord(request) => Self::Discord(ReplyRequest {
                 content: remainder,
                 pending_diary_records: diary,
+                fence_context: fence,
                 ..request.clone()
             }),
             Self::Slack(_) => self.with_content(remainder, diary),
@@ -512,9 +472,11 @@ impl ConsentGate {
                     .unwrap_or_else(|| entry.payload.content().to_owned());
                 let cause = match failure {
                     HeldFailure::Deliver(DeliverError::Partial(failure)) => {
-                        let remainder_req = entry
-                            .payload
-                            .with_remainder(failure.remainder, failure.diary);
+                        let remainder_req = entry.payload.with_remainder(
+                            failure.remainder,
+                            failure.diary,
+                            failure.fence.map(|fence| *fence),
+                        );
                         queue.record_partial(
                             handle,
                             remainder_req,
@@ -612,8 +574,11 @@ impl ConsentGate {
                     queue.set_withdrawn_original(handle, original);
                     let cause = match failure {
                         HeldFailure::Deliver(DeliverError::Partial(failure)) => {
-                            let remainder_req =
-                                request.with_remainder(failure.remainder, failure.diary);
+                            let remainder_req = request.with_remainder(
+                                failure.remainder,
+                                failure.diary,
+                                failure.fence.map(|fence| *fence),
+                            );
                             queue.record_partial(
                                 handle,
                                 remainder_req,
@@ -639,7 +604,7 @@ impl ConsentGate {
                             failure.cause
                         }
                     };
-                    queue.refresh_deadline(handle, now.checked_add(ttl).unwrap_or(now));
+                    queue.refresh_deadline(handle, now + ttl);
                     drop(queue);
                     Err(RejectedHandle::SendFailed {
                         handle: handle.clone(),
@@ -890,7 +855,7 @@ mod tests {
             channel_id: ChannelId::new(42),
             content: content.into(),
             pending_diary_records: Vec::new(),
-            fence_context: ReplyFenceContext::default(),
+            fence_context: None,
             reply_to_message_id: Some(MessageId::new(7)),
             suppress_ping: true,
             suppress_embeds: true,
@@ -1479,12 +1444,11 @@ mod tests {
                 &request.content,
                 28,
                 ChunkMode::Paragraph,
-                request.fence_context(),
+                request.fence_context.clone(),
             )
             .expect("fenced chunks");
             if *calls == 1 {
                 let failed = &chunks[1];
-                request.set_fence_context(failed.incoming.clone());
                 Err(DeliverError::partial(
                     DeliveryCause::ChunkSend {
                         index: 1,
@@ -1493,6 +1457,7 @@ mod tests {
                     PostedMessages::new(MessageId::new(100), Vec::new()),
                     request.content[failed.source.start..].to_string(),
                     Vec::new(),
+                    failed.incoming.clone(),
                 ))
             } else {
                 *self.retry_rendered.lock().unwrap() =
@@ -1518,6 +1483,7 @@ mod tests {
                     self.diary_records
                         .clone()
                         .unwrap_or_else(|| request.pending_diary_records.clone()),
+                    None,
                 ))
             } else {
                 Ok(vec![MessageId::new(101)])
@@ -1658,7 +1624,7 @@ mod tests {
 
         let requests = deliver.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests[1].fence_context().is_some());
+        assert!(requests[1].fence_context.is_some());
         let rendered = deliver.retry_rendered.lock().unwrap();
         assert!(
             rendered
@@ -1975,6 +1941,7 @@ mod tests {
                     PostedMessages::new(MessageId::new(100), vec![]),
                     "second third".into(),
                     request.pending_diary_records.clone(),
+                    None,
                 )),
                 2 => Err(DeliverError::total(cause)),
                 3 => Err(DeliverError::partial(
@@ -1982,6 +1949,7 @@ mod tests {
                     PostedMessages::new(MessageId::new(101), vec![]),
                     "third".into(),
                     request.pending_diary_records.clone(),
+                    None,
                 )),
                 4 => Ok(vec![MessageId::new(102)]),
                 _ => panic!("unexpected retry"),

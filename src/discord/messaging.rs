@@ -6,9 +6,9 @@ mod rook_publication;
 pub(crate) mod search;
 mod types;
 use crate::{
-    config::{ChunkMode, DmPolicy, LoadedConfig},
+    config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig},
     contradictionary::{Action, AutoRewrite, AutoRewritten},
-    coordination::{ClaimOutcome, Coordinator},
+    coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     discord::{chunk, chunk_preserving_fences_with_context, events::NotificationEvent},
     evidence::{
         SentexHandles, SentexRole, append_markers, has_terminal_sentex_syntax, locator_metadata,
@@ -849,21 +849,16 @@ async fn channel_coordinator(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
 ) -> Option<(&str, &Coordinator)> {
-    let policy = match ctx.config.channel_policy(channel_id.get()) {
-        Some(policy) => policy,
-        None => {
-            let parent = ctx
-                .state
-                .read()
-                .await
-                .thread_parents
-                .get(&channel_id.get())
-                .copied()
-                .flatten()?;
-            ctx.config.channel_policy(parent)?
-        }
-    };
-    let name = policy.coordinate.as_deref()?;
+    let parent = ctx
+        .state
+        .read()
+        .await
+        .thread_parents
+        .get(&channel_id.get())
+        .copied()
+        .flatten();
+    let gate = crate::gate::gate_channel(&ctx.config, channel_id.get(), parent);
+    let name = ctx.config.channel_policy(gate)?.coordinate.as_deref()?;
     ctx.config
         .coordinators
         .get(name)
@@ -908,21 +903,21 @@ async fn coordinate_reply(
     let mid = message_id.get().to_string();
     match coordinator.claim(&channel_id.get().to_string(), &mid).await {
         ClaimOutcome::Proceed { .. } => Ok(true),
-        ClaimOutcome::Unavailable { reason, claim_sent } if coordinator.config().fail_open => {
+        ClaimOutcome::Unavailable { reason, progress } if coordinator.config().fail_open => {
             tracing::warn!(
                 channel = %channel_id,
                 coordinator = %name,
                 %reason,
-                claim_sent,
+                ?progress,
                 "claim-once unavailable; failing open and replying"
             );
-            Ok(claim_sent)
+            Ok(progress == ClaimProgress::Written)
         }
-        ClaimOutcome::Unavailable { reason, claim_sent } => {
+        ClaimOutcome::Unavailable { reason, progress } => {
             // The refused reply will not go out; do not leave a claim the
             // server may have recorded to run out its lease.
-            if claim_sent {
-                release_reply_claim(ctx, channel_id, message_id).await;
+            if progress == ClaimProgress::Written {
+                report_claim(ctx, channel_id, message_id, ClaimReport::Release).await;
             }
             Err(MessagingErrorKind::CoordinationUnavailable(reason).into())
         }
@@ -940,37 +935,38 @@ async fn coordinate_reply(
     }
 }
 
-/// Report a successful reply back to the coordinator so waiters are released.
-/// Fire-and-forget: the report runs in a background task, so a slow or
-/// blackholed server never delays the reply; failures only log inside the
-/// client.
-async fn report_reply_done(
+/// How a claimed reply ended, as reported to the coordinator.
+enum ClaimReport {
+    /// The reply posted, first as this message: waiters are released.
+    Done(MessageId),
+    /// The reply did not go out: the next seat in line is promoted now
+    /// rather than at lease expiry.
+    Release,
+}
+
+/// Report how a claimed reply ended. Fire-and-forget: the report runs in a
+/// background task, so a slow or blackholed server never delays the reply;
+/// failures only log inside the client.
+async fn report_claim(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
     message_id: MessageId,
-    reply_id: MessageId,
+    report: ClaimReport,
 ) {
     let Some((_name, coordinator)) = channel_coordinator(ctx, channel_id).await else {
         return;
     };
     let coordinator = coordinator.clone();
+    let message_id = message_id.get().to_string();
     tokio::spawn(async move {
-        coordinator
-            .done(&message_id.get().to_string(), &reply_id.get().to_string())
-            .await;
-    });
-}
-
-/// Step aside on a claimed `message_id` whose reply did not go out, so the
-/// next seat in line is promoted now rather than at lease expiry.
-/// Fire-and-forget, like [`report_reply_done`].
-async fn release_reply_claim(ctx: &MessagingCtx, channel_id: ChannelId, message_id: MessageId) {
-    let Some((_name, coordinator)) = channel_coordinator(ctx, channel_id).await else {
-        return;
-    };
-    let coordinator = coordinator.clone();
-    tokio::spawn(async move {
-        coordinator.release(&message_id.get().to_string()).await;
+        match report {
+            ClaimReport::Done(reply_id) => {
+                coordinator
+                    .done(&message_id, &reply_id.get().to_string())
+                    .await
+            }
+            ClaimReport::Release => coordinator.release(&message_id).await,
+        }
     });
 }
 
@@ -1038,7 +1034,7 @@ async fn deliver_prepared_text(
         suppress_ping: options.suppress_ping.suppressed(),
         suppress_embeds: options.suppress_embeds.suppressed(),
         pending_diary_records,
-        fence_context: Default::default(),
+        fence_context: None,
     };
 
     if let Some(ref judge) = ctx.config.contradictionary
@@ -1067,10 +1063,11 @@ async fn deliver_prepared_text(
     match deliver_reply(ctx, &request).await {
         Ok(sent_ids) => {
             if let Some(ref_id) = claimed {
-                match sent_ids.first() {
-                    Some(reply_id) => report_reply_done(ctx, channel_id, ref_id, *reply_id).await,
-                    None => release_reply_claim(ctx, channel_id, ref_id).await,
-                }
+                let report = match sent_ids.first() {
+                    Some(reply_id) => ClaimReport::Done(*reply_id),
+                    None => ClaimReport::Release,
+                };
+                report_claim(ctx, channel_id, ref_id, report).await;
             }
             let locators = if ctx.config.delivery.evidence_markers_enabled {
                 parse_sentex_locators(&content)
@@ -1084,13 +1081,14 @@ async fn deliver_prepared_text(
         }
         Err(DeliverError::Total(failure)) => {
             if let Some(ref_id) = claimed {
-                release_reply_claim(ctx, channel_id, ref_id).await;
+                report_claim(ctx, channel_id, ref_id, ClaimReport::Release).await;
             }
             Err(MessagingErrorKind::Delivery(failure.cause).into())
         }
         Err(DeliverError::Partial(failure)) => {
             if let Some(ref_id) = claimed {
-                report_reply_done(ctx, channel_id, ref_id, failure.sent.first()).await;
+                let report = ClaimReport::Done(failure.sent.first());
+                report_claim(ctx, channel_id, ref_id, report).await;
             }
             ctx.consent()
                 .record(due(failure.diary, Landed::PartAbandoned))
@@ -1110,18 +1108,20 @@ fn validate_evidence_chunking(config: &LoadedConfig, content: &str) -> Result<()
     if parse_sentex_locators(content).is_empty() {
         return Ok(());
     }
-    let limit = config.delivery.text_chunk_limit;
-    let mode = config.delivery.chunk_mode;
-    let effective_mode = if limit == 0 {
-        ChunkMode::Paragraph
-    } else {
-        mode
-    };
-    let effective_limit = if limit == 0 { 2000 } else { limit };
-    if chunk(content, effective_limit, effective_mode).len() > 1 {
+    let (limit, mode) = effective_chunking(&config.delivery);
+    if chunk(content, limit, mode).len() > 1 {
         return Err(MessagingErrorKind::SentexRequiresSingleMessage.into());
     }
     Ok(())
+}
+
+/// The chunk limit and mode a send uses: a `text_chunk_limit` of 0 means
+/// 2000 bytes in paragraph mode.
+pub(crate) fn effective_chunking(delivery: &DeliveryConfig) -> (usize, ChunkMode) {
+    match delivery.text_chunk_limit {
+        0 => (2000, ChunkMode::Paragraph),
+        limit => (limit, delivery.chunk_mode),
+    }
 }
 
 /// Apply the contradictionary's `auto` rewrites to outbound `content`.
@@ -1189,25 +1189,12 @@ async fn deliver_reply(
     // Fire typing indicator now that we've committed to sending a reply.
     let _ = ctx.http.broadcast_typing(ch).await;
 
-    let limit = ctx.config.delivery.text_chunk_limit;
-    let mode = ctx.config.delivery.chunk_mode;
+    let (limit, mode) = effective_chunking(&ctx.config.delivery);
     let reply_mode = ctx.config.delivery.reply_to_mode;
 
-    // Determine chunk mode default.
-    let effective_mode = if limit == 0 {
-        ChunkMode::Paragraph
-    } else {
-        mode
-    };
-    let effective_limit = if limit == 0 { 2000 } else { limit };
-
-    let chunks = chunk_preserving_fences_with_context(
-        content,
-        effective_limit,
-        effective_mode,
-        request.fence_context(),
-    )
-    .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
+    let chunks =
+        chunk_preserving_fences_with_context(content, limit, mode, request.fence_context.clone())
+            .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
     let mut sent_ids: Vec<MessageId> = Vec::new();
     let mut first_msg_id: Option<MessageId> = None;
     let mut bot_author: Option<(UserId, BotDisplayName)> = None;
@@ -1267,15 +1254,13 @@ async fn deliver_reply(
                 };
                 let mut ids = sent_ids.into_iter();
                 return Err(match ids.next() {
-                    Some(first) => {
-                        request.set_fence_context(chunks[i].incoming.clone());
-                        DeliverError::partial(
-                            cause,
-                            PostedMessages::new(first, ids.collect()),
-                            content[chunks[i].source.start..].to_owned(),
-                            pending_diary_records,
-                        )
-                    }
+                    Some(first) => DeliverError::partial(
+                        cause,
+                        PostedMessages::new(first, ids.collect()),
+                        content[chunks[i].source.start..].to_owned(),
+                        pending_diary_records,
+                        chunks[i].incoming.clone(),
+                    ),
                     None => DeliverError::total_with_diary(
                         cause,
                         if request.pending_diary_records.is_empty() {
@@ -5361,14 +5346,20 @@ mod tests {
         });
         let ctx = messaging_ctx(coordinated_config(&addr, 111));
         let started = std::time::Instant::now();
-        report_reply_done(
+        report_claim(
             &ctx,
             ChannelId::new(42),
             MessageId::new(7),
-            MessageId::new(99),
+            ClaimReport::Done(MessageId::new(99)),
         )
         .await;
-        release_reply_claim(&ctx, ChannelId::new(42), MessageId::new(8)).await;
+        report_claim(
+            &ctx,
+            ChannelId::new(42),
+            MessageId::new(8),
+            ClaimReport::Release,
+        )
+        .await;
         assert!(
             started.elapsed() < std::time::Duration::from_millis(500),
             "done/release must not wait on the server: took {:?}",
@@ -5652,11 +5643,11 @@ mod tests {
             "wait must name who is ahead: {err}"
         );
 
-        report_reply_done(
+        report_claim(
             &ctx_a,
             ChannelId::new(42),
             MessageId::new(7),
-            MessageId::new(99),
+            ClaimReport::Done(MessageId::new(99)),
         )
         .await;
         assert!(
