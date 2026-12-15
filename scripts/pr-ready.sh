@@ -37,7 +37,7 @@ if ! python3 -c 'import sys; print(sys.version); sys.exit(0 if sys.version_info 
   exit 1
 fi
 
-EVENT_NAME=pull_request PR_BASE=$base_commit PR_HEAD=$head_commit \
+EVENT_NAME=pull_request PR_BASE=$base_commit PR_BASE_REF=main PR_HEAD=$head_commit \
   sh .forgejo/scripts/release-hygiene.sh
 
 cargo fmt --all -- --check

@@ -48,11 +48,12 @@ package_version() {
   git show "$1:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1
 }
 # Entry lines of the `## [Unreleased]` section: every non-blank line after that
-# heading up to the next `## [` heading, other than `###` subheadings.
+# heading up to the next `## [` heading, other than `###` subheadings, with
+# trailing whitespace dropped so that whitespace alone is never a new entry.
 unreleased_entries() {
   git show "$1:CHANGELOG.md" 2>/dev/null | awk '
     /^## \[/ { inside = ($0 == "## [Unreleased]"); next }
-    inside && NF && !/^#/ { print }
+    inside && NF && !/^#/ { sub(/[ \t]+$/, ""); print }
   '
 }
 unreleased_headings() {

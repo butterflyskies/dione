@@ -241,8 +241,10 @@ if [ "${unchanged_version}" = true ]; then
         echo "cannot find the commit that set Dione ${version}; not reconciling ${tag}" >&2
         exit 1
     fi
-    if ! git diff --quiet "${release_commit}" "${actual_commit}" -- src Cargo.lock; then
-        echo "src/ or Cargo.lock changed since ${release_commit} set Dione ${version}; refusing to tag later code as ${tag}. Re-run the release commit's own workflow run instead." >&2
+    # Everything that decides what the release binary is: source, dependencies,
+    # build profiles and the toolchain.
+    if ! git diff --quiet "${release_commit}" "${actual_commit}" -- src Cargo.lock Cargo.toml rust-toolchain.toml; then
+        echo "src/, Cargo.lock, Cargo.toml or rust-toolchain.toml changed since ${release_commit} set Dione ${version}; refusing to tag later code as ${tag}. Re-run the release commit's own workflow run instead." >&2
         exit 1
     fi
     echo "Dione version is unchanged at ${version}; reconciling its missing release tag"

@@ -1689,6 +1689,17 @@ fn release_prs_into_main_move_unreleased_and_feature_prs_leave_the_version() {
     let subheading_only = commit_fixture(root, "subheading only");
     let output = run_release_hygiene_into_main(root, &feature, &subheading_only);
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    checkout("whitespace-only", &feature);
+    fs::write(root.join("src/lib.rs"), "pub fn whitespace() {}\n").expect("source must be written");
+    changelog("# Changelog\n\n## [Unreleased]\n\n- Feature. \t\n\n## [0.1.0]\n\nInitial.\n");
+    let whitespace_only = commit_fixture(root, "trailing whitespace only");
+    assert_eq!(
+        run_release_hygiene_into_main(root, &feature, &whitespace_only)
+            .status
+            .code(),
+        Some(1),
+        "trailing whitespace on an existing entry is not a new entry"
+    );
     checkout("deletion-only", &feature);
     fs::write(root.join("src/lib.rs"), "pub fn deletion() {}\n").expect("source must be written");
     changelog("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\nInitial.\n");
