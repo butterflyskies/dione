@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.92.3-claude-shutdown.1]
+
+### Fixed
+
+- Claude resident inbox shutdown waits for accepted durable operations after
+  joining the delivery pump, including when the pump fails. Ingress must finish
+  before shutdown; canceling shutdown does not promise quiescence.
+
 ## [0.92.2]
 
 ### Fixed

@@ -77,6 +77,7 @@ pub(crate) struct ClaudeAdmission {
     stopped: CancellationToken,
 }
 pub(crate) struct RunningClaudeInbox {
+    queue: Queue,
     stopped: CancellationToken,
     pump: JoinHandle<Result<(), ClaudeInboxError>>,
 }
@@ -132,6 +133,7 @@ impl ClaudeInbox {
         process_shutdown: CancellationToken,
     ) -> RunningClaudeInbox {
         let stopped = self.link.stopped.clone();
+        let queue = self.queue.clone();
         let pump = Pump {
             controller: self.queue.binding_controller(),
             resident: self.resident,
@@ -153,14 +155,23 @@ impl ClaudeInbox {
             }
             result
         });
-        RunningClaudeInbox { stopped, pump }
+        RunningClaudeInbox {
+            queue,
+            stopped,
+            pump,
+        }
     }
 }
 
 impl RunningClaudeInbox {
+    /// Stops the pump and drains accepted durable work, including on failure.
+    /// Ingress must finish first; the stopped token is not an atomic admission seal.
+    /// Canceling this future does not promise quiescence or release other queue owners.
     pub(crate) async fn shutdown(self) -> Result<(), ClaudeInboxError> {
         self.stopped.cancel();
-        self.pump.await.map_err(ClaudeInboxError::Worker)?
+        let result = self.pump.await.map_err(ClaudeInboxError::Worker);
+        self.queue.drain_owned().await;
+        result?
     }
 }
 
