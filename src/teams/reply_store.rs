@@ -4,6 +4,7 @@ use super::{ActivityId, ActorId, ApplicationId, BotId, ConversationId, TenantId}
 #[cfg(test)]
 pub(super) use crate::private_dir::PersistFailure;
 use crate::{
+    owned_lane::OwnedLane,
     private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind},
     teams::{
         AdmissionPolicy, AuthenticatedConversationReference, AuthenticatedTeamsEnvelope,
@@ -189,9 +190,6 @@ pub enum ReplyStoreErrorKind {
     /// A persisted service URL could not be parsed.
     #[error("invalid stored Teams service URL")]
     ServiceUrl(#[source] url::ParseError),
-    /// The bounded offload semaphore was closed.
-    #[error("reply store offload closed")]
-    OffloadClosed(#[source] tokio::sync::AcquireError),
     /// The offload task panicked or was cancelled.
     #[error("reply store offload task failed")]
     Task(#[source] tokio::task::JoinError),
@@ -264,12 +262,14 @@ pub(crate) struct TeamsReplyStore {
     policy: AdmissionPolicy,
 }
 
-/// A single bounded offload lane for the file-backed authority registry. Once
-/// an operation starts, caller cancellation does not cancel its disk commit.
+/// A single owned lane for the file-backed authority registry. Once an
+/// operation starts, caller cancellation does not cancel its disk commit.
 #[derive(Clone)]
 pub(crate) struct AsyncTeamsReplyStore {
+    // The lane orders operations; this lock is uncontended and is kept so a
+    // panicking operation poisons the store.
     inner: Arc<Mutex<TeamsReplyStore>>,
-    io_slot: Arc<tokio::sync::Semaphore>,
+    lane: OwnedLane<()>,
 }
 
 impl AsyncTeamsReplyStore {
@@ -293,7 +293,7 @@ impl AsyncTeamsReplyStore {
             .map_err(join_error)??;
         Ok(Self {
             inner: Arc::new(Mutex::new(store)),
-            io_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            lane: OwnedLane::new(()),
         })
     }
 
@@ -343,24 +343,16 @@ impl AsyncTeamsReplyStore {
         &self,
         operation: impl FnOnce(&mut TeamsReplyStore) -> Result<T, ReplyStoreError> + Send + 'static,
     ) -> Result<T, ReplyStoreError> {
-        let permit = self
-            .io_slot
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|source| ReplyStoreError {
-                kind: ReplyStoreErrorKind::OffloadClosed(source),
-            })?;
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mut store = inner.lock().map_err(|_| ReplyStoreError {
-                kind: ReplyStoreErrorKind::LockPoisoned,
-            })?;
-            operation(&mut store)
-        })
-        .await
-        .map_err(join_error)?
+        self.lane
+            .run(move |_| {
+                let mut store = inner.lock().map_err(|_| ReplyStoreError {
+                    kind: ReplyStoreErrorKind::LockPoisoned,
+                })?;
+                operation(&mut store)
+            })
+            .await
+            .map_err(join_error)?
     }
 }
 
@@ -725,7 +717,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offload_failures_preserve_task_and_semaphore_causes() {
+    async fn offload_failures_preserve_task_and_poison_causes() {
         let temp = TempDir::new().unwrap();
         let store = AsyncTeamsReplyStore::load(&state_dir(&temp), policy())
             .await
@@ -738,14 +730,6 @@ mod tests {
         assert!(matches!(error.kind, ReplyStoreErrorKind::Task(source) if source.is_panic()));
         let poisoned = store.run(|_| Ok(())).await.unwrap_err();
         assert!(matches!(poisoned.kind, ReplyStoreErrorKind::LockPoisoned));
-        let temp = TempDir::new().unwrap();
-        let healthy = AsyncTeamsReplyStore::load(&state_dir(&temp), policy())
-            .await
-            .unwrap();
-        assert!(healthy.run(|_| Ok(())).await.is_ok());
-        healthy.io_slot.close();
-        let closed = healthy.run(|_| Ok(())).await.unwrap_err();
-        assert!(matches!(closed.kind, ReplyStoreErrorKind::OffloadClosed(_)));
     }
 
     #[test]

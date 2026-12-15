@@ -634,7 +634,6 @@ impl From<ReplyStoreError> for TeamsRuntimeError {
             other @ ReplyStoreError {
                 kind:
                     ReplyStoreErrorKind::ServiceUrl(_)
-                    | ReplyStoreErrorKind::OffloadClosed(_)
                     | ReplyStoreErrorKind::LockPoisoned
                     | ReplyStoreErrorKind::Owned(_)
                     | ReplyStoreErrorKind::Io(_)

@@ -174,7 +174,8 @@ where
     }
     runtime
         .with_store(move |store| {
-            // The disk writer, not its cancellable async waiter, owns this permit.
+            // Once the store lane accepts this transaction, the disk writer,
+            // not its cancellable async waiter, owns this permit.
             let _publication = publication;
             operation(store)
         })

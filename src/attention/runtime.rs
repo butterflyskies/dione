@@ -22,6 +22,7 @@ use crate::{
     },
     ingress_ledger::SourceDeliveryFailure,
     no_rly::consent::ConsentGate,
+    owned_lane::OwnedLane,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,6 +63,9 @@ pub struct AttentionHealth {
 pub struct AttentionRuntime {
     pub resolver: SourceResolver,
     authority_module: crate::core::ModuleInstanceId,
+    // The lane orders transactions. The store keeps its own lock so the
+    // delivery guard can probe it without waiting and a panic poisons it.
+    store_lane: OwnedLane<()>,
     store: Mutex<Result<AttentionStore, Arc<AttentionInitializationError>>>,
     health: Mutex<AttentionHealth>,
     health_dirty: AtomicBool,
@@ -174,6 +178,7 @@ impl AttentionRuntime {
         Self {
             authority_module,
             resolver,
+            store_lane: OwnedLane::new(()),
             store: Mutex::new(store),
             health: Mutex::new(health),
             health_dirty: AtomicBool::new(true),
@@ -210,24 +215,25 @@ impl AttentionRuntime {
         F: FnOnce(&mut AttentionStore) -> Result<R, E> + Send + 'static,
     {
         let runtime = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = runtime
-                .store
-                .lock()
-                .map_err(|_| AttentionStoreAccessError {
-                    kind: AttentionStoreAccessErrorKind::LockPoisoned,
+        self.store_lane
+            .run(move |_| {
+                let mut guard = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| AttentionStoreAccessError {
+                        kind: AttentionStoreAccessErrorKind::LockPoisoned,
+                    })?;
+                let store = guard.as_mut().map_err(|error| AttentionStoreAccessError {
+                    kind: AttentionStoreAccessErrorKind::Initialization(Arc::clone(error)),
                 })?;
-            let store = guard.as_mut().map_err(|error| AttentionStoreAccessError {
-                kind: AttentionStoreAccessErrorKind::Initialization(Arc::clone(error)),
-            })?;
-            operation(store).map_err(|error| AttentionStoreAccessError {
-                kind: AttentionStoreAccessErrorKind::Operation(error),
+                operation(store).map_err(|error| AttentionStoreAccessError {
+                    kind: AttentionStoreAccessErrorKind::Operation(error),
+                })
             })
-        })
-        .await
-        .map_err(|error| AttentionStoreAccessError {
-            kind: AttentionStoreAccessErrorKind::Worker(error),
-        })?
+            .await
+            .map_err(|error| AttentionStoreAccessError {
+                kind: AttentionStoreAccessErrorKind::Worker(error),
+            })?
     }
 
     /// Persists dirty health state off the async worker and reports persistence failure.
@@ -566,8 +572,9 @@ impl AttentionRuntime {
                 let mut finalized = record.clone();
                 match self
                     .with_store(move |store| {
-                        // Move the publication guard into the blocking transaction: cancelling
-                        // its async waiter must not release authority while fsync is running.
+                        // Move the publication guard into the blocking transaction: once the
+                        // store lane accepts it, cancelling its async waiter must not release
+                        // authority while fsync is running.
                         let _publication = publication;
                         if cancelled.is_cancelled() || !runtime.export_current(&finalized) {
                             finalized.actual = Admission::Ordinary;

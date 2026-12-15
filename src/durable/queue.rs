@@ -8,7 +8,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{QueueSnapshot, store::PersistFailure};
-use crate::delivery::Admission as PlatformAdmission;
+use crate::{delivery::Admission as PlatformAdmission, owned_lane::OwnedLane};
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -17,7 +17,7 @@ use std::{hash::Hash, sync::Arc, time::Duration};
 #[cfg(test)]
 use tokio::sync::oneshot;
 use tokio::{
-    sync::{Mutex, Notify, watch},
+    sync::{Notify, watch},
     task::{JoinError, spawn_blocking},
     time::{Instant, timeout},
 };
@@ -48,7 +48,7 @@ struct BindingGate {
 }
 /// One generic queue owner serializes durable transitions and accepted operations.
 pub struct DurableQueue<P, K> {
-    store: Arc<Mutex<DurableStore<P, K>>>,
+    store: OwnedLane<DurableStore<P, K>>,
     changed: Arc<Notify>,
     #[cfg(test)]
     completion_gate: Arc<StdMutex<Option<CompletionGate>>>,
@@ -60,7 +60,7 @@ pub struct DurableQueue<P, K> {
 impl<P, K> Clone for DurableQueue<P, K> {
     fn clone(&self) -> Self {
         Self {
-            store: Arc::clone(&self.store),
+            store: self.store.clone(),
             changed: Arc::clone(&self.changed),
             #[cfg(test)]
             completion_gate: Arc::clone(&self.completion_gate),
@@ -132,7 +132,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     ) -> Result<Self, QueueError> {
         let store = DurableStore::load(directory, codec, options)?;
         Ok(Self {
-            store: Arc::new(Mutex::new(store)),
+            store: OwnedLane::new(store),
             changed: Arc::new(Notify::new()),
             #[cfg(test)]
             completion_gate: Arc::new(StdMutex::new(None)),
@@ -157,31 +157,32 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
         operation: impl FnOnce(&mut DurableStore<P, K>) -> R + Send + 'static,
         wakes: impl FnOnce(&R) -> bool + Send + 'static,
     ) -> Result<R, JoinError> {
-        let mut store = Arc::clone(&self.store).lock_owned().await;
         let changed = Arc::clone(&self.changed);
         #[cfg(test)]
-        let gate = self
-            .completion_gate
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
-        spawn_blocking(move || {
-            let result = operation(&mut store);
-            if wakes(&result) {
-                changed.notify_waiters();
-            }
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                let _ = gate.reached.send(());
-                let _ = gate.release.blocking_recv();
-                assert!(
-                    !gate.lose_response,
-                    "injected owned-operation response loss"
-                );
-            }
-            result
-        })
-        .await
+        let completion_gate = Arc::clone(&self.completion_gate);
+        self.store
+            .run(move |store| {
+                #[cfg(test)]
+                let gate = completion_gate
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take();
+                let result = operation(store);
+                if wakes(&result) {
+                    changed.notify_waiters();
+                }
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.reached.send(());
+                    let _ = gate.release.blocking_recv();
+                    assert!(
+                        !gate.lose_response,
+                        "injected owned-operation response loss"
+                    );
+                }
+                result
+            })
+            .await
     }
     fn now(&self) -> DateTime<Utc> {
         #[cfg(test)]
@@ -196,7 +197,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     }
     /// Waits until previously accepted operations release ownership.
     pub async fn drain_owned(&self) {
-        drop(self.store.lock().await);
+        self.store.drain().await;
     }
     #[cfg(test)]
     /// Inserts a prevalidated test payload through the production preparation path.

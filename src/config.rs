@@ -5,6 +5,7 @@ use crate::{
     contradictionary::{Contradictionary, ContradictionaryConfig, Entry, load_sidecar_entries},
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
+    owned_lane::OwnedLane,
     periapsis::{
         BlankConstructName, BodyName, ConstructName, TimeoutNotice, TimeoutNoticeError,
         TurnTimeout, TurnTimeoutError,
@@ -2371,7 +2372,8 @@ pub struct ConfigMutationOutcome {
 /// around this lock. Process-global rather than per-instance because runtime
 /// values are transient handles to the one process-scoped pipeline — a
 /// per-instance lock would serialize nothing.
-static CONFIG_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CONFIG_WRITER: std::sync::LazyLock<OwnedLane<()>> =
+    std::sync::LazyLock::new(|| OwnedLane::new(()));
 
 /// Serialize durable attention admission with the canonical config publication.
 /// Callers must perform network work before acquiring this guard.
@@ -2435,18 +2437,12 @@ impl ConfigRuntime {
     /// disk read and held across the publish. File I/O runs on the blocking
     /// pool so fsync stalls never park the async runtime.
     pub async fn reload(&self) -> (LoadedConfig, Option<String>) {
-        let state_dir = self.state_dir.clone();
-        let task = tokio::spawn(async move {
-            // The spawned owner, not its caller, holds the writer. Dropping a
-            // request future detaches this task but cannot release the writer
-            // while its non-cancellable blocking operation is still running.
-            let _writer = CONFIG_WRITER.lock().await;
-            let runtime = Self::new(state_dir);
-            tokio::task::spawn_blocking(move || runtime.reload_locked()).await
-        });
-        match task.await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) | Err(e) => {
+        let runtime = Self::new(self.state_dir.clone());
+        // Once the writer is taken, the blocking reload owns it: dropping the
+        // caller cannot release the writer before the reload finishes.
+        match CONFIG_WRITER.run(move |_| runtime.reload_locked()).await {
+            Ok(result) => result,
+            Err(e) => {
                 tracing::error!(error = %e, "config reload task failed to run");
                 let cached = (**CONFIG.borrow()).clone();
                 (
@@ -2732,12 +2728,12 @@ impl ConfigRuntime {
         F: FnOnce(&mut ConfigStore) -> Result<(), BoxError> + Send + 'static,
     {
         let state_dir = self.state_dir.clone();
-        let task = tokio::spawn(async move {
-            // Cancellation safety is ownership, not caller discipline: this
-            // task owns the writer until every blocking effect and publish is
-            // complete, even if the request awaiting it is dropped.
-            let _writer = CONFIG_WRITER.lock().await;
-            tokio::task::spawn_blocking(move || {
+        // Cancellation safety is ownership, not caller discipline: once the
+        // writer is taken, the blocking mutation owns it until every effect
+        // and publish is complete, even if the caller is dropped. A caller
+        // dropped while it waits for the writer changes nothing.
+        CONFIG_WRITER
+            .run(move |_| {
                 let config_path = config_path(&state_dir);
                 let mut editor = ConfigStore::load_blocking(&state_dir)?;
                 edit(&mut editor)?;
@@ -2783,9 +2779,6 @@ impl ConfigRuntime {
             })
             .await
             .map_err(|error| -> BoxError { Box::new(error) })?
-        });
-
-        task.await.map_err(|e| -> BoxError { Box::new(e) })?
     }
 }
 
@@ -3598,6 +3591,42 @@ mod tests {
         let disk = fs::read_to_string(state_dir.join("config.toml").as_std_path()).unwrap();
         let parsed: Config = toml::from_str(&disk).unwrap();
         assert_eq!(parsed.access.allow_from, vec!["111", "222"]);
+    }
+
+    #[test]
+    fn mutation_dropped_before_it_takes_the_writer_does_not_apply() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        fs::write(state_dir.join("config.toml").as_std_path(), b"").unwrap();
+        let runtime = Arc::new(ConfigRuntime::new(state_dir.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        rt.block_on(async {
+            let held = CONFIG_WRITER.lock().await;
+            let waiting = tokio::spawn({
+                let runtime = Arc::clone(&runtime);
+                async move {
+                    runtime
+                        .mutate(|editor| editor.add_to_allow_from("111"))
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            waiting.abort();
+            assert!(waiting.await.unwrap_err().is_cancelled());
+            drop(held);
+            runtime
+                .mutate(|editor| editor.add_to_allow_from("222"))
+                .await
+                .expect("later mutation");
+        });
+
+        let disk = fs::read_to_string(state_dir.join("config.toml").as_std_path()).unwrap();
+        let parsed: Config = toml::from_str(&disk).unwrap();
+        assert_eq!(parsed.access.allow_from, vec!["222"]);
     }
 
     /// Once rename succeeds, a directory-fsync failure is
