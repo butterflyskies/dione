@@ -18,6 +18,7 @@
 //!   not names, pronouns, or avatars.
 
 use crate::discord::verified_action::{EventBinding as VerifiedEventBinding, EventContext};
+use crate::http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429};
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use std::{
     collections::{HashMap, VecDeque},
@@ -359,10 +360,7 @@ impl Default for PkResolver {
 const CACHE_CAP: usize = 500;
 
 const OFFICIAL_PK_ORIGIN: &str = "https://api.pluralkit.me";
-const MAX_VERIFIED_RESPONSE_BYTES: usize = 64 * 1024;
-
-/// Maximum Retry-After delay we'll honour from PK (seconds).
-const MAX_RETRY_AFTER_SECS: f64 = 30.0;
+const MAX_VERIFIED_RESPONSE_BYTES: u64 = 64 * 1024;
 
 fn map_reqwest_error(error: reqwest::Error) -> PkResolveError {
     if error.is_timeout() {
@@ -370,20 +368,6 @@ fn map_reqwest_error(error: reqwest::Error) -> PkResolveError {
     } else {
         PkResolveError::HttpError(error.to_string())
     }
-}
-
-fn retry_delay(response: &reqwest::Response, attempt: u32) -> Duration {
-    response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map(|value| Duration::from_secs_f64(value.min(MAX_RETRY_AFTER_SECS)))
-        .unwrap_or_else(|| {
-            let exponent = 2u64.checked_pow(attempt).unwrap_or(u64::MAX);
-            Duration::from_millis(100u64.saturating_mul(exponent).min(30_000))
-        })
 }
 
 fn verified_facts_from_response(
@@ -518,10 +502,7 @@ impl PkResolver {
             return Err("cache_ttl must be <= 1 hour".into());
         }
 
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
+        let client = bounded_client_builder(config.request_timeout)
             .user_agent(
                 "dione/0.33 (Discord MCP gateway; +https://github.com/butterflyskies/dione)",
             )
@@ -635,43 +616,32 @@ impl PkResolver {
             message_id.get()
         );
 
-        for attempt in 0..=self.config.max_retries {
-            let response = self
-                .client
-                .get(&url)
-                .send()
+        let response = send_retrying_429(
+            || self.client.get(&url),
+            self.config.max_retries.saturating_add(1),
+        )
+        .await
+        .map_err(map_reqwest_error)?;
+        let status = response.status();
+        if status.is_success() {
+            let body = read_capped(response, MAX_VERIFIED_RESPONSE_BYTES)
                 .await
-                .map_err(map_reqwest_error)?;
-            let status = response.status();
-            if status.is_success() {
-                let mut response = response;
-                let mut body = Vec::new();
-                while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
-                    if body.len().saturating_add(chunk.len()) > MAX_VERIFIED_RESPONSE_BYTES {
-                        return Err(PkResolveError::InvalidResponse(
-                            "response body exceeds 64 KiB".to_string(),
-                        ));
+                .map_err(|error| match error {
+                    CappedReadError::TooLarge { .. } => {
+                        PkResolveError::InvalidResponse("response body exceeds 64 KiB".to_string())
                     }
-                    body.extend_from_slice(&chunk);
-                }
-                return serde_json::from_slice(&body)
-                    .map_err(|error| PkResolveError::InvalidResponse(error.to_string()));
-            }
-            if status.as_u16() == 404 {
-                return Err(PkResolveError::NotFound);
-            }
-            if status.as_u16() != 429 {
-                return Err(PkResolveError::HttpError(format!(
-                    "unexpected status {status}"
-                )));
-            }
-            if attempt == self.config.max_retries {
-                return Err(PkResolveError::RateLimited);
-            }
-            tokio::time::sleep(retry_delay(&response, attempt)).await;
+                    CappedReadError::Transport(error) => map_reqwest_error(error),
+                })?;
+            return serde_json::from_slice(&body)
+                .map_err(|error| PkResolveError::InvalidResponse(error.to_string()));
         }
-
-        Err(PkResolveError::RateLimited)
+        match status.as_u16() {
+            404 => Err(PkResolveError::NotFound),
+            429 => Err(PkResolveError::RateLimited),
+            _ => Err(PkResolveError::HttpError(format!(
+                "unexpected status {status}"
+            ))),
+        }
     }
 
     fn verified_origin(&self) -> &str {

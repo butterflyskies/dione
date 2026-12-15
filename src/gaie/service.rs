@@ -11,6 +11,7 @@ use crate::gaie::{
         project_discord_message, project_discord_reaction,
     },
 };
+use crate::http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -20,10 +21,14 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write as _,
     net::IpAddr,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use thiserror::Error;
 use uuid::Uuid;
+
+/// Sends per archive request: the first try and up to four 429 retries. With the 30 s client
+/// timeout and the 30 s Retry-After clamp this bounds one request at about 270 s.
+const ARCHIVE_MAX_ATTEMPTS: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DownloadedAttachment {
@@ -140,8 +145,6 @@ impl Default for DiscordArchiveClient {
 pub enum DiscordArchiveError {
     #[error("archive request failed")]
     Request(#[source] reqwest::Error),
-    #[error("archive request exceeded its total retry deadline")]
-    RequestTimeout,
     #[error("Discord returned a non-success archive response")]
     Status,
     #[error("archive response did not have the expected shape")]
@@ -222,19 +225,19 @@ impl DiscordArchiveClient {
             .base_url
             .join(&format!("channels/{channel_id}/messages"))
             .map_err(|_| DiscordArchiveError::Shape)?;
-        let mut request = self
-            .client
-            .get(url)
-            .header("Authorization", format!("Bot {token}"))
-            .header("User-Agent", "GAIE/gaie-alpha-0.8.0")
-            .query(&[("limit", "100")]);
-        if let Some(before) = before {
-            request = request.query(&[("before", before)]);
-        }
-        if let Some(after) = after {
-            request = request.query(&[("after", after)]);
-        }
-        let response = self.send_with_retries(request).await?;
+        let response = send_with_retries(|| {
+            let mut request = self
+                .authorized_get(token, url.clone())
+                .query(&[("limit", "100")]);
+            if let Some(before) = before {
+                request = request.query(&[("before", before)]);
+            }
+            if let Some(after) = after {
+                request = request.query(&[("after", after)]);
+            }
+            request
+        })
+        .await?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
@@ -267,9 +270,7 @@ impl DiscordArchiveClient {
             .base_url
             .join(&format!("channels/{parent_channel_id}"))
             .map_err(|_| DiscordArchiveError::Shape)?;
-        let response = self
-            .send_with_retries(self.authorized_get(token, url))
-            .await?;
+        let response = send_with_retries(|| self.authorized_get(token, url.clone())).await?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
@@ -346,9 +347,7 @@ impl DiscordArchiveClient {
             .base_url
             .join(&format!("guilds/{}/threads/active", root.guild_id))
             .map_err(|_| DiscordArchiveError::Shape)?;
-        let response = self
-            .send_with_retries(self.authorized_get(token, url))
-            .await?;
+        let response = send_with_retries(|| self.authorized_get(token, url.clone())).await?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
@@ -379,11 +378,14 @@ impl DiscordArchiveClient {
                     root.parent_channel_id
                 ))
                 .map_err(|_| DiscordArchiveError::Shape)?;
-            let mut request = self.authorized_get(token, url);
-            if let Some(cursor) = before.as_deref() {
-                request = request.query(&[("before", cursor)]);
-            }
-            let response = self.send_with_retries(request).await?;
+            let response = send_with_retries(|| {
+                let request = self.authorized_get(token, url.clone());
+                match before.as_deref() {
+                    Some(cursor) => request.query(&[("before", cursor)]),
+                    None => request,
+                }
+            })
+            .await?;
             if response.status() == reqwest::StatusCode::FORBIDDEN && visibility == "private" {
                 return Err(DiscordArchiveError::OutsideScope {
                     requested: "private-all".to_owned(),
@@ -451,11 +453,14 @@ impl DiscordArchiveClient {
                     root.parent_channel_id
                 ))
                 .map_err(|_| DiscordArchiveError::Shape)?;
-            let mut request = self.authorized_get(token, url);
-            if let Some(cursor) = before.as_deref() {
-                request = request.query(&[("before", cursor)]);
-            }
-            let response = self.send_with_retries(request).await?;
+            let response = send_with_retries(|| {
+                let request = self.authorized_get(token, url.clone());
+                match before.as_deref() {
+                    Some(cursor) => request.query(&[("before", cursor)]),
+                    None => request,
+                }
+            })
+            .await?;
             if !response.status().is_success() {
                 return Err(DiscordArchiveError::Status);
             }
@@ -519,42 +524,25 @@ impl DiscordArchiveClient {
         #[cfg(unix)]
         fs::set_permissions(directory.as_std_path(), fs::Permissions::from_mode(0o700))
             .map_err(|source| attachment_io(directory, source))?;
-        let request = self
-            .client
-            .get(url.clone())
-            .header("User-Agent", "GAIE/gaie-alpha-0.8.0");
-        let mut response = self
-            .send_with_retries(request)
-            .await
-            .map_err(redact_attachment_request_error)?;
+        let response = send_with_retries(|| {
+            self.client
+                .get(url.clone())
+                .header("User-Agent", "GAIE/gaie-alpha-0.8.0")
+        })
+        .await
+        .map_err(redact_attachment_request_error)?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
-        if let Some(size) = response.content_length()
-            && size > maximum_bytes
-        {
-            return Err(DiscordArchiveError::AttachmentTooLarge {
-                size,
-                maximum: maximum_bytes,
-            });
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let bytes = read_capped(response, maximum_bytes)
             .await
-            .map_err(|_| DiscordArchiveError::AttachmentRequest)?
-        {
-            let size = u64::try_from(bytes.len())
-                .unwrap_or(u64::MAX)
-                .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-            if size > maximum_bytes {
-                return Err(DiscordArchiveError::AttachmentTooLarge {
-                    size,
+            .map_err(|error| match error {
+                CappedReadError::TooLarge { observed } => DiscordArchiveError::AttachmentTooLarge {
+                    size: observed,
                     maximum: maximum_bytes,
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+                },
+                CappedReadError::Transport(_) => DiscordArchiveError::AttachmentRequest,
+            })?;
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let digest = hash_bytes(&bytes);
         let extension = safe_extension(url.path());
@@ -617,44 +605,6 @@ impl DiscordArchiveClient {
             && (discord || test_origin)
     }
 
-    async fn send_with_retries(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, DiscordArchiveError> {
-        tokio::time::timeout(Duration::from_secs(90), async {
-            for attempt in 0..5 {
-                let retry = request.try_clone().ok_or(DiscordArchiveError::Shape)?;
-                let started = Instant::now();
-                let response = retry.send().await.map_err(DiscordArchiveError::Request)?;
-                tracing::debug!(
-                    http.status = %response.status(),
-                    http.endpoint = %safe_http_endpoint(response.url()),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    attempt,
-                    "Discord archive HTTP request completed"
-                );
-                if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Ok(response);
-                }
-                if attempt == 4 {
-                    return Ok(response);
-                }
-                let delay = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .unwrap_or(5.0)
-                    .min(30.0);
-                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
-            }
-            Err(DiscordArchiveError::Shape)
-        })
-        .await
-        .map_err(|_| DiscordArchiveError::RequestTimeout)?
-    }
-
     async fn response_json(response: reqwest::Response) -> Result<Value, DiscordArchiveError> {
         let bytes = response
             .bytes()
@@ -664,8 +614,13 @@ impl DiscordArchiveClient {
     }
 }
 
-fn safe_http_endpoint(url: &reqwest::Url) -> String {
-    format!("{}{}", url.origin().ascii_serialization(), url.path())
+/// Sends a Discord archive request, retrying 429 responses within the archive's attempt cap.
+async fn send_with_retries(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, DiscordArchiveError> {
+    send_retrying_429(build, ARCHIVE_MAX_ATTEMPTS)
+        .await
+        .map_err(DiscordArchiveError::Request)
 }
 
 fn advance_archive_timestamp_cursor(
@@ -705,10 +660,8 @@ fn advance_archive_snowflake_cursor(
 }
 
 fn archive_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .use_rustls_tls()
+    bounded_client_builder(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| unreachable!("static archive HTTP client configuration is valid"))
 }
@@ -1064,20 +1017,6 @@ mod tests {
             http_json("200 OK", r#"{"threads":[],"has_more":false}"#),
             http_json("200 OK", r#"{"threads":[]}"#),
         ]
-    }
-
-    #[test]
-    fn test_http_trace_endpoint_strips_credentials_query_and_fragment() {
-        let url = reqwest::Url::parse(
-            "https://user:password@cdn.discordapp.com/attachments/1/a.txt?ex=abc&sig=secret#frag",
-        )
-        .unwrap();
-        let safe = safe_http_endpoint(&url);
-
-        assert_eq!(safe, "https://cdn.discordapp.com/attachments/1/a.txt");
-        assert!(!safe.contains("password"));
-        assert!(!safe.contains("sig="));
-        assert!(!safe.contains("frag"));
     }
 
     #[test]

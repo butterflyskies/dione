@@ -1,6 +1,7 @@
 //! Minimal live Microsoft Bot Connector edge used by the Teams canary.
 
 use super::{ActivityId, ApplicationId, ConversationId, TenantId};
+use crate::http_bounds::{CappedReadError, bounded_client_builder, read_capped};
 use crate::teams::{
     AdmissionPolicy, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest, ProbeError,
     authenticate_activity, correlated_reply, parse_connector_metadata,
@@ -13,8 +14,8 @@ use thiserror::Error;
 
 const OPENID_URL: &str = "https://login.botframework.com/v1/.well-known/openidconfiguration";
 const SCOPE: &str = "https://api.botframework.com/.default";
-const MAX_METADATA_BYTES: usize = 64 * 1024;
-const MAX_JWKS_BYTES: usize = 256 * 1024;
+const MAX_METADATA_BYTES: u64 = 64 * 1024;
+const MAX_JWKS_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug)]
 /// An acquired Bot Connector token, kept secret until an outbound request is prepared.
@@ -134,11 +135,8 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         token_provider: P,
         policy: AdmissionPolicy,
     ) -> Result<Self, TeamsEdgeError> {
-        let metadata_client = Client::builder()
-            .use_rustls_tls()
+        let metadata_client = bounded_client_builder(Duration::from_secs(15))
             .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {
             client,
@@ -211,40 +209,22 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         )?)
     }
 
-    async fn read_metadata(&self, url: Url, limit: usize) -> Result<Vec<u8>, TeamsEdgeError> {
-        let response = self.metadata_client.get(url.clone()).send().await?;
+    async fn read_metadata(&self, url: Url, limit: u64) -> Result<Vec<u8>, TeamsEdgeError> {
+        let response = self.metadata_client.get(url).send().await?;
         if response.status().is_redirection() {
             return Err(TeamsEdgeError {
                 kind: TeamsEdgeErrorKind::MetadataRedirect,
             });
         }
-        let mut response = response.error_for_status()?;
-        if response.url().scheme() != url.scheme()
-            || response.url().host_str() != url.host_str()
-            || response.url().port_or_known_default() != url.port_or_known_default()
-        {
-            return Err(TeamsEdgeError {
-                kind: TeamsEdgeErrorKind::MetadataRedirect,
-            });
-        }
-        if response
-            .content_length()
-            .is_some_and(|size| size > limit as u64)
-        {
-            return Err(TeamsEdgeError {
-                kind: TeamsEdgeErrorKind::MetadataTooLarge,
-            });
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > limit.saturating_sub(body.len()) {
-                return Err(TeamsEdgeError {
+        let response = response.error_for_status()?;
+        read_capped(response, limit)
+            .await
+            .map_err(|error| match error {
+                CappedReadError::TooLarge { .. } => TeamsEdgeError {
                     kind: TeamsEdgeErrorKind::MetadataTooLarge,
-                });
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+                },
+                CappedReadError::Transport(error) => error.into(),
+            })
     }
 
     /// Send one reply using only a previously authenticated, sealed envelope.
@@ -523,14 +503,12 @@ pub(crate) mod tests {
                 .serve(app.into_make_service())
                 .await
         });
-        let client = Client::builder()
-            .use_rustls_tls()
+        let client = bounded_client_builder(Duration::from_secs(2))
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes())
                     .expect("parse fixture certificate"),
             )
             .resolve("login.botframework.com", address)
-            .timeout(Duration::from_secs(2))
             .build()
             .expect("build fixture client");
         let edge = TeamsEdge::with_openid_url(
@@ -598,15 +576,13 @@ pub(crate) mod tests {
                 .serve(app.into_make_service())
                 .await
         });
-        let client = Client::builder()
-            .use_rustls_tls()
+        let client = bounded_client_builder(Duration::from_secs(2))
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes())
                     .expect("parse fixture certificate"),
             )
             .resolve("connector.test", address)
             .resolve("login.botframework.com", address)
-            .timeout(Duration::from_secs(2))
             .build()
             .expect("build fixture client");
         let edge = TeamsEdge::with_openid_url(
@@ -1829,12 +1805,10 @@ pub(crate) mod tests {
 
             let certificate = reqwest::Certificate::from_pem(cert.pem().as_bytes())
                 .expect("parse fixture certificate");
-            let client = Client::builder()
-                .use_rustls_tls()
+            let client = bounded_client_builder(Duration::from_secs(2))
                 .add_root_certificate(certificate)
                 .resolve("connector.test", address)
                 .resolve("login.botframework.com", address)
-                .timeout(Duration::from_secs(2))
                 .build()
                 .expect("build fixture client");
             let provider = ClientSecretTokenProvider::with_endpoint(

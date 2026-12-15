@@ -1,6 +1,7 @@
 //! The Slack Web API methods Dione calls, with bot and app tokens kept secret.
 
 use super::{SlackInstallation, SlackTeamId, SlackTs, SlackUserId, event::SlackDestination};
+use crate::http_bounds::bounded_client_builder;
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -96,11 +97,8 @@ impl SlackApi {
         app_token: SecretString,
         bot_token: SecretString,
     ) -> Result<Self, SlackApiError> {
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
+        let http = bounded_client_builder(Duration::from_secs(15))
             .https_only(!endpoints.allow_plaintext)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
             .build()
             .map_err(|source| SlackApiError {
                 method: "client",

@@ -3,7 +3,8 @@
 //! The bridge deliberately records provenance, not message content or a truth
 //! claim. It is disabled unless a Vaelii server URL is configured.
 
-use reqwest::{StatusCode, Url, redirect::Policy};
+use crate::http_bounds::bounded_client_builder;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use std::time::Duration;
 use thiserror::Error;
@@ -134,11 +135,7 @@ pub async fn write_get_message_receipt(
     validate_naked_term_invariant(&sentexes)?;
     let body = edit_body(&sentexes);
 
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .redirect(Policy::none())
-        .timeout(Duration::from_millis(config.timeout_ms.max(1)))
-        .build()?;
+    let client = bounded_client_builder(Duration::from_millis(config.timeout_ms.max(1))).build()?;
     let mut request = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/edn")

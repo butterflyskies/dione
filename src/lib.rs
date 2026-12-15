@@ -17,6 +17,7 @@ pub mod drop_ledger;
 pub(crate) mod evidence;
 pub mod gaie;
 pub mod gate;
+pub(crate) mod http_bounds;
 pub mod ingress_ledger;
 pub(crate) mod markdown;
 pub mod mcp;

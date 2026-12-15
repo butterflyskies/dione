@@ -13,6 +13,7 @@ use crate::{
         },
     },
     evidence::{OfferedSentex, parse_offered_sentexes},
+    http_bounds::{CappedReadError, read_capped},
     timestamp::Timestamp,
     vaelii::{GetMessageReceipt, VaeliiError},
 };
@@ -605,24 +606,16 @@ async fn download_url(url: &str) -> Result<Vec<u8>, DownloadError> {
         .await?
         .error_for_status()?;
 
-    if let Some(len) = resp.content_length()
-        && len > MAX_ATTACHMENT_BYTES
-    {
-        return Err(DownloadError {
-            kind: DownloadErrorKind::TooLarge { bytes: len },
-        });
-    }
-
-    let bytes = resp.bytes().await?;
-    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-        return Err(DownloadError {
-            kind: DownloadErrorKind::TooLarge {
-                bytes: bytes.len() as u64,
+    read_capped(resp, MAX_ATTACHMENT_BYTES)
+        .await
+        .map_err(|error| DownloadError {
+            kind: match error {
+                CappedReadError::TooLarge { observed } => {
+                    DownloadErrorKind::TooLarge { bytes: observed }
+                }
+                CappedReadError::Transport(source) => DownloadErrorKind::Request(source),
             },
-        });
-    }
-
-    Ok(bytes.to_vec())
+        })
 }
 
 /// Fetch a permitted message and attempt its configured provenance receipt.

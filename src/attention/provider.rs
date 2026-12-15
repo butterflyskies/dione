@@ -1,9 +1,10 @@
 //! Bounded TypeSafe System One HTTP client for attention judgments.
 
 use super::types::{Probability, ProviderTelemetry, RawJudgment, Scores, SourceVersion};
+use crate::http_bounds::{CappedReadError, bounded_client_builder, parse_retry_after, read_capped};
 use reqwest::{
     Url,
-    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER},
+    header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
@@ -147,14 +148,10 @@ impl TypeSafeProvider {
         let mut default_headers = HeaderMap::new();
         default_headers.insert(AUTHORIZATION, authorization);
 
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
+        let client = bounded_client_builder(timeout)
             .default_headers(default_headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
             .https_only(endpoint.scheme() == "https")
             .connect_timeout(timeout)
-            .timeout(timeout)
             .build()
             .map_err(|_| ProviderFailure::InvalidConfiguration)?;
 
@@ -390,28 +387,15 @@ fn classify_transport(error: reqwest::Error) -> ProviderFailure {
 }
 
 async fn parse_success_response(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     requested_model: &str,
 ) -> Result<CompletedJudgment, ProviderFailure> {
-    let content_length = response.content_length();
-    if content_length.is_some_and(|length| length > MAX_RESPONSE_BYTES as u64) {
-        return Err(ProviderFailure::ResponseTooLarge);
-    }
-
-    let initial_capacity = content_length
-        .and_then(|length| usize::try_from(length).ok())
-        .unwrap_or(0);
-    let mut body = Vec::with_capacity(initial_capacity);
-    while let Some(chunk) = response.chunk().await.map_err(classify_transport)? {
-        let new_length = body
-            .len()
-            .checked_add(chunk.len())
-            .ok_or(ProviderFailure::ResponseTooLarge)?;
-        if new_length > MAX_RESPONSE_BYTES {
-            return Err(ProviderFailure::ResponseTooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_capped(response, MAX_RESPONSE_BYTES as u64)
+        .await
+        .map_err(|error| match error {
+            CappedReadError::TooLarge { .. } => ProviderFailure::ResponseTooLarge,
+            CappedReadError::Transport(error) => classify_transport(error),
+        })?;
 
     let response: SystemOneResponse =
         serde_json::from_slice(&body).map_err(|_| ProviderFailure::MalformedResponse)?;
@@ -431,21 +415,6 @@ async fn parse_success_response(
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
     })
-}
-
-fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
-    }
-
-    let retry_at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-    Some(
-        retry_at
-            .signed_duration_since(chrono::Utc::now())
-            .to_std()
-            .unwrap_or(Duration::ZERO),
-    )
 }
 
 #[derive(Serialize)]
