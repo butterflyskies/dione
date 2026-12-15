@@ -1,12 +1,16 @@
 //! Fixed-origin, bounded Forgejo v16 reads; event payloads are not authorities.
 use super::model::{
-    CiScope, CommitSha, JobId, JobStatus, Observation, Pins, PullNumber, RunId, Selection, TaskId,
+    CiScope, CommitSha, JobId, JobStatus, Observation, Pins, PullNumber, RunId, Selection,
+    SourceLabel, TaskId,
 };
 use futures_util::future::BoxFuture;
 use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, de::DeserializeOwned};
-use std::{num::NonZeroU64, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 
 const MAX_RESPONSE: usize = 1024 * 1024;
@@ -23,6 +27,7 @@ pub(super) struct ForgejoSource {
     base: Url,
     repository: [String; 2],
     token: SecretString,
+    label: SourceLabel,
 }
 impl ForgejoSource {
     pub(super) fn new(
@@ -53,6 +58,8 @@ impl ForgejoSource {
         {
             return Err(SourceError::Configuration);
         }
+        let label = SourceLabel::parse(format!("{}{}/{}", base, repository[0], repository[1]))
+            .map_err(|_| SourceError::Configuration)?;
         Ok(Self {
             client: Client::builder()
                 .https_only(true)
@@ -62,43 +69,106 @@ impl ForgejoSource {
             base,
             repository: [repository[0].into(), repository[1].into()],
             token,
+            label,
         })
+    }
+    pub(super) fn label(&self) -> SourceLabel {
+        self.label.clone()
     }
     pub(super) fn scope(&self) -> CiScope {
         CiScope::from_source(self.base.as_str(), &self.repository)
     }
-    async fn get<T: DeserializeOwned>(&self, suffix: &[String]) -> Result<T, SourceError> {
-        let mut url = self.base.clone();
-        url.path_segments_mut()
-            .map_err(|_| SourceError::Configuration)?
-            .extend([
-                "api",
-                "v1",
-                "repos",
-                &self.repository[0],
-                &self.repository[1],
-            ])
-            .extend(suffix);
-        let mut response = self
-            .client
-            .get(url)
-            .bearer_auth(self.token.expose_secret())
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > MAX_RESPONSE - bytes.len() {
-                return Err(SourceError::ResponseLimit);
+    async fn get<T: DeserializeOwned>(
+        &self,
+        operation: GetOperation,
+        suffix: &[String],
+    ) -> Result<T, SourceError> {
+        logged_get(operation, async {
+            let mut url = self.base.clone();
+            url.path_segments_mut()
+                .map_err(|_| SourceError::Configuration)?
+                .extend([
+                    "api",
+                    "v1",
+                    "repos",
+                    &self.repository[0],
+                    &self.repository[1],
+                ])
+                .extend(suffix);
+            let mut response = self
+                .client
+                .get(url)
+                .bearer_auth(self.token.expose_secret())
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if chunk.len() > MAX_RESPONSE - bytes.len() {
+                    return Err(SourceError::ResponseLimit);
+                }
+                bytes.extend_from_slice(&chunk);
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-        let value =
-            serde_path_to_error::deserialize(&mut decoder).map_err(|_| SourceError::Shape)?;
-        decoder.end().map_err(|_| SourceError::Shape)?;
-        Ok(value)
+            let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+            let value =
+                serde_path_to_error::deserialize(&mut decoder).map_err(|_| SourceError::Shape)?;
+            decoder.end().map_err(|_| SourceError::Shape)?;
+            Ok(value)
+        })
+        .await
     }
+}
+#[derive(Clone, Copy)]
+enum GetOperation {
+    PrBefore,
+    Run,
+    Jobs,
+    PrAfter,
+}
+impl GetOperation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PrBefore => "pr_before",
+            Self::Run => "run",
+            Self::Jobs => "jobs",
+            Self::PrAfter => "pr_after",
+        }
+    }
+}
+struct GetTiming {
+    operation: GetOperation,
+    started: Instant,
+    outcome: &'static str,
+}
+impl Drop for GetTiming {
+    fn drop(&mut self) {
+        tracing::debug!(
+            operation = self.operation.as_str(),
+            outcome = self.outcome,
+            elapsed_ms = self.started.elapsed().as_millis(),
+            "CI GET completed"
+        );
+    }
+}
+async fn logged_get<T>(
+    operation: GetOperation,
+    request: impl Future<Output = Result<T, SourceError>>,
+) -> Result<T, SourceError> {
+    let mut timing = GetTiming {
+        operation,
+        started: Instant::now(),
+        outcome: "cancelled",
+    };
+    let result = request.await;
+    timing.outcome = match &result {
+        Ok(_) => "ok",
+        Err(SourceError::Configuration) => "configuration_error",
+        Err(SourceError::Http(_)) => "http_error",
+        Err(SourceError::ResponseLimit) => "response_limit",
+        Err(SourceError::Shape) => "invalid_response",
+        Err(SourceError::Unbound) => "unbound",
+    };
+    result
 }
 #[derive(Deserialize)]
 struct Ref {
@@ -138,21 +208,37 @@ impl JobSource for ForgejoSource {
     ) -> BoxFuture<'a, Result<Observation, SourceError>> {
         Box::pin(async move {
             let pull: Pull = self
-                .get(&["pulls".into(), selection.pull.0.to_string()])
+                .get(
+                    GetOperation::PrBefore,
+                    &["pulls".into(), selection.pull.get().to_string()],
+                )
                 .await?;
             let run: Run = self
-                .get(&["actions".into(), "runs".into(), selection.run.0.to_string()])
+                .get(
+                    GetOperation::Run,
+                    &[
+                        "actions".into(),
+                        "runs".into(),
+                        selection.run.get().to_string(),
+                    ],
+                )
                 .await?;
             let jobs: Vec<Job> = self
-                .get(&[
-                    "actions".into(),
-                    "runs".into(),
-                    selection.run.0.to_string(),
-                    "jobs".into(),
-                ])
+                .get(
+                    GetOperation::Jobs,
+                    &[
+                        "actions".into(),
+                        "runs".into(),
+                        selection.run.get().to_string(),
+                        "jobs".into(),
+                    ],
+                )
                 .await?;
             let verified: Pull = self
-                .get(&["pulls".into(), selection.pull.0.to_string()])
+                .get(
+                    GetOperation::PrAfter,
+                    &["pulls".into(), selection.pull.get().to_string()],
+                )
                 .await?;
             if pull.head.sha != verified.head.sha
                 || pull.base.sha != verified.base.sha
@@ -204,7 +290,7 @@ fn bind(
             selection: selection.clone(),
             head: pull.head.sha,
             base: pull.base.sha,
-            task: TaskId(NonZeroU64::new(job.task_id).ok_or(SourceError::Unbound)?),
+            task: TaskId::parse(job.task_id).map_err(|_| SourceError::Unbound)?,
         },
         status: job.status,
     })
@@ -249,7 +335,7 @@ mod tests {
     fn target_workflow_binds_payload_head_not_source_commit_and_ignores_unselected_zero_task() {
         let (s, p, r, j) = wire();
         let observation = observed(&s, p, r, j).unwrap();
-        assert_eq!(observation.pins.task.0.get(), 4);
+        assert_eq!(observation.pins.task.get(), 4);
         assert_eq!(observation.pins.head.as_str(), "a".repeat(40));
         assert_eq!(observation.status, JobStatus::Success);
     }
@@ -298,5 +384,79 @@ mod tests {
             )
             .is_ok()
         );
+    }
+    struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn get_boundary_debug_logs_closed_operation_outcome_elapsed_without_sensitive_values() {
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(move || LogWriter(writer.clone()))
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let source = ForgejoSource::new(
+            "https://forgejo.test/",
+            "owner/repo",
+            SecretString::from("TOKEN_CANARY_DO_NOT_LOG\n".to_owned()),
+        )
+        .unwrap();
+        let failure = source
+            .get::<Value>(
+                GetOperation::Run,
+                &["actions".to_owned(), "runs".to_owned(), "1".to_owned()],
+            )
+            .await;
+        match failure {
+            Err(SourceError::Http(cause)) => assert!(cause.is_builder()),
+            other => panic!("typed builder cause lost: {other:?}"),
+        }
+        let value = logged_get(GetOperation::PrBefore, async {
+            Ok(json!({"title":"TITLE_BODY_CANARY_DO_NOT_LOG"}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(value["title"], "TITLE_BODY_CANARY_DO_NOT_LOG");
+        assert!(matches!(
+            logged_get::<u8>(GetOperation::PrAfter, async { Err(SourceError::Shape) }).await,
+            Err(SourceError::Shape)
+        ));
+        let mut pending = Box::pin(logged_get(
+            GetOperation::Jobs,
+            std::future::pending::<Result<u8, SourceError>>(),
+        ));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        drop(pending);
+        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        for (operation, outcome) in [
+            ("run", "http_error"),
+            ("pr_before", "ok"),
+            ("pr_after", "invalid_response"),
+            ("jobs", "cancelled"),
+        ] {
+            let expected_operation = format!("operation=\"{operation}\"");
+            let expected_outcome = format!("outcome=\"{outcome}\"");
+            assert!(
+                text.lines().any(|line| line.contains(&expected_operation)
+                    && line.contains(&expected_outcome)
+                    && line.contains("elapsed_ms=")),
+                "missing closed timing event: {operation}/{outcome}: {text}"
+            );
+        }
+        assert!(!text.contains("CANARY"));
+        assert!(!text.contains("https://"));
+        assert!(!text.contains("authorization"));
     }
 }

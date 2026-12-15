@@ -1,0 +1,87 @@
+error[E0603]: tuple struct constructor `PullNumber` is private
+ --> tests/ui/ci_numeric_private.rs:6:20
+  |
+6 |     let _ = model::PullNumber(value);
+  |                    ^^^^^^^^^^ private tuple struct constructor
+  |
+ ::: tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct PullNumber(NonZeroU64);
+  |                              ---------- a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `PullNumber` is defined here
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct PullNumber(NonZeroU64);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: consider making the field publicly accessible
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct PullNumber(pub NonZeroU64);
+  |                              +++
+
+error[E0603]: tuple struct constructor `RunId` is private
+ --> tests/ui/ci_numeric_private.rs:7:20
+  |
+7 |     let _ = model::RunId(value);
+  |                    ^^^^^ private tuple struct constructor
+  |
+ ::: tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct RunId(NonZeroU64);
+  |                         ---------- a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `RunId` is defined here
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct RunId(NonZeroU64);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: consider making the field publicly accessible
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct RunId(pub NonZeroU64);
+  |                         +++
+
+error[E0603]: tuple struct constructor `JobId` is private
+ --> tests/ui/ci_numeric_private.rs:8:20
+  |
+8 |     let _ = model::JobId(value);
+  |                    ^^^^^ private tuple struct constructor
+  |
+ ::: tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct JobId(NonZeroU64);
+  |                         ---------- a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `JobId` is defined here
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct JobId(NonZeroU64);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: consider making the field publicly accessible
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct JobId(pub NonZeroU64);
+  |                         +++
+
+error[E0603]: tuple struct constructor `TaskId` is private
+ --> tests/ui/ci_numeric_private.rs:9:20
+  |
+9 |     let _ = model::TaskId(value);
+  |                    ^^^^^^ private tuple struct constructor
+  |
+ ::: tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct TaskId(NonZeroU64);
+  |                          ---------- a constructor is private if any of the fields is private
+  |
+note: the tuple struct constructor `TaskId` is defined here
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct TaskId(NonZeroU64);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: consider making the field publicly accessible
+ --> tests/ui/../../src/ci/model.rs
+  |
+  | pub(crate) struct TaskId(pub NonZeroU64);
+  |                          +++

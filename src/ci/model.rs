@@ -60,13 +60,78 @@ impl CiScope {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct PullNumber(pub(crate) NonZeroU64);
+pub(crate) struct PullNumber(NonZeroU64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RunId(pub(crate) NonZeroU64);
+pub(crate) struct RunId(NonZeroU64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct JobId(pub(crate) NonZeroU64);
+pub(crate) struct JobId(NonZeroU64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct TaskId(pub(crate) NonZeroU64);
+pub(crate) struct TaskId(NonZeroU64);
+
+impl PullNumber {
+    pub(super) fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+impl RunId {
+    pub(super) fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+impl JobId {
+    pub(super) fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+impl TaskId {
+    pub(super) fn get(self) -> u64 {
+        self.0.get()
+    }
+    pub(super) fn parse(value: u64) -> Result<Self, InvalidCoordinate> {
+        NonZeroU64::new(value).map(Self).ok_or(InvalidCoordinate)
+    }
+}
+impl WaitId {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SourceLabel(String);
+impl SourceLabel {
+    pub(super) fn parse(value: String) -> Result<Self, InvalidCoordinate> {
+        if value.len() > 512 || !value.is_ascii() {
+            return Err(InvalidCoordinate);
+        }
+        let url = url::Url::parse(&value).map_err(|_| InvalidCoordinate)?;
+        let parts: Vec<_> = url.path().split('/').skip(1).collect();
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.as_str() != value
+            || parts.len() != 2
+            || parts.iter().any(|part| {
+                part.is_empty()
+                    || part.len() > 100
+                    || *part == "."
+                    || *part == ".."
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+        {
+            return Err(InvalidCoordinate);
+        }
+        Ok(Self(value))
+    }
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -266,5 +331,27 @@ mod tests {
         let mut invalid = value;
         invalid["id"]["scope"] = "".into();
         assert!(serde_json::from_value::<crate::delivery::ProviderEventKey>(invalid).is_err());
+    }
+    #[test]
+    fn source_label_is_bounded_canonical_and_cannot_carry_credentials_query_or_payload_path() {
+        assert!(SourceLabel::parse("https://forgejo.test:443/owner/repo".to_owned()).is_err());
+        assert_eq!(
+            SourceLabel::parse("https://forgejo.test/owner/repo".to_owned())
+                .unwrap()
+                .as_str(),
+            "https://forgejo.test/owner/repo"
+        );
+        for value in [
+            "http://forgejo.test/owner/repo".to_owned(),
+            "https://user:secret@forgejo.test/owner/repo".to_owned(),
+            "https://forgejo.test/owner/repo?token=secret".to_owned(),
+            "https://forgejo.test/owner/repo#secret".to_owned(),
+            "https://forgejo.test/owner/../repo".to_owned(),
+            "https://forgejo.test/owner/repo/extra".to_owned(),
+            "https://forgejo.test/ownér/repo".to_owned(),
+            format!("https://{}.test/owner/repo", "a".repeat(520)),
+        ] {
+            assert!(SourceLabel::parse(value).is_err());
+        }
     }
 }

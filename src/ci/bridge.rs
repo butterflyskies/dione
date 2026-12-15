@@ -1,14 +1,14 @@
 //! One serialized, owned operation preserves pending cancellation and admission ordering.
 use super::{
     api::{JobSource, SourceError},
-    model::{CiScope, Decision, RunId, Selection, WaitId, decide},
+    model::{CiScope, Decision, RunId, Selection, SourceLabel, WaitId, decide},
     store::{Store, StoreError, WaitState},
 };
 use crate::delivery::{
     Admission, Inbox, InboxError, InboxEvent, InboxEventError, InboxMeta, ProviderEventKey,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as AdmissionMutex};
 use thiserror::Error;
 use tokio::{
     sync::{Mutex, Semaphore},
@@ -23,21 +23,56 @@ pub(super) enum Command {
 }
 pub(super) struct Bridge {
     pub(super) source: Arc<dyn JobSource>,
+    label: SourceLabel,
+    accepting: AdmissionMutex<bool>,
     pub(super) inbox: Inbox,
     pub(super) scope: CiScope,
     pub(super) store: Arc<Mutex<Store>>,
-    pub(super) tasks: TaskTracker,
+    tasks: TaskTracker,
     pub(super) slots: Arc<Semaphore>,
 }
 impl Bridge {
+    pub(super) fn new(
+        source: Arc<dyn JobSource>,
+        inbox: Inbox,
+        scope: CiScope,
+        label: SourceLabel,
+        store: Store,
+    ) -> Self {
+        Self {
+            source,
+            inbox,
+            scope,
+            label,
+            store: Arc::new(Mutex::new(store)),
+            tasks: TaskTracker::new(),
+            slots: Arc::new(Semaphore::new(8)),
+            accepting: AdmissionMutex::new(true),
+        }
+    }
+    pub(super) fn stop_admission(&self) {
+        let mut accepting = match self.accepting.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        *accepting = false;
+        self.tasks.close();
+    }
+
     pub(super) async fn execute(self: &Arc<Self>, command: Command) -> Result<Value, CiError> {
-        let slot = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| CiError::Busy)?;
-        let this = self.clone();
-        self.tasks.spawn(async move {
+        let task = {
+            let accepting = self.accepting.lock().map_err(|_| CiError::Stopped)?;
+            if !*accepting {
+                return Err(CiError::Stopped);
+            }
+            let slot = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| CiError::Busy)?;
+            let this = self.clone();
+            self.tasks.spawn(async move {
+
             let _slot = slot;
             let mut store = this.store.clone().lock_owned().await;
             store.healthy()?;
@@ -70,7 +105,9 @@ impl Bridge {
                     Ok(json!({"hint":"processed"}))
                 }
             }
-        }).await.map_err(CiError::OperationLost)?
+        })
+        };
+        task.await.map_err(CiError::OperationLost)?
     }
     async fn check(
         &self,
@@ -98,16 +135,22 @@ impl Bridge {
             }
             Decision::Finished(outcome) => {
                 let content = format!(
-                    "Selected CI job finished. Outcome: {}. PR {} / run {} / job {} / task {}. Head {}. PR base pin {} (not tested-integration-base evidence). Branch-protection policy unknown; this is not all-required-green or merge readiness.",
+                    "Selected CI job finished for {} (wait {}). Outcome: {}. PR {} / run {} / job {} / task {}. Head {}. PR base pin {} (not tested-integration-base evidence). Branch-protection policy unknown; this is not all-required-green or merge readiness.",
+                    self.label.as_str(),
+                    id.as_str(),
                     serde_json::to_string(&outcome)?.trim_matches('"'),
-                    wait.pins.selection.pull.0,
-                    wait.pins.selection.run.0,
-                    wait.pins.selection.job.0,
-                    wait.pins.task.0,
+                    wait.pins.selection.pull.get(),
+                    wait.pins.selection.run.get(),
+                    wait.pins.selection.job.get(),
+                    wait.pins.task.get(),
                     wait.pins.head.as_str(),
                     wait.pins.base.as_str()
                 );
-                let meta = InboxMeta::new([("provider", "forgejo_ci".into())])?;
+                let meta = InboxMeta::new([
+                    ("provider", "forgejo_ci".into()),
+                    ("source", self.label.as_str().into()),
+                    ("request_id", id.as_str().into()),
+                ])?;
                 let event = InboxEvent::new(
                     ProviderEventKey::ForgejoCi {
                         scope: self.scope.clone(),
@@ -130,7 +173,7 @@ impl Bridge {
         }
     }
     pub(super) async fn drain(&self) {
-        self.tasks.close();
+        self.stop_admission();
         self.tasks.wait().await;
     }
 }
@@ -147,6 +190,8 @@ async fn persist(
 }
 #[derive(Debug, Error)]
 pub(crate) enum CiError {
+    #[error("CI admission has stopped")]
+    Stopped,
     #[error("CI operation observation deadline exceeded")]
     ObservationTimeout,
     #[error(transparent)]
@@ -238,14 +283,13 @@ pub(in crate::ci) mod tests {
         }
         let scope = CiScope::from_source("https://forgejo.test/", &["owner".into(), "repo".into()]);
         let store = Store::load(&root, scope.clone()).unwrap();
-        let bridge = Arc::new(Bridge {
-            source: source.clone(),
-            inbox: Inbox::new(queue.clone()),
+        let bridge = Arc::new(Bridge::new(
+            source.clone(),
+            Inbox::new(queue.clone()),
             scope,
-            store: Arc::new(Mutex::new(store)),
-            tasks: TaskTracker::new(),
-            slots: Arc::new(Semaphore::new(8)),
-        });
+            SourceLabel::parse("https://forgejo.test/owner/repo".to_owned()).unwrap(),
+            store,
+        ));
         Fixture {
             _directory: directory,
             root,
@@ -459,5 +503,124 @@ pub(in crate::ci) mod tests {
         ));
         assert!(f.bridge.store.lock().await.waits().is_empty());
         assert_eq!(f.queue.status().await.queued, 0);
+    }
+    #[tokio::test]
+    async fn stopped_admission_refuses_every_command_without_effects_even_after_drain() {
+        let f = fixture(true).await;
+        let selected = selection(&f);
+        f.bridge.drain().await;
+        for command in [
+            Command::Register(id(1), selected.clone()),
+            Command::Withdraw(id(1)),
+            Command::Hint(selected.run),
+        ] {
+            assert!(matches!(
+                f.bridge.execute(command).await,
+                Err(CiError::Stopped)
+            ));
+        }
+        assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
+        assert!(f.bridge.store.lock().await.waits().is_empty());
+        assert_eq!(f.queue.status().await.queued, 0);
+        assert_eq!(f.bridge.slots.available_permits(), 8);
+    }
+    #[tokio::test]
+    async fn sealed_cutover_waits_for_accepted_work_after_its_caller_is_cancelled() {
+        let f = fixture(true).await;
+        let selected = selection(&f);
+        let guard = f.bridge.store.lock().await;
+        let bridge = f.bridge.clone();
+        let caller =
+            tokio::spawn(async move { bridge.execute(Command::Register(id(1), selected)).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.bridge.slots.available_permits() == 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        f.bridge.stop_admission();
+        caller.abort();
+        let bridge = f.bridge.clone();
+        let drain = tokio::spawn(async move { bridge.drain().await });
+        tokio::task::yield_now().await;
+        assert!(!drain.is_finished());
+        assert!(matches!(
+            f.bridge.execute(Command::Withdraw(id(1))).await,
+            Err(CiError::Stopped)
+        ));
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.source.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            f.bridge.store.lock().await.find(&id(1)).unwrap().state,
+            WaitState::Pending
+        );
+        assert_eq!(f.bridge.slots.available_permits(), 8);
+    }
+    #[tokio::test]
+    async fn entry_racing_seal_is_either_tracked_and_drained_or_rejected_before_effects() {
+        for _ in 0..12 {
+            let f = fixture(true).await;
+            let selected = selection(&f);
+            let barrier = Arc::new(tokio::sync::Barrier::new(3));
+            let entering = f.bridge.clone();
+            let entry_barrier = barrier.clone();
+            let entry = tokio::spawn(async move {
+                entry_barrier.wait().await;
+                entering.execute(Command::Register(id(1), selected)).await
+            });
+            let closing = f.bridge.clone();
+            let close_barrier = barrier.clone();
+            let close = tokio::spawn(async move {
+                close_barrier.wait().await;
+                closing.drain().await
+            });
+            barrier.wait().await;
+            let result = entry.await.unwrap();
+            close.await.unwrap();
+            match result {
+                Ok(value) => {
+                    assert_eq!(value["state"], "pending");
+                    assert_eq!(f.source.calls.load(Ordering::SeqCst), 2);
+                    assert_eq!(f.bridge.store.lock().await.waits().len(), 1);
+                }
+                Err(CiError::Stopped) => {
+                    assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
+                    assert!(f.bridge.store.lock().await.waits().is_empty());
+                }
+                other => panic!("unexpected entry disposition: {other:?}"),
+            }
+            assert_eq!(f.bridge.slots.available_permits(), 8);
+            assert!(matches!(
+                f.bridge.execute(Command::Withdraw(id(1))).await,
+                Err(CiError::Stopped)
+            ));
+        }
+    }
+    #[tokio::test]
+    async fn actual_rendered_notification_identifies_fixed_source_and_canonical_explicit_wait() {
+        let f = fixture(true).await;
+        register(&f, 1).await;
+        f.source.fresh.lock().unwrap().status = JobStatus::Success;
+        hint(&f).await;
+        let stored = f.queue.test_snapshot().await;
+        let rendered = stored.entries[0].payload.clone().into_value();
+        assert_eq!(rendered["method"], "notifications/claude/channel");
+        assert_eq!(
+            rendered["params"]["meta"]["source"],
+            "https://forgejo.test/owner/repo"
+        );
+        assert_eq!(
+            rendered["params"]["meta"]["request_id"],
+            "a68e0022-3afe-414b-9e02-e5c7e9fad701"
+        );
+        let text = rendered["params"]["content"].as_str().unwrap();
+        assert!(text.contains("https://forgejo.test/owner/repo"));
+        assert!(text.contains("a68e0022-3afe-414b-9e02-e5c7e9fad701"));
+        assert!(text.contains("not all-required-green or merge readiness"));
     }
 }

@@ -18,6 +18,11 @@ may execute base-side source). The selected job must have a nonzero native
 `task_id`. That task identity is the attempt pin; no workflow run-attempt counter
 is invented. Unselected jobs may still have task zero.
 
+Delivered content and metadata identify the validated configured HTTPS origin/repository
+(no credentials/query/fragment) and canonical explicit wait UUID, not just an
+internal replay digest. The label is configuration attribution, not a claim of
+published-source or deployed-service qualification.
+
 The wait belongs to this prepared Dione **seat/process/state directory**. It uses
 the existing resident inbox and follows that seat's current bound thread across
 rebind/molt, as the existing platform bridges do. It is NOT a frozen registration
@@ -58,6 +63,9 @@ Registration uses two observations. Each owned operation has a shared thirty-sec
 HTTP-observation budget across its batch; expiry refuses remaining observations.
 This is not an exact wall-clock guarantee for filesystem/inbox completion. At most eight accepted operations wait/run;
 operations serialize, and one hint examines at most 128 retained wait records.
+Each external GET emits debug-level closed operation/outcome/elapsed metadata,
+including failures and cancelled observations; raw token/URL/body/title data are
+not log fields and typed failures remain available to callers.
 Large bodies and capacity failures refuse rather than strip or reinterpret data.
 
 There is **no timer, status polling, or startup network sweep**. A run-completion
@@ -81,7 +89,11 @@ leaves unknown, which never automatically retries; a new explicit wait is a new
 user decision and could duplicate an earlier uncertain notification. Storage
 uncertainty freezes mutations; a retained temporary file blocks restart pending
 operator review, with no automatic cleanup. Accepted operations outlive caller
-cancellation and drain through existing shutdown ordering.
+cancellation. A single synchronized admission seal covers the open check, permit
+acquisition, and tracked spawn; sealing rejects later commands before any source,
+store, or Inbox effects. Listener termination seals and signals ingress cancellation
+before draining the finite already-accepted set. Tracker closure alone is not an
+admission boundary.
 
 ## Activation remains separate
 

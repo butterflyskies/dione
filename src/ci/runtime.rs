@@ -23,8 +23,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use std::{env, net::SocketAddr, sync::Arc};
 use thiserror::Error;
-use tokio::sync::{Mutex, Semaphore};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct PreparedCi {
     bridge: Arc<Bridge>,
@@ -57,20 +56,14 @@ impl PreparedCi {
             .map_err(|_| PrepareError::Configuration)?;
         let source = ForgejoSource::new(&url, &repository, token)?;
         let scope = source.scope();
+        let label = source.label();
         let directory = directory.to_owned();
         let stored_scope = scope.clone();
         let store = tokio::task::spawn_blocking(move || Store::load(&directory, stored_scope))
             .await
             .map_err(PrepareError::Worker)??;
         Ok(Some(Self {
-            bridge: Arc::new(Bridge {
-                source: Arc::new(source),
-                inbox,
-                scope,
-                store: Arc::new(Mutex::new(store)),
-                tasks: TaskTracker::new(),
-                slots: Arc::new(Semaphore::new(8)),
-            }),
+            bridge: Arc::new(Bridge::new(Arc::new(source), inbox, scope, label, store)),
             secret,
             listen,
         }))
@@ -82,7 +75,9 @@ impl PreparedCi {
         self: Arc<Self>,
         cancel: CancellationToken,
     ) -> Result<(), std::io::Error> {
-        let result = self.serve(cancel).await;
+        let result = self.serve(cancel.clone()).await;
+        self.bridge.stop_admission();
+        cancel.cancel();
         self.bridge.drain().await;
         result
     }
@@ -207,10 +202,7 @@ mod tests {
         let secret = SecretString::from("a".repeat(32));
         let body = br#"{"run":{"id":2},"action":"success","recipient":"ignored"}"#;
         let mut headers = signed(body, &secret);
-        assert_eq!(
-            authenticate_hint(&headers, body, &secret).unwrap().0.get(),
-            2
-        );
+        assert_eq!(authenticate_hint(&headers, body, &secret).unwrap().get(), 2);
         for event in [
             "action_run_success",
             "action_run_failure",
@@ -302,5 +294,60 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(f.queue.status().await.queued, 1);
+    }
+    #[tokio::test]
+    async fn listener_failure_seals_ingress_and_cancels_before_waiting_for_accepted_work() {
+        use crate::ci::bridge::{
+            CiError,
+            tests::{fixture, selection},
+        };
+        let f = fixture(true).await;
+        let selected = selection(&f);
+        let guard = f.bridge.store.lock().await;
+        let bridge = f.bridge.clone();
+        let caller = tokio::spawn(async move {
+            bridge
+                .execute(Command::Register(
+                    "a68e0022-3afe-414b-9e02-e5c7e9fad701"
+                        .to_owned()
+                        .try_into()
+                        .unwrap(),
+                    selected,
+                ))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while f.bridge.slots.available_permits() == 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let occupied = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let runtime = Arc::new(PreparedCi {
+            bridge: f.bridge.clone(),
+            secret: SecretString::from("a".repeat(32)),
+            listen: occupied.local_addr().unwrap(),
+        });
+        let cancel = CancellationToken::new();
+        let running_cancel = cancel.clone();
+        let running = tokio::spawn(async move { runtime.run(running_cancel).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), cancel.cancelled())
+            .await
+            .unwrap();
+        assert!(!running.is_finished());
+        assert!(matches!(
+            f.bridge.execute(Command::Hint(selection(&f).run)).await,
+            Err(CiError::Stopped)
+        ));
+        drop(guard);
+        caller.await.unwrap().unwrap();
+        assert_eq!(
+            running.await.unwrap().unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(f.source.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
