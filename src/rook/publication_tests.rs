@@ -412,6 +412,88 @@ async fn canceled_caller_cannot_cancel_an_accepted_reservation_or_post() {
 }
 
 #[tokio::test]
+async fn fifth_publication_in_flight_is_refused_before_reservation() {
+    let fixture = Fixture::new();
+    let publisher = Publisher::new(&fixture);
+    publisher.hold_prepare.store(true, Ordering::SeqCst);
+    let service = open(&fixture, publisher.clone()).await;
+    let observations: Vec<_> = (0..5)
+        .map(|index| event(&format!("busy-{index}"), "body"))
+        .collect();
+    service
+        .handle
+        .configure(
+            operator(),
+            vec![subscription(&observations[0], fixture.clock.now())],
+        )
+        .await
+        .unwrap();
+    let mut grants = Vec::new();
+    for observation in &observations {
+        service.handle.admit(observation.clone()).await.unwrap();
+        grants.push(granted(
+            service
+                .handle
+                .claim(
+                    fixture.recipient(),
+                    observation.key().clone(),
+                    RequestId::new(),
+                )
+                .await
+                .unwrap(),
+        ));
+    }
+    for (index, (observation, grant)) in observations.iter().zip(&grants).take(4).enumerate() {
+        service
+            .handle
+            .publish(
+                fixture.recipient(),
+                grant.clone(),
+                request(observation, &format!("key-{index}")),
+            )
+            .await
+            .unwrap();
+    }
+    let error = service
+        .handle
+        .publish(
+            fixture.recipient(),
+            grants[4].clone(),
+            request(&observations[4], "key-4"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error.kind, OwnerErrorKind::Capacity));
+    assert!(
+        service
+            .handle
+            .publication_status(fixture.recipient(), observations[4].key().clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    publisher.hold_prepare.store(false, Ordering::SeqCst);
+    for released in 1..=4 {
+        publisher.release_prepare.notify_one();
+        for _ in 0..200 {
+            if publisher.posts.load(Ordering::SeqCst) >= released {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(publisher.posts.load(Ordering::SeqCst), released);
+    }
+    for observation in &observations[..4] {
+        assert!(matches!(
+            terminal(&fixture, &service, observation).await.outcome,
+            PublicationState::Published { .. }
+        ));
+    }
+    assert_eq!(publisher.prepares.load(Ordering::SeqCst), 4);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn blocked_secondary_bookkeeping_cannot_hide_the_durable_receipt() {
     let fixture = Fixture::new();
     let publisher = Publisher::new(&fixture);

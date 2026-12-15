@@ -6,11 +6,10 @@ use super::{
     verify_message_target,
 };
 use crate::{
-    contradictionary::{Action, DiaryRecord},
+    contradictionary::DiaryRecord,
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
-    core::{
-        ConversationId, ConversationRef, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId,
-    },
+    core::{ConversationId, ConversationRef, MessageRef},
+    discord::rook_context::{DiscordSlot, SlotMiss, message_id},
     no_rly::judge::Verdict,
     rook::{
         CanonicalPublication, DispatchOutcome, MentionPolicy, PreparedPublication,
@@ -28,6 +27,9 @@ use std::{num::NonZeroU64, sync::Arc, time::Duration};
 use thiserror::Error;
 
 const CODEC: &str = "discord.rook.text";
+/// Version 2 carries `DiaryRecord`s as the diary writes them. Version 1 payloads are
+/// never decoded: reopen turns an interrupted dispatch into an unknown outcome.
+const CODEC_VERSION: u16 = 2;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 const RESPONSE_LIMIT: usize = 65_536;
@@ -55,7 +57,7 @@ pub enum DiscordPublicationInitError {
 /// Attachments, automatic follow-up messages, and celebrate reactions are unsupported.
 /// Only the durable Rook owner should call this trusted provider boundary.
 pub struct DiscordPublicationProvider {
-    source: ModuleInstanceId,
+    slot: DiscordSlot,
     context: Arc<dyn Fn() -> MessagingCtx + Send + Sync>,
     client: reqwest::Client,
     #[cfg(test)]
@@ -68,9 +70,7 @@ impl DiscordPublicationProvider {
         slot: &str,
         context: Arc<dyn Fn() -> MessagingCtx + Send + Sync>,
     ) -> Result<Self, DiscordPublicationInitError> {
-        let provider =
-            ProviderId::new("discord").map_err(|_| DiscordPublicationInitError::InvalidSlot)?;
-        let slot = ModuleSlotId::new(slot).map_err(|_| DiscordPublicationInitError::InvalidSlot)?;
+        let slot = DiscordSlot::bind(slot).ok_or(DiscordPublicationInitError::InvalidSlot)?;
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .retry(reqwest::retry::never())
@@ -81,7 +81,7 @@ impl DiscordPublicationProvider {
             .build()
             .map_err(DiscordPublicationInitError::Client)?;
         Ok(Self {
-            source: ModuleInstanceId::new(provider, slot),
+            slot,
             context,
             client,
             #[cfg(test)]
@@ -93,25 +93,20 @@ impl DiscordPublicationProvider {
         &self,
         request: &CanonicalPublication,
     ) -> Result<(ChannelId, Option<MessageId>), PublicationRejection> {
-        let room = request.target().room();
-        if room.module() != &self.source {
-            return Err(PublicationRejection::Unsupported);
-        }
-        let channel = room
-            .local()
-            .as_numeric()
-            .ok_or(PublicationRejection::InvalidTarget)?;
+        let channel = self
+            .slot
+            .channel(request.target().room())
+            .map_err(|miss| match miss {
+                SlotMiss::OtherSource => PublicationRejection::Unsupported,
+                SlotMiss::NotNumeric => PublicationRejection::InvalidTarget,
+            })?;
         let reply = match request.target() {
             PublicationTarget::Room(_) => None,
-            PublicationTarget::Reply(message) => Some(MessageId::new(
-                message
-                    .local()
-                    .as_numeric()
-                    .ok_or(PublicationRejection::InvalidTarget)?
-                    .get(),
-            )),
+            PublicationTarget::Reply(message) => {
+                Some(message_id(message).ok_or(PublicationRejection::InvalidTarget)?)
+            }
         };
-        Ok((ChannelId::new(channel.get()), reply))
+        Ok((channel, reply))
     }
 
     async fn check(
@@ -231,17 +226,17 @@ impl DiscordPublicationProvider {
         let payload = serde_json::to_vec(&PreparedText {
             generation: ctx.config.generation(),
             wire,
-            diary: records.into_iter().map(DiaryEntry::from).collect(),
+            diary: records,
         })
         .map_err(|_| PublicationRejection::InvalidPreparation)?;
-        PreparedPublication::new(request.clone(), CODEC.into(), 1, payload)
+        PreparedPublication::new(request.clone(), CODEC.into(), CODEC_VERSION, payload)
             .map_err(|_| PublicationRejection::InvalidPreparation)
     }
 
     async fn dispatch_text(&self, prepared: &PreparedPublication) -> PublicationDispatch {
         let not_sent = |reason| PublicationDispatch::new(DispatchOutcome::NotSent(reason));
         let invalid = || not_sent(PublicationRejection::InvalidPreparation);
-        if prepared.codec() != CODEC || prepared.version() != 1 {
+        if prepared.codec() != CODEC || prepared.version() != CODEC_VERSION {
             return invalid();
         }
         let mut decoder = serde_json::Deserializer::from_slice(prepared.payload());
@@ -354,7 +349,7 @@ impl DiscordPublicationProvider {
         match outcome {
             Ok(id) => {
                 let room = ConversationRef::new(
-                    self.source.clone(),
+                    self.slot.source().clone(),
                     ConversationId::numeric(channel.into()),
                 );
                 let receipt = PublicationReceipt {
@@ -370,10 +365,7 @@ impl DiscordPublicationProvider {
                         {
                             coordinator.done(reference, &id.get().to_string()).await;
                         }
-                        current
-                            .consent()
-                            .record(payload.diary.into_iter().map(DiaryRecord::from).collect())
-                            .await;
+                        current.consent().record(payload.diary).await;
                     }),
                 )
             }
@@ -442,7 +434,7 @@ impl PublicationProvider for DiscordPublicationProvider {
 struct PreparedText {
     generation: u64,
     wire: WireMessage,
-    diary: Vec<DiaryEntry>,
+    diary: Vec<DiaryRecord>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -508,47 +500,6 @@ impl WireMessage {
                 fail_if_not_exists: true,
             }),
         })
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DiaryEntry {
-    timestamp: crate::timestamp::Timestamp,
-    pattern: String,
-    message: String,
-    action: Action,
-    overridden: bool,
-    sent: Option<String>,
-    matched: Option<String>,
-    replacement: Option<String>,
-}
-impl From<DiaryRecord> for DiaryEntry {
-    fn from(record: DiaryRecord) -> Self {
-        Self {
-            timestamp: record.timestamp,
-            pattern: record.pattern,
-            message: record.message,
-            action: record.action,
-            overridden: record.overridden,
-            sent: record.sent,
-            matched: record.matched,
-            replacement: record.replacement,
-        }
-    }
-}
-impl From<DiaryEntry> for DiaryRecord {
-    fn from(record: DiaryEntry) -> Self {
-        Self {
-            timestamp: record.timestamp,
-            pattern: record.pattern,
-            message: record.message,
-            action: record.action,
-            overridden: record.overridden,
-            sent: record.sent,
-            matched: record.matched,
-            replacement: record.replacement,
-        }
     }
 }
 
@@ -739,7 +690,7 @@ mod tests {
         fn request(&self, text: &str) -> CanonicalPublication {
             let message = MessageRef::new(
                 ConversationRef::new(
-                    self.provider.source.clone(),
+                    self.provider.slot.source().clone(),
                     ConversationId::numeric(NonZeroU64::new(10).unwrap()),
                 ),
                 crate::core::MessageId::numeric(NonZeroU64::new(30).unwrap()),
@@ -875,10 +826,40 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn prepared_payload_round_trips_diary_records_with_and_without_auto_fields() {
+        let rewrite = crate::contradictionary::AutoRewrite {
+            pattern: "utilize".into(),
+            matched: "utilize".into(),
+            replacement: "use".into(),
+        };
+        let diary = vec![
+            DiaryRecord::held_now("blocked", "a blocked draft"),
+            DiaryRecord::auto_now(&rewrite, "we utilize it", "we use it"),
+        ];
+        let payload = PreparedText {
+            generation: 7,
+            wire: WireMessage::new(
+                ChannelId::new(10),
+                None,
+                "we use it".into(),
+                &MentionPolicy::SuppressAll,
+            )
+            .unwrap(),
+            diary: diary.clone(),
+        };
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let decoded: PreparedText = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.diary, diary);
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["diary"][0]["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<PreparedText>(value).is_err());
+    }
+
     mod policy_tests {
         use super::{Fixture, *};
         use crate::{
-            contradictionary::{Entry, MatchMode},
+            contradictionary::{Action, Entry, MatchMode},
             pre_send::{
                 AuditTrail, ConstructFeedback, HookContext, HookDecision, HookName, HookOutput,
                 PipelineMode, PreSendHook, PreSendPipeline,

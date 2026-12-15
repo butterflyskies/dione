@@ -362,6 +362,12 @@ pub enum PublicationState {
         reason: PublicationUncertainty,
     },
 }
+impl PublicationState {
+    /// Whether the outcome is final: published or rejected.
+    pub fn is_definite(&self) -> bool {
+        matches!(self, Self::Published { .. } | Self::Rejected { .. })
+    }
+}
 
 /// Why an accepted operation cannot currently commit its next durable state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

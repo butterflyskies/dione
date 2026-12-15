@@ -734,6 +734,56 @@ async fn mandatory_recovery_capacity_failure_keeps_owner_inspectable_across_rest
 }
 
 #[tokio::test]
+async fn recovery_capacity_failure_reaches_status_from_tick_and_from_the_timer() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for timer in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.limits.history = 1;
+            let service = fixture.open().await;
+            let observation = event("expiring", "body");
+            let mut binding = subscription(&observation, fixture.clock.now());
+            binding.binding = BindingState::NeedsRefresh;
+            service
+                .handle
+                .configure(operator(), vec![binding])
+                .await
+                .unwrap();
+            service.handle.admit(observation.clone()).await.unwrap();
+            service
+                .handle
+                .claim(
+                    fixture.recipient(),
+                    observation.key().clone(),
+                    RequestId::new(),
+                )
+                .await
+                .unwrap();
+            fixture.clock.advance(4);
+            let mut status = service.handle.status(fixture.recipient()).await.unwrap();
+            for _ in 0..300 {
+                if status.capacity_blocked {
+                    break;
+                }
+                if timer {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                } else {
+                    let _ = service.handle.tick().await;
+                }
+                status = service.handle.status(fixture.recipient()).await.unwrap();
+            }
+            assert!(status.capacity_blocked, "timer={timer}");
+            assert_eq!(
+                status.events[0].required_action,
+                RequiredAction::IncreaseCapacity
+            );
+            service.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .expect("capacity scenario did not complete");
+}
+
+#[tokio::test]
 async fn corrupted_retained_sender_source_is_refused_on_reopen() {
     let fixture = Fixture::new();
     let service = fixture.open().await;

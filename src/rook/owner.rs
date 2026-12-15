@@ -59,12 +59,9 @@ fn binding_progress<'a>(
                     BindingProgress::Exhausted
                 }
                 WakeState::Pending { due } | WakeState::Retry { due, .. } => {
-                    match subscription.binding {
-                        BindingState::Verified {
-                            generation,
-                            refresh_before,
-                        } if refresh_before > now => BindingProgress::Usable { generation, due },
-                        _ => BindingProgress::Refreshable,
+                    match subscription.binding.lease(now) {
+                        Some(generation) => BindingProgress::Usable { generation, due },
+                        None => BindingProgress::Refreshable,
                     }
                 }
             };
@@ -73,6 +70,17 @@ fn binding_progress<'a>(
         .collect();
     progress.sort_by_key(|(subscription, _)| (subscription.priority, &subscription.id));
     progress
+}
+
+/// Checks access within the network bound; a check that does not finish is `Unavailable`.
+async fn bounded_access(
+    authorizer: &dyn Authorizer,
+    recipient: &RecipientId,
+    observation: &RetainedObservation,
+) -> AccessDecision {
+    tokio::time::timeout(NETWORK_TIMEOUT, authorizer.check(recipient, observation))
+        .await
+        .unwrap_or(AccessDecision::Unavailable)
 }
 
 /// Current provider and recipient access, independent of retained message content.
@@ -249,12 +257,7 @@ impl RookHandle {
         recipient: &AuthenticatedRecipient,
         observation: &RetainedObservation,
     ) -> AccessDecision {
-        tokio::time::timeout(
-            NETWORK_TIMEOUT,
-            self.read_authorizer.check(recipient.id(), observation),
-        )
-        .await
-        .unwrap_or(AccessDecision::Unavailable)
+        bounded_access(&*self.read_authorizer, recipient.id(), observation).await
     }
     /// Admit a verified source observation under current policy in one snapshot.
     pub async fn admit(&self, event: RetainedObservation) -> Result<AdmissionOutcome, OwnerError> {
@@ -583,7 +586,11 @@ struct Owner {
     recovering: bool,
 }
 impl Owner {
-    fn record_capacity_block(&mut self) {
+    /// Records a capacity block for the active event, or for recovery when none is active.
+    fn note_capacity(&mut self, error: &OwnerError) {
+        if !matches!(error.kind, OwnerErrorKind::Capacity) {
+            return;
+        }
         if let Some(event) = &self.active_event {
             self.capacity_blocked.insert(event.clone());
         } else {
@@ -600,11 +607,7 @@ impl Owner {
     }
     async fn commit(&mut self, next: RecipientState) -> Result<(), OwnerError> {
         self.sync().await?;
-        next.validate()?;
-        let bytes = serde_json::to_vec(&next).map_err(|_| OwnerError::invalid())?;
-        if bytes.len().saturating_add(next.publication_headroom()) > next.limits.snapshot_bytes {
-            return Err(OwnerError::new(OwnerErrorKind::Capacity));
-        }
+        let bytes = next.checked_bytes()?;
         match self.disk.write(bytes).await {
             Ok(()) => {
                 self.state = next;
@@ -635,12 +638,7 @@ impl Owner {
             .ok_or_else(|| OwnerError::new(OwnerErrorKind::UnknownEvent))
     }
     async fn access(&self, observation: &RetainedObservation) -> AccessDecision {
-        tokio::time::timeout(
-            NETWORK_TIMEOUT,
-            self.authorizer.check(&self.state.recipient, observation),
-        )
-        .await
-        .unwrap_or(AccessDecision::Unavailable)
+        bounded_access(&*self.authorizer, &self.state.recipient, observation).await
     }
     fn eligible(&self, event: &RetainedObservation) -> bool {
         self.state.subscriptions.iter().any(|s| s.admits(event))
@@ -697,7 +695,7 @@ impl Owner {
                     match completion {
                         Some(Ok(completion)) => if let Err(error) = self.complete(completion.clone()).await {
                             if matches!(&error.kind, OwnerErrorKind::Storage(_) | OwnerErrorKind::Capacity) {
-                                if matches!(error.kind, OwnerErrorKind::Capacity) { self.record_capacity_block(); }
+                                self.note_capacity(&error);
                                 self.retry_completions.push_back(completion);
                             }
                             else { result = Err(error); break; }
@@ -709,8 +707,8 @@ impl Owner {
                 _ = interval.tick(), if !stopping => {
                     if let Err(error) = self.drive().await {
                         // An uncertain snapshot remains recoverable through status and the next sync.
-                        if matches!(error.kind, OwnerErrorKind::Capacity) { self.record_capacity_block(); }
-                        else if !matches!(&error.kind, OwnerErrorKind::Storage(_)) { result = Err(error); break; }
+                        self.note_capacity(&error);
+                        if !matches!(&error.kind, OwnerErrorKind::Capacity | OwnerErrorKind::Storage(_)) { result = Err(error); break; }
                     }
                 }
             }
@@ -867,9 +865,7 @@ impl Owner {
             }
             Command::Tick => {
                 if let Err(error) = self.drive().await {
-                    if matches!(error.kind, OwnerErrorKind::Capacity) {
-                        self.record_capacity_block();
-                    }
+                    self.note_capacity(&error);
                     return Err(error);
                 }
                 Ok(Response::Done)
@@ -1045,15 +1041,12 @@ impl Owner {
             }
             return Err(OwnerError::new(OwnerErrorKind::RequestConflict));
         }
-        let Handling::Claimed { grant, .. } = &self.state.events[index].handling else {
+        let Some(grant) = self.state.events[index]
+            .live_grant(self.state.revision, now)
+            .filter(|grant| grant.token == token)
+        else {
             return Err(OwnerError::new(OwnerErrorKind::InvalidClaim));
         };
-        if grant.token != token
-            || grant.expires_at <= now
-            || grant.authorization_revision != self.state.revision
-        {
-            return Err(OwnerError::new(OwnerErrorKind::InvalidClaim));
-        }
         let generation = grant.generation;
         let mut next = self.state.clone();
         next.high_water = now;
@@ -1156,8 +1149,13 @@ impl Owner {
                     }
                 }
             }
-            if event.recovery_binding.as_ref().is_some_and(|id| !next.subscriptions.iter().any(|s| &s.id == id && s.admits(&event.observation)
-                && matches!(s.binding, BindingState::Verified { refresh_before, .. } if refresh_before > now))) { event.recovery_binding = None; }
+            if event.recovery_binding.as_ref().is_some_and(|id| {
+                !next.subscriptions.iter().any(|s| {
+                    &s.id == id && s.admits(&event.observation) && s.binding.lease(now).is_some()
+                })
+            }) {
+                event.recovery_binding = None;
+            }
             for subscription in &next.subscriptions {
                 if subscription.admits(&event.observation)
                     && !event

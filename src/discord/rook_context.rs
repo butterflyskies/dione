@@ -5,7 +5,7 @@ use super::{
     rook_observation::native_supplement,
 };
 use crate::{
-    core::{ConversationRef, ModuleInstanceId, ModuleSlotId, ProviderId},
+    core::{ConversationRef, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId},
     rook::{
         ContextCapabilities, ContextDirection, ContextError, ContextErrorKind, ContextObservation,
         ContextPage, ContextProvider, ContextQuery, ContextResponse,
@@ -18,13 +18,56 @@ use serenity::{
 };
 use std::sync::Arc;
 
+/// One Discord module slot, which maps Rook rooms and messages to Discord ids.
+pub(crate) struct DiscordSlot(ModuleInstanceId);
+
+/// Why a Rook room names no channel of the bound slot.
+pub(crate) enum SlotMiss {
+    /// The room belongs to another provider or slot.
+    OtherSource,
+    /// The room's local id is not a Discord snowflake.
+    NotNumeric,
+}
+
+impl DiscordSlot {
+    /// Binds the Discord provider's `slot`; `None` when the slot name is invalid.
+    pub(crate) fn bind(slot: &str) -> Option<Self> {
+        let provider = ProviderId::new("discord").ok()?;
+        let slot = ModuleSlotId::new(slot).ok()?;
+        Some(Self(ModuleInstanceId::new(provider, slot)))
+    }
+
+    pub(crate) fn source(&self) -> &ModuleInstanceId {
+        &self.0
+    }
+
+    /// The Discord channel `room` names in this slot.
+    pub(crate) fn channel(&self, room: &ConversationRef) -> Result<ChannelId, SlotMiss> {
+        if room.module() != &self.0 {
+            return Err(SlotMiss::OtherSource);
+        }
+        room.local()
+            .as_numeric()
+            .map(|id| ChannelId::new(id.get()))
+            .ok_or(SlotMiss::NotNumeric)
+    }
+}
+
+/// The Discord message id of `message`, or `None` when its local id is not a snowflake.
+pub(crate) fn message_id(message: &MessageRef) -> Option<MessageId> {
+    message
+        .local()
+        .as_numeric()
+        .map(|id| MessageId::new(id.get()))
+}
+
 /// Discord context reader bound to one configured module slot.
 ///
 /// The trusted embedding supplies a factory that loads current configuration
 /// for every request. Recipient authorization belongs to the Rook service;
 /// this adapter additionally enforces Dione's current channel policy.
 pub struct DiscordContextProvider {
-    source: ModuleInstanceId,
+    slot: DiscordSlot,
     context: Arc<dyn Fn() -> MessagingCtx + Send + Sync>,
 }
 
@@ -37,24 +80,18 @@ impl DiscordContextProvider {
         slot: &str,
         context: Arc<dyn Fn() -> MessagingCtx + Send + Sync>,
     ) -> Result<Self, ContextError> {
-        let provider = ProviderId::new("discord")
-            .map_err(|_| ContextError::new(ContextErrorKind::InvalidReference))?;
-        let slot = ModuleSlotId::new(slot)
-            .map_err(|_| ContextError::new(ContextErrorKind::InvalidReference))?;
-        Ok(Self {
-            source: ModuleInstanceId::new(provider, slot),
-            context,
-        })
+        let slot = DiscordSlot::bind(slot)
+            .ok_or_else(|| ContextError::new(ContextErrorKind::InvalidReference))?;
+        Ok(Self { slot, context })
     }
 
     fn channel(&self, room: &ConversationRef) -> Result<ChannelId, ContextError> {
-        if room.module() != &self.source {
-            return Err(ContextError::new(ContextErrorKind::Unsupported));
-        }
-        room.local()
-            .as_numeric()
-            .map(|id| ChannelId::new(id.get()))
-            .ok_or_else(|| ContextError::new(ContextErrorKind::InvalidReference))
+        self.slot.channel(room).map_err(|miss| {
+            ContextError::new(match miss {
+                SlotMiss::OtherSource => ContextErrorKind::Unsupported,
+                SlotMiss::NotNumeric => ContextErrorKind::InvalidReference,
+            })
+        })
     }
 
     fn project(
@@ -63,7 +100,7 @@ impl DiscordContextProvider {
         thread_parent: Option<ChannelId>,
     ) -> Result<ContextObservation, ContextError> {
         let common = message
-            .context(&self.source)
+            .context(self.slot.source())
             .map_err(|error| ContextError::with_cause(ContextErrorKind::Provider, error))?;
         let native = native_supplement(&message.into_native().with_thread_parent(thread_parent))
             .map_err(|error| ContextError::with_cause(ContextErrorKind::Provider, error))?;
@@ -92,11 +129,9 @@ impl ContextProvider for DiscordContextProvider {
             let ctx = (self.context)();
             let response = match request {
                 ContextQuery::Exact(target) => {
-                    let id = target
-                        .local()
-                        .as_numeric()
+                    let id = message_id(target)
                         .ok_or_else(|| ContextError::new(ContextErrorKind::InvalidReference))?;
-                    let result = queries::get_message(&ctx, channel, MessageId::new(id.get()))
+                    let result = queries::get_message(&ctx, channel, id)
                         .await
                         .map_err(map_error)?;
                     Ok::<_, ContextError>(ContextResponse::exact(
@@ -109,14 +144,9 @@ impl ContextProvider for DiscordContextProvider {
                     let anchor = match direction {
                         ContextDirection::Recent => None,
                         ContextDirection::Before(key) | ContextDirection::After(key) => {
-                            Some(MessageId::new(
-                                key.local()
-                                    .as_numeric()
-                                    .ok_or_else(|| {
-                                        ContextError::new(ContextErrorKind::InvalidReference)
-                                    })?
-                                    .get(),
-                            ))
+                            Some(message_id(key).ok_or_else(|| {
+                                ContextError::new(ContextErrorKind::InvalidReference)
+                            })?)
                         }
                     };
                     let (before, after) = match direction {
@@ -290,7 +320,7 @@ mod tests {
         fn message(&self, id: u64) -> MessageRef {
             MessageRef::new(
                 ConversationRef::new(
-                    self.provider.source.clone(),
+                    self.provider.slot.source().clone(),
                     ConversationId::numeric(std::num::NonZeroU64::new(10).unwrap()),
                 ),
                 crate::core::MessageId::numeric(std::num::NonZeroU64::new(id).unwrap()),
@@ -467,7 +497,7 @@ mod tests {
         ));
         let opaque = MessageRef::new(
             ConversationRef::new(
-                fixture.provider.source.clone(),
+                fixture.provider.slot.source().clone(),
                 ConversationId::numeric(std::num::NonZeroU64::new(10).unwrap()),
             ),
             crate::core::MessageId::opaque("30").unwrap(),

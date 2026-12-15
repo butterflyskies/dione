@@ -978,7 +978,8 @@ pub const DIARY_FILE_NAME: &str = "contradictionary.jsonl";
 /// Within the block tier, [`DiaryRecord::overridden`] splits holds from
 /// crossings, which is what makes a compliance rate readable off the file
 /// itself: `jq 'select(.action == "block" and .override == false)'`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiaryRecord {
     /// When the entry was recorded. Serializes as an RFC 3339 string.
     pub timestamp: Timestamp,

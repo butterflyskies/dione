@@ -236,6 +236,18 @@ pub enum BindingState {
     /// The configured binding cannot currently deliver callbacks.
     Unavailable,
 }
+impl BindingState {
+    /// The verified generation while its lease is current at `now`.
+    pub(super) fn lease(&self, now: DateTime<Utc>) -> Option<BindingGeneration> {
+        match *self {
+            Self::Verified {
+                generation,
+                refresh_before,
+            } if refresh_before > now => Some(generation),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Trusted recipient routing configuration, never derived from message instructions.
@@ -406,6 +418,21 @@ pub(super) struct EventRecord {
     pub(super) history: Vec<RecoveryHistory>,
 }
 impl EventRecord {
+    /// The stored grant while the event is claimed, unexpired and under `revision`.
+    pub(super) fn live_grant(
+        &self,
+        revision: AuthorizationRevision,
+        now: DateTime<Utc>,
+    ) -> Option<&ClaimGrant> {
+        match &self.handling {
+            Handling::Claimed { grant, .. }
+                if grant.expires_at > now && grant.authorization_revision == revision =>
+            {
+                Some(grant)
+            }
+            _ => None,
+        }
+    }
     /// Why handling lapsed: a claim expired, or an accepted wake went unclaimed past its deadline.
     pub(super) fn lapsed(&self, now: DateTime<Utc>) -> Option<ParkReason> {
         match &self.handling {
@@ -836,16 +863,20 @@ impl RecipientState {
         decoder
             .end()
             .map_err(|source| OwnerError::new(OwnerErrorKind::TrailingInput(source)))?;
-        state.validate()?;
-        if serde_json::to_vec(&state)
-            .map_err(|source| OwnerError::new(OwnerErrorKind::Encoding(source)))?
-            .len()
-            .saturating_add(state.publication_headroom())
-            > state.limits.snapshot_bytes
-        {
+        state.checked_bytes()?;
+        Ok((state, migrated))
+    }
+
+    /// Validates and encodes the snapshot, refusing one that leaves no room for its
+    /// publications' completion headroom.
+    pub(super) fn checked_bytes(&self) -> Result<Vec<u8>, OwnerError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self)
+            .map_err(|source| OwnerError::new(OwnerErrorKind::Encoding(source)))?;
+        if bytes.len().saturating_add(self.publication_headroom()) > self.limits.snapshot_bytes {
             return Err(OwnerError::new(OwnerErrorKind::Capacity));
         }
-        Ok((state, migrated))
+        Ok(bytes)
     }
 
     pub(super) fn publication_headroom(&self) -> usize {
