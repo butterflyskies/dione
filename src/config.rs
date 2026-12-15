@@ -101,6 +101,9 @@ fn allocate_generation(counter: &AtomicU64) -> Result<u64, ConfigGenerationError
 /// entry points; never read by the composition logic on its own.
 pub(crate) static NEXT_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Typed startup-only settings for the optional Forgejo CI adapter.
+pub use crate::ci::{CiConfig, CiConfigError};
+
 // ── Config types ─────────────────────────────────────────────────────────────
 
 /// Explicit native Teams conversation scope; credentials remain in the environment.
@@ -435,6 +438,8 @@ pub struct Config {
     pub timezone: Option<String>,
     /// Teams conversation admission, applied at startup.
     pub teams: TeamsConfig,
+    /// Optional selected-job CI source/listener; applied at startup only.
+    pub ci: Option<CiConfig>,
     /// Slack access policy, reread when the config reloads.
     pub slack: SlackConfig,
     /// The voice body Periapsis speaks for, applied at startup.

@@ -97,16 +97,28 @@ admission boundary.
 
 ## Activation remains separate
 
-Without `DIONE_CI_URL`, no CI tools, listener, or CI store are prepared. Configured
-CI uses the same prepared resident host boundary as the other platforms. Required
-startup environment (secret values must never be put in reports or command args):
+Omit the optional `[ci]` TOML table to leave CI tools, listener, and CI store
+inactive, even if CI secret environment variables are present. Static settings
+are validated through the normal configuration parser and applied at startup;
+adding/changing/removing the table requires a restart, not a hot reload.
 
-- `DIONE_CI_URL`: HTTPS origin only, no userinfo/path/query/fragment.
-- `DIONE_CI_REPOSITORY`: one literal owner/repository.
+```toml
+[ci]
+source_url = "https://forgejo.example/" # HTTPS origin only; no userinfo/path/query.
+repository = "owner/repository"       # One literal owner/repository.
+listen_addr = "127.0.0.1:3981"         # Default; explicit exposure needs review.
+```
+
+The source/repository/listener are not environment overrides. `DIONE_CI_URL`,
+`DIONE_CI_REPOSITORY`, and `DIONE_CI_LISTEN_ADDR` do not enable or configure CI.
+Only credentials remain in protected environment values (never reports/arguments):
+
 - `DIONE_CI_READ_TOKEN`: credential restricted to needed PR/action reads.
 - `DIONE_CI_WEBHOOK_SECRET`: independent random webhook secret, at least 32 bytes.
-- `DIONE_CI_LISTEN_ADDR`: default `127.0.0.1:3981`; any non-loopback activation
-  requires explicit reviewed exposure and the normal service/network controls.
+
+Configured CI uses the same prepared resident host boundary as other platforms.
+Any non-loopback listener activation requires explicit reviewed exposure and
+normal service/network controls. TOML does not accept CI credential fields.
 
 A suitably equipped human/admin must choose the seat/state-dir, configure secret
 provisioning and read access, expose the authenticated endpoint, register the

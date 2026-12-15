@@ -1,7 +1,10 @@
 //! Fixed-origin, bounded Forgejo v16 reads; event payloads are not authorities.
-use super::model::{
-    CiScope, CommitSha, JobId, JobStatus, Observation, Pins, PullNumber, RunId, Selection,
-    SourceLabel, TaskId,
+use super::{
+    config::CiConfig,
+    model::{
+        CiScope, CommitSha, JobId, JobStatus, Observation, Pins, PullNumber, RunId, Selection,
+        SourceLabel, TaskId,
+    },
 };
 use futures_util::future::BoxFuture;
 use reqwest::{Client, Url};
@@ -30,46 +33,20 @@ pub(super) struct ForgejoSource {
     label: SourceLabel,
 }
 impl ForgejoSource {
-    pub(super) fn new(
-        base: &str,
-        repository: &str,
-        token: SecretString,
-    ) -> Result<Self, SourceError> {
-        let base = Url::parse(base).map_err(|_| SourceError::Configuration)?;
-        let repository: Vec<_> = repository.split('/').collect();
-        if base.scheme() != "https"
-            || base.host_str().is_none()
-            || !base.username().is_empty()
-            || base.password().is_some()
-            || base.path() != "/"
-            || base.query().is_some()
-            || base.fragment().is_some()
-            || repository.len() != 2
-            || repository.iter().any(|s| {
-                s.is_empty()
-                    || s.len() > 100
-                    || *s == "."
-                    || *s == ".."
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            })
-            || token.expose_secret().is_empty()
-        {
+    pub(super) fn new(config: &CiConfig, token: SecretString) -> Result<Self, SourceError> {
+        if token.expose_secret().is_empty() {
             return Err(SourceError::Configuration);
         }
-        let label = SourceLabel::parse(format!("{}{}/{}", base, repository[0], repository[1]))
-            .map_err(|_| SourceError::Configuration)?;
         Ok(Self {
             client: Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))
                 .build()?,
-            base,
-            repository: [repository[0].into(), repository[1].into()],
+            base: config.source_url().clone(),
+            repository: config.repository().clone(),
             token,
-            label,
+            label: config.label(),
         })
     }
     pub(super) fn label(&self) -> SourceLabel {
@@ -314,6 +291,14 @@ pub enum SourceError {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    fn settings(origin: &str, repository: &str) -> Result<CiConfig, toml::de::Error> {
+        let raw = format!(
+            "[ci]\nsource_url = {}\nrepository = {}",
+            serde_json::to_string(origin).unwrap(),
+            serde_json::to_string(repository).unwrap()
+        );
+        toml::from_str::<crate::config::Config>(&raw).map(|config| config.ci.unwrap())
+    }
     fn wire() -> (Selection, Value, Value, Value) {
         let pull = json!({"number":1,"state":"open","head":{"sha":"a".repeat(40)},"base":{"sha":"b".repeat(40)}});
         (
@@ -372,14 +357,11 @@ mod tests {
             ("https://forgejo.test/", "a/../b"),
             ("https://forgejo.test/", "a/%2f"),
         ] {
-            assert!(
-                ForgejoSource::new(origin, repo, SecretString::from("token".to_owned())).is_err()
-            );
+            assert!(settings(origin, repo).is_err());
         }
         assert!(
             ForgejoSource::new(
-                "https://forgejo.test/",
-                "a/b",
+                &settings("https://forgejo.test/", "a/b").unwrap(),
                 SecretString::from("token".to_owned())
             )
             .is_ok()
@@ -408,8 +390,7 @@ mod tests {
             .finish();
         let _subscriber = tracing::subscriber::set_default(subscriber);
         let source = ForgejoSource::new(
-            "https://forgejo.test/",
-            "owner/repo",
+            &settings("https://forgejo.test/", "owner/repo").unwrap(),
             SecretString::from("TOKEN_CANARY_DO_NOT_LOG\n".to_owned()),
         )
         .unwrap();

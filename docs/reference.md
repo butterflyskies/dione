@@ -11,15 +11,21 @@ from somewhere else; the state directory still holds Dione's other files.
 
 If the file does not exist at startup, Dione writes a commented default from
 [`src/config_template.toml`](../src/config_template.toml). That template is the
-annotated list of optional sections: Teams admission, archive, pre-send hooks,
-Vaelii, memory recall (`bell_rings`), reply coordination, and the
-contradictionary.
+annotated list of optional sections: Teams admission, optional selected-job CI,
+archive, pre-send hooks, Vaelii, memory recall (`bell_rings`), reply coordination,
+and the contradictionary.
 
 Dione watches the file and publishes a new configuration when it changes. The
 admin-only `reload_config` tool forces a reload. Some values are read once at
-startup and need a restart: Teams `allowed_conversations`, pronoun and nameplate
-services, the access-request expiry used for pruning, and the Codex preamble
-settings. See the state section of [ARCHITECTURE.md](../ARCHITECTURE.md#state-and-ownership).
+startup and need a restart: optional `[ci]` source/repository/listener, Teams
+`allowed_conversations`, pronoun and nameplate services, the access-request expiry
+used for pruning, and the Codex preamble settings. See the state section of [ARCHITECTURE.md](../ARCHITECTURE.md#state-and-ownership).
+
+The optional `[ci]` table enables the informational selected-job adapter; omitting
+it leaves its tools, listener and wait store inactive. Its static `source_url`,
+`repository` and `listen_addr` settings are validated TOML, with credentials only
+in `DIONE_CI_READ_TOKEN` and `DIONE_CI_WEBHOOK_SECRET`. See the exact
+[CI scope and activation reference](ci-selected-job-waits.md).
 
 The core access and delivery settings:
 

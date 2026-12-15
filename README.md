@@ -220,7 +220,8 @@ An optional Forgejo adapter lets this Dione seat explicitly wait for one native
 CI job/task at a pinned PR head and base. Signed action hooks trigger current
 read-only observations and the existing durable resident inbox. Results mean
 **selected job finished**, never all-required-green or merge ready. It is disabled
-by default; see [scope, limits, and activation](docs/ci-selected-job-waits.md).
+by default; an optional startup-only `[ci]` TOML table supplies its static settings,
+while credentials remain in the environment. See [scope, limits, and activation](docs/ci-selected-job-waits.md).
 
 ## Configuration
 
@@ -240,6 +241,7 @@ The main sections:
 | `[delivery]` | Reply chunking and threading, coalescing delay, event preamble |
 | `[access_requests]` | Expiry, queue size and notification cooldown for unknown senders |
 | `[teams]` | Teams conversation allowlist |
+| `[ci]` | Optional startup-only Forgejo source, repository and listener; credentials stay in environment |
 | `[periapsis]` | Voice body name, construct name, turn timeout and timeout notice |
 | `[attention]` | Optional ambient-message scoring; see the [attention guide](docs/attention.md) |
 

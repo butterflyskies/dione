@@ -2,6 +2,7 @@
 use super::{
     api::ForgejoSource,
     bridge::{Bridge, Command},
+    config::CiConfig,
     model::RunId,
     store::Store,
     tools,
@@ -34,27 +35,20 @@ impl PreparedCi {
     pub(crate) async fn prepare(
         directory: &Utf8Path,
         inbox: Inbox,
-    ) -> Result<Option<Self>, PrepareError> {
-        let Some(url) = env::var_os("DIONE_CI_URL") else {
-            return Ok(None);
-        };
-        let url = url.into_string().map_err(|_| PrepareError::Configuration)?;
-        let repository =
-            env::var("DIONE_CI_REPOSITORY").map_err(|_| PrepareError::Configuration)?;
+        config: &CiConfig,
+        environment: impl Fn(&str) -> Result<String, env::VarError>,
+    ) -> Result<Self, PrepareError> {
         let token = SecretString::from(
-            env::var("DIONE_CI_READ_TOKEN").map_err(|_| PrepareError::Configuration)?,
+            environment("DIONE_CI_READ_TOKEN").map_err(|_| PrepareError::Configuration)?,
         );
         let secret = SecretString::from(
-            env::var("DIONE_CI_WEBHOOK_SECRET").map_err(|_| PrepareError::Configuration)?,
+            environment("DIONE_CI_WEBHOOK_SECRET").map_err(|_| PrepareError::Configuration)?,
         );
         if secret.expose_secret().len() < 32 {
             return Err(PrepareError::Configuration);
         }
-        let listen: SocketAddr = env::var("DIONE_CI_LISTEN_ADDR")
-            .unwrap_or_else(|_| "127.0.0.1:3981".into())
-            .parse()
-            .map_err(|_| PrepareError::Configuration)?;
-        let source = ForgejoSource::new(&url, &repository, token)?;
+        let listen = config.listen();
+        let source = ForgejoSource::new(config, token)?;
         let scope = source.scope();
         let label = source.label();
         let directory = directory.to_owned();
@@ -62,11 +56,11 @@ impl PreparedCi {
         let store = tokio::task::spawn_blocking(move || Store::load(&directory, stored_scope))
             .await
             .map_err(PrepareError::Worker)??;
-        Ok(Some(Self {
+        Ok(Self {
             bridge: Arc::new(Bridge::new(Arc::new(source), inbox, scope, label, store)),
             secret,
             listen,
-        }))
+        })
     }
     pub(crate) fn tools(&self) -> Result<Vec<RegisteredTool>, ToolNameError> {
         tools::tools(Some(self.bridge.clone()))

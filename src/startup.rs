@@ -167,7 +167,7 @@ pub async fn run() -> Result<(), StartupError> {
     let teams_enabled = env::var("TEAMS_APP_ID").is_ok();
     let slack_enabled = env::var("SLACK_APP_TOKEN").is_ok();
     let periapsis_enabled = env::var_os("PERIAPSIS_BODY_TOKEN").is_some();
-    let ci_enabled = env::var_os("DIONE_CI_URL").is_some();
+    let ci_enabled = config.raw.ci.is_some();
     let token = crate::config::resolve_token(&config);
     if token.is_none() && !teams_enabled && !slack_enabled && !periapsis_enabled && !ci_enabled {
         return Err(StartupErrorKind::DiscordToken.into());
@@ -208,14 +208,10 @@ pub async fn run() -> Result<(), StartupError> {
             resident_enabled,
         )
         .await?;
-    let ci = if ci_enabled {
-        crate::ci::PreparedCi::prepare(&state_dir, session.resident_inbox()?)
-            .await
-            .map_err(StartupErrorKind::Ci)?
-            .map(Arc::new)
-    } else {
-        None
-    };
+    let ci = prepare_ci(&session, &state_dir, config.raw.ci.as_ref(), |key| {
+        env::var(key)
+    })
+    .await?;
     let teams = prepare_teams(&session, &state_dir, &config.raw.teams, |key| env::var(key)).await?;
     let slack = prepare_slack(&session, &state_dir, &config, queue.clone(), |key| {
         env::var(key)
@@ -677,6 +673,21 @@ fn validate_teams_control(
         return Err(StartupErrorKind::OmpControlRequired.into());
     }
     Ok(())
+}
+
+async fn prepare_ci(
+    session: &HarnessSession,
+    state_dir: &Utf8Path,
+    config: Option<&crate::config::CiConfig>,
+    environment: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<Arc<crate::ci::PreparedCi>>, StartupError> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    crate::ci::PreparedCi::prepare(state_dir, session.resident_inbox()?, config, environment)
+        .await
+        .map(|prepared| Some(Arc::new(prepared)))
+        .map_err(|source| StartupErrorKind::Ci(source).into())
 }
 
 async fn prepare_teams(

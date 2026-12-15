@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Pending waits may be withdrawn; admitted or uncertain work cannot be retracted.
   This does not determine required checks, merge readiness, or recipient roles.
   Activation requires separately configured read credentials and webhook/service
-  setup; no listener, CI tools, or wait-store effects occur without `DIONE_CI_URL`.
+  setup; an optional validated startup-only `[ci]` TOML table enables it. Without
+  that table no listener, CI tools, or wait-store effects occur. Credentials stay
+  in the environment.
 
 ## [0.92.1]
 
