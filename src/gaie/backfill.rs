@@ -4,8 +4,8 @@ use crate::{
     config::{DEFAULT_ARCHIVE_MAX_ATTACHMENT_BYTES, DEFAULT_ARCHIVE_MAX_RUN_DOWNLOAD_BYTES},
     discord::ids::Snowflake,
     gaie::{
-        Archive, ArchiveError, ArchivePaths, Checkpoint, CorpusId, DiscordArchiveClient,
-        DiscordArchiveError, MessageContext, StreamCheckpoint,
+        Archive, ArchiveError, ArchivePaths, Checkpoint, DiscordArchiveClient, DiscordArchiveError,
+        MessageContext, StreamCheckpoint,
         archive::StoredOriginEvidence,
         service::{MessageOriginEvidence, message_batch_with_origin},
     },
@@ -80,8 +80,6 @@ pub(crate) enum DiscoveryRoute {
 pub(crate) struct DiscoveryPage {
     pub route: DiscoveryRoute,
     pub candidates: Vec<ThreadCandidate>,
-    pub has_more: bool,
-    pub before: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +180,30 @@ impl<'a> BackfillOptions<'a> {
     }
 }
 
+/// Which rule a pair of attachment byte limits breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachmentLimitError {
+    ZeroAttachment,
+    ZeroRun,
+    RunBelowAttachment,
+}
+
+/// Both limits are nonzero and the run limit covers one attachment.
+pub(crate) fn check_attachment_limits(
+    max_attachment_bytes: u64,
+    max_run_download_bytes: u64,
+) -> Result<(), AttachmentLimitError> {
+    if max_attachment_bytes == 0 {
+        Err(AttachmentLimitError::ZeroAttachment)
+    } else if max_run_download_bytes == 0 {
+        Err(AttachmentLimitError::ZeroRun)
+    } else if max_run_download_bytes < max_attachment_bytes {
+        Err(AttachmentLimitError::RunBelowAttachment)
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct AttachmentDownloadBudget {
     maximum_attachment_bytes: u64,
@@ -194,12 +216,8 @@ impl AttachmentDownloadBudget {
         maximum_attachment_bytes: u64,
         maximum_run_download_bytes: u64,
     ) -> Result<Self, BackfillRunError> {
-        if maximum_attachment_bytes == 0
-            || maximum_run_download_bytes == 0
-            || maximum_run_download_bytes < maximum_attachment_bytes
-        {
-            return Err(BackfillRunError::InvalidAttachmentLimits);
-        }
+        check_attachment_limits(maximum_attachment_bytes, maximum_run_download_bytes)
+            .map_err(|_| BackfillRunError::InvalidAttachmentLimits)?;
         Ok(Self {
             maximum_attachment_bytes,
             maximum_run_download_bytes,
@@ -255,7 +273,6 @@ pub async fn run_backfill(
     token: &str,
     options: BackfillOptions<'_>,
     paths: ArchivePaths,
-    corpus: CorpusId,
     created_at: &str,
 ) -> Result<usize, BackfillRunError> {
     let mut attachment_budget = AttachmentDownloadBudget::new(
@@ -278,17 +295,20 @@ pub async fn run_backfill(
     } else {
         client.discover_targets(token, &root).await?
     };
-    let mut archive = Archive::open(paths, corpus, created_at)?;
-    let migration_pending = archive.checkpoint_is_legacy()?;
-    let loaded_checkpoint = archive.load_checkpoint(options.guild_id, options.parent_channel_id)?;
-    let mut checkpoint = loaded_checkpoint.clone().unwrap_or_else(|| Checkpoint {
-        version: 2,
-        corpus_id: options.corpus_id.to_owned(),
-        guild_id: options.guild_id.to_owned(),
-        parent_channel_id: options.parent_channel_id.to_owned(),
-        streams: BTreeMap::new(),
-        updated_at: String::new(),
-    });
+    let mut archive = Archive::open(paths, created_at)?;
+    let (mut checkpoint, migration_pending) = archive
+        .load_checkpoint(options.guild_id, options.parent_channel_id)?
+        .unwrap_or_else(|| {
+            let fresh = Checkpoint {
+                version: 2,
+                corpus_id: options.corpus_id.to_owned(),
+                guild_id: options.guild_id.to_owned(),
+                parent_channel_id: options.parent_channel_id.to_owned(),
+                streams: BTreeMap::new(),
+                updated_at: String::new(),
+            };
+            (fresh, false)
+        });
     let committed = archive.read_committed()?;
     let committed_events: Vec<_> = committed
         .events
@@ -470,7 +490,6 @@ async fn fetch_target_messages(
         .transpose()
         .map_err(|_| BackfillRunError::InvalidMessage)?;
     let mut before = None::<String>;
-    let mut cursors = HashSet::new();
     let mut messages = Vec::new();
     loop {
         let page = if before.is_none() {
@@ -519,11 +538,9 @@ async fn fetch_target_messages(
         if reached_bound || short_page {
             break;
         }
-        before = Some(advance_message_cursor(
-            before.as_deref(),
-            &mut cursors,
-            minimum,
-        )?);
+        // The bounds check refused every id at or above `before`, so the page
+        // minimum always moves the cursor strictly backward.
+        before = Some(minimum);
     }
     Ok(messages)
 }
@@ -543,7 +560,8 @@ fn maximum_message_id(
         .map(|value| value.to_string()))
 }
 
-fn archive_timestamp() -> String {
+/// The archive's UTC timestamp format, to the second.
+pub fn archive_timestamp() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
@@ -571,24 +589,6 @@ fn message_page_bounds(page: &[Value]) -> Result<(String, String), BackfillRunEr
         }
     }
     Ok((minimum.1, maximum.1))
-}
-
-fn advance_message_cursor(
-    current: Option<&str>,
-    seen: &mut HashSet<String>,
-    next: String,
-) -> Result<String, BackfillRunError> {
-    let next_numeric = parse_snowflake(&next).map_err(|_| BackfillRunError::InvalidMessage)?;
-    if current
-        .map(parse_snowflake)
-        .transpose()
-        .map_err(|_| BackfillRunError::InvalidMessage)?
-        .is_some_and(|current| next_numeric >= current)
-        || !seen.insert(next.clone())
-    {
-        return Err(BackfillRunError::InvalidMessage);
-    }
-    Ok(next)
 }
 
 fn validate_message_page_request_bounds(
@@ -683,23 +683,14 @@ pub(crate) fn parse_or_migrate_checkpoint(
     corpus_id: &str,
     guild_id: &str,
     parent_channel_id: &str,
-) -> Result<Checkpoint, BackfillContractError> {
+) -> Result<(Checkpoint, bool), BackfillContractError> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| BackfillContractError::InvalidCheckpoint)?;
     let object = value
         .as_object()
         .ok_or(BackfillContractError::InvalidCheckpoint)?;
-    let checkpoint = if object.contains_key("version") {
-        if object.contains_key("channel_id") || object.contains_key("after_message_id") {
-            return Err(BackfillContractError::InvalidCheckpoint);
-        }
-        let checkpoint: Checkpoint =
-            serde_json::from_value(value).map_err(|_| BackfillContractError::InvalidCheckpoint)?;
-        if checkpoint.version != 2 {
-            return Err(BackfillContractError::InvalidCheckpoint);
-        }
-        checkpoint
-    } else {
+    let migrated = !object.contains_key("version");
+    let checkpoint = if migrated {
         const V1_KEYS: [&str; 4] = ["after_message_id", "channel_id", "corpus_id", "updated_at"];
         let actual: BTreeSet<_> = object.keys().map(String::as_str).collect();
         let expected: BTreeSet<_> = V1_KEYS.into_iter().collect();
@@ -721,21 +712,16 @@ pub(crate) fn parse_or_migrate_checkpoint(
             )]),
             updated_at: string_field(object, "updated_at")?.to_owned(),
         }
-    };
-    if checkpoint.corpus_id != corpus_id
-        || checkpoint.guild_id != guild_id
-        || checkpoint.parent_channel_id != parent_channel_id
-    {
-        return Err(BackfillContractError::InvalidCheckpoint);
-    }
-    for (stream_id, stream) in &checkpoint.streams {
-        parse_snowflake(stream_id).map_err(|_| BackfillContractError::InvalidCheckpoint)?;
-        if let Some(after_message_id) = stream.after_message_id.as_deref() {
-            parse_snowflake(after_message_id)
-                .map_err(|_| BackfillContractError::InvalidCheckpoint)?;
+    } else {
+        if object.contains_key("channel_id") || object.contains_key("after_message_id") {
+            return Err(BackfillContractError::InvalidCheckpoint);
         }
-    }
-    Ok(checkpoint)
+        serde_json::from_value(value).map_err(|_| BackfillContractError::InvalidCheckpoint)?
+    };
+    checkpoint
+        .validate(corpus_id, Some((guild_id, parent_channel_id)))
+        .map_err(|_| BackfillContractError::InvalidCheckpoint)?;
+    Ok((checkpoint, migrated))
 }
 
 fn parse_snowflake(value: &str) -> Result<u64, BackfillContractError> {
@@ -858,12 +844,7 @@ mod tests {
     }
 
     fn page(route: DiscoveryRoute, candidates: Vec<ThreadCandidate>) -> DiscoveryPage {
-        DiscoveryPage {
-            route,
-            candidates,
-            has_more: false,
-            before: None,
-        }
+        DiscoveryPage { route, candidates }
     }
 
     fn discovery_fixture() -> Vec<DiscoveryPage> {
@@ -1032,7 +1013,8 @@ mod tests {
     #[test]
     fn exact_v1_checkpoint_fixture_migrates_to_parent_only_v2_shape() {
         let v1 = br#"{"corpus_id":"fixture","channel_id":"100","after_message_id":"123","updated_at":"2026-07-21T00:00:00Z"}"#;
-        let actual = parse_or_migrate_checkpoint(v1, "fixture", "10", "100").unwrap();
+        let (actual, migrated) = parse_or_migrate_checkpoint(v1, "fixture", "10", "100").unwrap();
+        assert!(migrated);
         let expected: Checkpoint = serde_json::from_value(serde_json::json!({
             "version": 2,
             "corpus_id": "fixture",
@@ -1101,21 +1083,6 @@ mod tests {
         assert!(message_page_bounds(&[serde_json::json!({})]).is_err());
     }
 
-    #[test]
-    fn pagination_cursor_requires_strict_backward_progress_from_fresh_state() {
-        let mut seen = HashSet::new();
-        assert_eq!(
-            advance_message_cursor(None, &mut seen, "10".to_owned()).unwrap(),
-            "10"
-        );
-        assert!(advance_message_cursor(Some("10"), &mut HashSet::new(), "10".to_owned()).is_err());
-        assert!(advance_message_cursor(Some("10"), &mut HashSet::new(), "11".to_owned()).is_err());
-        assert_eq!(
-            advance_message_cursor(Some("10"), &mut HashSet::new(), "9".to_owned()).unwrap(),
-            "9"
-        );
-    }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -1125,26 +1092,6 @@ mod tests {
             let expected_min = ids.iter().min().unwrap().to_string();
             let expected_max = ids.iter().max().unwrap().to_string();
             prop_assert_eq!(message_page_bounds(&page).unwrap(), (expected_min, expected_max));
-        }
-
-        #[test]
-        fn prop_gaie_archive_cursor_acceptance_matches_dedup_model(candidates in prop::collection::vec(1_u64..10_000, 0..100)) {
-            let mut production_seen = HashSet::new();
-            let mut accepted_prefix = Vec::new();
-            let mut current: Option<String> = None;
-            for candidate in candidates {
-                let candidate = candidate.to_string();
-                let expected = current
-                    .as_deref()
-                    .is_none_or(|current| candidate.parse::<u64>().unwrap() < current.parse::<u64>().unwrap())
-                    && !accepted_prefix.iter().any(|accepted| accepted == &candidate);
-                let actual = advance_message_cursor(current.as_deref(), &mut production_seen, candidate.clone()).is_ok();
-                prop_assert_eq!(actual, expected);
-                if actual {
-                    accepted_prefix.push(candidate.clone());
-                    current = Some(candidate);
-                }
-            }
         }
     }
 }

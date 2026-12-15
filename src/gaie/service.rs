@@ -3,7 +3,7 @@ use crate::{
     gaie::{
         Attachment, CaptureRoot, CaptureTarget, Event, EventKind, Ingest, Lineage, OriginAdapter,
         OriginEvidenceRef, Payload, Relations, Source,
-        archive::StoredOriginEvidence,
+        archive::{PutError, StoredOriginEvidence, put_content_addressed},
         backfill::{
             DiscoveryPage, DiscoveryRoute, RootKind, ThreadCandidate, ThreadKind,
             discover_capture_targets,
@@ -14,14 +14,14 @@ use crate::{
         },
     },
     http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429},
-    private_dir::{Legacy, PrivateDir, StorageError},
+    private_dir::{PrivateDir, StorageError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
-use std::{fs::DirBuilder, io::Write as _, net::IpAddr, time::Duration};
+use std::{fs::DirBuilder, net::IpAddr, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -33,13 +33,6 @@ const ARCHIVE_MAX_ATTEMPTS: u32 = 5;
 pub(crate) struct DownloadedAttachment {
     pub(crate) sha256: String,
     pub(crate) size: u64,
-}
-
-/// Summary returned by a one-shot backfill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackfillReport {
-    pub new_messages: usize,
-    pub skipped_messages: usize,
 }
 
 /// Stable archive context applied while converting one Discord message.
@@ -307,18 +300,19 @@ impl DiscordArchiveClient {
                 .await?,
         );
         pages.extend(
-            self.archived_threads(token, root, "public", DiscoveryRoute::PublicArchived)
+            self.archived_threads(token, root, DiscoveryRoute::PublicArchived)
                 .await?,
         );
         if root.kind == RootKind::Text {
             match self
-                .archived_threads(token, root, "private", DiscoveryRoute::PrivateArchived)
+                .archived_threads(token, root, DiscoveryRoute::PrivateArchived)
                 .await
             {
                 Ok(private) => pages.extend(private),
-                Err(DiscordArchiveError::OutsideScope { .. }) => {
-                    pages.extend(self.joined_private_threads(token, root).await?)
-                }
+                Err(DiscordArchiveError::OutsideScope { .. }) => pages.extend(
+                    self.archived_threads(token, root, DiscoveryRoute::JoinedPrivateArchived)
+                        .await?,
+                ),
                 Err(error) => return Err(error),
             }
         }
@@ -333,7 +327,6 @@ impl DiscordArchiveClient {
         self.client
             .get(url)
             .header("Authorization", format!("Bot {token}"))
-            .header("User-Agent", "GAIE/gaie-alpha-0.8.0")
     }
 
     async fn active_threads(
@@ -354,29 +347,44 @@ impl DiscordArchiveClient {
         Ok(DiscoveryPage {
             route,
             candidates: parse_thread_candidates(&value, root)?,
-            has_more: false,
-            before: None,
         })
     }
 
+    /// Pages one archived-thread route backward until Discord reports no more.
     async fn archived_threads(
         &self,
         token: &str,
         root: &CaptureRoot,
-        visibility: &str,
         route: DiscoveryRoute,
     ) -> Result<Vec<DiscoveryPage>, DiscordArchiveError> {
+        let parent = &root.parent_channel_id;
+        let (path, cursor, forbidden_falls_back) = match route {
+            DiscoveryRoute::PublicArchived => (
+                format!("channels/{parent}/threads/archived/public"),
+                ThreadCursor::ArchiveTimestamp,
+                false,
+            ),
+            DiscoveryRoute::PrivateArchived => (
+                format!("channels/{parent}/threads/archived/private"),
+                ThreadCursor::ArchiveTimestamp,
+                true,
+            ),
+            DiscoveryRoute::JoinedPrivateArchived => (
+                format!("channels/{parent}/users/@me/threads/archived/private"),
+                ThreadCursor::ThreadId,
+                false,
+            ),
+            DiscoveryRoute::ActiveSnapshotA | DiscoveryRoute::ActiveSnapshotB => {
+                return Err(DiscordArchiveError::Shape);
+            }
+        };
+        let url = self
+            .base_url
+            .join(&path)
+            .map_err(|_| DiscordArchiveError::Shape)?;
         let mut before = None::<String>;
-        let mut seen = std::collections::HashSet::new();
         let mut pages = Vec::new();
         loop {
-            let url = self
-                .base_url
-                .join(&format!(
-                    "channels/{}/threads/archived/{visibility}",
-                    root.parent_channel_id
-                ))
-                .map_err(|_| DiscordArchiveError::Shape)?;
             let response = send_with_retries(|| {
                 let request = self.authorized_get(token, url.clone());
                 match before.as_deref() {
@@ -385,7 +393,7 @@ impl DiscordArchiveClient {
                 }
             })
             .await?;
-            if response.status() == reqwest::StatusCode::FORBIDDEN && visibility == "private" {
+            if response.status() == reqwest::StatusCode::FORBIDDEN && forbidden_falls_back {
                 return Err(DiscordArchiveError::OutsideScope {
                     requested: "private-all".to_owned(),
                     allowed: "joined-private".to_owned(),
@@ -400,112 +408,24 @@ impl DiscordArchiveClient {
                 .and_then(Value::as_bool)
                 .ok_or(DiscordArchiveError::Shape)?;
             let candidates = parse_thread_candidates(&value, root)?;
-            let next = candidates
-                .last()
-                .and_then(|candidate| {
-                    value
-                        .get("threads")
-                        .and_then(Value::as_array)
-                        .and_then(|threads| {
-                            threads.iter().find(|thread| {
-                                thread.get("id").and_then(Value::as_str)
-                                    == Some(candidate.channel_id.as_str())
-                            })
-                        })
-                })
-                .and_then(|thread| thread.get("thread_metadata"))
-                .and_then(|metadata| metadata.get("archive_timestamp"))
+            let next = value
+                .get("threads")
+                .and_then(Value::as_array)
+                .and_then(|threads| threads.last())
+                .and_then(|thread| thread.pointer(cursor.pointer()))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            pages.push(DiscoveryPage {
-                route,
-                candidates,
-                has_more,
-                before: before.clone(),
-            });
+            pages.push(DiscoveryPage { route, candidates });
             if !has_more {
                 break;
             }
             let next = next.ok_or(DiscordArchiveError::Shape)?;
-            before = Some(advance_archive_timestamp_cursor(
-                before.as_deref(),
-                &mut seen,
-                next,
-            )?);
-        }
-        Ok(pages)
-    }
-
-    async fn joined_private_threads(
-        &self,
-        token: &str,
-        root: &CaptureRoot,
-    ) -> Result<Vec<DiscoveryPage>, DiscordArchiveError> {
-        let mut before = None::<String>;
-        let mut seen = std::collections::HashSet::new();
-        let mut pages = Vec::new();
-        loop {
-            let url = self
-                .base_url
-                .join(&format!(
-                    "channels/{}/users/@me/threads/archived/private",
-                    root.parent_channel_id
-                ))
-                .map_err(|_| DiscordArchiveError::Shape)?;
-            let response = send_with_retries(|| {
-                let request = self.authorized_get(token, url.clone());
-                match before.as_deref() {
-                    Some(cursor) => request.query(&[("before", cursor)]),
-                    None => request,
-                }
-            })
-            .await?;
-            if !response.status().is_success() {
-                return Err(DiscordArchiveError::Status);
-            }
-            let value = Self::response_json(response).await?;
-            let has_more = value
-                .get("has_more")
-                .and_then(Value::as_bool)
-                .ok_or(DiscordArchiveError::Shape)?;
-            let candidates = parse_thread_candidates(&value, root)?;
-            let next = candidates
-                .last()
-                .map(|candidate| candidate.channel_id.clone());
-            pages.push(DiscoveryPage {
-                route: DiscoveryRoute::JoinedPrivateArchived,
-                candidates,
-                has_more,
-                before: before.clone(),
-            });
-            if !has_more {
-                break;
-            }
-            let next = next.ok_or(DiscordArchiveError::Shape)?;
-            before = Some(advance_archive_snowflake_cursor(
-                before.as_deref(),
-                &mut seen,
-                next,
-            )?);
+            before = Some(cursor.advance(before.as_deref(), next)?);
         }
         Ok(pages)
     }
 
     /// Downloads, verifies, and durably stores one content-addressed attachment.
-    pub async fn download_attachment(
-        &self,
-        url: &str,
-        directory: &Utf8Path,
-    ) -> Result<String, DiscordArchiveError> {
-        self.download_attachment_limited(
-            url,
-            directory,
-            crate::config::DEFAULT_ARCHIVE_MAX_ATTACHMENT_BYTES,
-        )
-        .await
-        .map(|download| download.sha256)
-    }
-
     pub(crate) async fn download_attachment_limited(
         &self,
         url: &str,
@@ -517,13 +437,9 @@ impl DiscordArchiveClient {
             return Err(DiscordArchiveError::UnsafeAttachmentUrl);
         }
         let attachments = open_attachments_dir(directory)?;
-        let response = send_with_retries(|| {
-            self.client
-                .get(url.clone())
-                .header("User-Agent", "GAIE/gaie-alpha-0.8.0")
-        })
-        .await
-        .map_err(redact_attachment_request_error)?;
+        let response = send_with_retries(|| self.client.get(url.clone()))
+            .await
+            .map_err(redact_attachment_request_error)?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
@@ -538,44 +454,14 @@ impl DiscordArchiveClient {
             })?;
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let digest = hash_bytes(&bytes);
-        let extension = safe_extension(url.path());
-        let name = format!("{digest}{extension}");
-        let destination = directory.join(&name);
-        if let Some(stored) = attachments
-            .read(&name, Legacy::Tighten, usize::MAX)
-            .map_err(|error| attachment_storage(&destination, error))?
-        {
-            if hash_bytes(&stored) != digest {
-                return Err(DiscordArchiveError::AttachmentIntegrity);
-            }
-            return Ok(DownloadedAttachment {
-                sha256: digest,
-                size,
-            });
-        }
-        let temporary_name = format!(".download-{}", Uuid::new_v4().simple());
-        let temporary = directory.join(&temporary_name);
-        let mut file = attachments
-            .create_new(&temporary_name)
-            .map_err(|error| attachment_storage(&temporary, error))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|source| attachment_io(&temporary, source))?;
-        drop(file);
-        let written = attachments
-            .read(&temporary_name, Legacy::Refuse, usize::MAX)
-            .map_err(|error| attachment_storage(&temporary, error))?
-            .unwrap_or_default();
-        if hash_bytes(&written) != digest {
-            let _ = attachments.unlink(&temporary_name);
-            return Err(DiscordArchiveError::AttachmentIntegrity);
-        }
-        attachments
-            .rename(&temporary_name, &name)
-            .map_err(|error| attachment_storage(&destination, error))?;
-        attachments
-            .sync_now()
-            .map_err(|error| attachment_storage(directory, error))?;
+        let name = format!("{digest}{}", safe_extension(url.path()));
+        put_content_addressed(&attachments, &name, &bytes).map_err(|error| match error {
+            PutError::Mismatch => DiscordArchiveError::AttachmentIntegrity,
+            PutError::Storage { name, error } => attachment_storage(
+                &name.map_or_else(|| directory.to_owned(), |name| directory.join(name)),
+                error,
+            ),
+        })?;
         Ok(DownloadedAttachment {
             sha256: digest,
             size,
@@ -616,38 +502,48 @@ async fn send_with_retries(
         .map_err(DiscordArchiveError::Request)
 }
 
-fn advance_archive_timestamp_cursor(
-    current: Option<&str>,
-    seen: &mut std::collections::HashSet<String>,
-    next: String,
-) -> Result<String, DiscordArchiveError> {
-    let next_timestamp =
-        chrono::DateTime::parse_from_rfc3339(&next).map_err(|_| DiscordArchiveError::Shape)?;
-    if current
-        .map(chrono::DateTime::parse_from_rfc3339)
-        .transpose()
-        .map_err(|_| DiscordArchiveError::Shape)?
-        .is_some_and(|current| next_timestamp >= current)
-        || !seen.insert(next.clone())
-    {
-        return Err(DiscordArchiveError::Shape);
-    }
-    Ok(next)
+/// Where an archived-thread route reads its next `before` cursor.
+#[derive(Debug, Clone, Copy)]
+enum ThreadCursor {
+    /// The last thread's archive time, an RFC 3339 timestamp.
+    ArchiveTimestamp,
+    /// The last thread's id, a snowflake.
+    ThreadId,
 }
 
-fn advance_archive_snowflake_cursor(
+impl ThreadCursor {
+    fn pointer(self) -> &'static str {
+        match self {
+            Self::ArchiveTimestamp => "/thread_metadata/archive_timestamp",
+            Self::ThreadId => "/id",
+        }
+    }
+
+    fn advance(self, current: Option<&str>, next: String) -> Result<String, DiscordArchiveError> {
+        match self {
+            Self::ArchiveTimestamp => advance_backward(current, next, |value| {
+                chrono::DateTime::parse_from_rfc3339(value).ok()
+            }),
+            Self::ThreadId => {
+                advance_backward(current, next, |value| parse_nonzero_snowflake(value).ok())
+            }
+        }
+    }
+}
+
+/// Accepts `next` as the cursor only when it parses and sorts strictly below
+/// `current`, so paging always moves backward and cannot repeat a page.
+fn advance_backward<T: PartialOrd>(
     current: Option<&str>,
-    seen: &mut std::collections::HashSet<String>,
     next: String,
+    parse: impl Fn(&str) -> Option<T>,
 ) -> Result<String, DiscordArchiveError> {
-    let next_numeric = parse_nonzero_snowflake(&next)?;
-    if current
-        .map(parse_nonzero_snowflake)
-        .transpose()?
-        .is_some_and(|current| next_numeric >= current)
-        || !seen.insert(next.clone())
-    {
-        return Err(DiscordArchiveError::Shape);
+    let next_value = parse(&next).ok_or(DiscordArchiveError::Shape)?;
+    if let Some(current) = current {
+        let current = parse(current).ok_or(DiscordArchiveError::Shape)?;
+        if next_value >= current {
+            return Err(DiscordArchiveError::Shape);
+        }
     }
     Ok(next)
 }
@@ -655,6 +551,7 @@ fn advance_archive_snowflake_cursor(
 fn archive_http_client() -> reqwest::Client {
     bounded_client_builder(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
+        .user_agent(format!("GAIE/{DISCORD_COLLECTOR_VERSION}"))
         .build()
         .unwrap_or_else(|_| unreachable!("static archive HTTP client configuration is valid"))
 }
@@ -1022,56 +919,60 @@ mod tests {
 
     #[test]
     fn test_archive_cursors_require_typed_strict_backward_progress_from_fresh_state() {
+        let timestamp = ThreadCursor::ArchiveTimestamp;
         assert_eq!(
-            advance_archive_timestamp_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "2026-01-01T00:00:00Z".to_owned(),
-            )
-            .unwrap(),
+            timestamp
+                .advance(None, "2026-01-01T00:00:00Z".to_owned())
+                .unwrap(),
             "2026-01-01T00:00:00Z"
         );
         assert!(
-            advance_archive_timestamp_cursor(
-                Some("2026-01-01T00:00:00Z"),
-                &mut std::collections::HashSet::new(),
-                "2027-01-01T00:00:00Z".to_owned(),
-            )
-            .is_err()
+            timestamp
+                .advance(
+                    Some("2026-01-01T00:00:00Z"),
+                    "2027-01-01T00:00:00Z".to_owned()
+                )
+                .is_err()
         );
-        assert!(
-            advance_archive_timestamp_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "not-rfc3339".to_owned(),
-            )
-            .is_err()
-        );
-        assert_eq!(
-            advance_archive_snowflake_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "250".to_owned(),
-            )
-            .unwrap(),
-            "250"
-        );
-        assert!(
-            advance_archive_snowflake_cursor(
-                Some("250"),
-                &mut std::collections::HashSet::new(),
-                "260".to_owned(),
-            )
-            .is_err()
-        );
-        assert!(
-            advance_archive_snowflake_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "not-a-snowflake".to_owned(),
-            )
-            .is_err()
-        );
+        assert!(timestamp.advance(None, "not-rfc3339".to_owned()).is_err());
+        let thread = ThreadCursor::ThreadId;
+        assert_eq!(thread.advance(None, "250".to_owned()).unwrap(), "250");
+        assert!(thread.advance(Some("250"), "260".to_owned()).is_err());
+        assert!(thread.advance(None, "not-a-snowflake".to_owned()).is_err());
+    }
+
+    #[test]
+    fn pagination_cursor_requires_strict_backward_progress_from_fresh_state() {
+        let thread = ThreadCursor::ThreadId;
+        assert_eq!(thread.advance(None, "10".to_owned()).unwrap(), "10");
+        assert!(thread.advance(Some("10"), "10".to_owned()).is_err());
+        assert!(thread.advance(Some("10"), "11".to_owned()).is_err());
+        assert_eq!(thread.advance(Some("10"), "9".to_owned()).unwrap(), "9");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_gaie_archive_cursor_acceptance_matches_dedup_model(
+            candidates in proptest::collection::vec(1_u64..10_000, 0..100),
+        ) {
+            let mut accepted_prefix = Vec::new();
+            let mut current: Option<String> = None;
+            for candidate in candidates {
+                let candidate = candidate.to_string();
+                let expected = current
+                    .as_deref()
+                    .is_none_or(|current| candidate.parse::<u64>().unwrap() < current.parse::<u64>().unwrap())
+                    && !accepted_prefix.iter().any(|accepted| accepted == &candidate);
+                let actual = ThreadCursor::ThreadId.advance(current.as_deref(), candidate.clone()).is_ok();
+                proptest::prop_assert_eq!(actual, expected);
+                if actual {
+                    accepted_prefix.push(candidate.clone());
+                    current = Some(candidate);
+                }
+            }
+        }
     }
 
     #[test_case("null"; "uncategorized root")]
@@ -1346,6 +1247,48 @@ mod tests {
             .unwrap(),
             b"blob"
         );
+    }
+
+    #[tokio::test]
+    async fn test_attachment_download_refuses_non_regular_object_at_its_name() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nblob")
+                .await
+                .unwrap();
+        });
+        let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
+        let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
+        let temp = private_tempdir();
+        let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
+        let object =
+            directory.join("fa2c8cc4f28176bbeed4b736df569a34c79cd3723e9ec42f9674b4d46ac6b8b8.txt");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(object.as_std_path())
+            .unwrap();
+
+        let error = client
+            .download_attachment_limited(
+                base.join("files/test.txt").unwrap().as_str(),
+                &directory,
+                4,
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert!(matches!(error, DiscordArchiveError::AttachmentIo { .. }));
+        assert!(fs::metadata(object.as_std_path()).unwrap().is_dir());
+        assert_eq!(fs::read_dir(directory.as_std_path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
@@ -1629,7 +1572,7 @@ mod tests {
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory.clone(), &corpus).unwrap();
-        Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
         let checkpoint_path = directory.join("fixture.checkpoint.json");
         let v1 = br#"{"corpus_id":"fixture","channel_id":"100","after_message_id":"123","updated_at":"2026-07-21T00:00:00Z"}"#;
         fs::write(checkpoint_path.as_std_path(), v1).unwrap();
@@ -1642,7 +1585,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -1664,7 +1606,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -1725,15 +1666,14 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         server.await.unwrap();
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
         let events = archive.read_committed().unwrap().events;
-        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
 
         assert_eq!(added, 1);
         assert_eq!(events.len(), 1);
@@ -1802,15 +1742,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         run_one_server.await.unwrap();
 
-        let mut archive =
-            Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
         let events = archive.read_committed().unwrap().events;
         let create_ids: Vec<_> = events
             .iter()
@@ -1829,7 +1767,7 @@ mod tests {
             Some("100")
         );
 
-        let mut stale = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let mut stale = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
         stale.streams.get_mut("300").unwrap().after_message_id = Some("300".to_owned());
         archive.save_checkpoint(&stale).unwrap();
         drop(archive);
@@ -1867,7 +1805,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -1881,8 +1818,8 @@ mod tests {
         assert_eq!(calls[8], "GET /channels/400/messages?limit=100 HTTP/1.1");
         drop(calls);
 
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
-        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
         assert_eq!(
             checkpoint.streams["300"].after_message_id.as_deref(),
             Some("301")
@@ -1924,7 +1861,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -1954,8 +1890,7 @@ mod tests {
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
-        let mut archive =
-            Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
         archive
             .save_checkpoint(&Checkpoint {
                 version: 2,
@@ -1984,7 +1919,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -2033,7 +1967,51 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
+            "2026-07-21T00:00:00Z",
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+
+        assert!(matches!(error, BackfillRunError::InvalidMessage));
+        assert!(calls.lock().unwrap()[6].contains("before=101"));
+    }
+
+    #[tokio::test]
+    async fn test_fresh_backfill_repeated_before_page_fails_closed() {
+        use crate::gaie::{
+            ArchivePaths, BackfillOptions, BackfillRunError, CorpusId, run_backfill,
+        };
+
+        let page = serde_json::to_string(
+            &(101_u64..=200)
+                .rev()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id.to_string(),
+                        "channel_id": "100",
+                        "content": id.to_string(),
+                        "author": {"id":"9"},
+                        "attachments": [],
+                        "reactions": []
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let temp = private_tempdir();
+        let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let corpus = CorpusId::parse("fixture").unwrap();
+        let paths = ArchivePaths::new(directory, &corpus).unwrap();
+        let mut responses = empty_text_discovery();
+        responses.push(http_json("200 OK", &page));
+        responses.push(http_json("200 OK", &page));
+        let (client, calls, server) = scripted_client(responses).await;
+        let error = run_backfill(
+            &client,
+            "secret",
+            BackfillOptions::new("fixture", "10", "100", false),
+            paths,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -2061,8 +2039,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
             archive
                 .save_checkpoint(&Checkpoint {
                     version: 2,
@@ -2140,14 +2117,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         server.await.unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
         let events = archive.read_committed().unwrap().events;
         let ids: BTreeSet<_> = events
             .iter()
@@ -2175,8 +2151,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
             let message = serde_json::json!({
                 "id":"160", "channel_id":"100", "content":"already committed",
                 "author":{"id":"9"}, "attachments":[], "reactions":[]
@@ -2245,14 +2220,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         server.await.unwrap();
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
-        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
+        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
 
         assert_eq!(added, 0);
         assert_eq!(archive.read_committed().unwrap().events.len(), 1);
@@ -2317,7 +2291,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", true).with_attachment_limits(2, 2),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -2347,14 +2320,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", true).with_attachment_limits(2, 2),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         second_server.await.unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
         let committed = archive.read_committed().unwrap();
         let message_ids: Vec<_> = committed
             .events

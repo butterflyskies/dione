@@ -285,12 +285,6 @@ mod unix {
             Ok(true)
         }
 
-        /// Renames `from` over `to` without writing or syncing anything.
-        pub(crate) fn rename(&self, from: &str, to: &str) -> Result<(), StorageError> {
-            rename_at(&self.directory, &child_name(from)?, &child_name(to)?)
-                .map_err(StorageError::from)
-        }
-
         /// Writes and syncs `bytes` into the open `temporary`, renames it over
         /// `target` and syncs the directory. A failure before the rename removes
         /// the temporary and leaves `target` as it was. A failed directory sync

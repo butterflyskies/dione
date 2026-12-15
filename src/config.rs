@@ -519,31 +519,18 @@ impl Default for ArchiveConfig {
 impl ArchiveConfig {
     /// Validates the archive gate and its relationship to configured channels.
     pub fn validate(&self, channels: &[ChannelConfig]) -> Result<(), String> {
+        use crate::gaie::AttachmentLimitError as Limit;
         if !self.enabled {
             return Err("archive is disabled; set archive.enabled = true".to_owned());
         }
-        let channel_id = self
-            .channel_id
-            .parse::<u64>()
+        self.channel_id
+            .parse::<crate::discord::ids::Snowflake>()
             .map_err(|_| "archive.channel_id must be a nonzero Discord ID".to_owned())?;
-        if channel_id == 0 {
-            return Err("archive.channel_id must be a nonzero Discord ID".to_owned());
-        }
-        let guild_id = self
-            .guild_id
-            .parse::<u64>()
+        self.guild_id
+            .parse::<crate::discord::ids::Snowflake>()
             .map_err(|_| "archive.guild_id must be a nonzero Discord ID".to_owned())?;
-        if guild_id == 0 {
-            return Err("archive.guild_id must be a nonzero Discord ID".to_owned());
-        }
         crate::gaie::CorpusId::parse(&self.corpus_id).map_err(|error| error.to_string())?;
-        if self.data_dir.as_str().is_empty()
-            || !self.data_dir.is_absolute()
-            || self
-                .data_dir
-                .components()
-                .any(|component| component.as_str() == "..")
-        {
+        if !crate::gaie::is_safe_data_dir(&self.data_dir) {
             return Err("archive.data_dir must be an absolute path without `..`".to_owned());
         }
         let occurrences = channels
@@ -555,19 +542,18 @@ impl ArchiveConfig {
                 "archive.channel_id must appear exactly once in [[channels]]; found {occurrences}"
             ));
         }
-        if self.max_attachment_bytes == 0 {
-            return Err("archive.max_attachment_bytes must be nonzero".to_owned());
-        }
-        if self.max_run_download_bytes == 0 {
-            return Err("archive.max_run_download_bytes must be nonzero".to_owned());
-        }
-        if self.max_run_download_bytes < self.max_attachment_bytes {
-            return Err(
+        let reason = match crate::gaie::check_attachment_limits(
+            self.max_attachment_bytes,
+            self.max_run_download_bytes,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(Limit::ZeroAttachment) => "archive.max_attachment_bytes must be nonzero",
+            Err(Limit::ZeroRun) => "archive.max_run_download_bytes must be nonzero",
+            Err(Limit::RunBelowAttachment) => {
                 "archive.max_run_download_bytes must be at least archive.max_attachment_bytes"
-                    .to_owned(),
-            );
-        }
-        Ok(())
+            }
+        };
+        Err(reason.to_owned())
     }
 }
 

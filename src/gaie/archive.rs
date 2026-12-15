@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{DirBuilder, File},
     io::{self, Write as _},
 };
@@ -45,17 +45,13 @@ pub struct ArchivePaths {
     lock: Utf8PathBuf,
     attachments: Utf8PathBuf,
     origin_evidence: Utf8PathBuf,
-    corpus_id: String,
+    corpus: CorpusId,
 }
 
 impl ArchivePaths {
     /// Constructs corpus paths below an absolute, traversal-free data directory.
     pub fn new(data_dir: Utf8PathBuf, corpus: &CorpusId) -> Result<Self, ArchiveError> {
-        if !data_dir.is_absolute()
-            || data_dir
-                .components()
-                .any(|component| component.as_str() == "..")
-        {
+        if !is_safe_data_dir(&data_dir) {
             return Err(ArchiveError::UnsafePath(data_dir));
         }
         let paths = Self {
@@ -64,11 +60,19 @@ impl ArchivePaths {
             lock: data_dir.join(format!("{}.lock", corpus.as_str())),
             attachments: data_dir.join(ATTACHMENTS),
             origin_evidence: data_dir.join(ORIGIN_EVIDENCE),
-            corpus_id: corpus.as_str().to_owned(),
+            corpus: corpus.clone(),
             data_dir,
         };
         Ok(paths)
     }
+}
+
+/// Whether `path` may hold archive data: absolute, with no `..` component.
+pub(crate) fn is_safe_data_dir(path: &Utf8Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|component| component.as_str() != "..")
 }
 
 /// A durable incremental cursor for one verified capture stream.
@@ -92,6 +96,35 @@ pub struct Checkpoint {
     pub updated_at: String,
 }
 
+impl Checkpoint {
+    /// Checks the version, the corpus, the `(guild, parent channel)` binding
+    /// when one is given, and that every stream key and cursor is a snowflake.
+    pub(crate) fn validate(
+        &self,
+        corpus_id: &str,
+        binding: Option<(&str, &str)>,
+    ) -> Result<(), &'static str> {
+        if self.version != 2 || self.corpus_id != corpus_id {
+            return Err("checkpoint corpus does not match archive");
+        }
+        if binding.is_some_and(|(guild_id, parent_channel_id)| {
+            self.guild_id != guild_id || self.parent_channel_id != parent_channel_id
+        }) {
+            return Err("checkpoint root does not match archive");
+        }
+        if self.streams.iter().any(|(stream_id, stream)| {
+            stream_id.parse::<Snowflake>().is_err()
+                || stream
+                    .after_message_id
+                    .as_deref()
+                    .is_some_and(|cursor| cursor.parse::<Snowflake>().is_err())
+        }) {
+            return Err("checkpoint stream identifiers must be nonzero Discord snowflakes");
+        }
+        Ok(())
+    }
+}
+
 /// Committed archive contents and whether an incomplete tail was ignored.
 #[derive(Debug)]
 pub struct ReadResult {
@@ -103,6 +136,7 @@ pub struct ReadResult {
     pub torn_or_uncommitted_tail: bool,
     pub last_sequence: u64,
     committed_prefix: Vec<u8>,
+    rules: BatchRules,
 }
 
 /// A structurally committed event whose claimed origin evidence failed validation.
@@ -152,27 +186,16 @@ pub enum ArchiveError {
 /// read and written through the data directory pinned at open.
 pub struct Archive {
     paths: ArchivePaths,
-    corpus: CorpusId,
     data: PrivateDir,
     origin: PrivateDir,
     _lock: File,
     events: File,
-    sequence: u64,
-    event_ids: HashSet<String>,
+    rules: BatchRules,
 }
 
 impl Archive {
     /// Opens one corpus, recovering only a final torn or uncommitted tail.
-    pub fn open(
-        paths: ArchivePaths,
-        corpus: CorpusId,
-        created_at: &str,
-    ) -> Result<Self, ArchiveError> {
-        if paths.corpus_id != corpus.as_str() {
-            return Err(ArchiveError::Integrity(
-                "archive paths belong to another corpus".to_owned(),
-            ));
-        }
+    pub fn open(paths: ArchivePaths, created_at: &str) -> Result<Self, ArchiveError> {
         let mut data = open_data_dir(&paths.data_dir)?;
         data.owned_child(ATTACHMENTS)
             .map_err(|error| storage(&paths.attachments, error))?;
@@ -190,7 +213,7 @@ impl Archive {
         let bytes = read_events(&data, &paths)?;
         let read = parse_committed(&bytes)?;
         if read.torn_or_uncommitted_tail {
-            recover_committed_prefix(&mut data, &paths, &bytes, &read.committed_prefix)?;
+            recover_committed_prefix(&mut data, &paths, &read.committed_prefix)?;
         }
         let mut events = data
             .open_file(
@@ -214,26 +237,19 @@ impl Archive {
                 .and_then(|()| events.sync_all())
                 .map_err(|source| io_error(&paths.events, source))?;
         }
-        let event_ids = read
-            .events
-            .iter()
-            .map(|event| event.event_id.clone())
-            .collect();
         Ok(Self {
             paths,
-            corpus,
             data,
             origin,
             _lock: lock,
             events,
-            sequence: read.last_sequence,
-            event_ids,
+            rules: read.rules,
         })
     }
 
     /// Returns the highest committed archive sequence.
     pub fn last_sequence(&self) -> u64 {
-        self.sequence
+        self.rules.last_seq
     }
 
     /// Returns the hardened content-addressed attachment directory.
@@ -247,68 +263,19 @@ impl Archive {
         bytes: &[u8],
     ) -> Result<StoredOriginEvidence, ArchiveError> {
         let digest = hex_sha256(bytes);
-        let destination = self.paths.origin_evidence.join(&digest);
-        let origin = self.origin()?;
-        if let Some(stored) = origin
-            .read(&digest, Legacy::Tighten, usize::MAX)
-            .map_err(|error| storage(&destination, error))?
-        {
-            if stored != bytes || hex_sha256(&stored) != digest {
-                return Err(ArchiveError::Integrity(
-                    "origin-evidence object does not match its digest".to_owned(),
-                ));
-            }
-            origin
-                .sync_now()
-                .map_err(|error| storage(&self.paths.origin_evidence, error))?;
-            return Ok(StoredOriginEvidence {
-                sha256: digest.clone(),
-            });
-        }
-
-        let temporary_name = format!(".observation-{}", uuid::Uuid::new_v4().simple());
-        let temporary = self.paths.origin_evidence.join(&temporary_name);
-        let discard = |error: ArchiveError| {
-            let _ = origin.unlink(&temporary_name);
-            error
-        };
-        let mut file = origin
-            .create_new(&temporary_name)
-            .map_err(|error| storage(&temporary, error))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|source| discard(io_error(&temporary, source)))?;
-        drop(file);
-        let written = origin
-            .read(&temporary_name, Legacy::Refuse, usize::MAX)
-            .map_err(|error| discard(storage(&temporary, error)))?
-            .unwrap_or_default();
-        if written != bytes || hex_sha256(&written) != digest {
-            return Err(discard(ArchiveError::Integrity(
-                "origin-evidence write verification failed".to_owned(),
-            )));
-        }
-
-        let linked = origin
-            .link(&temporary_name, &digest)
-            .map_err(|error| discard(storage(&destination, error)))?;
-        origin
-            .unlink(&temporary_name)
-            .map_err(|error| storage(&temporary, error))?;
-        if !linked {
-            let stored = read_object(origin, &destination)?;
-            if stored != bytes || hex_sha256(&stored) != digest {
-                return Err(ArchiveError::Integrity(
-                    "origin-evidence object does not match its digest".to_owned(),
-                ));
-            }
-        }
-        origin
-            .sync_now()
-            .map_err(|error| storage(&self.paths.origin_evidence, error))?;
-        Ok(StoredOriginEvidence {
-            sha256: digest.clone(),
-        })
+        put_content_addressed(self.origin()?, &digest, bytes).map_err(|error| match error {
+            PutError::Mismatch => ArchiveError::Integrity(
+                "origin-evidence object does not match its digest".to_owned(),
+            ),
+            PutError::Storage { name, error } => storage(
+                &name.map_or_else(
+                    || self.paths.origin_evidence.clone(),
+                    |name| self.paths.origin_evidence.join(name),
+                ),
+                error,
+            ),
+        })?;
+        Ok(StoredOriginEvidence { sha256: digest })
     }
 
     /// Appends and fsyncs one message-scoped event batch and its commit marker.
@@ -318,18 +285,23 @@ impl Archive {
         message_id: &str,
         committed_at: &str,
     ) -> Result<(), ArchiveError> {
-        if events.is_empty()
-            || events
-                .iter()
-                .any(|event| event.source.message_id != message_id)
+        if events
+            .iter()
+            .any(|event| event.corpus_id != self.paths.corpus.as_str())
         {
             return Err(ArchiveError::Integrity(
-                "a batch must contain events for exactly one message".to_owned(),
+                "event corpus does not match archive".to_owned(),
             ));
         }
+        let admitted = self.rules.admit(
+            message_id,
+            events.iter().map(|event| BatchEntry {
+                event_id: Some(&event.event_id),
+                archive_seq: Some(event.archive_seq),
+                message_id: Some(&event.source.message_id),
+            }),
+        )?;
         let mut content = String::new();
-        let mut previous = self.sequence;
-        let mut batch_ids = HashSet::new();
         let has_origin_evidence = events.iter().any(|event| event.origin_evidence.is_some());
         let origin = if has_origin_evidence {
             Some(self.origin()?)
@@ -338,24 +310,9 @@ impl Archive {
         };
         let mut origin_cache = HashMap::new();
         for event in events {
-            if event.corpus_id != self.corpus.as_str() {
-                return Err(ArchiveError::Integrity(
-                    "event corpus does not match archive".to_owned(),
-                ));
-            }
-            if event.archive_seq <= previous {
-                return Err(ArchiveError::Integrity(
-                    "archive_seq must increase monotonically".to_owned(),
-                ));
-            }
-            if self.event_ids.contains(&event.event_id) || !batch_ids.insert(event.event_id.clone())
-            {
-                return Err(ArchiveError::Integrity("duplicate event_id".to_owned()));
-            }
             if let Some(origin) = origin {
                 validate_event_origin(origin, &self.paths, event, &mut origin_cache)?;
             }
-            previous = event.archive_seq;
             content.push_str(&compact(event)?);
             content.push('\n');
         }
@@ -378,30 +335,16 @@ impl Archive {
             .and_then(|()| writeln!(self.events, "{commit_line}"))
             .and_then(|()| self.events.sync_all())
             .map_err(|source| io_error(&self.paths.events, source))?;
-        self.sequence = previous;
-        self.event_ids.extend(batch_ids);
+        self.rules.record(admitted);
         Ok(())
     }
 
     /// Atomically replaces and fsyncs the incremental checkpoint.
     pub fn save_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<(), ArchiveError> {
-        if checkpoint.version != 2 || checkpoint.corpus_id != self.corpus.as_str() {
-            return Err(ArchiveError::Integrity(
-                "checkpoint corpus does not match archive".to_owned(),
-            ));
-        }
-        if checkpoint.streams.iter().any(|(stream_id, stream)| {
-            stream_id.parse::<Snowflake>().is_err()
-                || stream
-                    .after_message_id
-                    .as_deref()
-                    .is_some_and(|cursor| cursor.parse::<Snowflake>().is_err())
-        }) {
-            return Err(ArchiveError::Integrity(
-                "checkpoint stream identifiers must be nonzero Discord snowflakes".to_owned(),
-            ));
-        }
-        let temporary_name = format!(".{}.checkpoint.tmp", self.corpus.as_str());
+        checkpoint
+            .validate(self.paths.corpus.as_str(), None)
+            .map_err(|reason| ArchiveError::Integrity(reason.to_owned()))?;
+        let temporary_name = format!(".{}.checkpoint.tmp", self.paths.corpus.as_str());
         let temporary = self.paths.data_dir.join(&temporary_name);
         let bytes = serde_json::to_vec(checkpoint)
             .map_err(|source| ArchiveError::Json { line: 0, source })?;
@@ -417,35 +360,25 @@ impl Archive {
             .map_err(|error| storage(&self.paths.checkpoint, error))
     }
 
-    /// Loads a checkpoint after verifying that it belongs to this corpus.
+    /// Loads a checkpoint after verifying that it belongs to this corpus and
+    /// root. The flag is true when the stored file is the legacy v1 shape, so
+    /// the migrated checkpoint has not been saved yet.
     pub fn load_checkpoint(
         &self,
         guild_id: &str,
         parent_channel_id: &str,
-    ) -> Result<Option<Checkpoint>, ArchiveError> {
+    ) -> Result<Option<(Checkpoint, bool)>, ArchiveError> {
         let Some(bytes) = self.read_checkpoint()? else {
             return Ok(None);
         };
-        parse_or_migrate_checkpoint(&bytes, self.corpus.as_str(), guild_id, parent_channel_id)
-            .map(Some)
-            .map_err(|error| ArchiveError::Integrity(error.to_string()))
-    }
-
-    /// Reports whether the durable checkpoint is the exact legacy v1 shape.
-    pub(crate) fn checkpoint_is_legacy(&self) -> Result<bool, ArchiveError> {
-        let Some(bytes) = self.read_checkpoint()? else {
-            return Ok(false);
-        };
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|source| ArchiveError::Json { line: 0, source })?;
-        let Some(object) = value.as_object() else {
-            return Ok(false);
-        };
-        let expected: BTreeSet<_> = ["after_message_id", "channel_id", "corpus_id", "updated_at"]
-            .into_iter()
-            .collect();
-        let actual: BTreeSet<_> = object.keys().map(String::as_str).collect();
-        Ok(actual == expected && object.values().all(Value::is_string))
+        parse_or_migrate_checkpoint(
+            &bytes,
+            self.paths.corpus.as_str(),
+            guild_id,
+            parent_channel_id,
+        )
+        .map(Some)
+        .map_err(|error| ArchiveError::Integrity(error.to_string()))
     }
 
     fn read_checkpoint(&self) -> Result<Option<Vec<u8>>, ArchiveError> {
@@ -492,6 +425,7 @@ fn parse_committed(bytes: &[u8]) -> Result<ReadResult, ArchiveError> {
             torn_or_uncommitted_tail: false,
             last_sequence: 0,
             committed_prefix: Vec::new(),
+            rules: BatchRules::default(),
         });
     }
     let final_line_lacks_newline = !bytes.is_empty() && !bytes.ends_with(b"\n");
@@ -543,6 +477,7 @@ fn parse_committed(bytes: &[u8]) -> Result<ReadResult, ArchiveError> {
             torn_or_uncommitted_tail: torn_physical_tail,
             last_sequence: 0,
             committed_prefix: Vec::new(),
+            rules: BatchRules::default(),
         });
     }
     if raw_lines[0].1.get("event_kind").and_then(Value::as_str) != Some("format_header")
@@ -554,8 +489,7 @@ fn parse_committed(bytes: &[u8]) -> Result<ReadResult, ArchiveError> {
     }
     let mut committed = Vec::new();
     let mut pending = Vec::new();
-    let mut ids = HashSet::new();
-    let mut last_sequence = 0;
+    let mut rules = BatchRules::default();
     let mut committed_line_count = 1;
     for (index, (text, value)) in raw_lines.iter().enumerate().skip(1) {
         if value.get("event_kind").and_then(Value::as_str) == Some("format_header") {
@@ -564,7 +498,8 @@ fn parse_committed(bytes: &[u8]) -> Result<ReadResult, ArchiveError> {
             ));
         }
         if value.get("event_kind").and_then(Value::as_str) == Some("batch_commit") {
-            validate_batch(&pending, value, &mut ids, &mut last_sequence)?;
+            let admitted = validate_batch(&pending, value, &rules)?;
+            rules.record(admitted);
             for (_, value) in pending.drain(..) {
                 let event: Event = serde_json::from_value(value)
                     .map_err(|source| ArchiveError::Json { line: 0, source })?;
@@ -588,8 +523,9 @@ fn parse_committed(bytes: &[u8]) -> Result<ReadResult, ArchiveError> {
         torn_or_uncommitted_tail: final_line_lacks_newline
             || torn_physical_tail
             || !pending.is_empty(),
-        last_sequence,
+        last_sequence: rules.last_seq,
         committed_prefix,
+        rules,
     })
 }
 
@@ -696,12 +632,12 @@ fn read_object(origin: &PrivateDir, path: &Utf8Path) -> Result<Vec<u8>, ArchiveE
         .ok_or_else(|| io_error(path, io::ErrorKind::NotFound.into()))
 }
 
+/// Checks one committed batch's framing and admits its events under `rules`.
 fn validate_batch(
     pending: &[(String, Value)],
     commit: &Value,
-    ids: &mut HashSet<String>,
-    last: &mut u64,
-) -> Result<(), ArchiveError> {
+    rules: &BatchRules,
+) -> Result<Admitted, ArchiveError> {
     let message_id = commit
         .get("message_id")
         .and_then(Value::as_str)
@@ -720,53 +656,159 @@ fn validate_batch(
     {
         return Err(ArchiveError::Integrity("batch SHA-256 mismatch".to_owned()));
     }
-    for (_, event) in pending {
-        if event.pointer("/source/message_id").and_then(Value::as_str) != Some(message_id) {
-            return Err(ArchiveError::Integrity(
-                "batch contains another message".to_owned(),
-            ));
-        }
-        let id = event
-            .get("event_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ArchiveError::Integrity("event lacks event_id".to_owned()))?;
-        if !ids.insert(id.to_owned()) {
-            return Err(ArchiveError::Integrity("duplicate event_id".to_owned()));
-        }
-        let sequence = event
-            .get("archive_seq")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| ArchiveError::Integrity("event lacks archive_seq".to_owned()))?;
-        if sequence <= *last {
-            return Err(ArchiveError::Integrity(
-                "non-monotonic archive_seq".to_owned(),
-            ));
-        }
-        *last = sequence;
-    }
-    Ok(())
+    rules.admit(
+        message_id,
+        pending.iter().map(|(_, event)| BatchEntry {
+            event_id: event.get("event_id").and_then(Value::as_str),
+            archive_seq: event.get("archive_seq").and_then(Value::as_u64),
+            message_id: event.pointer("/source/message_id").and_then(Value::as_str),
+        }),
+    )
 }
 
-/// Keeps a private copy of the whole events file, then atomically replaces it
-/// with its committed prefix.
+/// The identity fields of one event that the batch rules read.
+struct BatchEntry<'a> {
+    event_id: Option<&'a str>,
+    archive_seq: Option<u64>,
+    message_id: Option<&'a str>,
+}
+
+/// The rules every committed batch keeps, for the writer and the reader alike:
+/// a batch holds at least one event, all for its commit's message; each
+/// `archive_seq` is above the one before; and each `event_id` is new.
+#[derive(Debug, Default)]
+struct BatchRules {
+    ids: HashSet<String>,
+    last_seq: u64,
+}
+
+/// A batch that passed [`BatchRules::admit`], to be recorded once it commits.
+struct Admitted {
+    ids: Vec<String>,
+    last_seq: u64,
+}
+
+impl BatchRules {
+    fn admit<'a>(
+        &self,
+        message_id: &str,
+        batch: impl IntoIterator<Item = BatchEntry<'a>>,
+    ) -> Result<Admitted, ArchiveError> {
+        let mut admitted = Admitted {
+            ids: Vec::new(),
+            last_seq: self.last_seq,
+        };
+        let mut batch_ids = HashSet::new();
+        for entry in batch {
+            if entry.message_id != Some(message_id) {
+                return Err(ArchiveError::Integrity(
+                    "a batch must contain events for exactly one message".to_owned(),
+                ));
+            }
+            let event_id = entry
+                .event_id
+                .ok_or_else(|| ArchiveError::Integrity("event lacks event_id".to_owned()))?;
+            let archive_seq = entry
+                .archive_seq
+                .ok_or_else(|| ArchiveError::Integrity("event lacks archive_seq".to_owned()))?;
+            if archive_seq <= admitted.last_seq {
+                return Err(ArchiveError::Integrity(
+                    "archive_seq must increase monotonically".to_owned(),
+                ));
+            }
+            if self.ids.contains(event_id) || !batch_ids.insert(event_id) {
+                return Err(ArchiveError::Integrity("duplicate event_id".to_owned()));
+            }
+            admitted.ids.push(event_id.to_owned());
+            admitted.last_seq = archive_seq;
+        }
+        if admitted.ids.is_empty() {
+            return Err(ArchiveError::Integrity(
+                "a batch must contain events for exactly one message".to_owned(),
+            ));
+        }
+        Ok(admitted)
+    }
+
+    fn record(&mut self, admitted: Admitted) {
+        self.ids.extend(admitted.ids);
+        self.last_seq = admitted.last_seq;
+    }
+}
+
+/// Why [`put_content_addressed`] failed.
+#[derive(Debug)]
+pub(crate) enum PutError {
+    /// The stored or written object does not hold the given bytes.
+    Mismatch,
+    /// Storage failed for the named entry, or for the directory itself.
+    Storage {
+        name: Option<String>,
+        error: StorageError,
+    },
+}
+
+/// Stores `bytes` as the object `name` of the content-addressed directory
+/// `store`, where `name` begins with the SHA-256 of `bytes`. An existing object
+/// must be a private regular file holding exactly `bytes`; it is verified and
+/// never replaced. A new object is written to a fresh temporary, synced, read
+/// back, verified and published by hard link. The directory is synced last.
+pub(crate) fn put_content_addressed(
+    store: &PrivateDir,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), PutError> {
+    let at = |name: &str| {
+        let name = name.to_owned();
+        move |error: StorageError| PutError::Storage {
+            name: Some(name),
+            error,
+        }
+    };
+    let verify = |stored: Option<Vec<u8>>| match stored {
+        Some(stored) if stored == bytes => Ok(()),
+        _ => Err(PutError::Mismatch),
+    };
+    let existing = store
+        .read(name, Legacy::Tighten, usize::MAX)
+        .map_err(at(name))?;
+    if existing.is_some() {
+        verify(existing)?;
+    } else {
+        let temporary = format!(".put-{}", uuid::Uuid::new_v4().simple());
+        let published = store
+            .create_new(&temporary)
+            .and_then(|mut file| Ok(file.write_all(bytes).and_then(|()| file.sync_all())?))
+            .map_err(at(&temporary))
+            .and_then(|()| {
+                verify(
+                    store
+                        .read(&temporary, Legacy::Refuse, usize::MAX)
+                        .map_err(at(&temporary))?,
+                )
+            })
+            .and_then(|()| store.link(&temporary, name).map_err(at(name)));
+        let _ = store.unlink(&temporary);
+        if !published? {
+            verify(
+                store
+                    .read(name, Legacy::Tighten, usize::MAX)
+                    .map_err(at(name))?,
+            )?;
+        }
+    }
+    store
+        .sync_now()
+        .map_err(|error| PutError::Storage { name: None, error })
+}
+
+/// Atomically replaces the events file with its committed prefix, dropping
+/// the uncommitted tail that the run which wrote it will refetch.
 fn recover_committed_prefix(
     data: &mut PrivateDir,
     paths: &ArchivePaths,
-    events: &[u8],
     prefix: &[u8],
 ) -> Result<(), ArchiveError> {
-    let backup = paths
-        .events
-        .with_extension(format!("pre-repair-{}.bak", uuid::Uuid::new_v4().simple()));
-    let mut backup_file = data
-        .create_new(file_name(&backup))
-        .map_err(|error| storage(&backup, error))?;
-    backup_file
-        .write_all(events)
-        .and_then(|()| backup_file.sync_all())
-        .map_err(|source| io_error(&backup, source))?;
-    data.sync_now()
-        .map_err(|error| storage(&paths.data_dir, error))?;
     let temporary = paths.events.with_extension("repair");
     let file = open_fixed_temporary(data, file_name(&temporary))
         .map_err(|error| storage(&temporary, error))?;
@@ -929,8 +971,7 @@ mod tests {
     }
 
     fn reopen(paths: &ArchivePaths) -> Archive {
-        let corpus = CorpusId::parse("fixture").unwrap();
-        Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap()
+        Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap()
     }
 
     #[test]
@@ -958,8 +999,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
             archive
                 .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
                 .unwrap();
@@ -971,24 +1011,13 @@ mod tests {
             .unwrap();
         file.write_all(b"{\"archive_seq\":2").unwrap();
         drop(file);
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert_eq!(read.events.len(), 1);
         assert!(!read.torn_or_uncommitted_tail);
         assert_eq!(
             fs::read(archive.paths.events.as_std_path()).unwrap(),
             committed_prefix
-        );
-        assert!(
-            fs::read_dir(archive.paths.data_dir.as_std_path())
-                .unwrap()
-                .any(|entry| {
-                    entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .contains("pre-repair-")
-                })
         );
     }
 
@@ -998,7 +1027,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let checkpoint = Checkpoint {
             version: 2,
             corpus_id: "fixture".into(),
@@ -1014,7 +1043,10 @@ mod tests {
         };
         archive.save_checkpoint(&checkpoint).unwrap();
         archive.save_checkpoint(&checkpoint).unwrap();
-        assert_eq!(archive.load_checkpoint("1", "2").unwrap(), Some(checkpoint));
+        assert_eq!(
+            archive.load_checkpoint("1", "2").unwrap(),
+            Some((checkpoint, false))
+        );
     }
 
     #[test]
@@ -1023,7 +1055,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[ { "z":null, "a": 1 } ]"#;
 
         let first = archive.store_origin_evidence(bytes).unwrap();
@@ -1046,7 +1078,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1077,7 +1109,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1097,7 +1129,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1121,7 +1153,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1141,7 +1173,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1172,7 +1204,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert!(read.events.is_empty());
         assert_eq!(read.quarantined_events.len(), 1);
@@ -1188,7 +1220,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","channel_id":"2","guild_id":"1","content":"hello","thread":{"id":"2"}}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1226,7 +1258,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello","author":{"id":"4"},"timestamp":"2026-01-01T00:00:00Z","edited_timestamp":null,"attachments":[{"id":"8","filename":"proof.txt","content_type":"text/plain","size":5,"url":"https://cdn.discordapp.com/proof.txt"}],"message_reference":{"message_id":"2"}}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1253,7 +1285,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","attachments":[],"reactions":[{"emoji":{"id":"7","name":"spark"},"count":4,"count_details":{"normal":3,"burst":1}}]}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1299,7 +1331,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","channel_id":"2","guild_id":"1","attachments":[],"reactions":[{"emoji":{"id":"7","name":"spark"},"count":1}]}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1344,7 +1376,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"},{"id":"4","content":"other"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1391,7 +1423,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","channel_id":"2","guild_id":"1","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1444,8 +1476,7 @@ mod tests {
                 let root = temp_root.join("archive");
                 let corpus = CorpusId::parse("fixture").unwrap();
                 let paths = ArchivePaths::new(root.clone(), &corpus).unwrap();
-                let mut archive =
-                    Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+                let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
                 let bytes = br#"[{"id":"3","content":"hello"}]"#;
                 let page: Value = serde_json::from_slice(bytes).unwrap();
                 let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1489,11 +1520,7 @@ mod tests {
                     }
                     drop(archive);
                     assert!(matches!(
-                        Archive::open(
-                            paths,
-                            CorpusId::parse("fixture").unwrap(),
-                            "2026-01-01T00:00:00Z"
-                        ),
+                        Archive::open(paths, "2026-01-01T00:00:00Z"),
                         Err(ArchiveError::UnsafePath(_))
                     ));
                 } else if during_read {
@@ -1521,7 +1548,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3"}]"#;
         let digest = hex_sha256(bytes);
         fs::write(
@@ -1543,8 +1570,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive =
-            Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1567,7 +1593,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert!(read.events.is_empty());
         assert_eq!(read.quarantined_events.len(), 1);
@@ -1580,8 +1606,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive =
-            Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let good_bytes = br#"[{"id":"3","content":"good"}]"#;
         let bad_bytes = br#"[{"id":"4","content":"damaged"}]"#;
         let good_page: Value = serde_json::from_slice(good_bytes).unwrap();
@@ -1603,7 +1628,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert_eq!(read.events.len(), 1);
         assert_eq!(read.events[0].source.message_id, "3");
@@ -1626,7 +1651,7 @@ mod tests {
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("fixture").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let bytes = br#"[{"id":"3"}]"#;
             let outside = archive.paths.data_dir.join("outside");
             fs::write(outside.as_std_path(), b"outside").unwrap();
@@ -1661,7 +1686,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         for streams in [
             BTreeMap::from([(
                 "0".into(),
@@ -1696,14 +1721,15 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         fs::write(
             archive.paths.checkpoint.as_std_path(),
             br#"{"corpus_id":"fixture","channel_id":"2","after_message_id":"3","updated_at":"2026-01-01T00:00:00Z"}"#,
         )
         .unwrap();
 
-        let migrated = archive.load_checkpoint("1", "2").unwrap().unwrap();
+        let (migrated, from_v1) = archive.load_checkpoint("1", "2").unwrap().unwrap();
+        assert!(from_v1);
         assert_eq!(
             serde_json::to_value(&migrated).unwrap(),
             serde_json::json!({
@@ -1735,7 +1761,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         assert!(matches!(
-            Archive::open(paths, corpus, "2026-01-01T00:00:00Z"),
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
             Err(ArchiveError::UnsafePath(_))
         ));
     }
@@ -1753,7 +1779,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         assert!(matches!(
-            Archive::open(paths, corpus, "2026-01-01T00:00:00Z"),
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
             Err(ArchiveError::UnsafePath(_))
         ));
     }
@@ -1764,7 +1790,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let first = fixture_event(1);
         archive
             .append_batch(std::slice::from_ref(&first), "3", "2026-01-01T00:00:00Z")
@@ -1793,7 +1819,7 @@ mod tests {
         let paths = ArchivePaths::new(root.clone(), &corpus).unwrap();
         fs::write(root.join("fixture.ndjson").as_std_path(),
             br#"{"event_kind":"format_header","format_version":"2","created_at":"2026-01-01T00:00:00Z"}"#).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         assert!(
             fs::read(archive.paths.events.as_std_path())
                 .unwrap()
@@ -1808,8 +1834,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
             archive
                 .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
                 .unwrap();
@@ -1821,11 +1846,38 @@ mod tests {
             .unwrap();
         file.set_len(expected.len() as u64 - 1).unwrap();
         drop(file);
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(
             fs::read(archive.paths.events.as_std_path()).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn test_gaie_archive_empty_committed_batch_fails_closed() {
+        let temp = private_tempdir();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let corpus = CorpusId::parse("fixture").unwrap();
+        let paths = ArchivePaths::new(root, &corpus).unwrap();
+        drop(Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap());
+        let empty_commit = serde_json::json!({
+            "event_kind": "batch_commit",
+            "message_id": "3",
+            "event_count": 0,
+            "batch_sha256": format!("{:x}", Sha256::digest(b"")),
+            "committed_at": "2026-01-01T00:00:00Z",
+        });
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(paths.events.as_std_path())
+            .unwrap();
+        writeln!(file, "{empty_commit}").unwrap();
+        drop(file);
+
+        assert!(matches!(
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
+            Err(ArchiveError::Integrity(_))
+        ));
     }
 
     #[test]
@@ -1835,8 +1887,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
             archive
                 .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
                 .unwrap();
@@ -1854,7 +1905,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            Archive::open(paths, corpus, "2026-01-01T00:00:00Z"),
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
             Err(ArchiveError::Json { line: 2, .. })
         ));
     }
@@ -1865,7 +1916,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         archive
             .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
             .unwrap();
@@ -1898,7 +1949,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root.clone(), &corpus).unwrap();
         assert!(matches!(
-            Archive::open(paths, corpus, "2026-01-01T00:00:00Z"),
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
             Err(ArchiveError::UnsafePath(_))
         ));
         assert_eq!(
@@ -1920,7 +1971,7 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(temp.path().join("private")).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(
             fs::metadata(archive.paths.data_dir.as_std_path())
                 .unwrap()
@@ -1962,7 +2013,7 @@ mod tests {
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let events: Vec<_> = contents.iter().enumerate().map(|(index, content)| {
                 let mut event = fixture_event(index as u64 + 1);
                 event.corpus_id = "property".to_owned();
@@ -1989,7 +2040,7 @@ mod tests {
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let mut first = fixture_event(previous);
             first.corpus_id = "property".to_owned();
             archive.append_batch(std::slice::from_ref(&first), "3", "2026-01-01T00:00:00Z").unwrap();
@@ -2009,7 +2060,7 @@ mod tests {
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let mut first = fixture_event(previous);
             first.corpus_id = "property".to_owned();
             first.event_id = "fresh-previous-id".to_owned();
@@ -2031,7 +2082,7 @@ mod tests {
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
             {
-                let mut archive = Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+                let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
                 let mut event = fixture_event(1);
                 event.corpus_id = "property".to_owned();
                 archive.append_batch(&[event], "3", "2026-01-01T00:00:00Z").unwrap();
@@ -2041,7 +2092,7 @@ mod tests {
             file.write_all(b"{broken:").unwrap();
             file.write_all(&tail).unwrap();
             drop(file);
-            let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             prop_assert_eq!(archive.read_committed().unwrap().events.len(), 1);
             prop_assert_eq!(fs::read(archive.paths.events.as_std_path()).unwrap(), prefix);
         }
@@ -2055,7 +2106,7 @@ mod tests {
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
             {
-                let mut archive = Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+                let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
                 let mut event = fixture_event(1);
                 event.corpus_id = "property".to_owned();
                 archive.append_batch(&[event], "3", "2026-01-01T00:00:00Z").unwrap();
@@ -2064,7 +2115,7 @@ mod tests {
             let event_start = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
             bytes[event_start] = replacement;
             fs::write(paths.events.as_std_path(), bytes).unwrap();
-            prop_assert!(Archive::open(paths, corpus, "2026-01-01T00:00:00Z").is_err());
+            prop_assert!(Archive::open(paths, "2026-01-01T00:00:00Z").is_err());
         }
     }
 
