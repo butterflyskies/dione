@@ -398,15 +398,7 @@ pub(crate) async fn call_tool(
                     .get("ttl_minutes")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| "missing or invalid ttl_minutes".to_string())?;
-                if ttl_minutes == 0 {
-                    return Err("ttl_minutes must be at least 1".to_string());
-                }
-                if ttl_minutes > crate::mute_store::MAX_TTL_MINUTES {
-                    return Err(format!(
-                        "ttl_minutes ({ttl_minutes}) exceeds maximum ({})",
-                        crate::mute_store::MAX_TTL_MINUTES,
-                    ));
-                }
+                crate::mute_store::ttl_duration(ttl_minutes)?;
                 let reason = args.get("reason").and_then(Value::as_str).map(String::from);
                 let store = crate::mute_store::global()
                     .ok_or_else(|| "mute store not initialized".to_string())?;
@@ -1126,40 +1118,6 @@ mod tests {
                 .await
                 .unwrap(),
             json!({"error": "presence state is not wired on this transport"}),
-            true,
-        );
-    }
-
-    #[tokio::test]
-    async fn presence_wire_queue_acceptance_and_closed_channel() {
-        let (_dir, server) = presence_test_server().await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let server = server.with_presence(crate::discord::presence::PresenceCapability::Queued(tx));
-        assert_presence_tool_result(
-            call_tool(&server, "set_presence", json!({"activity_type": "custom"}))
-                .await
-                .unwrap(),
-            json!({"error": "activity_name is required when activity_type is set"}),
-            true,
-        );
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
-        assert_presence_tool_result(
-            call_tool(&server, "set_presence", json!({})).await.unwrap(),
-            json!({"ok": true, "status": "accepted"}),
-            false,
-        );
-        assert_presence_tool_result(
-            call_tool(&server, "get_presence", json!({})).await.unwrap(),
-            json!({"error": "presence state is not wired on this transport"}),
-            true,
-        );
-        drop(rx);
-        assert_presence_tool_result(
-            call_tool(&server, "set_presence", json!({})).await.unwrap(),
-            json!({"error": "failed to send presence command: channel closed"}),
             true,
         );
     }

@@ -1228,7 +1228,6 @@ impl<'de> Deserialize<'de> for PreambleTemplate {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DeliveryConfig {
-    pub ack_reaction: String,
     pub reply_to_mode: ReplyToMode,
     pub text_chunk_limit: usize,
     pub chunk_mode: ChunkMode,
@@ -1259,7 +1258,6 @@ pub struct DeliveryConfig {
 impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
-            ack_reaction: "👀".to_string(),
             reply_to_mode: ReplyToMode::First,
             text_chunk_limit: 2000,
             chunk_mode: ChunkMode::Paragraph,
@@ -4976,7 +4974,6 @@ enabled = true
         assert!(!cfg.channels[0].require_mention);
         assert_eq!(cfg.delivery.text_chunk_limit, 1000);
         assert_eq!(cfg.delivery.chunk_mode, ChunkMode::Length);
-        assert_eq!(cfg.delivery.ack_reaction, "✅");
         assert_eq!(cfg.delivery.reply_to_mode, ReplyToMode::All);
         assert_eq!(cfg.access_requests.expiry_seconds, 3600);
         assert_eq!(cfg.access_requests.max_pending, 10);

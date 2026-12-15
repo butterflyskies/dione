@@ -83,13 +83,10 @@ pub(crate) fn update_binding(
         return Ok(None);
     };
 
-    let context = event
-        .guild_id
-        .map_or(EventContext::DirectMessage, EventContext::Guild);
     Ok(Some(EventBinding::from_update(
         event.id,
         event.channel_id,
-        context,
+        EventContext::of(event.guild_id),
         webhook_id,
     )))
 }

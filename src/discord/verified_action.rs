@@ -28,6 +28,13 @@ pub(crate) enum EventContext {
     DirectMessage,
 }
 
+impl EventContext {
+    /// The guild context when Discord names a guild, else a direct message.
+    pub(crate) fn of(guild_id: Option<GuildId>) -> Self {
+        guild_id.map_or(Self::DirectMessage, Self::Guild)
+    }
+}
+
 /// The complete immutable coordinates of one Discord webhook event.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EventBinding {
@@ -44,9 +51,7 @@ impl EventBinding {
         Some(Self {
             message_id: message.id,
             channel_id: message.channel_id,
-            context: message
-                .guild_id
-                .map_or(EventContext::DirectMessage, EventContext::Guild),
+            context: EventContext::of(message.guild_id),
             webhook_id: message.webhook_id?,
         })
     }

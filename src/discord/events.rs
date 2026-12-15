@@ -4,7 +4,7 @@ use crate::{
     discord::{
         presence::{
             ActivityType as PresenceActivityType, OnlineStatus as PresenceStatus, PresenceRequest,
-            PresenceSink, SharedPresence, run_presence_commands,
+            PresenceSink, SharedPresence,
         },
         verified_action::{
             EventBinding, EventContext, LifecycleAdmissionFacts, VerifiedActionGate,
@@ -17,6 +17,8 @@ use crate::{
         ReplyParentResolution, bot_author_dropped, channel_admits, channel_envelope,
         classify_reply_parent_ignore_default, gate_channel,
     },
+    ingress_ledger::LifecycleSnapshot,
+    mute_store::guild_muted,
     queue::AccessRequest,
     timestamp::Timestamp,
 };
@@ -57,9 +59,6 @@ fn gateway_presence(request: &PresenceRequest) -> (Option<ActivityData>, OnlineS
     });
     (activity, status)
 }
-
-/// A display name with pronouns already resolved and appended (e.g. "alice (she/her)").
-pub struct PronounDisplayName(pub String);
 
 // ── Event types ───────────────────────────────────────────────────────────────
 
@@ -171,9 +170,6 @@ pub struct Handler {
     pub tx: tokio::sync::mpsc::Sender<NotificationEvent>,
     pub state_dir: camino::Utf8PathBuf,
     pub bot_user_id: AtomicU64,
-    /// Receiver for gateway-level commands from MCP tools (e.g. presence updates).
-    /// Taken once during `ready()` to spawn the command processing task.
-    pub discord_cmd_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<PresenceRequest>>>,
     /// Presence sink + desired-state store — updated on each `ready()` with the
     /// current shard messenger, replayed on reconnect.
     pub presence: SharedPresence,
@@ -209,19 +205,12 @@ impl Handler {
         base_name.to_string()
     }
 
-    async fn resolve_pronoun_name(&self, msg: &Message) -> Option<PronounDisplayName> {
-        let user_id = msg.author.id.get();
-        let base_name = resolve_user_identity(Some(&display_name(msg)), Some(&msg.author.name));
-
-        let resolved = self
-            .resolve_identity_enrichment(user_id, msg.author.bot, &base_name)
-            .await;
-
-        if resolved == base_name {
-            None
-        } else {
-            Some(PronounDisplayName(resolved))
-        }
+    /// The notification `user` field: the display name, else the username,
+    /// then the nameplate or pronoun enrichment.
+    async fn sender_name(&self, author: &User, display: &str) -> String {
+        let base_name = resolve_user_identity(Some(display), Some(&author.name));
+        self.resolve_identity_enrichment(author.id.get(), author.bot, &base_name)
+            .await
     }
 
     async fn emit_lifecycle_delete(
@@ -258,9 +247,9 @@ async fn emit_lifecycle_delete_to(
     {
         return;
     }
-    let context = guild_id.map_or(EventContext::DirectMessage, EventContext::Guild);
-    let crate::ingress_ledger::TransitionResult::Admitted(admission) =
-        ingress_ledger.transition_delete(message_id, channel_id, context)
+    let Some(admission) = ingress_ledger
+        .transition_delete(message_id, channel_id, EventContext::of(guild_id))
+        .admitted()
     else {
         return;
     };
@@ -269,49 +258,41 @@ async fn emit_lifecycle_delete_to(
         message_id: admission.message_id(),
         thread_parent_id: admission.thread_parent_id(),
     };
+    emit(tx, event, "delete").await;
+}
+
+/// Enqueue one notification. A failed send is only logged: whatever the
+/// ledger admitted stays admitted.
+async fn emit(
+    tx: &tokio::sync::mpsc::Sender<NotificationEvent>,
+    event: NotificationEvent,
+    kind: &'static str,
+) {
     if let Err(error) = tx.send(event).await {
-        tracing::warn!(%error, "failed to send message delete notification");
+        tracing::warn!(%error, kind, "failed to send notification event");
     }
 }
 
-/// Record a gateway-admitted message before attempting notification delivery.
-///
-/// Admission is durable only for this process. A failed channel send remains
-/// warning-only and does not retract the evidence that the gateway admitted the
-/// message.
-async fn send_gateway_admitted_message(
+/// Admit a direct (non-webhook) create to the ingress ledger. Only an
+/// admitted message returns a snapshot to build its notification from; a
+/// replayed or rejected create sends nothing.
+fn admit_direct_message(
     ingress_ledger: &crate::ingress_ledger::IngressLedger,
-    tx: &tokio::sync::mpsc::Sender<NotificationEvent>,
     msg: &Message,
     thread_parent_id: Option<ChannelId>,
-    event: NotificationEvent,
-    delivery_kind: &'static str,
-) {
-    let context = msg
-        .guild_id
-        .map_or(EventContext::DirectMessage, EventContext::Guild);
-    if !matches!(
-        ingress_ledger.admit_direct_create(
+) -> Option<LifecycleSnapshot> {
+    ingress_ledger
+        .admit_direct_create(
             msg.id,
             msg.channel_id,
-            context,
+            EventContext::of(msg.guild_id),
             msg.author.id,
             DirectAuthorKind::from_bot_flag(msg.author.bot),
             thread_parent_id,
             &msg.content,
             msg.timestamp,
-        ),
-        crate::ingress_ledger::TransitionResult::Admitted(_)
-    ) {
-        return;
-    }
-    if let Err(error) = tx.send(event).await {
-        tracing::warn!(
-            %error,
-            delivery_kind,
-            "failed to send gateway-admitted notification event"
-        );
-    }
+        )
+        .admitted()
 }
 
 // ── EventHandler impl ─────────────────────────────────────────────────────────
@@ -331,10 +312,6 @@ impl EventHandler for Handler {
         self.presence
             .install(Arc::new(GatewayPresenceSink(ctx.shard.clone())))
             .await;
-
-        if let Some(rx) = self.discord_cmd_rx.lock().await.take() {
-            tokio::spawn(run_presence_commands(self.presence.clone(), rx));
-        }
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
@@ -394,25 +371,21 @@ impl EventHandler for Handler {
                         state.record_dm_channel(channel_id);
                     }
 
-                    let pronoun_name = self.resolve_pronoun_name(&msg).await;
+                    let user = self.sender_name(&msg.author, &display_name(&msg)).await;
+                    let Some(admission) = admit_direct_message(&self.ingress_ledger, &msg, None)
+                    else {
+                        return;
+                    };
                     let event = build_message_event(
+                        &admission,
                         &msg,
                         &config,
                         &self.ingress_ledger,
-                        None,
                         MessageTargeting::DirectMessage,
-                        pronoun_name,
+                        user,
                         reply_parent.redacts_preview(),
                     );
-                    send_gateway_admitted_message(
-                        &self.ingress_ledger,
-                        &self.tx,
-                        &msg,
-                        None,
-                        event,
-                        "dm",
-                    )
-                    .await;
+                    emit(&self.tx, event, "dm").await;
                 }
                 GateDecision::Queue => {
                     let max_pending = config.access_requests.max_pending;
@@ -451,76 +424,7 @@ impl EventHandler for Handler {
             }
         } else {
             // Guild message.
-            let message_mentions: Vec<u64> = msg.mentions.iter().map(|u| u.id.get()).collect();
-            let referenced_author_id = msg.referenced_message.as_deref().map(|m| m.author.id.get());
-            let mention_kind = MentionDetector::classify(
-                bot_user_id,
-                &message_mentions,
-                &msg.content,
-                referenced_author_id,
-                config.mention_patterns.as_ref(),
-            );
-
             let channel_id = msg.channel_id.get();
-
-            let resolved =
-                resolve_guild_channel(&ctx.http, &self.state, &config, channel_id, false).await;
-
-            // Preflight: skip expensive proxy/PK resolution for ineligible messages.
-            // Channel eligibility, guild mute, and mention checks are all O(1).
-            // Every preflight drop is recorded in the drop ledger, and the
-            // #361 reply-inheritance check runs before any of them, so a
-            // reply chain rooted in any dropped message stays dropped.
-            if !is_webhook {
-                let reply_parent_id = msg
-                    .message_reference
-                    .as_ref()
-                    .and_then(|r| r.message_id)
-                    .or_else(|| msg.referenced_message.as_deref().map(|m| m.id));
-                let guild_muted = msg.guild_id.map(|g| g.get()).is_some_and(|gid| {
-                    crate::mute_store::global().is_some_and(|store| store.is_guild_muted(gid))
-                });
-                match guild_message_preflight(
-                    crate::drop_ledger::global(),
-                    &config,
-                    ChannelId::new(resolved.gate_channel_id),
-                    msg.id,
-                    reply_parent_id,
-                    guild_muted,
-                    mention_kind.is_some(),
-                ) {
-                    GuildPreflight::Proceed => {}
-                    GuildPreflight::InheritedDrop => {
-                        tracing::debug!(
-                            channel_id,
-                            parent_id = reply_parent_id.map(|id| id.get()),
-                            "guild message dropped: direct reply to a dropped message"
-                        );
-                        return;
-                    }
-                    GuildPreflight::NotOptedIn => {
-                        tracing::trace!(
-                            channel_id,
-                            "guild message dropped: channel not opted in (preflight)"
-                        );
-                        return;
-                    }
-                    GuildPreflight::GuildMuted => {
-                        tracing::trace!(
-                            channel_id,
-                            "guild message dropped: guild muted (preflight)"
-                        );
-                        return;
-                    }
-                    GuildPreflight::MentionRequired => {
-                        tracing::trace!(
-                            channel_id,
-                            "guild message dropped: mention required (preflight)"
-                        );
-                        return;
-                    }
-                }
-            }
 
             if is_webhook {
                 let delivery_msg = msg.clone();
@@ -540,17 +444,9 @@ impl EventHandler for Handler {
                     bot_user_id,
                     &self.ingress_ledger,
                     resolution,
-                    async {
-                        match prepared.parent {
-                            Some(parent) => parent,
-                            None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
-                        }
-                    },
+                    thread_parent(prepared.parent, &ctx.http, &self.state, channel_id),
                     || crate::config::load_config(&self.state_dir),
-                    |guild_id, _gate_channel_id| {
-                        crate::mute_store::global()
-                            .is_some_and(|store| store.is_guild_muted(guild_id))
-                    },
+                    |guild_id, _gate_channel_id| guild_muted(guild_id),
                 )
                 .await
                 else {
@@ -573,48 +469,34 @@ impl EventHandler for Handler {
                     );
                     return;
                 }
-                let pronoun_name = self.resolve_pronoun_name(&delivery_msg).await;
-                let event = build_verified_message_event(
+                let user = self
+                    .sender_name(&delivery_msg.author, &display_name(&delivery_msg))
+                    .await;
+                let event = build_message_event(
                     &plan.admission,
                     &delivery_msg,
                     &plan.config,
                     &self.ingress_ledger,
-                    plan.thread_parent_id,
                     plan.targeting,
-                    pronoun_name,
+                    user,
                     reply_parent.redacts_preview(),
                 );
-                if let Err(error) = self.tx.send(event).await {
-                    tracing::warn!(%error, "failed to send verified guild app action");
-                }
+                emit(&self.tx, event, "verified guild").await;
                 return;
             }
 
             // Resolve immutable topology before taking the policy snapshot.
-            let thread_parent_id = match prepared.parent {
-                Some(parent) => parent,
-                None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
-            };
+            let thread_parent_id =
+                thread_parent(prepared.parent, &ctx.http, &self.state, channel_id).await;
             let config = crate::config::load_config(&self.state_dir);
-            let resolved = ResolvedChannel {
-                thread_parent_id,
-                gate_channel_id: gate_channel(&config, channel_id, thread_parent_id),
-            };
-            let mention_kind = MentionDetector::classify(
-                bot_user_id,
-                &message_mentions,
-                &msg.content,
-                referenced_author_id,
-                config.mention_patterns.as_ref(),
-            );
+            let gate_channel_id = gate_channel(&config, channel_id, thread_parent_id);
+            let mention_kind = create_mention(bot_user_id, &msg, &config);
             let reply_parent_id = msg
                 .message_reference
                 .as_ref()
                 .and_then(|r| r.message_id)
                 .or_else(|| msg.referenced_message.as_deref().map(|m| m.id));
-            let guild_muted = msg.guild_id.map(|g| g.get()).is_some_and(|gid| {
-                crate::mute_store::global().is_some_and(|store| store.is_guild_muted(gid))
-            });
+            let muted = msg.guild_id.is_some_and(|guild| guild_muted(guild.get()));
 
             // The single admission authority: delivery is possible only
             // through the targeting its Deliver variant carries. #369 v2: the
@@ -624,11 +506,11 @@ impl EventHandler for Handler {
             let admission = admit_direct_guild_message(
                 crate::drop_ledger::global(),
                 &config,
-                ChannelId::new(resolved.gate_channel_id),
+                ChannelId::new(gate_channel_id),
                 msg.id,
                 reply_parent_id,
                 msg.guild_id.map(|g| g.get()),
-                guild_muted,
+                muted,
                 msg.author.bot,
                 msg.author.id.get(),
                 mention_kind,
@@ -649,25 +531,24 @@ impl EventHandler for Handler {
                         );
                         return;
                     }
-                    let pronoun_name = self.resolve_pronoun_name(&msg).await;
+                    let user = self.sender_name(&msg.author, &display_name(&msg)).await;
+                    let Some(admission) = admit_direct_message(
+                        &self.ingress_ledger,
+                        &msg,
+                        thread_parent_id.map(ChannelId::new),
+                    ) else {
+                        return;
+                    };
                     let event = build_message_event(
+                        &admission,
                         &msg,
                         &config,
                         &self.ingress_ledger,
-                        resolved.thread_parent_id,
                         targeting,
-                        pronoun_name,
+                        user,
                         reply_parent.redacts_preview(),
                     );
-                    send_gateway_admitted_message(
-                        &self.ingress_ledger,
-                        &self.tx,
-                        &msg,
-                        resolved.thread_parent_id.map(ChannelId::new),
-                        event,
-                        "guild",
-                    )
-                    .await;
+                    emit(&self.tx, event, "guild").await;
                 }
                 DirectGuildAdmission::Preflight(reason) => {
                     tracing::debug!(channel_id, ?reason, "guild message suppressed at admission");
@@ -702,8 +583,7 @@ impl EventHandler for Handler {
 
         // Guild mute check — suppress reaction delivery for muted guilds.
         if let Some(gid) = reaction.guild_id
-            && let Some(store) = crate::mute_store::global()
-            && store.is_guild_muted(gid.get())
+            && guild_muted(gid.get())
         {
             tracing::debug!(guild_id = gid.get(), "reaction dropped: guild muted");
             return;
@@ -810,9 +690,7 @@ impl EventHandler for Handler {
             self_react: false,
         };
 
-        if let Err(e) = self.tx.send(event).await {
-            tracing::warn!(error = %e, "failed to send reaction notification event");
-        }
+        emit(&self.tx, event, "reaction").await;
     }
 
     async fn message_update(
@@ -910,9 +788,7 @@ impl EventHandler for Handler {
             }
         }
 
-        let lifecycle_context = event
-            .guild_id
-            .map_or(EventContext::DirectMessage, EventContext::Guild);
+        let lifecycle_context = EventContext::of(event.guild_id);
         let (final_config, admission) = if is_dm {
             // #369: author-level identity ignore still applies to DM edits.
             if !matches!(
@@ -938,19 +814,20 @@ impl EventHandler for Handler {
                     return;
                 }
             }
-            let admission = match self.ingress_ledger.transition_passive_edit(
-                event.id,
-                event.channel_id,
-                lifecycle_context,
-                author.id,
-                &new_content,
-                edited_ts,
-                |_| true,
-            ) {
-                crate::ingress_ledger::TransitionResult::Admitted(snapshot) => snapshot,
-                crate::ingress_ledger::TransitionResult::Duplicate
-                | crate::ingress_ledger::TransitionResult::Rejected
-                | crate::ingress_ledger::TransitionResult::Unavailable => return,
+            let Some(admission) = self
+                .ingress_ledger
+                .transition_passive_edit(
+                    event.id,
+                    event.channel_id,
+                    lifecycle_context,
+                    author.id,
+                    &new_content,
+                    edited_ts,
+                    |_| true,
+                )
+                .admitted()
+            else {
+                return;
             };
             (config, admission)
         } else if let Some(binding) = verified_binding {
@@ -976,16 +853,9 @@ impl EventHandler for Handler {
                 self.bot_user_id.load(Ordering::Relaxed),
                 &self.ingress_ledger,
                 resolution,
-                async {
-                    match prepared.parent {
-                        Some(parent) => parent,
-                        None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
-                    }
-                },
+                thread_parent(prepared.parent, &ctx.http, &self.state, channel_id),
                 || crate::config::load_config(&self.state_dir),
-                |guild_id, _gate_channel_id| {
-                    crate::mute_store::global().is_some_and(|store| store.is_guild_muted(guild_id))
-                },
+                |guild_id, _gate_channel_id| guild_muted(guild_id),
             )
             .await
             else {
@@ -993,59 +863,40 @@ impl EventHandler for Handler {
             };
             (plan.config, plan.admission)
         } else {
-            let thread_parent_id = match prepared.parent {
-                Some(parent) => parent,
-                None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
-            };
+            let thread_parent_id =
+                thread_parent(prepared.parent, &ctx.http, &self.state, channel_id).await;
             let config = crate::config::load_config(&self.state_dir);
             let gate_channel_id = gate_channel(&config, channel_id, thread_parent_id);
-            let message_mentions = event
-                .mentions
-                .as_ref()
-                .map(|mentions| {
-                    mentions
-                        .iter()
-                        .map(|user| user.id.get())
-                        .collect::<Vec<_>>()
-                })
-                .or_else(|| {
-                    new.as_ref()
-                        .map(|message| message.mentions.iter().map(|user| user.id.get()).collect())
-                })
-                .unwrap_or_default();
-            let referenced_author_id = new
-                .as_ref()
-                .and_then(|message| message.referenced_message.as_deref())
-                .or_else(|| old_if_available.as_ref()?.referenced_message.as_deref())
-                .map(|message| message.author.id.get());
-            let mention_kind = MentionDetector::classify(
+            let mention_kind = update_mention(
                 self.bot_user_id.load(Ordering::Relaxed),
-                &message_mentions,
+                &event,
+                new.as_ref(),
+                old_if_available.as_ref(),
                 &new_content,
-                referenced_author_id,
-                config.mention_patterns.as_ref(),
+                &config,
             );
-            let admission = match self.ingress_ledger.transition_passive_edit(
-                event.id,
-                event.channel_id,
-                lifecycle_context,
-                author.id,
-                &new_content,
-                edited_ts,
-                |lineage| {
-                    passive_edit_policy_allows(
-                        &config,
-                        gate_channel_id,
-                        event.guild_id.map(|guild_id| guild_id.get()),
-                        mention_kind,
-                        lineage,
-                    )
-                },
-            ) {
-                crate::ingress_ledger::TransitionResult::Admitted(snapshot) => snapshot,
-                crate::ingress_ledger::TransitionResult::Duplicate
-                | crate::ingress_ledger::TransitionResult::Rejected
-                | crate::ingress_ledger::TransitionResult::Unavailable => return,
+            let Some(admission) = self
+                .ingress_ledger
+                .transition_passive_edit(
+                    event.id,
+                    event.channel_id,
+                    lifecycle_context,
+                    author.id,
+                    &new_content,
+                    edited_ts,
+                    |lineage| {
+                        passive_edit_policy_allows(
+                            &config,
+                            gate_channel_id,
+                            event.guild_id.map(|guild_id| guild_id.get()),
+                            mention_kind,
+                            lineage,
+                        )
+                    },
+                )
+                .admitted()
+            else {
+                return;
             };
             (config, admission)
         };
@@ -1055,14 +906,11 @@ impl EventHandler for Handler {
             if is_dm {
                 state.record_dm_channel(channel_id);
             }
-            let resolved = new
+            let display = new
                 .as_ref()
                 .map(display_name)
                 .unwrap_or_else(|| display_name_from_user(author));
-            let base_name = resolve_user_identity(Some(&resolved), Some(&author.name));
-            let sender_name = self
-                .resolve_identity_enrichment(author.id.get(), author.bot, &base_name)
-                .await;
+            let sender_name = self.sender_name(author, &display).await;
             state.cache_username(author.id.get(), sender_name.clone());
             sender_name
         };
@@ -1089,9 +937,7 @@ impl EventHandler for Handler {
             reply_to_message_id,
         };
 
-        if let Err(e) = self.tx.send(ev).await {
-            tracing::warn!(error = %e, "failed to send message edit notification");
-        }
+        emit(&self.tx, ev, "edit").await;
     }
 
     async fn message_delete(
@@ -1197,9 +1043,7 @@ impl EventHandler for Handler {
             request_id: request_id.clone(),
             granted,
         };
-        if let Err(e) = self.tx.send(event).await {
-            tracing::warn!(error = %e, "failed to send permission response event");
-        }
+        emit(&self.tx, event, "permission response").await;
     }
 }
 
@@ -1321,11 +1165,8 @@ async fn resolve_reply_parent_resolution(
     // snapshot -- resolves Unresolvable (fail-open redacts, never leaks).
     if let Some(parent) = msg.referenced_message.as_deref() {
         if parent.webhook_id.is_some() {
-            let context = msg
-                .guild_id
-                .map_or(EventContext::DirectMessage, EventContext::Guild);
             return ingress_ledger
-                .active_snapshot(parent.id, parent.channel_id, context)
+                .active_snapshot(parent.id, parent.channel_id, EventContext::of(msg.guild_id))
                 .and_then(|snapshot| snapshot.attributable_user_id())
                 .map_or(ReplyParentResolution::Unresolvable, |id| ignored(id.get()));
         }
@@ -1342,9 +1183,7 @@ async fn resolve_reply_parent_resolution(
     // Use the reference's OWN channel, not `msg.channel_id` — a cross-channel
     // reply otherwise 404s against the wrong channel (fable P2).
     let parent_channel = reference.channel_id;
-    let context = msg
-        .guild_id
-        .map_or(EventContext::DirectMessage, EventContext::Guild);
+    let context = EventContext::of(msg.guild_id);
 
     // tier2: ingress-ledger active snapshot — an immutable authorship fact,
     // retained ≤7d, surviving a Discord-side deletion of the parent. Like tier 1,
@@ -1400,8 +1239,6 @@ enum DirectGuildAdmission {
 /// The full admission authority for direct guild messages: preflight
 /// (inheritance + policy + mute + mention), bot-author filtering, and the
 /// inbound gate, with every ledger write that reply inheritance depends on.
-/// The handler's cheap early-return pass calls [`guild_message_preflight`]
-/// first for cost; recording is idempotent, so running both is safe.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one admission fact; bundling them would hide which check consumes which fact"
@@ -1466,25 +1303,14 @@ fn admit_direct_guild_message(
     }
 }
 
-/// Result of resolving a channel's thread parentage and computing the
-/// effective channel ID for gate decisions.
-struct ResolvedChannel {
-    /// If the message was in a thread, the parent channel ID.
-    thread_parent_id: Option<u64>,
-    /// The channel ID to use for gate decisions: parent if this is a thread,
-    /// otherwise the original channel ID.
-    gate_channel_id: u64,
-}
-
 struct VerifiedCreatePlan {
-    admission: crate::ingress_ledger::LifecycleSnapshot,
+    admission: LifecycleSnapshot,
     config: Arc<crate::config::LoadedConfig>,
-    thread_parent_id: Option<u64>,
     targeting: MessageTargeting,
 }
 
 struct VerifiedEditPlan {
-    admission: crate::ingress_ledger::LifecycleSnapshot,
+    admission: LifecycleSnapshot,
     config: Arc<crate::config::LoadedConfig>,
 }
 
@@ -1554,19 +1380,7 @@ where
     let config = load_fresh_config();
     let channel_id = msg.channel_id.get();
     let gate_channel_id = gate_channel(&config, channel_id, thread_parent_id);
-    let mentions = msg
-        .mentions
-        .iter()
-        .map(|user| user.id.get())
-        .collect::<Vec<_>>();
-    let referenced_author_id = msg.referenced_message.as_deref().map(|m| m.author.id.get());
-    let mention_kind = MentionDetector::classify(
-        bot_user_id,
-        &mentions,
-        &msg.content,
-        referenced_author_id,
-        config.mention_patterns.as_ref(),
-    );
+    let mention_kind = create_mention(bot_user_id, msg, &config);
     let muted = msg
         .guild_id
         .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
@@ -1575,29 +1389,22 @@ where
     }
     let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, msg.author.id)?;
     let webhook_id = msg.webhook_id?;
-    let context = msg
-        .guild_id
-        .map_or(EventContext::DirectMessage, EventContext::Guild);
-    let admission = match ledger.admit_verified_create(
-        lifecycle,
-        msg.id,
-        msg.channel_id,
-        context,
-        webhook_id,
-        msg.author.id,
-        thread_parent_id.map(ChannelId::new),
-        &msg.content,
-        msg.timestamp,
-    ) {
-        crate::ingress_ledger::TransitionResult::Admitted(snapshot) => snapshot,
-        crate::ingress_ledger::TransitionResult::Duplicate
-        | crate::ingress_ledger::TransitionResult::Rejected
-        | crate::ingress_ledger::TransitionResult::Unavailable => return None,
-    };
+    let admission = ledger
+        .admit_verified_create(
+            lifecycle,
+            msg.id,
+            msg.channel_id,
+            EventContext::of(msg.guild_id),
+            webhook_id,
+            msg.author.id,
+            thread_parent_id.map(ChannelId::new),
+            &msg.content,
+            msg.timestamp,
+        )
+        .admitted()?;
     Some(VerifiedCreatePlan {
         admission,
         config,
-        thread_parent_id,
         targeting: mention_kind.map_or(MessageTargeting::Ambient, MessageTargeting::GuildDirected),
     })
 }
@@ -1637,6 +1444,61 @@ where
     let thread_parent_id = topology.await;
     let config = load_fresh_config();
     let gate_channel_id = gate_channel(&config, event.channel_id.get(), thread_parent_id);
+    let mention_kind = update_mention(bot_user_id, event, new, old, new_content, &config);
+    let muted = event
+        .guild_id
+        .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
+    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
+        return None;
+    }
+    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, author.id)?;
+    let admission = ledger
+        .transition_verified_edit(
+            lifecycle,
+            event.id,
+            event.channel_id,
+            EventContext::of(event.guild_id),
+            webhook_id,
+            author.id,
+            new_content,
+            edited_ts,
+        )
+        .admitted()?;
+    Some(VerifiedEditPlan { admission, config })
+}
+
+/// Mention evidence for a create: its mentions, the inlined parent's author
+/// and its content.
+fn create_mention(
+    bot_user_id: u64,
+    msg: &Message,
+    config: &crate::config::LoadedConfig,
+) -> Option<MentionKind> {
+    let mentions = msg
+        .mentions
+        .iter()
+        .map(|user| user.id.get())
+        .collect::<Vec<_>>();
+    let referenced_author_id = msg.referenced_message.as_deref().map(|m| m.author.id.get());
+    MentionDetector::classify(
+        bot_user_id,
+        &mentions,
+        &msg.content,
+        referenced_author_id,
+        config.mention_patterns.as_ref(),
+    )
+}
+
+/// Mention evidence for an edit: mentions from the event, else the new
+/// message, and the inlined parent's author from the new, else the old message.
+fn update_mention(
+    bot_user_id: u64,
+    event: &MessageUpdateEvent,
+    new: Option<&Message>,
+    old: Option<&Message>,
+    content: &str,
+    config: &crate::config::LoadedConfig,
+) -> Option<MentionKind> {
     let mentions = event
         .mentions
         .as_ref()
@@ -1652,39 +1514,13 @@ where
         .and_then(|message| message.referenced_message.as_deref())
         .or_else(|| old?.referenced_message.as_deref())
         .map(|message| message.author.id.get());
-    let mention_kind = MentionDetector::classify(
+    MentionDetector::classify(
         bot_user_id,
         &mentions,
-        new_content,
+        content,
         referenced_author_id,
         config.mention_patterns.as_ref(),
-    );
-    let muted = event
-        .guild_id
-        .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
-    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
-        return None;
-    }
-    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, author.id)?;
-    let context = event
-        .guild_id
-        .map_or(EventContext::DirectMessage, EventContext::Guild);
-    let admission = match ledger.transition_verified_edit(
-        lifecycle,
-        event.id,
-        event.channel_id,
-        context,
-        webhook_id,
-        author.id,
-        new_content,
-        edited_ts,
-    ) {
-        crate::ingress_ledger::TransitionResult::Admitted(snapshot) => snapshot,
-        crate::ingress_ledger::TransitionResult::Duplicate
-        | crate::ingress_ledger::TransitionResult::Rejected
-        | crate::ingress_ledger::TransitionResult::Unavailable => return None,
-    };
-    Some(VerifiedEditPlan { admission, config })
+    )
 }
 
 pub(crate) fn passive_edit_policy_allows(
@@ -1692,46 +1528,18 @@ pub(crate) fn passive_edit_policy_allows(
     gate_channel_id: u64,
     guild_id: Option<u64>,
     mention_kind: Option<MentionKind>,
-    lineage: &crate::ingress_ledger::LifecycleView<'_>,
+    lineage: &LifecycleSnapshot,
 ) -> bool {
     // #369 (P1 fix): identity-ignore is a stateless blocklist that also governs
     // EDITS. An ignored author editing a previously-admitted message was a
     // bypass — resolve the effective author (represented principal for proxied
     // lineage, else the observed actor) and drop before any policy check.
-    if config.is_ignored(effective_user_id(lineage.provenance(), lineage.actor_id()).get()) {
+    if config.is_ignored(lineage.effective_user_id().get()) {
         return false;
     }
-    let muted = guild_id.is_some_and(|guild_id| {
-        crate::mute_store::global().is_some_and(|store| store.is_guild_muted(guild_id))
-    });
+    let muted = guild_id.is_some_and(guild_muted);
     channel_envelope(config, gate_channel_id, muted, mention_kind.is_some())
         .is_ok_and(|policy| channel_admits(policy, lineage.actor_id().get(), lineage.provenance()))
-}
-
-/// Resolves thread parentage for a channel and returns the effective gate
-/// channel ID.
-///
-/// If the channel is directly configured, it is used as-is (no thread
-/// resolution needed). Otherwise, we check whether the channel is a thread
-/// and, if so, use its parent for gate decisions.
-///
-/// For DM channels (`is_dm = true`), thread resolution is skipped entirely.
-async fn resolve_guild_channel(
-    http: &serenity::http::Http,
-    state: &crate::state::State,
-    config: &crate::config::LoadedConfig,
-    channel_id: u64,
-    is_dm: bool,
-) -> ResolvedChannel {
-    let thread_parent_id = if !is_dm && config.channel_policy(channel_id).is_none() {
-        resolve_thread_parent(http, state, channel_id).await
-    } else {
-        None
-    };
-    ResolvedChannel {
-        thread_parent_id,
-        gate_channel_id: gate_channel(config, channel_id, thread_parent_id),
-    }
 }
 
 /// Converts a serenity [`Timestamp`] to an RFC 3339 string.
@@ -1815,11 +1623,8 @@ fn reply_context(
         // Same resolution as tier1 of `resolve_reply_parent_resolution`: key on the
         // REPLY's guild (the nested parent carries no `guild_id`), and never
         // attribute an Unavailable parent to its transport id.
-        let context = msg
-            .guild_id
-            .map_or(EventContext::DirectMessage, EventContext::Guild);
         ingress_ledger
-            .active_snapshot(parent.id, parent.channel_id, context)
+            .active_snapshot(parent.id, parent.channel_id, EventContext::of(msg.guild_id))
             .and_then(|snapshot| snapshot.attributable_user_id())
     } else {
         Some(parent.author.id)
@@ -1904,74 +1709,16 @@ fn reply_preview(content: &str) -> Option<String> {
     }
 }
 
+/// Builds a create notification from the ledger's admission snapshot: the
+/// coordinates, effective user, author class and thread parent all come from
+/// what the ledger admitted.
 fn build_message_event(
+    admission: &LifecycleSnapshot,
     msg: &Message,
     config: &crate::config::LoadedConfig,
     ingress_ledger: &crate::ingress_ledger::IngressLedger,
-    thread_parent_id: Option<u64>,
     targeting: MessageTargeting,
-    pronoun_display_name: Option<PronounDisplayName>,
-    redact_reply_preview: bool,
-) -> NotificationEvent {
-    build_message_event_with_coordinates(
-        msg.channel_id,
-        msg.id,
-        msg.author.id,
-        DirectAuthorKind::from_bot_flag(msg.author.bot).into(),
-        msg,
-        config,
-        ingress_ledger,
-        thread_parent_id,
-        targeting,
-        pronoun_display_name,
-        redact_reply_preview,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the verified event builder keeps immutable Discord coordinates plus the #369 redaction flag explicit at the delivery boundary"
-)]
-fn build_verified_message_event(
-    admission: &crate::ingress_ledger::LifecycleSnapshot,
-    msg: &Message,
-    config: &crate::config::LoadedConfig,
-    ingress_ledger: &crate::ingress_ledger::IngressLedger,
-    thread_parent_id: Option<u64>,
-    targeting: MessageTargeting,
-    pronoun_display_name: Option<PronounDisplayName>,
-    redact_reply_preview: bool,
-) -> NotificationEvent {
-    build_message_event_with_coordinates(
-        admission.channel_id(),
-        admission.message_id(),
-        admission.effective_user_id(),
-        admission.author_kind(),
-        msg,
-        config,
-        ingress_ledger,
-        thread_parent_id,
-        targeting,
-        pronoun_display_name,
-        redact_reply_preview,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the shared direct/verified event builder keeps immutable Discord coordinates explicit at the transport-neutral serialization boundary"
-)]
-fn build_message_event_with_coordinates(
-    chat_id: ChannelId,
-    message_id: MessageId,
-    effective_user_id: UserId,
-    author_kind: SourceAuthorKind,
-    msg: &Message,
-    config: &crate::config::LoadedConfig,
-    ingress_ledger: &crate::ingress_ledger::IngressLedger,
-    thread_parent_id: Option<u64>,
-    targeting: MessageTargeting,
-    pronoun_display_name: Option<PronounDisplayName>,
+    user: String,
     redact_reply_preview: bool,
 ) -> NotificationEvent {
     let attachments = msg.attachments.iter().map(attachment_summary).collect();
@@ -1989,23 +1736,19 @@ fn build_message_event_with_coordinates(
         reply_to_content_preview = None;
     }
 
-    let resolved_name = pronoun_display_name
-        .map(|p| p.0)
-        .unwrap_or_else(|| resolve_user_identity(Some(&display_name(msg)), Some(&msg.author.name)));
-
     NotificationEvent::Message(MessageEvent {
-        chat_id,
-        message_id,
-        user: resolved_name,
-        user_id: effective_user_id,
-        author_kind,
+        chat_id: admission.channel_id(),
+        message_id: admission.message_id(),
+        user,
+        user_id: admission.effective_user_id(),
+        author_kind: admission.author_kind(),
         content: msg.content.clone(),
         targeting,
         timestamp: config
             .localize_rfc3339(&serenity_ts_to_rfc3339("msg.timestamp", &msg.timestamp)),
         attachments,
         is_voice_message,
-        thread_parent_id: thread_parent_id.map(ChannelId::new),
+        thread_parent_id: admission.thread_parent_id(),
         reply_to_message_id,
         reply_to_user_id,
         reply_to_user,
@@ -2013,6 +1756,19 @@ fn build_message_event_with_coordinates(
         bells: None,
         bells_status: None,
     })
+}
+
+/// The thread parent observation already resolved, else the cached lookup.
+async fn thread_parent(
+    observed: Option<Option<u64>>,
+    http: &serenity::http::Http,
+    state: &crate::state::State,
+    channel_id: u64,
+) -> Option<u64> {
+    match observed {
+        Some(parent) => parent,
+        None => resolve_thread_parent(http, state, channel_id).await,
+    }
 }
 
 /// Resolves the parent channel ID for a thread channel.
@@ -2664,7 +2420,7 @@ mod tests {
         .await
         .expect("post-wait policy admits");
 
-        assert_eq!(plan.thread_parent_id, Some(30));
+        assert_eq!(plan.admission.thread_parent_id(), Some(ChannelId::new(30)));
         assert!(matches!(
             plan.targeting,
             MessageTargeting::GuildDirected(MentionKind::ConfiguredPattern)
@@ -3290,6 +3046,27 @@ mod tests {
         })
     }
 
+    /// Admits a direct create and builds its notification, as the handler
+    /// does, with the unenriched sender name.
+    fn admitted_direct_event(
+        msg: &Message,
+        config: &LoadedConfig,
+        ledger: &crate::ingress_ledger::IngressLedger,
+        targeting: MessageTargeting,
+        redact_reply_preview: bool,
+    ) -> NotificationEvent {
+        let admission = admit_direct_message(ledger, msg, None).expect("direct create admits");
+        build_message_event(
+            &admission,
+            msg,
+            config,
+            ledger,
+            targeting,
+            resolve_user_identity(Some(&display_name(msg)), Some(&msg.author.name)),
+            redact_reply_preview,
+        )
+    }
+
     fn message_from_wire(payload: serde_json::Value) -> Message {
         serde_json::from_value(payload).expect("valid Message JSON")
     }
@@ -3346,18 +3123,19 @@ mod tests {
             "gateway payload",
         ));
         let ledger = crate::ingress_ledger::IngressLedger::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        let admission = admit_direct_message(&ledger, &msg, None).expect("create admits");
         let event = build_message_event(
+            &admission,
             &msg,
             &config,
             &ledger,
-            None,
             MessageTargeting::DirectMessage,
-            None,
+            "alice".to_string(),
             false,
         );
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-
-        send_gateway_admitted_message(&ledger, &tx, &msg, None, event, "test").await;
+        emit(&tx, event, "test").await;
 
         let delivered = rx.recv().await.expect("notification event");
         let NotificationEvent::Message(delivered) = delivered else {
@@ -3545,15 +3323,7 @@ mod tests {
             )),
         );
 
-        let event = build_message_event(
-            &msg,
-            &config,
-            &ledger,
-            None,
-            MessageTargeting::Ambient,
-            None,
-            false,
-        );
+        let event = admitted_direct_event(&msg, &config, &ledger, MessageTargeting::Ambient, false);
         let NotificationEvent::Message(MessageEvent {
             reply_to_message_id,
             reply_to_user_id,
@@ -3625,13 +3395,11 @@ mod tests {
         let action = resolve_reply_parent_ignore(&config, &ledger, &http, &msg).await;
         assert_eq!(action, ReplyParentAction::AdmitRedactPreview);
 
-        let event = build_message_event(
+        let event = admitted_direct_event(
             &msg,
             &config,
             &ledger,
-            None,
             MessageTargeting::Ambient,
-            None,
             action.redacts_preview(),
         );
         let NotificationEvent::Message(m) = event else {
@@ -4088,13 +3856,11 @@ mod tests {
         let config = LoadedConfig::from_raw(Config::default());
         let direct_ledger = crate::ingress_ledger::IngressLedger::new();
         let direct = message_from_wire(wire_message_body(200, wire_author(600, "alice"), "hello"));
-        let NotificationEvent::Message(direct_event) = build_message_event(
+        let NotificationEvent::Message(direct_event) = admitted_direct_event(
             &direct,
             &config,
             &direct_ledger,
-            None,
             MessageTargeting::Ambient,
-            None,
             false,
         ) else {
             panic!("direct builder must return a message");
@@ -4133,14 +3899,16 @@ mod tests {
         else {
             panic!("represented message must admit");
         };
-        let NotificationEvent::Message(represented_event) = build_verified_message_event(
+        let NotificationEvent::Message(represented_event) = build_message_event(
             &admission,
             &represented_message,
             &config,
             &represented_ledger,
-            None,
             MessageTargeting::Ambient,
-            None,
+            resolve_user_identity(
+                Some(&display_name(&represented_message)),
+                Some(&represented_message.author.name),
+            ),
             false,
         ) else {
             panic!("verified builder must return a message");
@@ -4370,7 +4138,6 @@ mod tests {
             tx,
             state_dir,
             bot_user_id: AtomicU64::new(999),
-            discord_cmd_rx: tokio::sync::Mutex::new(None),
             presence: SharedPresence::new(),
             pronoun_service: None,
             nameplate_service: None,
@@ -4473,24 +4240,14 @@ mod tests {
             ) else {
                 panic!("legacy mention must remain admitted")
             };
-            let event = build_message_event(
+            let event = admitted_direct_event(
                 &message,
                 &config,
                 &fixture.handler.ingress_ledger,
-                None,
                 targeting,
-                None,
                 false,
             );
-            send_gateway_admitted_message(
-                &fixture.handler.ingress_ledger,
-                &fixture.handler.tx,
-                &message,
-                None,
-                event,
-                "test-guild",
-            )
-            .await;
+            emit(&fixture.handler.tx, event, "test-guild").await;
             let NotificationEvent::Message(delivered) = fixture.notifications.try_recv().unwrap()
             else {
                 panic!("ordinary message expected")
@@ -4544,24 +4301,14 @@ mod tests {
         ) else {
             panic!("timeout must preserve eligible legacy admission")
         };
-        let event = build_message_event(
+        let event = admitted_direct_event(
             &message,
             &config,
             &timed.handler.ingress_ledger,
-            None,
             targeting,
-            None,
             false,
         );
-        send_gateway_admitted_message(
-            &timed.handler.ingress_ledger,
-            &timed.handler.tx,
-            &message,
-            None,
-            event,
-            "test-guild",
-        )
-        .await;
+        emit(&timed.handler.tx, event, "test-guild").await;
         assert!(matches!(
             timed.notifications.try_recv(),
             Ok(NotificationEvent::Message(_))

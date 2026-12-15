@@ -578,9 +578,7 @@ impl ObservationIngress {
                     DispatchOutcome::Incomplete(ObservationFailure::UnverifiedTransport);
                 return prepared;
             };
-            let context = message
-                .guild_id
-                .map_or(EventContext::DirectMessage, EventContext::Guild);
+            let context = EventContext::of(message.guild_id);
             if !message.webhook_id.is_some_and(|webhook_id| {
                 action
                     .binding()
@@ -1121,7 +1119,6 @@ mod tests {
             tx,
             state_dir,
             bot_user_id: std::sync::atomic::AtomicU64::new(0),
-            discord_cmd_rx: tokio::sync::Mutex::new(None),
             presence: super::super::presence::SharedPresence::new(),
             pronoun_service: None,
             nameplate_service: None,

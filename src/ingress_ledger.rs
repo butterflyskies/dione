@@ -13,7 +13,7 @@
 //! on timing or content similarity.
 
 use crate::{
-    attention::types::{DirectAuthorKind, SourceAuthorKind},
+    attention::types::{DirectAuthorKind, SourceAuthorKind, content_hash},
     discord::verified_action::{
         EventContext, LifecycleAdmissionFacts, LifecycleProvenance, effective_user_id,
     },
@@ -23,7 +23,6 @@ use serenity::model::{
     Timestamp,
     id::{ChannelId, MessageId, UserId, WebhookId},
 };
-use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio::time::Instant;
 
@@ -32,9 +31,13 @@ const TOMBSTONE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_MAX_ACTIVE: usize = 16_384;
 const DEFAULT_MAX_TOMBSTONES: usize = 16_384;
 
-/// SHA-256 hash of message content.
+/// The exact coordinates a lifecycle event must match: its channel and its
+/// guild or DM context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ContentHash([u8; 32]);
+struct Binding {
+    channel_id: ChannelId,
+    context: EventContext,
+}
 
 #[derive(Debug)]
 enum StoredLineage {
@@ -54,11 +57,11 @@ impl StoredLineage {
 
 #[derive(Debug)]
 struct ActiveRecord {
-    channel_id: ChannelId,
-    context: EventContext,
+    binding: Binding,
     actor_id: UserId,
     thread_parent_id: Option<ChannelId>,
-    content_hash: ContentHash,
+    /// Lowercase hex SHA-256 of the content, as `attention::types::content_hash` spells it.
+    content_hash: String,
     last_version: Timestamp,
     admission_order: u64,
     expires_at: Instant,
@@ -67,17 +70,10 @@ struct ActiveRecord {
 
 #[derive(Debug)]
 struct Tombstone {
-    channel_id: ChannelId,
-    context: EventContext,
+    binding: Binding,
     lineage_confirmed: bool,
     terminal_at: Instant,
     expires_at: Instant,
-}
-
-impl Tombstone {
-    fn binding_matches(&self, channel_id: ChannelId, context: EventContext) -> bool {
-        self.channel_id == channel_id && self.context == context
-    }
 }
 
 struct LedgerState {
@@ -158,22 +154,15 @@ impl LifecycleSnapshot {
     pub(crate) fn author_kind(&self) -> SourceAuthorKind {
         self.author_kind
     }
-}
 
-/// Borrowed lineage supplied to pure current-policy edit checks.
-pub(crate) struct LifecycleView<'a> {
-    record: &'a ActiveRecord,
-}
-
-impl LifecycleView<'_> {
+    /// The observed author: the webhook transport for a verified lineage.
     pub(crate) fn actor_id(&self) -> UserId {
-        self.record.actor_id
+        self.actor_id
     }
+
+    /// The verified provenance, or `None` for a direct lineage.
     pub(crate) fn provenance(&self) -> Option<&LifecycleProvenance> {
-        match &self.record.lineage {
-            StoredLineage::Direct(_) => None,
-            StoredLineage::Verified(facts) => Some(facts.provenance()),
-        }
+        self.provenance.as_ref()
     }
 }
 
@@ -183,6 +172,16 @@ pub(crate) enum TransitionResult {
     Duplicate,
     Rejected,
     Unavailable,
+}
+
+impl TransitionResult {
+    /// The snapshot to deliver from; every other result delivers nothing.
+    pub(crate) fn admitted(self) -> Option<LifecycleSnapshot> {
+        match self {
+            Self::Admitted(snapshot) => Some(snapshot),
+            Self::Duplicate | Self::Rejected | Self::Unavailable => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,10 +217,6 @@ impl Default for IngressLedger {
 impl IngressLedger {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    fn hash_content(content: &str) -> ContentHash {
-        ContentHash(Sha256::digest(content.as_bytes()).into())
     }
 
     /// Compatibility constructor for direct admitted Discord messages.
@@ -322,20 +317,23 @@ impl IngressLedger {
         lineage: StoredLineage,
     ) -> TransitionResult {
         let now = Instant::now();
+        let binding = Binding {
+            channel_id,
+            context,
+        };
         let Ok(mut state) = self.state.lock() else {
             return TransitionResult::Unavailable;
         };
         self.cleanup(&mut state, now);
         if let Some(tombstone) = state.tombstones.get(&message_id) {
-            if tombstone.binding_matches(channel_id, context) || tombstone.lineage_confirmed {
+            if tombstone.binding == binding || tombstone.lineage_confirmed {
                 return TransitionResult::Rejected;
             }
             state.tombstones.remove(&message_id);
         }
-        let content_hash = Self::hash_content(content);
+        let content_hash = content_hash(content);
         if let Some(existing) = state.active.get(&message_id) {
-            return if existing.channel_id == channel_id
-                && existing.context == context
+            return if existing.binding == binding
                 && existing.actor_id == actor_id
                 && existing.content_hash == content_hash
                 && existing.last_version == version
@@ -359,19 +357,10 @@ impl IngressLedger {
                 .map(|(id, _)| *id)
             && let Some(record) = state.active.remove(&oldest)
         {
-            self.insert_tombstone(
-                &mut state,
-                oldest,
-                record.channel_id,
-                record.context,
-                true,
-                now,
-                now,
-            );
+            self.insert_tombstone(&mut state, oldest, record.binding, true, now, now);
         }
         let record = ActiveRecord {
-            channel_id,
-            context,
+            binding,
             actor_id,
             thread_parent_id,
             content_hash,
@@ -406,43 +395,18 @@ impl IngressLedger {
         {
             return TransitionResult::Rejected;
         }
-        let now = Instant::now();
-        let Ok(mut state) = self.state.lock() else {
-            return TransitionResult::Unavailable;
-        };
-        self.cleanup(&mut state, now);
-        let Some(record) = state.active.get_mut(&message_id) else {
-            return TransitionResult::Rejected;
-        };
-        let StoredLineage::Verified(existing) = &record.lineage else {
-            return TransitionResult::Rejected;
-        };
-        if record.channel_id != channel_id
-            || record.context != context
-            || record.actor_id != actor_id
-            || !existing.same_actor_lineage(&facts)
-        {
-            return TransitionResult::Rejected;
-        }
-        let content_hash = Self::hash_content(content);
-        if version < record.last_version {
-            return TransitionResult::Rejected;
-        }
-        if version == record.last_version {
-            return if content_hash == record.content_hash {
-                TransitionResult::Duplicate
-            } else {
-                TransitionResult::Rejected
-            };
-        }
-        if content_hash == record.content_hash {
-            record.last_version = version;
-            return TransitionResult::Duplicate;
-        }
-        record.last_version = version;
-        record.content_hash = content_hash;
-        record.lineage = StoredLineage::Verified(facts);
-        TransitionResult::Admitted(Self::snapshot(message_id, record))
+        self.transition_edit(
+            message_id,
+            Binding {
+                channel_id,
+                context,
+            },
+            actor_id,
+            content,
+            version,
+            Some(StoredLineage::Verified(facts)),
+            |_| true,
+        )
     }
 
     #[expect(
@@ -457,7 +421,39 @@ impl IngressLedger {
         actor_id: UserId,
         content: &str,
         version: Timestamp,
-        policy_allows: impl FnOnce(&LifecycleView<'_>) -> bool,
+        policy_allows: impl FnOnce(&LifecycleSnapshot) -> bool,
+    ) -> TransitionResult {
+        self.transition_edit(
+            message_id,
+            Binding {
+                channel_id,
+                context,
+            },
+            actor_id,
+            content,
+            version,
+            None,
+            policy_allows,
+        )
+    }
+
+    /// The one edit rule: the record must exist with the same binding and
+    /// actor, an incoming lineage must be the same actor's, and the policy
+    /// must allow it. Then an older version, or a different content at the
+    /// same version, is rejected, and repeated content is a duplicate.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one coordinate the edit is checked against"
+    )]
+    fn transition_edit(
+        &self,
+        message_id: MessageId,
+        binding: Binding,
+        actor_id: UserId,
+        content: &str,
+        version: Timestamp,
+        incoming: Option<StoredLineage>,
+        policy_allows: impl FnOnce(&LifecycleSnapshot) -> bool,
     ) -> TransitionResult {
         let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
@@ -467,14 +463,16 @@ impl IngressLedger {
         let Some(record) = state.active.get_mut(&message_id) else {
             return TransitionResult::Rejected;
         };
-        if record.channel_id != channel_id
-            || record.context != context
+        if record.binding != binding
             || record.actor_id != actor_id
-            || !policy_allows(&LifecycleView { record })
+            || incoming
+                .as_ref()
+                .is_some_and(|incoming| !record.lineage.same_actor_lineage(incoming))
+            || !policy_allows(&Self::snapshot(message_id, record))
         {
             return TransitionResult::Rejected;
         }
-        let content_hash = Self::hash_content(content);
+        let content_hash = content_hash(content);
         if version < record.last_version {
             return TransitionResult::Rejected;
         }
@@ -485,12 +483,14 @@ impl IngressLedger {
                 TransitionResult::Rejected
             };
         }
+        record.last_version = version;
         if content_hash == record.content_hash {
-            record.last_version = version;
             return TransitionResult::Duplicate;
         }
-        record.last_version = version;
         record.content_hash = content_hash;
+        if let Some(incoming) = incoming {
+            record.lineage = incoming;
+        }
         TransitionResult::Admitted(Self::snapshot(message_id, record))
     }
 
@@ -501,37 +501,33 @@ impl IngressLedger {
         context: EventContext,
     ) -> TransitionResult {
         let now = Instant::now();
+        let binding = Binding {
+            channel_id,
+            context,
+        };
         let Ok(mut state) = self.state.lock() else {
             return TransitionResult::Unavailable;
         };
         self.cleanup(&mut state, now);
         let Some(record) = state.active.get(&message_id) else {
             if let Some(tombstone) = state.tombstones.get(&message_id) {
-                return if tombstone.binding_matches(channel_id, context) {
+                return if tombstone.binding == binding {
                     TransitionResult::Duplicate
                 } else {
                     TransitionResult::Rejected
                 };
             }
-            self.insert_tombstone(&mut state, message_id, channel_id, context, false, now, now);
+            self.insert_tombstone(&mut state, message_id, binding, false, now, now);
             return TransitionResult::Rejected;
         };
-        if record.channel_id != channel_id || record.context != context {
+        if record.binding != binding {
             return TransitionResult::Rejected;
         }
         let Some(record) = state.active.remove(&message_id) else {
             return TransitionResult::Unavailable;
         };
         let snapshot = Self::snapshot(message_id, &record);
-        self.insert_tombstone(
-            &mut state,
-            message_id,
-            record.channel_id,
-            record.context,
-            true,
-            now,
-            now,
-        );
+        self.insert_tombstone(&mut state, message_id, record.binding, true, now, now);
         TransitionResult::Admitted(snapshot)
     }
 
@@ -544,28 +540,20 @@ impl IngressLedger {
                     .get(&message_id)
                     .is_some_and(|record| record.expires_at <= now)
                 {
-                    if let Some(record) = state.active.remove(&message_id) {
-                        self.insert_tombstone(
-                            &mut state,
-                            message_id,
-                            record.channel_id,
-                            record.context,
-                            true,
-                            record.expires_at,
-                            now,
-                        );
-                    }
+                    self.expire(&mut state, message_id, now);
                     VerifyResult::Expired
                 } else {
                     match state.active.get(&message_id) {
                         None => VerifyResult::Unknown,
-                        Some(record) if record.channel_id == claimed_channel => {
+                        Some(record) if record.binding.channel_id == claimed_channel => {
                             VerifyResult::Admitted {
-                                channel: ChannelRef::new(record.channel_id.to_string()),
+                                channel: ChannelRef::new(record.binding.channel_id.to_string()),
                             }
                         }
                         Some(record) => VerifyResult::ChannelMismatch {
-                            admitted_channel: ChannelRef::new(record.channel_id.to_string()),
+                            admitted_channel: ChannelRef::new(
+                                record.binding.channel_id.to_string(),
+                            ),
                             claimed_channel: ChannelRef::new(claimed_channel.to_string()),
                         },
                     }
@@ -593,8 +581,12 @@ impl IngressLedger {
         let mut state = self.state.lock().ok()?;
         self.cleanup(&mut state, now);
         let record = state.active.get(&message_id)?;
-        (record.channel_id == channel_id && record.context == context)
-            .then(|| Self::snapshot(message_id, record))
+        (record.binding
+            == Binding {
+                channel_id,
+                context,
+            })
+        .then(|| Self::snapshot(message_id, record))
     }
 
     /// Recheck a source version and its existing admitted lineage at a delayed effect.
@@ -619,50 +611,39 @@ impl IngressLedger {
             .active
             .get(&message_id)
             .ok_or(SourceDeliveryFailure::Unavailable)?;
-        if record.channel_id != channel_id || expected_hash.len() != 64 {
+        if record.binding.channel_id != channel_id || record.content_hash != expected_hash {
             return Err(SourceDeliveryFailure::Invalidated);
         }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        if !record
-            .content_hash
-            .0
-            .iter()
-            .zip(expected_hash.as_bytes().as_chunks::<2>().0)
-            .all(|(byte, pair)| {
-                pair[0] == HEX[(byte >> 4) as usize] && pair[1] == HEX[(byte & 15) as usize]
-            })
-        {
+        if crate::gate::bot_author_dropped(
+            config,
+            matches!(
+                &record.lineage,
+                StoredLineage::Direct(DirectAuthorKind::Bot)
+            ),
+            record.actor_id.get(),
+        ) {
             return Err(SourceDeliveryFailure::Invalidated);
         }
-        if matches!(
-            &record.lineage,
-            StoredLineage::Direct(DirectAuthorKind::Bot)
-        ) && !config.is_allowed(record.actor_id.get())
-        {
-            return Err(SourceDeliveryFailure::Invalidated);
-        }
-        let lineage = LifecycleView { record };
-        match record.context {
+        match record.binding.context {
             EventContext::DirectMessage => matches!(
                 crate::gate::InboundGate::check_dm(config, record.actor_id.get()),
                 crate::gate::GateDecision::Deliver
             ),
             EventContext::Guild(guild) => {
-                let scope = if config.channel_policy(channel_id.get()).is_some() {
-                    channel_id
-                } else {
-                    record.thread_parent_id.unwrap_or(channel_id)
-                };
                 let mention = match targeting {
                     crate::discord::events::MessageTargeting::GuildDirected(kind) => Some(kind),
                     _ => None,
                 };
                 crate::discord::events::passive_edit_policy_allows(
                     config,
-                    scope.get(),
+                    crate::gate::gate_channel(
+                        config,
+                        channel_id.get(),
+                        record.thread_parent_id.map(ChannelId::get),
+                    ),
                     Some(guild.get()),
                     mention,
-                    &lineage,
+                    &Self::snapshot(message_id, record),
                 )
             }
         }
@@ -670,53 +651,39 @@ impl IngressLedger {
         .ok_or(SourceDeliveryFailure::Invalidated)
     }
 
-    pub fn gc_expired(&self) {
-        let now = Instant::now();
-        if let Ok(mut state) = self.state.lock() {
-            self.cleanup(&mut state, now);
-        }
-    }
-
     fn cleanup(&self, state: &mut LedgerState, now: Instant) {
         let expired: Vec<_> = state
             .active
             .iter()
-            .filter_map(|(id, record)| {
-                (record.expires_at <= now).then_some((
-                    *id,
-                    record.channel_id,
-                    record.context,
-                    record.expires_at,
-                ))
-            })
+            .filter_map(|(id, record)| (record.expires_at <= now).then_some(*id))
             .collect();
-        for (message_id, channel_id, context, terminal_at) in expired {
-            state.active.remove(&message_id);
-            self.insert_tombstone(
-                state,
-                message_id,
-                channel_id,
-                context,
-                true,
-                terminal_at,
-                now,
-            );
+        for message_id in expired {
+            self.expire(state, message_id, now);
         }
         state
             .tombstones
             .retain(|_, tombstone| tombstone.expires_at > now);
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "tombstones retain exact terminal binding and timing"
-    )]
+    /// Moves one active record to a confirmed tombstone dated from its expiry.
+    fn expire(&self, state: &mut LedgerState, message_id: MessageId, now: Instant) {
+        if let Some(record) = state.active.remove(&message_id) {
+            self.insert_tombstone(
+                state,
+                message_id,
+                record.binding,
+                true,
+                record.expires_at,
+                now,
+            );
+        }
+    }
+
     fn insert_tombstone(
         &self,
         state: &mut LedgerState,
         message_id: MessageId,
-        channel_id: ChannelId,
-        context: EventContext,
+        binding: Binding,
         lineage_confirmed: bool,
         terminal_at: Instant,
         now: Instant,
@@ -737,8 +704,7 @@ impl IngressLedger {
         state.tombstones.insert(
             message_id,
             Tombstone {
-                channel_id,
-                context,
+                binding,
                 lineage_confirmed,
                 terminal_at,
                 expires_at,
@@ -755,9 +721,9 @@ impl IngressLedger {
             ),
         };
         LifecycleSnapshot {
-            channel_id: record.channel_id,
+            channel_id: record.binding.channel_id,
             message_id,
-            context: record.context,
+            context: record.binding.context,
             actor_id: record.actor_id,
             author_kind,
             thread_parent_id: record.thread_parent_id,
@@ -1035,7 +1001,6 @@ mod tests {
             TransitionResult::Admitted(_)
         ));
         tokio::time::advance(ACTIVE_RETENTION + TOMBSTONE_RETENTION).await;
-        ledger.gc_expired();
         assert!(matches!(
             admit_direct(&ledger, 10, "new after complete lifecycle window"),
             TransitionResult::Admitted(_)
@@ -1417,8 +1382,7 @@ mod tests {
                     1 | 2 => {
                         let had_matching_active = ledger.state.lock().is_ok_and(|state| {
                             state.active.get(&MessageId::new(id)).is_some_and(|record| {
-                                record.channel_id == channel
-                                    && record.context == context
+                                record.binding == Binding { channel_id: channel, context }
                                     && record.actor_id == UserId::new(300)
                             })
                         });
@@ -1433,7 +1397,7 @@ mod tests {
                     3 => {
                         let had_matching_active = ledger.state.lock().is_ok_and(|state| {
                             state.active.get(&MessageId::new(id)).is_some_and(|record| {
-                                record.channel_id == channel && record.context == context
+                                record.binding == Binding { channel_id: channel, context }
                             })
                         });
                         let result = ledger.transition_delete(MessageId::new(id), channel, context);
@@ -1451,7 +1415,6 @@ mod tests {
                         } else {
                             Duration::from_secs(5 * 60 + 1)
                         }));
-                        ledger.gc_expired();
                     }
                 }
                 let bounds_hold = ledger.state.lock().is_ok_and(|state| {

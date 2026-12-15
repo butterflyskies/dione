@@ -38,6 +38,20 @@ use tokio::sync::Notify;
 /// Maximum allowed TTL in minutes (30 days).
 pub const MAX_TTL_MINUTES: u64 = 43200;
 
+/// The one TTL range rule: `1..=MAX_TTL_MINUTES` minutes, as a duration.
+pub fn ttl_duration(ttl_minutes: u64) -> Result<chrono::Duration, String> {
+    if ttl_minutes == 0 {
+        return Err("ttl_minutes must be at least 1".to_string());
+    }
+    if ttl_minutes > MAX_TTL_MINUTES {
+        return Err(format!(
+            "ttl_minutes ({ttl_minutes}) exceeds maximum ({MAX_TTL_MINUTES})"
+        ));
+    }
+    chrono::Duration::try_minutes(ttl_minutes as i64)
+        .ok_or_else(|| format!("ttl_minutes ({ttl_minutes}) overflows duration"))
+}
+
 /// A single guild mute entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuildMute {
@@ -297,13 +311,7 @@ impl MuteStore {
                 // Overdue entries (expired but unreceipted) need immediate
                 // reconciliation — don't park on Notify when work is pending.
                 if has_overdue {
-                    match store.reconcile_expiries().await {
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!("expiry reconciliation retry failed: {e}");
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                    }
+                    store.reconcile_or_back_off().await;
                     continue;
                 }
                 match next_deadline {
@@ -318,15 +326,7 @@ impl MuteStore {
                         tokio::select! {
                             _ = tokio::time::sleep(duration) => {
                                 // Deadline reached — reconcile expired entries.
-                                match store.reconcile_expiries().await {
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        tracing::warn!("expiry reconciliation failed: {e}");
-                                        // Retry after backoff so failed entries
-                                        // aren't forgotten.
-                                        tokio::time::sleep(Duration::from_secs(5)).await;
-                                    }
-                                }
+                                store.reconcile_or_back_off().await;
                             }
                             _ = notified => {
                                 // New mute arrived — recalculate deadline.
@@ -341,6 +341,15 @@ impl MuteStore {
                 }
             }
         })
+    }
+
+    /// Reconcile expiries; on failure, wait 5 s before the caller retries so
+    /// failed entries are not forgotten.
+    async fn reconcile_or_back_off(&self) {
+        if let Err(e) = self.reconcile_expiries().await {
+            tracing::warn!("expiry reconciliation failed: {e}");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
 
     /// Current time according to the injected clock.
@@ -381,13 +390,7 @@ impl MuteStore {
         muted_by: String,
         reason: Option<String>,
     ) -> Result<GuildMute, String> {
-        if ttl_minutes > MAX_TTL_MINUTES {
-            return Err(format!(
-                "ttl_minutes ({ttl_minutes}) exceeds maximum ({MAX_TTL_MINUTES})"
-            ));
-        }
-        let duration = chrono::Duration::try_minutes(ttl_minutes as i64)
-            .ok_or_else(|| format!("ttl_minutes ({ttl_minutes}) overflows duration"))?;
+        let duration = ttl_duration(ttl_minutes)?;
         let core = Arc::clone(&self.core);
         self.write_lane
             .run(move |_| core.mute_guild(guild_id, duration, ttl_minutes, muted_by, reason))
@@ -486,25 +489,21 @@ impl MuteCore {
             actor: muted_by.clone(),
             reason: reason.clone(),
             muted_until: Some(muted_until),
-            cutoff_event_id: Some(cutoff_event_id.clone()),
+            cutoff_event_id: Some(cutoff_event_id),
         };
-
-        // Append receipt FIRST — this is the commit point.
-        self.append_receipt(&receipt)
-            .map_err(|e| format!("failed to append mute receipt: {e}"))?;
 
         // Derive projection from the receipt.
-        let mute = GuildMute {
-            guild_id,
-            muted_until,
-            muted_by: muted_by.clone(),
-            reason: reason.clone(),
-            muted_at: now,
-            cutoff_event_id,
-        };
-
         let mut new_state = MuteState::clone(&current);
-        new_state.mutes.insert(guild_id, mute.clone());
+        apply_receipt(&mut new_state, &receipt);
+        let mute = new_state
+            .mutes
+            .get(&guild_id)
+            .cloned()
+            .ok_or_else(|| format!("mute receipt for guild {guild_id} carries no expiry"))?;
+
+        // Append the receipt before publishing — this is the commit point.
+        self.append_receipt(&receipt)
+            .map_err(|e| format!("failed to append mute receipt: {e}"))?;
 
         // Update in-memory projection.
         self.state.store(Arc::new(new_state));
@@ -551,9 +550,9 @@ impl MuteCore {
         self.append_receipt(&receipt)
             .map_err(|e| format!("failed to append unmute receipt: {e}"))?;
 
-        // Derive projection.
+        // Derive projection from the receipt.
         let mut new_state = MuteState::clone(&current);
-        new_state.mutes.remove(&guild_id);
+        apply_receipt(&mut new_state, &receipt);
 
         // Update in-memory projection.
         self.state.store(Arc::new(new_state));
@@ -586,7 +585,7 @@ impl MuteCore {
         // Process each expired entry individually: only remove entries whose
         // Expire receipt was successfully appended. Failed entries stay in the
         // projection so the next reconciliation pass can retry them.
-        let mut succeeded: Vec<u64> = Vec::new();
+        let mut succeeded: Vec<MuteReceipt> = Vec::new();
         let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
 
         for mute in &expired {
@@ -604,7 +603,7 @@ impl MuteCore {
                 },
             };
             match self.append_receipt(&receipt) {
-                Ok(()) => succeeded.push(mute.guild_id),
+                Ok(()) => succeeded.push(receipt),
                 Err(e) => {
                     tracing::warn!(
                         guild_id = mute.guild_id,
@@ -619,8 +618,8 @@ impl MuteCore {
         // Only remove entries whose receipts were successfully written.
         if !succeeded.is_empty() {
             let mut new_state = MuteState::clone(&current);
-            for guild_id in &succeeded {
-                new_state.mutes.remove(guild_id);
+            for receipt in &succeeded {
+                apply_receipt(&mut new_state, receipt);
             }
             self.state.store(Arc::new(new_state));
         }
@@ -677,6 +676,14 @@ pub fn init_global(store: MuteStore) -> Arc<MuteStore> {
 /// Load the global mute store. Returns `None` if not yet initialized.
 pub fn global() -> Option<Arc<MuteStore>> {
     MUTE_STORE.get().cloned()
+}
+
+/// Whether the global store holds an active mute for the guild. A missing
+/// store counts as unmuted.
+pub fn guild_muted(guild_id: u64) -> bool {
+    MUTE_STORE
+        .get()
+        .is_some_and(|store| store.is_guild_muted(guild_id))
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

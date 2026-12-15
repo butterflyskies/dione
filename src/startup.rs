@@ -274,7 +274,6 @@ pub async fn run() -> Result<(), StartupError> {
         tx: event_tx.clone(),
         state_dir: state_dir.clone(),
         bot_user_id: AtomicU64::new(0),
-        discord_cmd_rx: tokio::sync::Mutex::new(None),
         presence: shared_presence,
         pronoun_service,
         nameplate_service,
