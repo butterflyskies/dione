@@ -35,10 +35,11 @@ struct Captured {
 }
 
 /// A minimal HTTP/1.1 mock that routes by method+path. `me_id` is the id
-/// returned by `/users/@me`; `post_status` is the status for message posts.
+/// returned by `/users/@me`; `post_statuses` are the statuses for message
+/// posts in order, and the last one repeats.
 async fn mock_discord(
     me_id: u64,
-    post_status: u16,
+    post_statuses: &'static [u16],
 ) -> (String, Arc<Mutex<Vec<Captured>>>, JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -46,6 +47,7 @@ async fn mock_discord(
     let captured = Arc::clone(&requests);
     let server = tokio::spawn(async move {
         let mut next_message_id: u64 = 9000;
+        let mut posts = 0;
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
@@ -107,6 +109,8 @@ async fn mock_discord(
                     .to_string(),
                 )
             } else if method == "POST" && path.ends_with(&format!("/channels/{CHANNEL}/messages")) {
+                let post_status = post_statuses[posts.min(post_statuses.len() - 1)];
+                posts += 1;
                 if post_status == 200 {
                     next_message_id += 1;
                     (
@@ -219,7 +223,7 @@ fn dir_snapshot(dir: &std::path::Path) -> Vec<(String, u64, std::time::SystemTim
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn sends_one_chunk_and_reports_contract_json() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
     // Load through the binary's real seam from an on-disk config so the
     // zero-write assertion covers config loading too.
     let state_dir = tempfile::TempDir::new().unwrap();
@@ -291,7 +295,7 @@ fn malformed_config_refuses_without_echoing_token_bytes() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn identity_mismatch_refuses_before_any_post() {
-    let (proxy, requests, server) = mock_discord(BOT_ID + 1, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID + 1, &[200]).await;
     let outcome = run(&config(|_| {}), &request("drumbeat"), &proxy).await;
     server.abort();
 
@@ -308,7 +312,7 @@ async fn identity_mismatch_refuses_before_any_post() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn dry_run_stops_after_preflight() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
     let mut req = request("one\n\ntwo");
     req.dry_run = true;
     req.allow_multi_chunk = true;
@@ -332,7 +336,7 @@ async fn dry_run_stops_after_preflight() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn multi_chunk_sends_every_chunk_in_order() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
     let mut req = request("one\n\ntwo");
     req.allow_multi_chunk = true;
     let cfg = config(|raw| raw.delivery.text_chunk_limit = 4);
@@ -358,10 +362,75 @@ async fn multi_chunk_sends_every_chunk_in_order() {
     assert_eq!(bodies, vec!["one\n", "two"]);
 }
 
+/// Sends "one\n\ntwo" as two chunks against a mock that answers the
+/// POSTs with `post_statuses`, and returns the outcome and the requests.
+#[cfg(feature = "oneshot-test-seam")]
+async fn partial_send_refusal(post_statuses: &'static [u16]) -> (Outcome, Vec<Captured>) {
+    let (proxy, requests, server) = mock_discord(BOT_ID, post_statuses).await;
+    let mut req = request("one\n\ntwo");
+    req.allow_multi_chunk = true;
+    let cfg = config(|raw| raw.delivery.text_chunk_limit = 4);
+    let outcome = run(&cfg, &req, &proxy).await;
+    server.abort();
+    let requests = requests.lock().await.clone();
+    (outcome, requests)
+}
+
+#[cfg(feature = "oneshot-test-seam")]
+#[tokio::test]
+async fn partial_send_lists_posted_ids_and_is_never_retryable() {
+    let (outcome, requests) = partial_send_refusal(&[200, 403]).await;
+
+    let Outcome::Refused(refusal) = &outcome else {
+        panic!("expected refusal, got {outcome:?}");
+    };
+    assert_eq!(refusal.reason, Reason::SendFailed);
+    let prefix = format!(
+        "POST /channels/{CHANNEL}/messages failed on chunk 2 of 2 after 1 delivered (message_ids [\"9001\"]): Discord HTTP 403 on POST "
+    );
+    assert!(refusal.detail.starts_with(&prefix), "{}", refusal.detail);
+    assert!(
+        refusal.detail.ends_with(": Missing Access (code 50001)"),
+        "{}",
+        refusal.detail
+    );
+    let json = outcome.to_json();
+    assert_eq!(json["retryable"], json!(false));
+    assert_eq!(json["delivery_ambiguous"], json!(false));
+    assert_eq!(outcome.exit_code(), 3);
+    assert_eq!(requests.iter().filter(|r| r.method == "POST").count(), 2);
+}
+
+#[cfg(feature = "oneshot-test-seam")]
+#[tokio::test]
+async fn partial_send_with_ambiguous_failure_asks_for_reconcile() {
+    let (outcome, _requests) = partial_send_refusal(&[200, 503]).await;
+
+    let Outcome::Refused(refusal) = &outcome else {
+        panic!("expected refusal, got {outcome:?}");
+    };
+    assert_eq!(refusal.reason, Reason::SendFailed);
+    let prefix = format!(
+        "POST /channels/{CHANNEL}/messages failed on chunk 2 of 2 after 1 delivered (message_ids [\"9001\"]): Discord HTTP 503 on POST "
+    );
+    assert!(refusal.detail.starts_with(&prefix), "{}", refusal.detail);
+    assert!(
+        refusal.detail.ends_with(
+            ": Missing Access (code 50001); delivery ambiguous; reconcile before resending"
+        ),
+        "{}",
+        refusal.detail
+    );
+    let json = outcome.to_json();
+    assert_eq!(json["retryable"], json!(false));
+    assert_eq!(json["delivery_ambiguous"], json!(true));
+    assert_eq!(outcome.exit_code(), 3);
+}
+
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn discord_403_is_send_failed_not_retryable() {
-    let (proxy, _requests, server) = mock_discord(BOT_ID, 403).await;
+    let (proxy, _requests, server) = mock_discord(BOT_ID, &[403]).await;
     let outcome = run(&config(|_| {}), &request("drumbeat"), &proxy).await;
     server.abort();
 
@@ -383,7 +452,7 @@ async fn discord_403_is_send_failed_not_retryable() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn discord_503_without_nonce_is_ambiguous_not_retryable() {
-    let (proxy, _requests, server) = mock_discord(BOT_ID, 503).await;
+    let (proxy, _requests, server) = mock_discord(BOT_ID, &[503]).await;
     let outcome = run(&config(|_| {}), &request("drumbeat"), &proxy).await;
     server.abort();
 
@@ -410,7 +479,7 @@ async fn discord_503_without_nonce_is_ambiguous_not_retryable() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn discord_503_with_nonce_is_still_ambiguous_not_retryable() {
-    let (proxy, _requests, server) = mock_discord(BOT_ID, 503).await;
+    let (proxy, _requests, server) = mock_discord(BOT_ID, &[503]).await;
     let mut req = request("drumbeat");
     req.nonce = Some("trundle-beat-1".into());
     let outcome = run(&config(|_| {}), &req, &proxy).await;
@@ -430,7 +499,7 @@ async fn discord_503_with_nonce_is_still_ambiguous_not_retryable() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn discord_429_surfaces_promptly_as_retryable_with_one_post() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 429).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[429]).await;
     let started = std::time::Instant::now();
     // Generous for slow CI runners; serenity's ratelimiter would sleep for
     // the mock's retry-after (5 s) and then retry, so 20 s still catches it.
@@ -465,7 +534,7 @@ async fn discord_429_surfaces_promptly_as_retryable_with_one_post() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn nonce_is_sent_with_enforce_nonce() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
     let mut req = request("one\n\ntwo");
     req.allow_multi_chunk = true;
     req.nonce = Some("beat-7".into());
@@ -490,7 +559,7 @@ async fn nonce_is_sent_with_enforce_nonce() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn dry_run_rejects_chunk_limit_above_discord_max() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
     let mut req = request(&"x".repeat(2500));
     req.dry_run = true;
     let cfg = config(|raw| raw.delivery.text_chunk_limit = 4000);
@@ -533,7 +602,7 @@ async fn unreachable_discord_is_send_failed_retryable() {
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test]
 async fn unlisted_channel_is_refused_after_identity() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
     let mut req = request("drumbeat");
     req.channel_id = CHANNEL + 1;
     let outcome = run(&config(|_| {}), &req, &proxy).await;
@@ -714,7 +783,7 @@ sidecar_path = "sidecar.toml"
 #[cfg(feature = "oneshot-test-seam")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_success_never_logs_message_text() {
-    let (proxy, requests, server) = mock_discord(BOT_ID, 200).await;
+    let (proxy, requests, server) = mock_discord(BOT_ID, &[200]).await;
     let state_dir = tempfile::TempDir::new().unwrap();
     let config_path = state_dir.path().join("config.toml");
     std::fs::write(
