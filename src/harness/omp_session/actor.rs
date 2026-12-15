@@ -13,10 +13,13 @@ use crate::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
     durable::{
-        BindingController, DeliveryToken, DurableQueue, LeasedEvent, QueueErrorKind, QueueOptions,
-        ReplayClass, ResidentHandle,
+        BindingController, DeliveryToken, DurableQueue, LeasedEvent, QueueErrorKind, ResidentHandle,
     },
-    harness::ProtocolOutput,
+    harness::{
+        ProtocolOutput,
+        inbox_codec::{RESIDENT_LEASE, resident_options},
+        supervise,
+    },
 };
 use camino::Utf8Path;
 use futures_util::future::BoxFuture;
@@ -36,7 +39,6 @@ mod tests;
 
 const COMMAND_CAPACITY: usize = 64;
 const FRAME_CAPACITY: usize = 1;
-const LEASE_DURATION: Duration = Duration::from_secs(120);
 const PUMP_INTERVAL: Duration = Duration::from_secs(1);
 type Inbox = DurableQueue<InboxEvent, ProviderEventKey>;
 type Reply<T> = oneshot::Sender<Result<T, OmpSessionError>>;
@@ -195,29 +197,12 @@ pub(crate) struct RunningOmpSession {
     actor: JoinHandle<Result<(), OmpSessionError>>,
     forwarder: JoinHandle<Result<(), OmpSessionError>>,
 }
-struct WorkerFailureGuard(Option<CancellationToken>);
-impl Drop for WorkerFailureGuard {
-    fn drop(&mut self) {
-        if let Some(shutdown) = &self.0 {
-            shutdown.cancel();
-        }
-    }
-}
 impl OmpSession {
     pub(crate) async fn open(directory: &Utf8Path) -> Result<Self, OmpSessionError> {
         let queue = Inbox::open(
             directory.to_owned(),
             Arc::new(OmpCodec::new()),
-            QueueOptions {
-                file_name: "omp-inbox.json",
-                lock_name: "omp-inbox.lock",
-                consumer_prefix: "omp",
-                resident_label: "omp-resident",
-                replay_class: |_| ReplayClass::Timed,
-                rolling_limit: 0,
-                timed_limit: 8192,
-                timed_retention: chrono::Duration::days(7),
-            },
+            resident_options("omp-inbox.json", "omp-inbox.lock", "omp", "omp-resident"),
         )
         .await?;
         let (sender, receiver) = mpsc::channel(COMMAND_CAPACITY);
@@ -258,29 +243,16 @@ impl OmpSession {
             #[cfg(test)]
             admission_pause: None,
         };
-        let actor_stop = stop.clone();
-        let actor_shutdown = process_shutdown.clone();
-        let actor = tokio::spawn(async move {
-            let mut failure = WorkerFailureGuard(Some(actor_shutdown.clone()));
-            let result = owner.run(actor_stop.clone(), actor_shutdown.clone()).await;
-            actor_stop.cancel();
-            if result.is_err() {
-                actor_shutdown.cancel();
-            }
-            failure.0 = None;
-            result
-        });
-        let forward_stop = stop.clone();
-        let forwarder = tokio::spawn(async move {
-            let mut failure = WorkerFailureGuard(Some(process_shutdown.clone()));
-            let result = forward(output, binding, received_frames, forward_stop.clone()).await;
-            if result.is_err() {
-                process_shutdown.cancel();
-                forward_stop.cancel();
-            }
-            failure.0 = None;
-            result
-        });
+        let actor = tokio::spawn(supervise(
+            stop.clone(),
+            process_shutdown.clone(),
+            owner.run(stop.clone(), process_shutdown.clone()),
+        ));
+        let forwarder = tokio::spawn(supervise(
+            stop.clone(),
+            process_shutdown,
+            forward(output, binding, received_frames, stop.clone()),
+        ));
         RunningOmpSession {
             stop,
             actor,
@@ -335,6 +307,11 @@ struct Owner {
     admission_pause: Option<Pause>,
 }
 impl Owner {
+    /// Drops what a retried `recover` would need; only uncertainty recovery keeps it.
+    fn forget_recovery(&mut self) {
+        self.recovery_predecessor = None;
+        self.recovery_receipt = None;
+    }
     fn publish(&mut self, state: State) {
         self.state = state;
         self.published.send_replace(self.state.binding().cloned());
@@ -374,8 +351,7 @@ impl Owner {
         }
         // An explicit lifecycle request is distinct from uncertainty recovery.
         if self.state.binding().is_none() {
-            self.recovery_predecessor = None;
-            self.recovery_receipt = None;
+            self.forget_recovery();
         }
         match self
             .controller
@@ -388,8 +364,7 @@ impl Owner {
                     session_id,
                     binding_id: BindingId::generate(),
                 };
-                self.recovery_predecessor = None;
-                self.recovery_receipt = None;
+                self.forget_recovery();
                 self.publish(State::Bound(binding.clone()));
                 Ok(binding)
             }
@@ -397,8 +372,7 @@ impl Owner {
                 let error = error.into();
                 self.revoke_if_uncertain(&error);
                 if self.state.binding().is_none() {
-                    self.recovery_predecessor = None;
-                    self.recovery_receipt = None;
+                    self.forget_recovery();
                 }
                 Err(error)
             }
@@ -555,8 +529,7 @@ impl Owner {
             Command::Disconnect(generation, reply) => {
                 let result = match generation {
                     None => {
-                        self.recovery_predecessor = None;
-                        self.recovery_receipt = None;
+                        self.forget_recovery();
                         self.publish(State::Disconnected);
                         Ok(())
                     }
@@ -566,8 +539,7 @@ impl Owner {
                             .binding()
                             .is_some_and(|binding| binding.binding_id == generation) =>
                     {
-                        self.recovery_predecessor = None;
-                        self.recovery_receipt = None;
+                        self.forget_recovery();
                         self.publish(State::ReadyUnbound);
                         Ok(())
                     }
@@ -578,8 +550,7 @@ impl Owner {
                                 .as_ref()
                                 .is_some_and(|binding| binding.binding_id == generation) =>
                     {
-                        self.recovery_predecessor = None;
-                        self.recovery_receipt = None;
+                        self.forget_recovery();
                         Ok(())
                     }
                     Some(_) => Err(OmpSessionErrorKind::StaleBinding.into()),
@@ -637,7 +608,7 @@ impl Owner {
             .next_event(
                 binding.session_id.endpoint(),
                 Duration::ZERO,
-                LEASE_DURATION,
+                RESIDENT_LEASE,
             )
             .await?
         {

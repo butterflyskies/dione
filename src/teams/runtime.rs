@@ -6,7 +6,7 @@ use crate::{
         ProviderEventKey,
     },
     teams::{
-        AuthenticatedTeamsEnvelope, ReplyHandle,
+        ActorId, AuthenticatedTeamsEnvelope, ReplyHandle,
         edge::{BotTokenProvider, LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
         reply_store::{
             AsyncTeamsReplyStore, ReplyStoreError, ReplyStoreErrorKind, SealedReplyAuthority,
@@ -75,18 +75,12 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
             .await?;
         let _admission = self.admission.lock().await;
         let key = TeamsEventKey::from_envelope(&envelope);
-        let provider_key = ProviderEventKey::teams(
-            key.tenant_id.clone(),
-            key.bot_id.clone(),
-            key.conversation_id.clone(),
-            key.activity_id.clone(),
-        );
         let now = chrono::Utc::now();
         let existing = self.store.find_handle(key.clone(), now).await?;
         let created = existing.is_none();
         let handle = existing.unwrap_or_else(ReplyHandle::generate);
         // Build the event first, so a refused shape mints no authority.
-        let event = resident_event(&envelope, &handle, provider_key, &Timestamp::now())?;
+        let event = resident_event(&envelope, &handle, &Timestamp::now())?;
         if created {
             let authority = SealedReplyAuthority::seal(
                 &envelope,
@@ -323,15 +317,33 @@ fn log_ingress_rejection(
     );
 }
 
-/// Builds the host-neutral event. Every host shows the receive time as `timestamp`.
+/// Builds the host-neutral event for one authenticated Activity.
 fn resident_event(
     envelope: &AuthenticatedTeamsEnvelope,
     reply_handle: &ReplyHandle,
-    provider_key: ProviderEventKey,
     timestamp: &Timestamp,
 ) -> Result<InboxEvent, TeamsRuntimeError> {
     let reference = &envelope.reference;
-    let channel_id = reference.channel_id.as_str();
+    inbox_event(
+        &TeamsEventKey::from_envelope(envelope),
+        &reference.channel_id,
+        &reference.sender_id,
+        envelope.text.clone(),
+        reply_handle,
+        timestamp,
+    )
+}
+
+/// Builds the host-neutral event from a Teams message's plain fields. Every
+/// host shows the receive time as `timestamp`.
+pub(crate) fn inbox_event(
+    key: &TeamsEventKey,
+    channel_id: &str,
+    user_id: &ActorId,
+    content: String,
+    reply_handle: &ReplyHandle,
+    timestamp: &Timestamp,
+) -> Result<InboxEvent, TeamsRuntimeError> {
     if channel_id.is_empty() || channel_id.len() > 512 || channel_id.chars().any(char::is_control) {
         return Err(TeamsRuntimeErrorKind::EventShape(None).into());
     }
@@ -340,20 +352,23 @@ fn resident_event(
     };
     let meta = InboxMeta::new([
         ("provider", MetaValue::from("teams")),
-        ("message_id", reference.incoming_activity_id.as_str().into()),
-        ("conversation_id", reference.conversation_id.as_str().into()),
+        ("message_id", key.activity_id.as_str().into()),
+        ("conversation_id", key.conversation_id.as_str().into()),
         ("channel_id", channel_id.into()),
-        ("user_id", reference.sender_id.as_str().into()),
-        ("bot_id", reference.bot_id.as_str().into()),
-        (
-            "tenant_id",
-            reference.dione_authorized_tenant_id.as_str().into(),
-        ),
+        ("user_id", user_id.as_str().into()),
+        ("bot_id", key.bot_id.as_str().into()),
+        ("tenant_id", key.tenant_id.as_str().into()),
         ("reply_handle", reply_handle.as_str().into()),
         ("timestamp", timestamp.to_string().into()),
     ])
     .map_err(shape)?;
-    InboxEvent::new(provider_key, envelope.text.clone(), meta).map_err(shape)
+    let provider_key = ProviderEventKey::teams(
+        key.tenant_id.clone(),
+        key.bot_id.clone(),
+        key.conversation_id.clone(),
+        key.activity_id.clone(),
+    );
+    InboxEvent::new(provider_key, content, meta).map_err(shape)
 }
 
 /// Consume opaque reply handles without exposing connector credentials to MCP callers.
@@ -855,14 +870,10 @@ mod tests {
             "teams metadata response exceeds its size limit"
         );
         assert_eq!(
-            crate::codex::LiveQueueError {
-                kind: crate::codex::LiveQueueErrorKind::ReplayCapacity(
-                    crate::codex::QueueError::new(
-                        "resident admission",
-                        crate::codex::QueueErrorKind::ReplayCapacity
-                    )
-                )
-            }
+            crate::codex::CodexQueueError::from(crate::codex::QueueError::new(
+                "resident admission",
+                crate::codex::QueueErrorKind::ReplayCapacity
+            ))
             .to_string(),
             "resident replay-identity capacity is full"
         );
@@ -1313,23 +1324,12 @@ mod tests {
         }
     }
 
-    fn fixture_key(envelope: &AuthenticatedTeamsEnvelope) -> ProviderEventKey {
-        let key = TeamsEventKey::from_envelope(envelope);
-        ProviderEventKey::teams(
-            key.tenant_id,
-            key.bot_id,
-            key.conversation_id,
-            key.activity_id,
-        )
-    }
-
     #[test]
     fn resident_event_matches_the_pinned_teams_fixture() {
         let envelope = fixture_envelope();
         let event = resident_event(
             &envelope,
             &ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
-            fixture_key(&envelope),
             &Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
         )
         .unwrap();
@@ -1347,25 +1347,18 @@ mod tests {
         for channel in [String::new(), "x".repeat(513), "ms\nteams".to_owned()] {
             let mut envelope = fixture_envelope();
             envelope.reference.channel_id = channel;
-            let key = fixture_key(&envelope);
             assert!(matches!(
-                resident_event(&envelope, &handle, key, &now)
-                    .unwrap_err()
-                    .kind,
+                resident_event(&envelope, &handle, &now).unwrap_err().kind,
                 TeamsRuntimeErrorKind::EventShape(None)
             ));
         }
         let mut envelope = fixture_envelope();
         envelope.text = "x".repeat(262_145);
-        let key = fixture_key(&envelope);
         assert!(matches!(
-            resident_event(&envelope, &handle, key, &now)
-                .unwrap_err()
-                .kind,
+            resident_event(&envelope, &handle, &now).unwrap_err().kind,
             TeamsRuntimeErrorKind::EventShape(Some(InboxEventError::ContentTooLong))
         ));
         envelope.text = "x".repeat(262_144);
-        let key = fixture_key(&envelope);
-        assert!(resident_event(&envelope, &handle, key, &now).is_ok());
+        assert!(resident_event(&envelope, &handle, &now).is_ok());
     }
 }

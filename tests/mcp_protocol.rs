@@ -497,6 +497,69 @@ async fn harness_contract_codex_consumer_receives_and_acknowledges_event() {
 }
 
 #[tokio::test]
+async fn codex_pull_tools_raise_short_durations_and_the_queue_caps_long_ones() {
+    let (_dir, state_dir) = temp_state_dir();
+    let queue = dione::codex::CodexEventQueue::load(
+        &state_dir,
+        dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+            dione::core::ProviderId::new("discord").unwrap(),
+            dione::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap();
+    queue
+        .enqueue(json!({
+            "jsonrpc": "2.0", "method": "notifications/claude/channel",
+            "params": {"content": "hello", "meta": {"message_id": "42", "chat_id": "123"}}
+        }))
+        .await
+        .unwrap();
+    let server = make_server_with_harness(
+        &state_dir,
+        HarnessConnection::codex(queue, tokio::sync::watch::channel(None).0),
+    )
+    .await;
+    let call = async |name: &str, arguments: serde_json::Value| {
+        let start = chrono::Utc::now();
+        let response = test_helpers::dispatch_request(
+            &server,
+            json!({"jsonrpc": "2.0", "id": 84, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}),
+        )
+        .await
+        .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        (start, chrono::Utc::now(), result)
+    };
+    let seconds_after = |start: chrono::DateTime<chrono::Utc>, value: &serde_json::Value| {
+        chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap())
+            .unwrap()
+            .signed_duration_since(start)
+            .num_seconds()
+    };
+
+    let (start, end, registration) = call(
+        "register_event_consumer",
+        json!({"label": "bounded", "ttl_seconds": 10, "make_primary": true,
+            "claim_unassigned": true}),
+    )
+    .await;
+    assert!(seconds_after(start, &registration["expires_at"]) >= 59);
+    assert!(seconds_after(end, &registration["expires_at"]) <= 60);
+
+    let (start, end, leased) = call(
+        "next_event",
+        json!({"consumer_id": "codex-consumer-0", "wait_seconds": 0, "lease_seconds": 7200}),
+    )
+    .await;
+    assert_eq!(leased["delivery_token"], "dione-0-0");
+    assert!(seconds_after(start, &leased["lease_expires_at"]) >= 3599);
+    assert!(seconds_after(end, &leased["lease_expires_at"]) <= 3600);
+}
+
+#[tokio::test]
 async fn test_initialize_returns_capabilities() {
     let resp = test_helpers::get_initialize_response();
     // Must advertise the tools capability.

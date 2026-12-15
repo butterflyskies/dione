@@ -1,8 +1,8 @@
 //! Legacy payload validation and projection over one shared durable owner.
 use super::{
-    AttentionInvalidation, AttentionInvalidationResult, CodexQueueError, CodexThreadId, ConsumerId,
-    ConsumerRegistrationResult, DeliveryToken, HandoffResult, LeasedEvent, LegacyDiscordScope,
-    LiveQueueError, LiveQueueErrorKind, QueueStatus,
+    AttentionInvalidation, AttentionInvalidationResult, CodexQueueError, CodexQueueErrorKind,
+    CodexThreadId, ConsumerId, ConsumerRegistrationResult, DeliveryToken, HandoffResult,
+    LeasedEvent, LegacyDiscordScope, QueueStatus,
     queue_codec::{CONSUMER_PREFIX, LegacyPayload, LegacyQueueCodec, LegacyReplayIdentity},
 };
 use crate::{
@@ -110,7 +110,7 @@ impl CodexEventQueue {
         &self,
         value: Value,
         key: ProviderEventKey,
-    ) -> Result<Admission, LiveQueueError> {
+    ) -> Result<Admission, CodexQueueError> {
         self.enqueue_live_after(value, key, None).await
     }
     /// Like [`Self::enqueue_live`], holding the event from the thread until
@@ -120,10 +120,10 @@ impl CodexEventQueue {
         value: Value,
         key: ProviderEventKey,
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<Admission, LiveQueueError> {
+    ) -> Result<Admission, CodexQueueError> {
         let scope = self.scope.clone();
         self.inner
-            .enqueue_resident_with::<LiveQueueError>(
+            .enqueue_resident_with::<CodexQueueError>(
                 Some(LegacyReplayIdentity::Provider(key)),
                 deliver_after,
                 move || {
@@ -396,15 +396,15 @@ impl ResidentInbox for CodexEventQueue {
     }
 }
 
-/// Classifies one Codex live admission refusal, keeping the cause.
-pub(super) fn admission(
-    result: Result<Admission, LiveQueueError>,
-) -> Result<Admission, InboxError> {
+/// Classifies one Codex live admission refusal, keeping the cause. A queue
+/// refusal takes the shared classification; an adapter refusal is storage.
+fn admission(result: Result<Admission, CodexQueueError>) -> Result<Admission, InboxError> {
     result.map_err(|error| {
         let kind = match &error.kind {
-            LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
-            LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,
-            LiveQueueErrorKind::Queue(_) => InboxErrorKind::Storage,
+            CodexQueueErrorKind::Durable(queue) => InboxErrorKind::from(&queue.kind),
+            CodexQueueErrorKind::LegacyAttention(_) | CodexQueueErrorKind::InvalidThreadId => {
+                InboxErrorKind::Storage
+            }
         };
         InboxError::new(kind, error)
     })

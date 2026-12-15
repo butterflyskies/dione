@@ -10,6 +10,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 pub use codec::QueueCodec;
+pub(crate) use codec::{ParseError, parse_document};
 pub use error::{
     AllocationKind, CodecError, CodecErrorKind, QueueError, QueueErrorKind, SnapshotIssue,
 };

@@ -2,7 +2,12 @@
 //!
 //! Claude Code does not acknowledge `notifications/claude/channel`, so an
 //! event counts as delivered once its stdout write succeeds.
-use super::{ProtocolOutput, inbox_codec::InboxCodec, output::ProtocolOutputError};
+use super::{
+    ProtocolOutput,
+    inbox_codec::{InboxCodec, RESIDENT_LEASE, resident_options},
+    output::ProtocolOutputError,
+    supervise,
+};
 use crate::{
     delivery::{
         Admission, InboxError, InboxErrorKind, InboxEvent, MetaValue, ProviderEventKey,
@@ -10,7 +15,7 @@ use crate::{
     },
     durable::{
         BindingController, DurableQueue, EndpointId, IdentityError, LeasedEvent, QueueError,
-        QueueOptions, ReplayClass, ResidentHandle,
+        ResidentHandle,
     },
 };
 use camino::Utf8Path;
@@ -28,7 +33,6 @@ mod tests;
 /// The one endpoint this host binds. Every Claude process on a state
 /// directory inherits the same backlog.
 const ENDPOINT: &str = "claude";
-const LEASE_DURATION: Duration = Duration::from_secs(120);
 /// The queue caps a lease wait at 55 seconds.
 const LEASE_WAIT: Duration = Duration::from_secs(55);
 type Queue = DurableQueue<InboxEvent, ProviderEventKey>;
@@ -88,16 +92,12 @@ impl ClaudeInbox {
         let queue = Queue::open(
             directory.to_owned(),
             Arc::new(InboxCodec::new(|endpoint| endpoint == ENDPOINT)),
-            QueueOptions {
-                file_name: "claude-inbox.json",
-                lock_name: "claude-inbox.lock",
-                consumer_prefix: "claude",
-                resident_label: "claude-stdio",
-                replay_class: |_| ReplayClass::Timed,
-                rolling_limit: 0,
-                timed_limit: 8192,
-                timed_retention: chrono::Duration::days(7),
-            },
+            resident_options(
+                "claude-inbox.json",
+                "claude-inbox.lock",
+                "claude",
+                "claude-stdio",
+            ),
         )
         .await?;
         let endpoint = EndpointId::new(ENDPOINT).map_err(ClaudeInboxError::Endpoint)?;
@@ -140,19 +140,15 @@ impl ClaudeInbox {
         };
         let initialized = self.link.initialized;
         let pump_stopped = stopped.clone();
-        let pump = tokio::spawn(async move {
-            let result = tokio::select! {
+        let pump_shutdown = process_shutdown.clone();
+        let pump = tokio::spawn(supervise(stopped.clone(), process_shutdown, async move {
+            tokio::select! {
                 biased;
                 _ = pump_stopped.cancelled() => Ok(()),
-                _ = process_shutdown.cancelled() => Ok(()),
+                _ = pump_shutdown.cancelled() => Ok(()),
                 result = pump.run(&initialized) => result,
-            };
-            pump_stopped.cancel();
-            if result.is_err() {
-                process_shutdown.cancel();
             }
-            result
-        });
+        }));
         RunningClaudeInbox { stopped, pump }
     }
 }
@@ -215,7 +211,7 @@ impl Pump {
     async fn next(&mut self) -> Result<Option<LeasedEvent<InboxEvent>>, QueueError> {
         self.resident = self.controller.renew_resident().await?;
         self.resident
-            .next_event(&self.endpoint, LEASE_WAIT, LEASE_DURATION)
+            .next_event(&self.endpoint, LEASE_WAIT, RESIDENT_LEASE)
             .await
     }
 }

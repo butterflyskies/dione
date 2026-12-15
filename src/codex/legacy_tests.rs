@@ -1692,8 +1692,11 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("1", "no resident"), teams_key("1"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     let consumer = queue.register_live_consumer().await.unwrap();
@@ -1701,8 +1704,11 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("2", "no thread"), teams_key("2"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     assert_eq!(queue.status().await.queued, 0);
@@ -1736,8 +1742,11 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("4", "expired route"), teams_key("4"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     let snapshot = queue.test_snapshot().await;
@@ -2220,8 +2229,11 @@ async fn legacy_same_label_pull_record_never_becomes_live_after_reload_or_expiry
         reloaded
             .enqueue_live(message("1", "must reject"), teams_key("activity-1"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     assert!(matches!(
@@ -2379,12 +2391,10 @@ async fn live_enqueue_distinguishes_precommit_from_visible_uncertainty_and_wakes
         } else {
             assert!(matches!(
                 result,
-                Err(LiveQueueError {
-                    kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::Io(_),
-                            ..
-                        })
+                Err(CodexQueueError {
+                    kind: CodexQueueErrorKind::Durable(QueueError {
+                        kind: QueueErrorKind::Io(_),
+                        ..
                     })
                 })
             ));
@@ -2398,12 +2408,10 @@ async fn live_enqueue_distinguishes_precommit_from_visible_uncertainty_and_wakes
                 queue
                     .enqueue_live(message("1", "replay while unsynced"), teams_key("1"))
                     .await,
-                Err(LiveQueueError {
-                    kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::PriorSync(_),
-                            ..
-                        })
+                Err(CodexQueueError {
+                    kind: CodexQueueErrorKind::Durable(QueueError {
+                        kind: QueueErrorKind::PriorSync(_),
+                        ..
                     })
                 })
             ));
@@ -2476,12 +2484,10 @@ async fn live_enqueue_prior_sync_barrier_rejects_this_event_before_mutation() {
         queue
             .enqueue_live(message("2", "must not insert"), teams_key("2"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                kind: CodexQueueErrorKind::Durable(QueueError {
-                    kind: QueueErrorKind::PriorSync(_),
-                    ..
-                })
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::PriorSync(_),
+                ..
             })
         })
     ));
@@ -2543,12 +2549,10 @@ async fn live_enqueue_reloaded_inbox_clears_barrier_before_admission() {
         reloaded
             .enqueue_live(message("1", "not inserted"), teams_key("1"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                kind: CodexQueueErrorKind::Durable(QueueError {
-                    kind: QueueErrorKind::PriorSync(_),
-                    ..
-                })
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::PriorSync(_),
+                ..
             })
         })
     ));
@@ -2885,12 +2889,10 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
         queue
             .enqueue_live(message("1", "before sync"), key.clone())
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                kind: CodexQueueErrorKind::Durable(QueueError {
-                    kind: QueueErrorKind::PriorSync(_),
-                    ..
-                })
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::PriorSync(_),
+                ..
             })
         })
     ));
@@ -2962,8 +2964,11 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         queue
             .enqueue_live(message("2", "new"), teams_key("activity-new"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ReplayCapacity(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ReplayCapacity,
+                ..
+            })
         })
     ));
     assert_eq!(

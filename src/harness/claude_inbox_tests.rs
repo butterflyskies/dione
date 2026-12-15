@@ -170,7 +170,7 @@ async fn restart_replays_a_written_but_unacknowledged_event_first() {
     // The dead process leased and wrote `written`, then died before settling it.
     let leased = crashed
         .resident
-        .next_event(&crashed.endpoint, Duration::ZERO, LEASE_DURATION)
+        .next_event(&crashed.endpoint, Duration::ZERO, RESIDENT_LEASE)
         .await
         .unwrap()
         .unwrap();

@@ -2,7 +2,7 @@
 //! frame and classifies every refusal without losing its original cause.
 use super::{
     CodexEventQueue, CodexQueueError, CodexQueueErrorKind, CodexThreadId, LegacyDiscordScope,
-    LegacyReplayIdentity, LiveQueueError, LiveQueueErrorKind, QueueError, QueueErrorKind,
+    LegacyReplayIdentity, QueueError, QueueErrorKind,
 };
 use crate::{
     core::{ModuleInstanceId, ModuleSlotId, ProviderId},
@@ -125,9 +125,12 @@ async fn codex_inbox_keeps_causes_and_commit_classification() {
     let unavailable = inbox.admit(teams_event("first")).await.unwrap_err();
     assert_eq!(unavailable.kind, InboxErrorKind::Unavailable);
     assert!(matches!(
-        unavailable.source.downcast_ref::<LiveQueueError>(),
-        Some(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        unavailable.source.downcast_ref::<CodexQueueError>(),
+        Some(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     assert_eq!(
@@ -140,13 +143,11 @@ async fn codex_inbox_keeps_causes_and_commit_classification() {
         let rejected = inbox.admit(teams_event("first")).await.unwrap_err();
         assert_eq!(rejected.kind, InboxErrorKind::Storage);
         assert!(matches!(
-            rejected.source.downcast_ref::<LiveQueueError>(),
-            Some(LiveQueueError {
-                kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                    kind: CodexQueueErrorKind::Durable(QueueError {
-                        kind: QueueErrorKind::Io(_),
-                        ..
-                    })
+            rejected.source.downcast_ref::<CodexQueueError>(),
+            Some(CodexQueueError {
+                kind: CodexQueueErrorKind::Durable(QueueError {
+                    kind: QueueErrorKind::Io(_),
+                    ..
                 })
             })
         ));
@@ -177,13 +178,11 @@ async fn codex_inbox_keeps_causes_and_commit_classification() {
     let rejected = inbox.admit(teams_event("second")).await.unwrap_err();
     assert_eq!(rejected.kind, InboxErrorKind::Storage);
     assert!(matches!(
-        rejected.source.downcast_ref::<LiveQueueError>(),
-        Some(LiveQueueError {
-            kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                kind: CodexQueueErrorKind::Durable(QueueError {
-                    kind: QueueErrorKind::PriorSync(_),
-                    ..
-                })
+        rejected.source.downcast_ref::<CodexQueueError>(),
+        Some(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::PriorSync(_),
+                ..
             })
         })
     ));
@@ -225,9 +224,12 @@ async fn full_replay_retention_refuses_new_keys_and_keeps_duplicates() {
     let rejected = inbox.admit(teams_event("new")).await.unwrap_err();
     assert_eq!(rejected.kind, InboxErrorKind::ReplayCapacity);
     assert!(matches!(
-        rejected.source.downcast_ref::<LiveQueueError>(),
-        Some(LiveQueueError {
-            kind: LiveQueueErrorKind::ReplayCapacity(_)
+        rejected.source.downcast_ref::<CodexQueueError>(),
+        Some(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ReplayCapacity,
+                ..
+            })
         })
     ));
     assert!(matches!(

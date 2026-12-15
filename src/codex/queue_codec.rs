@@ -8,8 +8,8 @@ use crate::{
     delivery::ProviderEventKey,
     discord::ids::Snowflake,
     durable::{
-        CodecError, CodecErrorKind, ConsumerId, DeliveryToken, EndpointId, EventId, QueueCodec,
-        QueueSnapshot, ReplayClass, state,
+        CodecError, CodecErrorKind, ConsumerId, DeliveryToken, EndpointId, EventId, ParseError,
+        QueueCodec, QueueSnapshot, ReplayClass, parse_document, state,
     },
 };
 use chrono::{DateTime, Utc};
@@ -288,12 +288,12 @@ impl QueueCodec for LegacyQueueCodec {
         &self,
         bytes: &[u8],
     ) -> Result<QueueSnapshot<LegacyPayload, LegacyReplayIdentity>, CodecError> {
-        let mut decoder = serde_json::Deserializer::from_slice(bytes);
-        let envelope: VersionEnvelope = serde_path_to_error::deserialize(&mut decoder)
-            .map_err(|error| decode_error(LegacyCodecErrorKind::Decode(error)))?;
-        decoder
-            .end()
-            .map_err(|error| decode_error(LegacyCodecErrorKind::Trailing(error)))?;
+        let envelope: VersionEnvelope = parse_document(bytes).map_err(|error| {
+            decode_error(match error {
+                ParseError::Decode(error) => LegacyCodecErrorKind::Decode(error),
+                ParseError::Trailing(error) => LegacyCodecErrorKind::Trailing(error),
+            })
+        })?;
         if envelope
             .version
             .as_ref()

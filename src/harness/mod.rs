@@ -10,6 +10,7 @@ mod oh_my_pi;
 pub(crate) mod omp_session;
 mod output;
 mod session;
+mod supervisor;
 pub use codex_session::CodexSessionOptions;
 pub use connection::{AttentionPolicy, HarnessConnection};
 pub(crate) use connection::{HarnessDelivery, HarnessError};
@@ -17,6 +18,7 @@ pub(crate) use output::ProtocolOutput;
 pub use session::{
     HarnessSession, HarnessSessionError, HarnessSessionErrorKind, RunningHarnessSession,
 };
+pub(crate) use supervisor::supervise;
 
 mod selection;
 pub(crate) use codex::CodexTool;

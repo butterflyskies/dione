@@ -27,7 +27,6 @@ pub use app_server::{
 };
 use chrono::{DateTime, Utc};
 pub use error::{CodexQueueError, CodexQueueErrorKind};
-pub(crate) use error::{LiveQueueError, LiveQueueErrorKind};
 #[cfg(test)]
 pub(crate) use legacy_delivery::decode_attention as decode_legacy_attention_for_test;
 pub use legacy_delivery::{LegacyDeliveryError, LegacyDiscordScope};
@@ -37,11 +36,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fmt, str::FromStr, time::Duration};
 
-const MAX_WAIT: Duration = Duration::from_secs(55);
 const DEFAULT_WAIT: Duration = Duration::from_secs(45);
-const MAX_LEASE: Duration = Duration::from_secs(3600);
 const DEFAULT_LEASE: Duration = Duration::from_secs(120);
-const MAX_CONSUMER_TTL: Duration = Duration::from_secs(86400);
 const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(900);
 
 /// Exact Codex conversation receiving live inbound delivery.
@@ -127,28 +123,25 @@ pub enum AttentionInvalidation<'a> {
     Record(&'a RecordId),
 }
 
-/// Converts an optional RPC wait duration to its bounded value.
+/// Converts an optional RPC wait duration. The queue caps every wait.
 pub fn wait_duration(seconds: Option<u64>) -> Duration {
-    seconds
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_WAIT)
-        .min(MAX_WAIT)
+    seconds.map_or(DEFAULT_WAIT, Duration::from_secs)
 }
 
-/// Converts an optional RPC lease duration to its bounded value.
+/// Converts an optional RPC lease duration to at least one second. The queue
+/// caps every lease.
 pub fn lease_duration(seconds: Option<u64>) -> Duration {
     seconds
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_LEASE)
-        .clamp(Duration::from_secs(1), MAX_LEASE)
+        .map_or(DEFAULT_LEASE, Duration::from_secs)
+        .max(Duration::from_secs(1))
 }
 
-/// Converts an optional RPC registration TTL to its bounded value.
+/// Converts an optional RPC registration TTL to at least a minute. The queue
+/// caps every TTL.
 pub fn consumer_ttl(seconds: Option<u64>) -> Duration {
     seconds
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_CONSUMER_TTL)
-        .clamp(Duration::from_secs(60), MAX_CONSUMER_TTL)
+        .map_or(DEFAULT_CONSUMER_TTL, Duration::from_secs)
+        .max(Duration::from_secs(60))
 }
 
 /// The stable pull-protocol response when no event was leased.
