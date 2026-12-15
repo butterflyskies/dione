@@ -564,7 +564,7 @@ async fn resident_capability_and_opaque_destination_survive_disk_reopen() {
             .enqueue_resident(admission(WorkKey::Reservation(9)))
             .await
             .unwrap(),
-        AdmissionOutcome::Committed
+        crate::delivery::Admission::Committed
     ));
     let copied = resident.consumer_id().clone();
     assert!(matches!(
@@ -955,7 +955,7 @@ async fn pull_and_resident_consumer_max_and_nonallocating_resident_refresh() {
             .enqueue_resident(admission(WorkKey::Reservation(1)))
             .await
             .unwrap(),
-        AdmissionOutcome::Committed
+        crate::delivery::Admission::Committed
     ));
     let before = bytes(&resident_dir);
     assert!(matches!(
@@ -963,7 +963,7 @@ async fn pull_and_resident_consumer_max_and_nonallocating_resident_refresh() {
             .enqueue_resident(admission(WorkKey::Reservation(1)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
     assert!(matches!(
         resident_queue
@@ -1318,7 +1318,7 @@ async fn checked_resident_ack_rejects_wrong_endpoint_and_expiry_without_losing_w
             .enqueue_resident(admission(WorkKey::Reservation(901)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
 }
 
@@ -1645,7 +1645,7 @@ async fn checked_resident_ack_preserves_storage_errors_and_cancelled_completion(
             .enqueue_resident(admission(WorkKey::Reservation(910)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
     queue
         .enqueue_resident(admission(WorkKey::Reservation(911)))
@@ -1676,7 +1676,7 @@ async fn checked_resident_ack_preserves_storage_errors_and_cancelled_completion(
             .enqueue_resident(admission(WorkKey::Reservation(911)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
 }
 

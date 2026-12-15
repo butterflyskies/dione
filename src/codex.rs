@@ -32,8 +32,6 @@ pub(crate) use error::{LiveQueueError, LiveQueueErrorKind};
 pub(crate) use legacy_delivery::decode_attention as decode_legacy_attention_for_test;
 pub use legacy_delivery::{LegacyDeliveryError, LegacyDiscordScope};
 pub use queue::CodexEventQueue;
-#[cfg(test)]
-pub(crate) use queue::LiveAdmissionOutcome;
 pub(crate) use queue::{CodexBindingController, CodexResidentHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

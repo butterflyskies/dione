@@ -117,13 +117,7 @@ impl HarnessDelivery for OhMyPiAdapter {
     fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
             let event = notification(value).map_err(HarnessError::source)?;
-            self.output.write(&event).await.map_err(|error| {
-                if error.completion_is_unknown() {
-                    HarnessError::completion_unknown(error)
-                } else {
-                    HarnessError::source(error)
-                }
-            })?;
+            self.output.write(&event).await?;
             Ok(())
         })
     }

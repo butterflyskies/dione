@@ -1,5 +1,6 @@
 //! MCP projections of typed access requests and decisions.
 
+use super::dispatch::mutation_receipt;
 use crate::{
     access::{AccessApproval, AccessDenial, AccessError, AccessErrorKind, PendingAccessRequest},
     config::ConfigDurability,
@@ -24,25 +25,15 @@ pub(super) fn requests(requests: Vec<PendingAccessRequest>) -> Value {
 
 pub(super) fn approval(result: Result<AccessApproval, AccessError>) -> Value {
     match result {
-        Ok(receipt) => match receipt.durability() {
-            ConfigDurability::Durable => json!({
-                "ok": true,
-                "username": receipt.username(),
-                "user_id": receipt.user_id().to_string(),
-                "generation": receipt.generation(),
-                "durability": "durable",
-                "request_retained": false,
-            }),
-            ConfigDurability::Unknown { warning } => json!({
-                "ok": true,
-                "username": receipt.username(),
-                "user_id": receipt.user_id().to_string(),
-                "generation": receipt.generation(),
-                "durability": "unknown",
-                "warning": warning,
-                "request_retained": true,
-            }),
-        },
+        Ok(receipt) => {
+            let mut wire = mutation_receipt(receipt.generation(), receipt.durability());
+            wire["username"] = receipt.username().into();
+            wire["user_id"] = receipt.user_id().to_string().into();
+            // The pending request stays exactly when durability is unknown.
+            wire["request_retained"] =
+                matches!(receipt.durability(), ConfigDurability::Unknown { .. }).into();
+            wire
+        }
         Err(error) => access_error(error),
     }
 }

@@ -13,8 +13,8 @@ use crate::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
     durable::{
-        AdmissionOutcome, BindingController, DeliveryToken, DurableQueue, LeasedEvent,
-        QueueErrorKind, QueueOptions, ReplayClass, ResidentHandle,
+        BindingController, DeliveryToken, DurableQueue, LeasedEvent, QueueErrorKind, QueueOptions,
+        ReplayClass, ResidentHandle,
     },
     harness::ProtocolOutput,
 };
@@ -50,11 +50,11 @@ enum Command {
     Admit(
         Box<InboxEvent>,
         Option<chrono::DateTime<chrono::Utc>>,
-        Reply<AdmissionOutcome>,
+        Reply<Admission>,
     ),
     Ack(BindingId, DeliveryToken, Reply<bool>),
     #[cfg(test)]
-    PausedAdmit(Box<InboxEvent>, Reply<AdmissionOutcome>, Pause),
+    PausedAdmit(Box<InboxEvent>, Reply<Admission>, Pause),
     #[cfg(test)]
     PausedBind(SavedSessionId, Reply<OmpBinding>, Pause),
     #[cfg(test)]
@@ -94,10 +94,7 @@ async fn request<T>(
 }
 impl OmpAdmission {
     #[cfg(test)]
-    pub(crate) async fn enqueue(
-        &self,
-        event: InboxEvent,
-    ) -> Result<AdmissionOutcome, OmpSessionError> {
+    pub(crate) async fn enqueue(&self, event: InboxEvent) -> Result<Admission, OmpSessionError> {
         self.enqueue_held(event, None).await
     }
     /// Admits `event`, holding it from the extension until `deliver_after`.
@@ -105,7 +102,7 @@ impl OmpAdmission {
         &self,
         event: InboxEvent,
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<AdmissionOutcome, OmpSessionError> {
+    ) -> Result<Admission, OmpSessionError> {
         request(&self.sender, |reply| {
             Command::Admit(Box::new(event), deliver_after, reply)
         })
@@ -122,9 +119,9 @@ impl ResidentInbox for OmpAdmission {
     }
 }
 /// Maps one OMP admission onto the shared facts, keeping the cause.
-fn admission(result: Result<AdmissionOutcome, OmpSessionError>) -> Result<Admission, InboxError> {
+fn admission(result: Result<Admission, OmpSessionError>) -> Result<Admission, InboxError> {
     match result {
-        Ok(outcome) => Ok(outcome.into()),
+        Ok(outcome) => Ok(outcome),
         Err(error) => {
             let kind = match &error.kind {
                 OmpSessionErrorKind::CompletionUnknown(_) => {
@@ -353,7 +350,7 @@ impl Owner {
         self.publish(state);
     }
     fn revoke_if_uncertain(&mut self, error: &OmpSessionError) {
-        if matches!(&error.kind, OmpSessionErrorKind::Queue(error) if matches!(error.kind, QueueErrorKind::DurabilityUncertain(_) | QueueErrorKind::CompletionUnknown(_) | QueueErrorKind::PriorSync(_)))
+        if matches!(&error.kind, OmpSessionErrorKind::Queue(error) if error.kind.durability_uncertain() || matches!(error.kind, QueueErrorKind::CompletionUnknown(_)))
         {
             self.revoke_binding();
         }
@@ -466,7 +463,7 @@ impl Owner {
         &mut self,
         event: InboxEvent,
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<AdmissionOutcome, OmpSessionError> {
+    ) -> Result<Admission, OmpSessionError> {
         if self.state.binding().is_some() {
             self.renew().await?;
         }
@@ -487,12 +484,11 @@ impl Owner {
             })
             .await;
         match &result {
-            Ok(
-                AdmissionOutcome::CommittedDurabilityUncertain(_)
-                | AdmissionOutcome::CompletionUnknown(_),
-            ) => self.revoke_binding(),
+            Ok(Admission::CommittedDurabilityUncertain(_) | Admission::CompletionUnknown(_)) => {
+                self.revoke_binding()
+            }
             Err(error) => self.revoke_if_uncertain(error),
-            Ok(AdmissionOutcome::Committed | AdmissionOutcome::Duplicate) => {}
+            Ok(Admission::Committed | Admission::Duplicate) => {}
         }
         result
     }

@@ -232,7 +232,7 @@ async fn dual_legacy_replay_keys_acknowledge_both_families_across_restart() {
             .enqueue_live(json!({"literal":"replayed"}), key)
             .await
             .unwrap(),
-        crate::codex::LiveAdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
     let snapshot = queue.test_snapshot().await;
     assert_eq!(
@@ -414,7 +414,7 @@ async fn retained_resident_replay_precedes_malformed_payload_validation() {
             .enqueue_live(json!({"literal":"retained"}), key.clone())
             .await
             .unwrap(),
-        crate::codex::LiveAdmissionOutcome::Committed
+        crate::delivery::Admission::Committed
     ));
     assert!(matches!(
         queue
@@ -424,7 +424,7 @@ async fn retained_resident_replay_precedes_malformed_payload_validation() {
             )
             .await
             .unwrap(),
-        crate::codex::LiveAdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
     assert_eq!(queue.status().await.queued, 1);
 }

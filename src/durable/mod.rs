@@ -18,7 +18,7 @@ pub use identity::{
 };
 pub use options::QueueOptions;
 pub(crate) use queue::BindingController;
-pub use queue::{Admission, AdmissionOutcome, DurableQueue, ResidentHandle};
+pub use queue::{Admission, DurableQueue, ResidentHandle};
 pub use state::{
     ConsumerRegistrationResult, ConsumerStatus, EntryVisibility, HandoffResult, LeasedEvent,
     QueueSnapshot, QueueStatus, RemovalResult, ReplayClass,

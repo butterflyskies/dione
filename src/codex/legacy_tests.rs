@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::{
-    delivery::ProviderEventKey,
+    delivery::{Admission, ProviderEventKey},
     durable::{PersistFailure, QueueCodec, QueueSnapshot},
 };
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1716,7 +1716,7 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("3", "routed"), teams_key("3"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let event = consumer
         .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
@@ -1781,7 +1781,7 @@ async fn dispatch_forged_live_label_cannot_admit_or_receive_teams_event() {
         queue
             .enqueue_live(message("1", "for resident"), teams_key("activity-1"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let thread = CodexThreadId::parse(binding_rx.borrow().as_ref().unwrap().as_str()).unwrap();
     let event = resident
@@ -2260,7 +2260,7 @@ async fn legacy_same_label_pull_record_never_becomes_live_after_reload_or_expiry
         recovered
             .enqueue_live(message("2", "for real resident"), teams_key("activity-2"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let event = resident
         .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
@@ -2367,14 +2367,14 @@ async fn live_enqueue_distinguishes_precommit_from_visible_uncertainty_and_wakes
         if committed {
             assert!(matches!(
                 result,
-                Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(
-                    CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
+                Ok(Admission::CommittedDurabilityUncertain(cause))
+                    if matches!(
+                        cause.downcast_ref::<QueueError>(),
+                        Some(QueueError {
                             kind: QueueErrorKind::DurabilityUncertain(_),
                             ..
                         })
-                    }
-                ))
+                    )
             ));
         } else {
             assert!(matches!(
@@ -2420,14 +2420,14 @@ async fn live_enqueue_distinguishes_precommit_from_visible_uncertainty_and_wakes
                 queue
                     .enqueue_live(message("1", "replay after recovery"), teams_key("1"))
                     .await,
-                Ok(LiveAdmissionOutcome::Duplicate)
+                Ok(Admission::Duplicate)
             ));
         } else {
             assert!(matches!(
                 queue
                     .enqueue_live(message("1", "retry after rollback"), teams_key("1"))
                     .await,
-                Ok(LiveAdmissionOutcome::Committed)
+                Ok(Admission::Committed)
             ));
         }
         let event = consumer
@@ -2560,7 +2560,7 @@ async fn live_enqueue_reloaded_inbox_clears_barrier_before_admission() {
         reloaded
             .enqueue_live(message("2", "after recovery"), teams_key("2"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let consumer = reloaded.register_live_consumer().await.unwrap();
     let event = consumer
@@ -2594,7 +2594,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         queue
             .enqueue_live(message("1", "original"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     {
         let changed = queue.test_changed();
@@ -2605,7 +2605,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
             queue
                 .enqueue_live(message("1", "replayed with new handle"), key.clone())
                 .await,
-            Ok(LiveAdmissionOutcome::Duplicate)
+            Ok(Admission::Duplicate)
         ));
         assert!(
             tokio::time::timeout(Duration::from_millis(20), notified)
@@ -2629,7 +2629,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         queue
             .enqueue_live(message("1", "replayed pending after restart"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     let leased = consumer
         .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
@@ -2642,7 +2642,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         queue
             .enqueue_live(message("1", "after ack"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     drop(consumer);
     drop(queue);
@@ -2659,7 +2659,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         reloaded
             .enqueue_live(message("1", "after restart"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     assert_eq!(reloaded.status().await.queued, 0);
     for (tenant, bot, conversation, activity) in [
@@ -2678,13 +2678,13 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
             reloaded
                 .enqueue_live(message("1", "other scope"), scoped.clone())
                 .await,
-            Ok(LiveAdmissionOutcome::Committed)
+            Ok(Admission::Committed)
         ));
         assert!(matches!(
             reloaded
                 .enqueue_live(message("1", "same scope"), scoped)
                 .await,
-            Ok(LiveAdmissionOutcome::Duplicate)
+            Ok(Admission::Duplicate)
         ));
     }
     assert_eq!(reloaded.status().await.queued, 4);
@@ -2825,7 +2825,7 @@ async fn live_enqueue_replay_key_validates_identity_and_expires_after_ack_window
         reloaded
             .enqueue_live(message("1", "fresh after expiry"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let snapshot = reloaded.test_snapshot().await;
     assert!(snapshot.acknowledged.is_empty());
@@ -2899,7 +2899,7 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
         queue
             .enqueue_live(message("1", "after sync"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     drop(consumer);
     drop(queue);
@@ -2915,7 +2915,7 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
         reloaded
             .enqueue_live(message("1", "after reload"), key)
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
 }
 
@@ -2955,7 +2955,7 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         queue
             .enqueue_live(message("1", "duplicate"), teams_key("activity-0"))
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     let before = std::fs::read(temp_path(&dir).join(INBOX_FILE_NAME)).unwrap();
     assert!(matches!(
@@ -2996,7 +2996,7 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         reloaded
             .enqueue_live(message("2", "after expiry"), teams_key("activity-new"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let snapshot = reloaded.test_snapshot().await;
     assert_eq!(

@@ -166,12 +166,10 @@ async fn codex_inbox_keeps_causes_and_commit_classification() {
         panic!("a visible commit must stay a receipt")
     };
     assert!(matches!(
-        committed.downcast_ref::<CodexQueueError>(),
-        Some(CodexQueueError {
-            kind: CodexQueueErrorKind::Durable(QueueError {
-                kind: QueueErrorKind::DurabilityUncertain(_),
-                ..
-            })
+        committed.downcast_ref::<QueueError>(),
+        Some(QueueError {
+            kind: QueueErrorKind::DurabilityUncertain(_),
+            ..
         })
     ));
     assert_eq!(original_io(committed.as_ref()).kind(), io::ErrorKind::Other);
@@ -241,12 +239,18 @@ async fn full_replay_retention_refuses_new_keys_and_keeps_duplicates() {
 
 #[tokio::test]
 async fn a_lost_codex_completion_stays_unknown_with_its_cause() {
-    let task = tokio::spawn(std::future::pending::<()>());
-    task.abort();
-    let joined = task.await.unwrap_err();
-    let Ok(Admission::CompletionUnknown(cause)) =
-        super::queue::admission(Ok(super::LiveAdmissionOutcome::CompletionUnknown(joined)))
-    else {
+    let directory = TempDir::new().unwrap();
+    let queue = queue(&directory);
+    bound(&queue).await;
+    let inbox = Inbox::new(queue.clone());
+    let (entered, release) = queue.pause_owned_completion_for_test(true);
+    let admitting = tokio::spawn(async move { inbox.admit(teams_event("lost")).await });
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    let Ok(Admission::CompletionUnknown(cause)) = admitting.await.unwrap() else {
         panic!("a lost owned completion is neither a commit nor a refusal")
     };
     assert!(cause.downcast_ref::<tokio::task::JoinError>().is_some());

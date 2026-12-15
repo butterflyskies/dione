@@ -178,16 +178,12 @@ impl ResidentInbox for ClaudeAdmission {
                 ));
             }
             let key = event.key().clone();
-            match self
-                .queue
+            self.queue
                 .enqueue_resident_with(Some(key), deliver_after, move || {
                     Ok::<_, QueueError>((event, false))
                 })
                 .await
-            {
-                Ok(outcome) => Ok(outcome.into()),
-                Err(error) => Err(InboxError::new(InboxErrorKind::from(&error.kind), error)),
-            }
+                .map_err(|error| InboxError::new(InboxErrorKind::from(&error.kind), error))
         })
     }
 }

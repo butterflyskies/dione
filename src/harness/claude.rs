@@ -72,16 +72,7 @@ impl HarnessDelivery for ClaudeAdapter {
     }
     fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
-            self.output
-                .write(&notification(value))
-                .await
-                .map_err(|error| {
-                    if error.completion_is_unknown() {
-                        HarnessError::completion_unknown(error)
-                    } else {
-                        HarnessError::source(error)
-                    }
-                })?;
+            self.output.write(&notification(value)).await?;
             Ok(())
         })
     }

@@ -8,6 +8,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{QueueSnapshot, store::PersistFailure};
+use crate::delivery::Admission as PlatformAdmission;
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -33,18 +34,6 @@ pub struct Admission<P, K> {
     /// The earliest time a consumer may lease the payload, for a delay the
     /// owner applies after admission. `None` makes it available at once.
     pub deliver_after: Option<DateTime<Utc>>,
-}
-/// Resident admission distinguishes visibility from durability and response delivery.
-#[derive(Debug)]
-pub enum AdmissionOutcome {
-    /// Snapshot and parent directory are synchronized.
-    Committed,
-    /// Snapshot is visible, but this commit's parent-directory sync failed.
-    CommittedDurabilityUncertain(QueueError),
-    /// The exact identity was already retained; no new event was inserted.
-    Duplicate,
-    /// An accepted operation lost its completion response.
-    CompletionUnknown(JoinError),
 }
 #[cfg(test)]
 struct CompletionGate {
@@ -121,6 +110,18 @@ fn wakes_commit<T>(result: &Result<T, QueueError>) -> bool {
                 ..
             })
         )
+}
+/// An enqueue wakes consumers when it made an event visible: a new insert, or
+/// one whose directory sync failed. A duplicate inserts nothing.
+fn enqueue_wakes(result: &Result<bool, QueueError>) -> bool {
+    matches!(
+        result,
+        Ok(true)
+            | Err(QueueError {
+                kind: QueueErrorKind::DurabilityUncertain(_),
+                ..
+            })
+    )
 }
 impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQueue<P, K> {
     /// Opens synchronously for compatibility callers outside an async executor.
@@ -224,14 +225,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
                         let result = store.transaction(move |state, options| {
                             engine::enqueue(state, options, admission, AdmissionRoute::Public, now)
                         });
-                        wake = matches!(
-                            &result,
-                            Ok(true)
-                                | Err(QueueError {
-                                    kind: QueueErrorKind::DurabilityUncertain(_),
-                                    ..
-                                })
-                        );
+                        wake = enqueue_wakes(&result);
                         result.map_err(E::from)
                     })();
                     (result, wake)
@@ -244,10 +238,10 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     }
     #[cfg(test)]
     /// Admits a prevalidated test payload through the production resident path.
-    pub async fn enqueue_resident(
+    pub(crate) async fn enqueue_resident(
         &self,
         admission: Admission<P, K>,
-    ) -> Result<AdmissionOutcome, QueueError> {
+    ) -> Result<PlatformAdmission, QueueError> {
         self.enqueue_resident_with(admission.replay_key, admission.deliver_after, move || {
             Ok((admission.payload, admission.deferrable))
         })
@@ -260,7 +254,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
         replay_key: Option<K>,
         deliver_after: Option<DateTime<Utc>>,
         prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
-    ) -> Result<AdmissionOutcome, E> {
+    ) -> Result<PlatformAdmission, E> {
         let queue = self.clone();
         let result = self
             .run_owned(
@@ -272,7 +266,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
                         if replay_key.as_ref().is_some_and(|key| {
                             engine::duplicate(&store.state, &store.options, key, now)
                         }) {
-                            return Ok(AdmissionOutcome::Duplicate);
+                            return Ok(PlatformAdmission::Duplicate);
                         }
                         let (payload, deferrable) = prepare()?;
                         let admission = Admission {
@@ -290,23 +284,18 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
                                 now,
                             )
                         });
-                        wake = matches!(
-                            &result,
-                            Ok(true)
-                                | Err(QueueError {
-                                    kind: QueueErrorKind::DurabilityUncertain(_),
-                                    ..
-                                })
-                        );
+                        wake = enqueue_wakes(&result);
                         match result {
-                            Ok(true) => Ok(AdmissionOutcome::Committed),
-                            Ok(false) => Ok(AdmissionOutcome::Duplicate),
+                            Ok(true) => Ok(PlatformAdmission::Committed),
+                            Ok(false) => Ok(PlatformAdmission::Duplicate),
                             Err(
                                 cause @ QueueError {
                                     kind: QueueErrorKind::DurabilityUncertain(_),
                                     ..
                                 },
-                            ) => Ok(AdmissionOutcome::CommittedDurabilityUncertain(cause)),
+                            ) => Ok(PlatformAdmission::CommittedDurabilityUncertain(Box::new(
+                                cause,
+                            ))),
                             Err(cause) => Err(E::from(cause)),
                         }
                     })();
@@ -317,7 +306,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
             .await;
         match result {
             Ok((result, _)) => result,
-            Err(cause) => Ok(AdmissionOutcome::CompletionUnknown(cause)),
+            Err(cause) => Ok(PlatformAdmission::CompletionUnknown(Box::new(cause))),
         }
     }
     /// Leases one public event for an active pull consumer.

@@ -1,5 +1,5 @@
 //! A complete harness connection with coupled delivery and protocol facets.
-use super::ProtocolOutput;
+use super::{ProtocolOutput, output::ProtocolOutputError};
 use crate::{
     core::{MessageRef, delivery::Delivery},
     mcp::harness_wire::HarnessProtocol,
@@ -94,6 +94,18 @@ impl HarnessError {
 
     pub(crate) fn completion_is_unknown(&self) -> bool {
         self.kind == HarnessErrorKind::CompletionUnknown
+    }
+}
+
+impl From<ProtocolOutputError> for HarnessError {
+    /// A frame whose write started may have reached the harness; one that
+    /// never started did not.
+    fn from(error: ProtocolOutputError) -> Self {
+        if error.completion_is_unknown() {
+            Self::completion_unknown(error)
+        } else {
+            Self::source(error)
+        }
     }
 }
 

@@ -345,7 +345,7 @@ impl DiscordPublicationProvider {
         )
         .await;
         match outcome {
-            NativeOutcome::Published(id) => {
+            Ok(id) => {
                 let room = ConversationRef::new(
                     self.source.clone(),
                     ConversationId::numeric(channel.into()),
@@ -371,8 +371,8 @@ impl DiscordPublicationProvider {
                     }),
                 )
             }
-            NativeOutcome::Refused => PublicationDispatch::with_after_commit(
-                DispatchOutcome::Refused(PublicationRejection::ProviderRefused),
+            Err(refused @ DispatchOutcome::Refused(_)) => PublicationDispatch::with_after_commit(
+                refused,
                 Box::pin(async move {
                     if claimed
                         && let (Some(coordinator), Some(reference)) =
@@ -383,7 +383,7 @@ impl DiscordPublicationProvider {
                     }
                 }),
             ),
-            NativeOutcome::NotSent => {
+            Err(DispatchOutcome::NotSent(reason)) => {
                 if claimed
                     && let (Some(coordinator), Some(reference)) =
                         (&coordinator, reference.as_deref())
@@ -391,11 +391,9 @@ impl DiscordPublicationProvider {
                 {
                     return not_sent(PublicationRejection::CoordinationUncertain);
                 }
-                not_sent(PublicationRejection::InvalidPreparation)
+                not_sent(reason)
             }
-            NativeOutcome::Unknown(reason) => {
-                PublicationDispatch::new(DispatchOutcome::Unknown(reason))
-            }
+            Err(unknown) => PublicationDispatch::new(unknown),
         }
     }
 
@@ -564,24 +562,20 @@ async fn write_diary(directory: camino::Utf8PathBuf, records: Vec<DiaryRecord>) 
     }
 }
 
-enum NativeOutcome {
-    NotSent,
-    Published(NonZeroU64),
-    Refused,
-    Unknown(PublicationUncertainty),
-}
 #[derive(Deserialize)]
 struct NativeReceipt {
     id: String,
     channel_id: String,
 }
+/// Posts once. `Ok` is the created message id; `Err` is never `Published`.
 async fn post_once(
     client: &reqwest::Client,
     token: &str,
     proxy: Option<&str>,
     channel: ChannelId,
     body: Vec<u8>,
-) -> NativeOutcome {
+) -> Result<NonZeroU64, DispatchOutcome> {
+    use DispatchOutcome::{NotSent, Refused, Unknown};
     let request = Request::new(
         Route::ChannelMessages {
             channel_id: channel,
@@ -591,24 +585,24 @@ async fn post_once(
     .body(Some(body));
     let request = match request.build(client, token, proxy) {
         Ok(builder) => builder,
-        Err(_) => return NativeOutcome::NotSent,
+        Err(_) => return Err(NotSent(PublicationRejection::InvalidPreparation)),
     };
     let request = match request.build() {
         Ok(request) => request,
-        Err(_) => return NativeOutcome::NotSent,
+        Err(_) => return Err(NotSent(PublicationRejection::InvalidPreparation)),
     };
     let mut response = match client.execute(request).await {
         Ok(response) => response,
-        Err(_) => return NativeOutcome::Unknown(PublicationUncertainty::Transport),
+        Err(_) => return Err(Unknown(PublicationUncertainty::Transport)),
     };
     if !response.status().is_success() {
         return if matches!(
             response.status().as_u16(),
             400 | 401 | 403 | 404 | 405 | 413 | 429
         ) {
-            NativeOutcome::Refused
+            Err(Refused(PublicationRejection::ProviderRefused))
         } else {
-            NativeOutcome::Unknown(PublicationUncertainty::Transport)
+            Err(Unknown(PublicationUncertainty::Transport))
         };
     }
     let mut bytes = Vec::new();
@@ -617,21 +611,21 @@ async fn post_once(
             Ok(Some(chunk)) if bytes.len().saturating_add(chunk.len()) <= RESPONSE_LIMIT => {
                 bytes.extend_from_slice(&chunk)
             }
-            Ok(Some(_)) => return NativeOutcome::Unknown(PublicationUncertainty::InvalidReceipt),
+            Ok(Some(_)) => return Err(Unknown(PublicationUncertainty::InvalidReceipt)),
             Ok(None) => break,
-            Err(_) => return NativeOutcome::Unknown(PublicationUncertainty::Transport),
+            Err(_) => return Err(Unknown(PublicationUncertainty::Transport)),
         }
     }
     let mut decoder = serde_json::Deserializer::from_slice(&bytes);
     let Ok(receipt) = serde_path_to_error::deserialize::<_, NativeReceipt>(&mut decoder) else {
-        return NativeOutcome::Unknown(PublicationUncertainty::InvalidReceipt);
+        return Err(Unknown(PublicationUncertainty::InvalidReceipt));
     };
     if decoder.end().is_err() || receipt.channel_id != channel.get().to_string() {
-        return NativeOutcome::Unknown(PublicationUncertainty::InvalidReceipt);
+        return Err(Unknown(PublicationUncertainty::InvalidReceipt));
     }
     match receipt.id.parse::<NonZeroU64>() {
-        Ok(id) if id.get().to_string() == receipt.id => NativeOutcome::Published(id),
-        _ => NativeOutcome::Unknown(PublicationUncertainty::InvalidReceipt),
+        Ok(id) if id.get().to_string() == receipt.id => Ok(id),
+        _ => Err(Unknown(PublicationUncertainty::InvalidReceipt)),
     }
 }
 

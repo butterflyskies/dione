@@ -54,16 +54,19 @@ fn check_admin_gate(config: &crate::config::LoadedConfig) -> Result<(), String> 
     }
 }
 
-fn mutation_receipt(outcome: crate::config::ConfigMutationOutcome) -> Value {
-    match outcome.durability {
+pub(super) fn mutation_receipt(
+    generation: u64,
+    durability: &crate::config::ConfigDurability,
+) -> Value {
+    match durability {
         crate::config::ConfigDurability::Durable => json!({
             "ok": true,
-            "generation": outcome.generation,
+            "generation": generation,
             "durability": "durable",
         }),
         crate::config::ConfigDurability::Unknown { warning } => json!({
             "ok": true,
-            "generation": outcome.generation,
+            "generation": generation,
             "durability": "unknown",
             "warning": warning,
         }),
@@ -75,7 +78,7 @@ fn mutation_receipt_with(
     key: &str,
     value: impl Into<Value>,
 ) -> Value {
-    let mut receipt = mutation_receipt(outcome);
+    let mut receipt = mutation_receipt(outcome.generation, &outcome.durability);
     receipt[key] = value.into();
     receipt
 }

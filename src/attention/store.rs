@@ -275,7 +275,8 @@ impl AttentionStore {
                     artifact.availability = ArtifactAvailability::AwaitingRevalidation;
                 }
             }
-            persist_state(&mut directory, &path, &state).map_err(PersistFailure::into_error)?;
+            persist_state(&mut directory, &path, &state)?
+                .map_err(|error| replace_error(&path, error))?;
         }
         Ok(Self {
             path,
@@ -884,18 +885,18 @@ impl AttentionStore {
     {
         let mut next = self.state.clone();
         let result = mutation(&mut next, self.limits)?;
-        match persist_state(&mut self.directory, &self.path, &next) {
+        match persist_state(&mut self.directory, &self.path, &next)? {
             Ok(()) => {
                 self.state = next;
                 Ok(result)
             }
-            Err(failure) => {
-                if failure.replacement_committed {
+            Err(error) => {
+                if error.kind == StorageErrorKind::VisibleDurabilityUncertain {
                     // The rename already made this exact state authoritative. Keep memory
                     // coherent while surfacing the unresolved directory durability failure.
                     self.state = next;
                 }
-                Err(E::from(failure.error))
+                Err(E::from(replace_error(&self.path, error)))
             }
         }
     }
@@ -1188,32 +1189,6 @@ fn record_policy_is_coherent(record: &DecisionRecord) -> bool {
     }
 }
 
-#[derive(Debug)]
-struct PersistFailure {
-    error: StoreError,
-    replacement_committed: bool,
-}
-
-impl PersistFailure {
-    fn before_commit(error: StoreError) -> Self {
-        Self {
-            error,
-            replacement_committed: false,
-        }
-    }
-
-    fn after_commit(error: StoreError) -> Self {
-        Self {
-            error,
-            replacement_committed: true,
-        }
-    }
-
-    fn into_error(self) -> StoreError {
-        self.error
-    }
-}
-
 /// Opens the store's own directory as an owned 0700 child of its parent, and
 /// returns the canonical store path with the pinned directory.
 fn open_store_directory(path: &Utf8Path) -> Result<(Utf8PathBuf, PrivateDir), StoreError> {
@@ -1308,20 +1283,20 @@ fn lock_store(directory: &PrivateDir, path: &Utf8Path) -> Result<fs::File, Store
 
 /// Replaces the store file through its pinned directory. A failed directory
 /// sync from an earlier replacement refuses this one until that sync succeeds.
+/// The outer error is a refusal before the replace began. The inner result is
+/// the shared replace's own, whose kind says whether the rename became visible.
 fn persist_state(
     directory: &mut PrivateDir,
     path: &Utf8Path,
     state: &StoreState,
-) -> Result<(), PersistFailure> {
-    let bytes = serde_json::to_vec_pretty(state).map_err(|source| {
-        PersistFailure::before_commit(StoreError::Corrupt {
-            path: path.to_path_buf(),
-            source,
-        })
+) -> Result<Result<(), StorageError>, StoreError> {
+    let bytes = serde_json::to_vec_pretty(state).map_err(|source| StoreError::Corrupt {
+        path: path.to_path_buf(),
+        source,
     })?;
     let temporary = path.with_file_name(format!(".{}.tmp", file_name(path)));
     let temporary_name = temporary.file_name().unwrap_or(".tmp");
-    let before_commit = |error| PersistFailure::before_commit(store_error(&temporary, error));
+    let before_commit = |error| store_error(&temporary, error);
     directory.sync_pending().map_err(before_commit)?;
     directory
         .remove_stale(temporary_name, Legacy::Tighten)
@@ -1329,15 +1304,18 @@ fn persist_state(
     let file = directory
         .create_new(temporary_name)
         .map_err(before_commit)?;
-    directory
-        .commit(file, temporary_name, file_name(path), &bytes)
-        .map_err(|error| match error.kind {
-            StorageErrorKind::VisibleDurabilityUncertain => {
-                let parent = path.parent().unwrap_or(path);
-                PersistFailure::after_commit(store_error(parent, error))
-            }
-            _ => PersistFailure::before_commit(store_error(path, error)),
-        })
+    Ok(directory.commit(file, temporary_name, file_name(path), &bytes))
+}
+
+/// A visible rename reports the directory whose sync failed; an earlier
+/// failure reports the store file.
+fn replace_error(path: &Utf8Path, error: StorageError) -> StoreError {
+    match error.kind {
+        StorageErrorKind::VisibleDurabilityUncertain => {
+            store_error(path.parent().unwrap_or(path), error)
+        }
+        _ => store_error(path, error),
+    }
 }
 
 fn upsert_validation(entries: &mut Vec<ValidationEntry>, fact: ValidationFact) {

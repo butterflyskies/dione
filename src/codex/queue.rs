@@ -10,10 +10,7 @@ use crate::{
     delivery::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
-    durable::{
-        self, AdmissionOutcome, DurableQueue, EndpointId, QueueErrorKind, QueueOptions,
-        ResidentHandle,
-    },
+    durable::{self, DurableQueue, EndpointId, QueueErrorKind, QueueOptions, ResidentHandle},
 };
 use camino::Utf8Path;
 use chrono::TimeDelta;
@@ -37,14 +34,6 @@ pub(crate) struct CodexResidentHandle {
 #[derive(Clone)]
 pub(crate) struct CodexBindingController {
     inner: durable::BindingController<LegacyPayload, LegacyReplayIdentity>,
-}
-/// Admission facts remain distinct from known rejection and lost completion.
-#[derive(Debug)]
-pub(crate) enum LiveAdmissionOutcome {
-    Committed,
-    CommittedDurabilityUncertain(CodexQueueError),
-    Duplicate,
-    CompletionUnknown(tokio::task::JoinError),
 }
 fn options() -> QueueOptions<LegacyReplayIdentity> {
     QueueOptions {
@@ -127,7 +116,7 @@ impl CodexEventQueue {
         &self,
         value: Value,
         key: ProviderEventKey,
-    ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
+    ) -> Result<Admission, LiveQueueError> {
         self.enqueue_live_after(value, key, None).await
     }
     /// Like [`Self::enqueue_live`], holding the event from the thread until
@@ -137,10 +126,9 @@ impl CodexEventQueue {
         value: Value,
         key: ProviderEventKey,
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
+    ) -> Result<Admission, LiveQueueError> {
         let scope = self.scope.clone();
-        match self
-            .inner
+        self.inner
             .enqueue_resident_with::<LiveQueueError>(
                 Some(LegacyReplayIdentity::Provider(key)),
                 deliver_after,
@@ -151,17 +139,6 @@ impl CodexEventQueue {
                 },
             )
             .await
-        {
-            Ok(AdmissionOutcome::Committed) => Ok(LiveAdmissionOutcome::Committed),
-            Ok(AdmissionOutcome::Duplicate) => Ok(LiveAdmissionOutcome::Duplicate),
-            Ok(AdmissionOutcome::CommittedDurabilityUncertain(error)) => Ok(
-                LiveAdmissionOutcome::CommittedDurabilityUncertain(error.into()),
-            ),
-            Ok(AdmissionOutcome::CompletionUnknown(error)) => {
-                Ok(LiveAdmissionOutcome::CompletionUnknown(error))
-            }
-            Err(error) => Err(error),
-        }
     }
     /// Leases only work available to this public pull registration.
     pub async fn next_event(
@@ -429,26 +406,16 @@ impl ResidentInbox for CodexEventQueue {
     }
 }
 
-/// Maps one Codex live admission onto the shared facts, keeping the cause.
+/// Classifies one Codex live admission refusal, keeping the cause.
 pub(super) fn admission(
-    result: Result<LiveAdmissionOutcome, LiveQueueError>,
+    result: Result<Admission, LiveQueueError>,
 ) -> Result<Admission, InboxError> {
-    match result {
-        Ok(LiveAdmissionOutcome::Committed) => Ok(Admission::Committed),
-        Ok(LiveAdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
-        Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(error)) => {
-            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
-        }
-        Ok(LiveAdmissionOutcome::CompletionUnknown(error)) => {
-            Ok(Admission::CompletionUnknown(Box::new(error)))
-        }
-        Err(error) => {
-            let kind = match &error.kind {
-                LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
-                LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,
-                LiveQueueErrorKind::Queue(_) => InboxErrorKind::Storage,
-            };
-            Err(InboxError::new(kind, error))
-        }
-    }
+    result.map_err(|error| {
+        let kind = match &error.kind {
+            LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
+            LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,
+            LiveQueueErrorKind::Queue(_) => InboxErrorKind::Storage,
+        };
+        InboxError::new(kind, error)
+    })
 }

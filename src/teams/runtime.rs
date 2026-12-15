@@ -141,15 +141,8 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
                 }
             }
             return match self.inbox.admit(event).await {
-                Ok(Admission::Committed) => Ok(()),
-                Ok(Admission::CommittedDurabilityUncertain(error)) => Err(TeamsRuntimeError {
-                    kind: TeamsRuntimeErrorKind::ResidentCommittedUncertain(error),
-                }),
-                Ok(Admission::CompletionUnknown(error)) => Err(TeamsRuntimeError {
-                    kind: TeamsRuntimeErrorKind::ResidentCompletionUnknown(error),
-                }),
-                Ok(Admission::Duplicate) => {
-                    if created {
+                Ok(admission) => {
+                    if !admission_inserted(admission)? && created {
                         match store.discard(handle.clone(), now).await? {
                             StoreReceipt::Persisted(()) => {}
                             StoreReceipt::VisibleDurabilityUncertain((), error) => {
@@ -213,15 +206,10 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
             );
         }
         match self.inbox.admit(event).await {
-            Ok(Admission::Committed) => Ok(()),
-            Ok(Admission::CommittedDurabilityUncertain(error)) => Err(TeamsRuntimeError {
-                kind: TeamsRuntimeErrorKind::ResidentCommittedUncertain(error),
-            }),
-            Ok(Admission::CompletionUnknown(error)) => Err(TeamsRuntimeError {
-                kind: TeamsRuntimeErrorKind::ResidentCompletionUnknown(error),
-            }),
-            Ok(Admission::Duplicate) => {
-                self.pending_replies()?.remove(&handle);
+            Ok(admission) => {
+                if !admission_inserted(admission)? {
+                    self.pending_replies()?.remove(&handle);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -414,6 +402,22 @@ pub(crate) async fn messages<P: BotTokenProvider + 'static>(
             tracing::error!(%error, "Teams resident ingress failed");
             StatusCode::SERVICE_UNAVAILABLE
         }
+    }
+}
+
+/// Whether the inbox inserted the activity (`Committed`) or already held it
+/// (`Duplicate`). An admission Teams cannot confirm is an error, so the edge
+/// answers 503 and the channel retries.
+fn admission_inserted(admission: Admission) -> Result<bool, TeamsRuntimeError> {
+    match admission {
+        Admission::Committed => Ok(true),
+        Admission::Duplicate => Ok(false),
+        Admission::CommittedDurabilityUncertain(error) => Err(TeamsRuntimeError {
+            kind: TeamsRuntimeErrorKind::ResidentCommittedUncertain(error),
+        }),
+        Admission::CompletionUnknown(error) => Err(TeamsRuntimeError {
+            kind: TeamsRuntimeErrorKind::ResidentCompletionUnknown(error),
+        }),
     }
 }
 

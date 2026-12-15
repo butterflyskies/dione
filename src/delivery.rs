@@ -5,7 +5,7 @@
 //! wire format. Neither side names the other.
 
 use crate::{
-    durable::{AdmissionOutcome, QueueErrorKind},
+    durable::QueueErrorKind,
     periapsis::{self, BodyName, TurnNumber},
     slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs},
     teams::{ActivityId, BotId, ConversationId, TenantId},
@@ -201,19 +201,6 @@ pub(crate) enum Admission {
     CommittedDurabilityUncertain(BoxError),
     /// The inbox accepted the request, and its answer was lost.
     CompletionUnknown(BoxError),
-}
-
-impl From<AdmissionOutcome> for Admission {
-    fn from(outcome: AdmissionOutcome) -> Self {
-        match outcome {
-            AdmissionOutcome::Committed => Self::Committed,
-            AdmissionOutcome::Duplicate => Self::Duplicate,
-            AdmissionOutcome::CommittedDurabilityUncertain(error) => {
-                Self::CommittedDurabilityUncertain(Box::new(error))
-            }
-            AdmissionOutcome::CompletionUnknown(error) => Self::CompletionUnknown(Box::new(error)),
-        }
-    }
 }
 
 /// The inbox refused the event before committing it.

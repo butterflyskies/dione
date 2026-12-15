@@ -689,16 +689,7 @@ async fn run_delivery_worker_with_lease(
     let consumer_id = loop {
         match queue.register_live_consumer().await {
             Ok(consumer_id) => break consumer_id,
-            Err(
-                error @ CodexQueueError {
-                    kind:
-                        CodexQueueErrorKind::Durable(QueueError {
-                            kind:
-                                QueueErrorKind::DurabilityUncertain(_) | QueueErrorKind::PriorSync(_),
-                            ..
-                        }),
-                },
-            ) => {
+            Err(error) if storage_uncertain(&error) => {
                 tracing::warn!(%error, "Codex live consumer registration awaits inbox directory sync");
                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, registration_delay)
                     .await
@@ -779,16 +770,7 @@ async fn run_resident_delivery_worker_with_lease(
         };
         let event = match event {
             Ok(event) => event,
-            Err(
-                error @ CodexQueueError {
-                    kind:
-                        CodexQueueErrorKind::Durable(QueueError {
-                            kind:
-                                QueueErrorKind::DurabilityUncertain(_) | QueueErrorKind::PriorSync(_),
-                            ..
-                        }),
-                },
-            ) => {
+            Err(error) if storage_uncertain(&error) => {
                 tracing::error!(error = %error, "Codex inbox durability is unconfirmed; retrying before delivery");
                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, retry_delay).await {
                     RetryWait::Stopped => return Ok(()),
@@ -815,15 +797,7 @@ async fn run_resident_delivery_worker_with_lease(
                     .await
                 {
                     Ok(event) => event,
-                    Err(CodexQueueError {
-                        kind:
-                            CodexQueueErrorKind::Durable(QueueError {
-                                kind:
-                                    QueueErrorKind::DurabilityUncertain(_)
-                                    | QueueErrorKind::PriorSync(_),
-                                ..
-                            }),
-                    }) => break,
+                    Err(error) if storage_uncertain(&error) => break,
                     Err(error) => return Err(error.into()),
                 };
                 let Some(replacement) = replacement else {
@@ -958,34 +932,8 @@ async fn run_resident_delivery_worker_with_lease(
                                 );
                                 break false;
                             }
-                            Err(
-                                error @ (CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::Io(_),
-                                            ..
-                                        }),
-                                }
-                                | CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind:
-                                                QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        }),
-                                }),
-                            ) => {
-                                uncertain_deferral |= matches!(
-                                    &error,
-                                    CodexQueueError {
-                                        kind: CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        })
-                                    }
-                                );
+                            Err(error) if storage_io(&error) || storage_uncertain(&error) => {
+                                uncertain_deferral |= storage_uncertain(&error);
                                 tracing::warn!(event_id = %event.event_id, %error, "retrying attention deferral after inbox persistence failure");
                                 wait_to_retry(&cancel, settlement_delay).await;
                                 if cancel.is_cancelled() {
@@ -1029,34 +977,8 @@ async fn run_resident_delivery_worker_with_lease(
                             .await
                         {
                             Ok(invalidated) => break invalidated,
-                            Err(
-                                error @ (CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::Io(_),
-                                            ..
-                                        }),
-                                }
-                                | CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind:
-                                                QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        }),
-                                }),
-                            ) => {
-                                uncertain_invalidation |= matches!(
-                                    &error,
-                                    CodexQueueError {
-                                        kind: CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        })
-                                    }
-                                );
+                            Err(error) if storage_io(&error) || storage_uncertain(&error) => {
+                                uncertain_invalidation |= storage_uncertain(&error);
                                 tracing::warn!(event_id = %event.event_id, %error, "retrying attention invalidation after inbox persistence failure");
                                 wait_to_retry(&cancel, settlement_delay).await;
                                 if cancel.is_cancelled() {
@@ -1135,23 +1057,7 @@ async fn acknowledge_with_retry(
                 );
                 return Ok(());
             }
-            Err(error)
-                if !matches!(
-                    error,
-                    CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::Io(_),
-                            ..
-                        })
-                    } | CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::DurabilityUncertain(_)
-                                | QueueErrorKind::PriorSync(_),
-                            ..
-                        })
-                    }
-                ) =>
-            {
+            Err(error) if !(storage_io(&error) || storage_uncertain(&error)) => {
                 return Err(error.into());
             }
             Err(error) => {
@@ -1164,6 +1070,20 @@ async fn acknowledge_with_retry(
             }
         }
     }
+}
+
+fn storage_uncertain(error: &CodexQueueError) -> bool {
+    matches!(&error.kind, CodexQueueErrorKind::Durable(error) if error.kind.durability_uncertain())
+}
+
+fn storage_io(error: &CodexQueueError) -> bool {
+    matches!(
+        &error.kind,
+        CodexQueueErrorKind::Durable(QueueError {
+            kind: QueueErrorKind::Io(_),
+            ..
+        })
+    )
 }
 
 async fn wait_to_retry(cancel: &CancellationToken, delay: Duration) {
@@ -1358,10 +1278,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            receipt,
-            crate::codex::LiveAdmissionOutcome::Committed
-        ));
+        assert!(matches!(receipt, crate::delivery::Admission::Committed));
         let request = tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .expect("old inbox must not stall new live delivery")
