@@ -2,7 +2,7 @@
 
 use super::{
     events::Handler,
-    messaging::queries::{DiscordNativeObservation, MessageView},
+    messaging::queries::{DiscordNativeObservation, MessageView, source_instant},
     verified_action::{
         AdmissionFacts, DiscordTransportVerifier, Resolved, VerifiedActionGate, VerifiedAppAction,
         VerifiedGateVerdict,
@@ -19,7 +19,7 @@ use crate::{
         observation::{MessageObservation, MessageOccurrence},
     },
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serenity::{
     http::Http,
     model::{event::MessageUpdateEvent, prelude::*},
@@ -82,9 +82,16 @@ impl DispatchOutcome {
 /// Receiver payload has no lifecycle admission proof or recursive parent body.
 #[derive(Debug)]
 pub(crate) struct DiscordMessageObservation {
-    pub(crate) common: MessageObservation,
-    pub(crate) native: DiscordNativeObservation,
-    pub(crate) thread_parent: Option<ChannelId>,
+    common: MessageObservation,
+    native: DiscordNativeObservation,
+}
+impl DiscordMessageObservation {
+    pub(crate) fn common(&self) -> &MessageObservation {
+        &self.common
+    }
+    pub(crate) fn native(&self) -> &DiscordNativeObservation {
+        &self.native
+    }
 }
 
 #[cfg_attr(
@@ -522,10 +529,12 @@ impl ObservationIngress {
             if let Err(failure) = validate_edit(event, old, &current) {
                 return PreparedObservation::new(DispatchOutcome::Incomplete(failure));
             }
-            let revision = match instant(revision) {
-                Ok(revision) => revision,
-                Err(failure) => {
-                    return PreparedObservation::new(DispatchOutcome::Incomplete(failure));
+            let revision = match source_instant(revision) {
+                Ok(revision) => revision.as_datetime().with_timezone(&Utc),
+                Err(_) => {
+                    return PreparedObservation::new(DispatchOutcome::Incomplete(
+                        ObservationFailure::InvalidTimestamp,
+                    ));
                 }
             };
             self.complete_with(
@@ -738,14 +747,6 @@ fn read_failure(error: serenity::Error) -> ObservationFailure {
     }
 }
 
-fn instant(timestamp: serenity::model::Timestamp) -> Result<DateTime<Utc>, ObservationFailure> {
-    let value = timestamp
-        .to_rfc3339()
-        .ok_or(ObservationFailure::InvalidTimestamp)?;
-    DateTime::parse_from_rfc3339(&value)
-        .map(|value| value.with_timezone(&Utc))
-        .map_err(|_| ObservationFailure::InvalidTimestamp)
-}
 fn validate_edit(
     event: &MessageUpdateEvent,
     old: Option<&Message>,
@@ -779,7 +780,7 @@ fn validate_edit(
     }
     Ok(())
 }
-fn project(
+pub(super) fn project(
     source: &ModuleInstanceId,
     config: &LoadedConfig,
     message: &Message,
@@ -827,8 +828,9 @@ fn project(
         MessageObservation::new(context, occurrence).ok_or(ObservationFailure::RevisionMismatch)?;
     Ok(DiscordMessageObservation {
         common,
-        native: view.into_native(),
-        thread_parent: parent.map(ChannelId::new),
+        native: view
+            .into_native()
+            .with_thread_parent(parent.map(ChannelId::new)),
     })
 }
 
@@ -959,7 +961,7 @@ mod tests {
             &source()
         );
         assert_eq!(observed.native.message_id(), message.id);
-        assert!(observed.thread_parent.is_none());
+        assert!(serde_json::to_value(&observed.native).unwrap()["thread_parent"].is_null());
         assert_eq!(
             InboundGate::check_guild(&config(), 10, 20, true, Some(40)),
             GateDecision::Deliver
@@ -1025,7 +1027,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.common.identity(), repeated.common.identity());
-        let first = instant(update().edited_timestamp.unwrap()).unwrap();
+        let first = source_instant(update().edited_timestamp.unwrap())
+            .unwrap()
+            .as_datetime()
+            .with_timezone(&Utc);
         message.edited_timestamp =
             Some(serenity::model::Timestamp::parse("2026-10-13T12:00:01.123456789Z").unwrap());
         let edit = project(
@@ -1467,8 +1472,8 @@ mod tests {
             DispatchOutcome::Offered
         );
         assert_eq!(
-            receiver.try_recv().unwrap().thread_parent,
-            Some(ChannelId::new(10))
+            serde_json::to_value(&receiver.try_recv().unwrap().native).unwrap()["thread_parent"],
+            "10"
         );
         let mut raw = Config::default();
         raw.channels.push(ChannelConfig {

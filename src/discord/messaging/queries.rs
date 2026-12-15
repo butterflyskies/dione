@@ -1,13 +1,16 @@
 //! Authorized Discord reads, message observations, and attachment downloads.
 
-use super::{MessagingCtx, MessagingError, MessagingErrorKind, check_outbound};
+use super::{
+    super::ids::{actor_ref, conversation_ref, message_ref},
+    MessagingCtx, MessagingError, MessagingErrorKind, check_outbound,
+};
 use crate::{
     config::LoadedConfig,
     core::{
         self, ModuleInstanceId,
         context::{
-            AttachmentSummary, Availability, ContextMetadata, ContextObservation, HistoryDirection,
-            HistoryQuery, ObservationExtent, ObservationOrigin, PageMetadata, ReferenceConsistency,
+            Availability, ContextMetadata, ContextObservation, HistoryDirection, HistoryQuery,
+            ObservationExtent, ObservationOrigin, PageMetadata, ReferenceConsistency,
             ReferenceObservation, ReferenceRelation, ResolvedReference, SenderObservation,
             UnavailableReason,
         },
@@ -19,6 +22,7 @@ use crate::{
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::Utc;
+use serde::Serialize;
 use serenity::{
     http::MessagePagination,
     model::{
@@ -108,59 +112,31 @@ fn check_page_channel(messages: &[Message], channel_id: ChannelId) -> Result<(),
     Ok(())
 }
 
-/// An attachment size measured in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachmentBytes(u32);
-
-impl AttachmentBytes {
-    /// Returns the byte count reported by Discord.
-    pub fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// An attachment observed on a Discord message.
-#[derive(Debug)]
-pub struct MessageAttachment {
-    name: String,
-    url: String,
-    size: AttachmentBytes,
-    content_type: Option<String>,
-}
-
-impl MessageAttachment {
-    /// Returns the original filename.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    /// Returns the URL supplied by Discord.
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-    /// Returns the attachment size.
-    pub fn size(&self) -> AttachmentBytes {
-        self.size
-    }
-    /// Returns the media type when Discord supplies one.
-    pub fn content_type(&self) -> Option<&str> {
-        self.content_type.as_deref()
-    }
-}
-
 /// Message content and metadata observed from Discord.
 #[derive(Debug)]
 pub struct MessageView {
-    id: MessageId,
-    author_id: UserId,
-    author_name: String,
     content: String,
     timestamp: Timestamp,
-    attachments: Vec<MessageAttachment>,
-    reply_to_message_id: Option<MessageId>,
-    reply_to_user_id: Option<UserId>,
     offered_sentexes: Vec<OfferedSentex>,
     native: DiscordNativeObservation,
     origin: ObservationOrigin,
+}
+
+/// Why a Discord timestamp has no exact instant.
+#[derive(Debug)]
+pub(crate) enum InstantError {
+    /// The SDK could not format the timestamp as RFC 3339.
+    Format,
+    /// The formatted timestamp did not parse back.
+    Parse(chrono::ParseError),
+}
+
+/// The exact instant of a Discord timestamp, keeping its offset and full precision.
+pub(crate) fn source_instant(
+    timestamp: serenity::model::Timestamp,
+) -> Result<Timestamp, InstantError> {
+    let text = timestamp.to_rfc3339().ok_or(InstantError::Format)?;
+    Timestamp::parse(&text).map_err(InstantError::Parse)
 }
 
 impl MessageView {
@@ -169,12 +145,14 @@ impl MessageView {
         message: &Message,
         origin: ObservationOrigin,
     ) -> Result<Self, ObservationError> {
-        let formatted = message
-            .timestamp
-            .to_rfc3339()
-            .ok_or_else(|| observation_error(message, ObservationErrorKind::TimestampFormat))?;
-        let timestamp = Timestamp::parse(&formatted).map_err(|source| {
-            observation_error(message, ObservationErrorKind::TimestampParse(source))
+        let timestamp = source_instant(message.timestamp).map_err(|error| {
+            observation_error(
+                message,
+                match error {
+                    InstantError::Format => ObservationErrorKind::TimestampFormat,
+                    InstantError::Parse(source) => ObservationErrorKind::TimestampParse(source),
+                },
+            )
         })?;
         let timestamp = if config.tz.is_some() {
             let utc = timestamp.as_datetime().with_timezone(&Utc);
@@ -185,35 +163,8 @@ impl MessageView {
         Ok(Self {
             native: DiscordNativeObservation::capture(message),
             origin,
-            id: message.id,
-            author_id: message.author.id,
-            author_name: message.author.name.clone(),
             content: message.content.clone(),
             timestamp,
-            attachments: message
-                .attachments
-                .iter()
-                .map(|attachment| MessageAttachment {
-                    name: attachment.filename.clone(),
-                    url: attachment.url.clone(),
-                    size: AttachmentBytes(attachment.size),
-                    content_type: attachment.content_type.clone(),
-                })
-                .collect(),
-            reply_to_message_id: message
-                .message_reference
-                .as_ref()
-                .and_then(|reference| reference.message_id)
-                .or_else(|| {
-                    message
-                        .referenced_message
-                        .as_deref()
-                        .map(|reference| reference.id)
-                }),
-            reply_to_user_id: message
-                .referenced_message
-                .as_deref()
-                .map(|reference| reference.author.id),
             offered_sentexes: if config.delivery.evidence_markers_enabled {
                 parse_offered_sentexes(&message.content, message.author.id)
             } else {
@@ -223,15 +174,15 @@ impl MessageView {
     }
     /// Returns the message identity.
     pub fn id(&self) -> MessageId {
-        self.id
+        self.native.message_id
     }
     /// Returns the Discord author identity.
     pub fn author_id(&self) -> UserId {
-        self.author_id
+        self.native.author_id
     }
     /// Returns the author's username.
     pub fn author_name(&self) -> &str {
-        &self.author_name
+        &self.native.author_name
     }
     /// Returns the message content.
     pub fn content(&self) -> &str {
@@ -242,16 +193,28 @@ impl MessageView {
         &self.timestamp
     }
     /// Returns attachments in Discord's order.
-    pub fn attachments(&self) -> &[MessageAttachment] {
-        &self.attachments
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.native.attachments
     }
     /// Returns the referenced message identity, preferring the explicit reference.
     pub fn reply_to_message_id(&self) -> Option<MessageId> {
-        self.reply_to_message_id
+        self.native
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.message_id)
+            .or_else(|| {
+                self.native
+                    .resolved_reference
+                    .as_ref()
+                    .map(|reference| reference.message_id)
+            })
     }
     /// Returns the resolved reference's author, when available.
     pub fn reply_to_user_id(&self) -> Option<UserId> {
-        self.reply_to_user_id
+        self.native
+            .resolved_reference
+            .as_ref()
+            .map(|reference| reference.author_id)
     }
     pub(crate) fn offered_sentexes(&self) -> &[OfferedSentex] {
         &self.offered_sentexes
@@ -314,6 +277,9 @@ impl FetchedMessages {
     pub fn messages(&self) -> &[MessageView] {
         &self.messages
     }
+    pub(crate) fn into_messages(self) -> Vec<MessageView> {
+        self.messages
+    }
     /// Returns a continuation hint only for cursor reads.
     pub fn has_more(&self) -> Option<bool> {
         self.limit
@@ -375,6 +341,9 @@ impl RetrievedMessage {
     /// Returns the retrieved message.
     pub fn message(&self) -> &MessageView {
         &self.message
+    }
+    pub(crate) fn into_message(self) -> MessageView {
+        self.message
     }
     /// Returns the receipt outcome without treating receipt failure as read failure.
     pub fn receipt(&self) -> Option<Result<&GetMessageReceipt, &VaeliiError>> {
@@ -653,7 +622,7 @@ pub async fn get_message(
 }
 
 /// Native reference coordinates and sender, without recursively retained message bodies.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub(crate) struct DiscordResolvedReference {
     channel_id: ChannelId,
     message_id: MessageId,
@@ -684,12 +653,15 @@ impl DiscordResolvedReference {
 }
 
 /// Metadata captured from the SDK at the existing read boundary.
-#[derive(Debug)]
+///
+/// Its serialized form is the `discord.observation` v1 supplement; field order is part of it.
+#[derive(Debug, Serialize)]
 pub(crate) struct DiscordNativeObservation {
-    message_type: MessageType,
     channel_id: ChannelId,
     message_id: MessageId,
     guild_id: Option<GuildId>,
+    thread_parent: Option<ChannelId>,
+    message_type: MessageType,
     author_id: UserId,
     author_name: String,
     author_bot: bool,
@@ -703,10 +675,11 @@ pub(crate) struct DiscordNativeObservation {
 impl DiscordNativeObservation {
     fn capture(message: &Message) -> Self {
         Self {
-            message_type: message.kind,
             channel_id: message.channel_id,
             message_id: message.id,
             guild_id: message.guild_id,
+            thread_parent: None,
+            message_type: message.kind,
             author_id: message.author.id,
             author_name: message.author.name.clone(),
             author_bot: message.author.bot,
@@ -720,6 +693,11 @@ impl DiscordNativeObservation {
             attachments: message.attachments.clone(),
             edited_at: message.edited_timestamp,
         }
+    }
+    /// Records the parent channel when the message was observed in a thread.
+    pub(crate) fn with_thread_parent(mut self, thread_parent: Option<ChannelId>) -> Self {
+        self.thread_parent = thread_parent;
+        self
     }
     pub(crate) fn message_type(&self) -> MessageType {
         self.message_type
@@ -757,29 +735,6 @@ impl DiscordNativeObservation {
     pub(crate) fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
-    pub(crate) fn edited_at(&self) -> Option<serenity::model::Timestamp> {
-        self.edited_at
-    }
-}
-
-fn conversation_ref(source: &ModuleInstanceId, channel_id: ChannelId) -> core::ConversationRef {
-    core::ConversationRef::new(
-        source.clone(),
-        core::ConversationId::numeric(channel_id.into()),
-    )
-}
-fn message_ref(
-    source: &ModuleInstanceId,
-    channel_id: ChannelId,
-    message_id: MessageId,
-) -> core::MessageRef {
-    core::MessageRef::new(
-        conversation_ref(source, channel_id),
-        core::MessageId::numeric(message_id.into()),
-    )
-}
-fn actor_ref(source: &ModuleInstanceId, user_id: UserId) -> core::ActorRef {
-    core::ActorRef::new(source.clone(), core::ActorId::numeric(user_id.into()))
 }
 
 impl DiscordNativeObservation {
@@ -864,19 +819,23 @@ impl MessageView {
     ) -> Result<ContextObservation, ObservationError> {
         let invalid = |kind| ObservationError {
             channel_id: self.native.channel_id,
-            message_id: self.id,
+            message_id: self.native.message_id,
             kind,
         };
         let edited_at = self
             .native
             .edited_at
             .map(|timestamp| {
-                let text = timestamp
-                    .to_rfc3339()
-                    .ok_or_else(|| invalid(ObservationErrorKind::EditedTimestampFormat))?;
-                Timestamp::parse(&text)
+                source_instant(timestamp)
                     .map(|parsed| parsed.as_datetime().with_timezone(&Utc))
-                    .map_err(|error| invalid(ObservationErrorKind::EditedTimestampParse(error)))
+                    .map_err(|error| {
+                        invalid(match error {
+                            InstantError::Format => ObservationErrorKind::EditedTimestampFormat,
+                            InstantError::Parse(source) => {
+                                ObservationErrorKind::EditedTimestampParse(source)
+                            }
+                        })
+                    })
             })
             .transpose()?;
         let workspace = self
@@ -893,22 +852,13 @@ impl MessageView {
             .native
             .attachments
             .iter()
-            .map(|attachment| {
-                AttachmentSummary::new(
-                    attachment.filename.clone(),
-                    attachment.content_type.clone().map_or(
-                        Availability::Unavailable(UnavailableReason::NotReported),
-                        Availability::Known,
-                    ),
-                    u64::from(attachment.size),
-                )
-            })
+            .map(super::super::events::attachment_summary)
             .collect();
         Ok(ContextObservation::new(
-            message_ref(source, self.native.channel_id, self.id),
+            message_ref(source, self.native.channel_id, self.native.message_id),
             SenderObservation::new(
-                actor_ref(source, self.author_id),
-                self.author_name.clone(),
+                actor_ref(source, self.native.author_id),
+                self.native.author_name.clone(),
                 Availability::Known(self.native.author_bot),
                 Availability::Unavailable(UnavailableReason::NotResolved),
             ),
@@ -952,7 +902,7 @@ impl FetchedMessages {
         let observed = self
             .messages
             .iter()
-            .map(|message| message_ref(source, message.native.channel_id, message.id))
+            .map(|message| message_ref(source, message.native.channel_id, message.id()))
             .collect::<Vec<_>>();
         PageMetadata::from_observed(
             HistoryQuery::new(
@@ -1781,6 +1731,67 @@ mod tests {
                 .expect("string timestamp")
                 .starts_with("2026-06-09T12:00:00"),
             "timestamp must round-trip from the wire payload"
+        );
+    }
+
+    #[test]
+    fn get_message_v1_json_is_pinned_for_reply_forward_and_untyped_attachment() {
+        let mut reply = wire_message(
+            3002,
+            "replying",
+            "2026-06-09T12:01:00.000000+00:00",
+            json!([{
+                "id": "111", "filename": "notes.bin", "size": 7,
+                "url": "https://cdn.discordapp.com/notes.bin",
+                "proxy_url": "https://media.discordapp.net/notes.bin"
+            }]),
+        );
+        reply["type"] = json!(19);
+        reply["message_reference"] = json!({
+            "message_id": "3001",
+            "channel_id": "1080000000000000001"
+        });
+        let mut parent = wire_message(
+            3001,
+            "original",
+            "2026-06-09T12:00:00.000000+00:00",
+            json!([]),
+        );
+        parent["author"]["id"] = json!("333333333333333333");
+        reply["referenced_message"] = parent;
+        let mut forward = wire_message(3003, "", "2026-06-09T12:02:00.000000+00:00", json!([]));
+        forward["message_reference"] = json!({
+            "type": 1,
+            "message_id": "4001",
+            "channel_id": "1080000000000000002"
+        });
+        let messages = from_wire(json!([reply, forward]));
+        let projected = messages
+            .iter()
+            .map(|message| {
+                query_wire::retrieved(Ok(RetrievedMessage {
+                    message: MessageView::from_discord(
+                        &test_config(),
+                        message,
+                        ObservationOrigin::Exact,
+                    )
+                    .unwrap(),
+                    receipt: None,
+                }))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            Value::Array(projected),
+            json!([
+                {"id":"3002","author":"example-user","author_id":"210987654321098765",
+                 "content":"replying","timestamp":"2026-06-09T12:01:00+00:00",
+                 "attachments":[{"name":"notes.bin","url":"https://cdn.discordapp.com/notes.bin",
+                                 "size":7,"content_type":null}],
+                 "reply_to_message_id":"3001","reply_to_user_id":"333333333333333333"},
+                {"id":"3003","author":"example-user","author_id":"210987654321098765",
+                 "content":"","timestamp":"2026-06-09T12:02:00+00:00","attachments":[],
+                 "reply_to_message_id":"4001"}
+            ])
         );
     }
 

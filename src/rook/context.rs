@@ -3,10 +3,10 @@
 use super::{
     context_observation::ContextObservation,
     model::{AccessDecision, AuthenticatedRecipient, AuthorizationRevision, OwnerError},
-    observation::{EventKey, ObservationError, RetainedObservation},
+    observation::{ObservationError, RetainedObservation},
     owner::RookHandle,
 };
-use crate::core::{ConversationRef, MessageRef};
+use crate::core::{ConversationRef, MessageRef, SourceEventIdentity};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeSet, error::Error, sync::Arc, time::Duration};
@@ -177,7 +177,7 @@ impl ContextQuery {
 #[serde(deny_unknown_fields)]
 pub struct ContextRequest {
     /// Retained event authorizing same-conversation context inspection.
-    pub event: EventKey,
+    pub event: SourceEventIdentity,
     /// Exact target or history operation; content cannot widen its scope.
     pub query: ContextQuery,
 }

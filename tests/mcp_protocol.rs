@@ -6,7 +6,8 @@
 //! either up to the gate-rejection path or against a local mock HTTP server.
 
 use dione::{
-    discord::events::{AttachmentMeta, MessageEvent, NotificationEvent},
+    core::{AttachmentSummary, Availability},
+    discord::events::{MessageEvent, NotificationEvent},
     harness::HarnessConnection,
     mcp::server::{DioneServer, test_helpers},
     no_rly::consent::ConsentGate,
@@ -1386,11 +1387,11 @@ fn test_notification_attachment_metadata_present() {
         content: "see file".to_string(),
         targeting: dione::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
-        attachments: vec![AttachmentMeta {
-            name: "photo.png".to_string(),
-            content_type: Some("image/png".to_string()),
-            size: 2048,
-        }],
+        attachments: vec![AttachmentSummary::new(
+            "photo.png".to_string(),
+            Availability::Known("image/png".to_string()),
+            2048,
+        )],
         is_voice_message: false,
         thread_parent_id: None,
         reply_to_message_id: None,

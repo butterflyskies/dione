@@ -1,14 +1,18 @@
 //! Publication commands share the recipient owner's snapshot commit boundary.
 
 use super::{Command, Owner, Response, RookHandle};
-use crate::rook::{
-    AuthenticatedRecipient, ClaimGrant, EventKey, OwnerError, OwnerErrorKind,
-    model::Handling,
-    publication::{
-        CanonicalPublication, DispatchOutcome, IdempotencyKey, MAX_ALIASES, PreparedPublication,
-        PublicationBlock, PublicationCapabilities, PublicationDispatch, PublicationError,
-        PublicationErrorKind, PublicationRecord, PublicationRejection, PublicationState,
-        PublicationStatus, PublicationUncertainty, RejectionPhase, TextPublication,
+use crate::{
+    core::SourceEventIdentity,
+    rook::{
+        AuthenticatedRecipient, ClaimGrant, OwnerError, OwnerErrorKind,
+        model::Handling,
+        publication::{
+            CanonicalPublication, DispatchOutcome, IdempotencyKey, MAX_ALIASES,
+            PreparedPublication, PublicationBlock, PublicationCapabilities, PublicationDispatch,
+            PublicationError, PublicationErrorKind, PublicationRecord, PublicationRejection,
+            PublicationState, PublicationStatus, PublicationUncertainty, RejectionPhase,
+            TextPublication,
+        },
     },
 };
 use std::{collections::BTreeSet, future::Future, pin::Pin, time::Duration};
@@ -21,7 +25,7 @@ pub(super) struct PublicationTaskResult {
 
 pub(super) enum PublicationCommand {
     Publish(AuthenticatedRecipient, Box<PublishRequest>),
-    Status(AuthenticatedRecipient, EventKey),
+    Status(AuthenticatedRecipient, SourceEventIdentity),
 }
 
 pub(super) struct PublishRequest {
@@ -62,12 +66,12 @@ impl PendingPublicationCompletion {
 #[derive(Clone)]
 pub(super) enum PublicationCompletion {
     Prepared {
-        event: EventKey,
+        event: SourceEventIdentity,
         grant: ClaimGrant,
         result: Result<Box<PreparedPublication>, PublicationRejection>,
     },
     Dispatched {
-        event: EventKey,
+        event: SourceEventIdentity,
         outcome: DispatchOutcome,
     },
 }
@@ -104,7 +108,7 @@ impl RookHandle {
     pub async fn publication_status(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
     ) -> Result<Option<PublicationStatus>, OwnerError> {
         match self
             .request(Command::Publication(Box::new(PublicationCommand::Status(
@@ -143,14 +147,14 @@ impl Owner {
         }
     }
 
-    fn publication_index(&self, event: &EventKey) -> Option<usize> {
+    fn publication_index(&self, event: &SourceEventIdentity) -> Option<usize> {
         self.state
             .publications
             .iter()
             .position(|record| record.request.event() == event)
     }
 
-    fn publication_status(&self, event: &EventKey) -> Option<PublicationStatus> {
+    fn publication_status(&self, event: &SourceEventIdentity) -> Option<PublicationStatus> {
         let record = &self.state.publications[self.publication_index(event)?];
         let mut outcome = record.state.clone();
         let mut pending = self.pending;
@@ -326,7 +330,7 @@ impl Owner {
         self.retain_publication_completion(result.completion).await;
     }
 
-    fn start_publication_followup(&mut self, event: &EventKey) {
+    fn start_publication_followup(&mut self, event: &SourceEventIdentity) {
         if let Some(release) = self.publication_followups.remove(event) {
             let _ = release.send(());
         }

@@ -6,22 +6,21 @@ use super::{
         ContextService, PageLimit,
     },
     model::AuthenticatedRecipient,
-    observation::EventKey,
 };
-use crate::core::{ConversationRef, MessageRef};
+use crate::core::{ConversationRef, MessageRef, SourceEventIdentity};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExactArguments {
-    event: EventKey,
+    event: SourceEventIdentity,
     target: MessageRef,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryArguments {
-    event: EventKey,
+    event: SourceEventIdentity,
     room: ConversationRef,
     direction: ContextDirection,
     limit: PageLimit,
@@ -114,4 +113,34 @@ pub(super) fn identity_definitions() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind","anchor"],"properties":{"kind":{"enum":["before","after"]},"anchor":{"$ref":"#/$defs/message"}}}
         ]}
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_event_argument_bytes_are_pinned() {
+        let event = concat!(
+            r#"{"message":{"conversation":{"source":{"provider":"discord","slot":"primary"},"#,
+            r#""local":{"kind":"numeric","value":10}},"local":{"kind":"numeric","value":30}},"#,
+            r#""occurrence":{"kind":"edited","revision":"2026-10-13T12:00:01.123456789Z"}}"#,
+        );
+        let target = concat!(
+            r#"{"conversation":{"source":{"provider":"discord","slot":"primary"},"#,
+            r#""local":{"kind":"numeric","value":10}},"local":{"kind":"opaque","value":"29"}}"#,
+        );
+        let golden = format!(r#"{{"event":{event},"target":{target}}}"#);
+        let args: ExactArguments = serde_json::from_str(&golden).unwrap();
+        assert_eq!(serde_json::to_string(&args.event).unwrap(), event);
+        assert_eq!(serde_json::to_string(&args.target).unwrap(), target);
+        let value: Value = serde_json::from_str(&golden).unwrap();
+        let mut created = value.clone();
+        created["event"]["occurrence"] = json!({"kind": "created"});
+        let args: ExactArguments = serde_json::from_value(created.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&args.event).unwrap(), created["event"]);
+        let mut extra = value;
+        extra["event"]["occurrence"]["surprise"] = true.into();
+        assert!(serde_json::from_value::<ExactArguments>(extra).is_err());
+    }
 }

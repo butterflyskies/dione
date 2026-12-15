@@ -1,23 +1,24 @@
 //! Discord ingress conversion into scoped, typed live deliveries.
 
-use super::events::{MessageEvent, MessageTargeting, NotificationEvent};
+use super::{
+    events::{MessageEvent, NotificationEvent},
+    ids::{actor_ref, conversation_ref, message_ref},
+};
 use crate::{
-    attention::types::SourceAuthorKind,
     bell_rings,
     coordination::CoordinationEvent,
     core::{
-        ActorId, ActorRef, ConversationId, ConversationRef, MessageId, MessageRef,
-        ModuleInstanceId,
+        ActorId, ActorRef, Availability, ConversationId, ConversationRef, MessageId, MessageRef,
+        ModuleInstanceId, UnavailableReason,
+        context::SenderObservation,
         delivery::{Delivery, PresentationContext},
         events::{
-            AuthorOrigin, BellObservation, BellStatus, ByteSize, ControlError, ControlEvent,
-            CoordinationNotice, MessageCreated, MessageEdited, ObservedAttachment, ObservedAuthor,
-            OrdinaryEvent, PermissionDecision, PermissionRequestId, ReplyObservation, Targeting,
+            BellObservation, BellStatus, ControlError, ControlEvent, CoordinationNotice,
+            MessageCreated, MessageEdited, OrdinaryEvent, PermissionDecision, PermissionRequestId,
+            ReplyObservation,
         },
     },
-    gate::MentionKind,
 };
-use serenity::model::id::{ChannelId, MessageId as DiscordMessageId, UserId};
 use thiserror::Error;
 
 pub(crate) enum ConvertedEvent {
@@ -25,37 +26,7 @@ pub(crate) enum ConvertedEvent {
     Control(ControlEvent),
 }
 
-fn conversation(module: &ModuleInstanceId, channel: ChannelId) -> ConversationRef {
-    ConversationRef::new(module.clone(), ConversationId::numeric(channel.into()))
-}
-fn source(module: &ModuleInstanceId, channel: ChannelId, message: DiscordMessageId) -> MessageRef {
-    MessageRef::new(
-        conversation(module, channel),
-        MessageId::numeric(message.into()),
-    )
-}
-fn actor(module: &ModuleInstanceId, user: UserId) -> ActorRef {
-    ActorRef::new(module.clone(), ActorId::numeric(user.into()))
-}
-
 pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> MessageCreated {
-    let origin = match event.author_kind {
-        SourceAuthorKind::Unknown => AuthorOrigin::Unknown,
-        SourceAuthorKind::DirectHuman => AuthorOrigin::DirectHuman,
-        SourceAuthorKind::DirectBot => AuthorOrigin::DirectBot,
-        SourceAuthorKind::VerifiedWebhook => AuthorOrigin::VerifiedWebhook,
-    };
-    let targeting = match event.targeting {
-        MessageTargeting::DirectMessage => Targeting::DirectMessage,
-        MessageTargeting::Ambient => Targeting::Ambient,
-        MessageTargeting::GuildDirected(MentionKind::DirectMention) => Targeting::DirectMention,
-        MessageTargeting::GuildDirected(MentionKind::ReplyToConstruct) => {
-            Targeting::ReplyToConstruct
-        }
-        MessageTargeting::GuildDirected(MentionKind::ConfiguredPattern) => {
-            Targeting::ConfiguredPattern
-        }
-    };
     let status = event.bells_status.map(|status| match status {
         bell_rings::BellStatus::Ok => BellStatus::Ok,
         bell_rings::BellStatus::PartialTimeout => BellStatus::PartialTimeout,
@@ -66,34 +37,27 @@ pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> Message
     let reply = ReplyObservation::new(
         event
             .reply_to_message_id
-            .map(|id| source(module, event.chat_id, id)),
-        event.reply_to_user_id.map(|id| actor(module, id)),
+            .map(|id| message_ref(module, event.chat_id, id)),
+        event.reply_to_user_id.map(|id| actor_ref(module, id)),
         event.reply_to_user,
         event.reply_to_content_preview,
     );
     MessageCreated::new(
-        source(module, event.chat_id, event.message_id),
-        ObservedAuthor::new(actor(module, event.user_id), event.user, origin),
+        message_ref(module, event.chat_id, event.message_id),
+        SenderObservation::new(
+            actor_ref(module, event.user_id),
+            event.user,
+            Availability::Unavailable(UnavailableReason::NotReported),
+            Availability::Unavailable(UnavailableReason::NotResolved),
+        ),
         event.content,
-        targeting,
         event.timestamp,
     )
-    .with_attachments(
-        event
-            .attachments
-            .into_iter()
-            .map(|attachment| {
-                ObservedAttachment::new(
-                    attachment.name,
-                    attachment.content_type,
-                    ByteSize::new(attachment.size),
-                )
-            })
-            .collect(),
-        event.is_voice_message,
-    )
+    .with_attachments(event.attachments, event.is_voice_message)
     .with_context(
-        event.thread_parent_id.map(|id| conversation(module, id)),
+        event
+            .thread_parent_id
+            .map(|id| conversation_ref(module, id)),
         reply,
     )
     .with_bells(BellObservation::new(event.bells, status))
@@ -118,15 +82,15 @@ pub(crate) fn convert(
             reply_to_message_id,
         } => ConvertedEvent::Ordinary(OrdinaryEvent::MessageEdited(Box::new(
             MessageEdited::new(
-                source(module, chat_id, message_id),
-                actor(module, user_id),
+                message_ref(module, chat_id, message_id),
+                actor_ref(module, user_id),
                 user,
                 new_content,
                 timestamp,
             )
             .with_context(
-                thread_parent_id.map(|id| conversation(module, id)),
-                reply_to_message_id.map(|id| source(module, chat_id, id)),
+                thread_parent_id.map(|id| conversation_ref(module, id)),
+                reply_to_message_id.map(|id| message_ref(module, chat_id, id)),
             ),
         ))),
         NotificationEvent::MessageDelete {
@@ -134,8 +98,8 @@ pub(crate) fn convert(
             message_id,
             thread_parent_id,
         } => ConvertedEvent::Ordinary(OrdinaryEvent::MessageDeleted {
-            source: source(module, chat_id, message_id),
-            thread_parent: thread_parent_id.map(|id| conversation(module, id)),
+            source: message_ref(module, chat_id, message_id),
+            thread_parent: thread_parent_id.map(|id| conversation_ref(module, id)),
         }),
         NotificationEvent::Reaction {
             chat_id,
@@ -145,8 +109,8 @@ pub(crate) fn convert(
             emoji,
             self_react,
         } => ConvertedEvent::Ordinary(OrdinaryEvent::ReactionAdded {
-            source: source(module, chat_id, message_id),
-            author: actor(module, user_id),
+            source: message_ref(module, chat_id, message_id),
+            author: actor_ref(module, user_id),
             author_name: user,
             emoji,
             self_react,

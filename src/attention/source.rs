@@ -354,6 +354,7 @@ impl SourceResolver {
             .await?;
         let reply = resolved.reply();
         let message = resolved.message;
+        let is_voice_message = crate::discord::events::is_voice(&message);
         let timestamp = load_config(&self.state_dir).localize_rfc3339(
             &message
                 .timestamp
@@ -371,16 +372,10 @@ impl SourceResolver {
             timestamp,
             attachments: message
                 .attachments
-                .into_iter()
-                .map(|attachment| crate::discord::events::AttachmentMeta {
-                    name: attachment.filename,
-                    content_type: attachment.content_type,
-                    size: u64::from(attachment.size),
-                })
+                .iter()
+                .map(crate::discord::events::attachment_summary)
                 .collect(),
-            is_voice_message: message.flags.is_some_and(|flags| {
-                flags.contains(serenity::model::channel::MessageFlags::IS_VOICE_MESSAGE)
-            }),
+            is_voice_message,
             thread_parent_id: resolved.thread_parent,
             reply_to_message_id: reply
                 .filter(|key| key.channel_id == source.key.channel_id)

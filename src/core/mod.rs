@@ -5,10 +5,12 @@ mod identity;
 pub(crate) mod identity_display;
 pub(crate) mod observation;
 
+pub use context::{AttachmentSummary, Availability, UnavailableReason};
 pub use identity::{
     ActorId, ActorRef, ConversationId, ConversationRef, IdentityError, IdentityErrorKind,
     MessageId, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId, WorkspaceId, WorkspaceRef,
 };
+pub use observation::{MessageOccurrence, SourceEventIdentity};
 
 pub(crate) mod delivery;
 pub(crate) mod events;

@@ -59,13 +59,13 @@ impl DiscordContextProvider {
 
     fn project(
         &self,
-        message: &queries::MessageView,
+        message: queries::MessageView,
         thread_parent: Option<ChannelId>,
     ) -> Result<ContextObservation, ContextError> {
         let common = message
             .context(&self.source)
             .map_err(|error| ContextError::with_cause(ContextErrorKind::Provider, error))?;
-        let native = native_supplement(&common, message.native(), thread_parent)
+        let native = native_supplement(&message.into_native().with_thread_parent(thread_parent))
             .map_err(|error| ContextError::with_cause(ContextErrorKind::Provider, error))?;
         ContextObservation::capture(&common)
             .with_native_supplement(native)
@@ -100,7 +100,7 @@ impl ContextProvider for DiscordContextProvider {
                         .await
                         .map_err(map_error)?;
                     Ok::<_, ContextError>(ContextResponse::exact(
-                        self.project(result.message(), thread_parent(&ctx, channel).await)?,
+                        self.project(result.into_message(), thread_parent(&ctx, channel).await)?,
                     ))
                 }
                 ContextQuery::History {
@@ -129,8 +129,8 @@ impl ContextProvider for DiscordContextProvider {
                         .map_err(map_error)?;
                     let parent = thread_parent(&ctx, channel).await;
                     let messages = result
-                        .messages()
-                        .iter()
+                        .into_messages()
+                        .into_iter()
                         .map(|message| self.project(message, parent))
                         .collect::<Result<Vec<_>, _>>()?;
                     let has_more = messages.len() == usize::from(limit.get());

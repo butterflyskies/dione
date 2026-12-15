@@ -1039,7 +1039,7 @@ fn missing_evidence_media_and_untrusted_controls_never_become_enforcement() {
         }]);
         let before = fixture.network.provider_requests().len();
         let event = fixture.event(100, 501).await;
-        assert_eq!(event.attachments[0].name, "evidence.png");
+        assert_eq!(event.attachments[0].name(), "evidence.png");
         assert!(fixture.dispatch(event).await.is_none());
         assert_eq!(fixture.network.provider_requests().len(), before);
         assert!(fixture.attention.health().last_unknown.is_some());

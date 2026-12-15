@@ -381,11 +381,11 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
         "timestamp": message.timestamp(),
         "attachments": message.attachments().iter().map(|attachment| match attachments {
             AttachmentProjection::Summary => json!({
-                "name": attachment.name(), "url": attachment.url(), "size": attachment.size().get(),
+                "name": attachment.filename, "url": attachment.url, "size": attachment.size,
             }),
             AttachmentProjection::Details => json!({
-                "name": attachment.name(), "url": attachment.url(), "size": attachment.size().get(),
-                "content_type": attachment.content_type(),
+                "name": attachment.filename, "url": attachment.url, "size": attachment.size,
+                "content_type": attachment.content_type,
             }),
         }).collect::<Vec<_>>(),
     });

@@ -65,14 +65,6 @@ pub struct PronounDisplayName(pub String);
 
 // ── Event types ───────────────────────────────────────────────────────────────
 
-/// Metadata about a Discord attachment, forwarded to the MCP client.
-#[derive(Debug, Clone)]
-pub struct AttachmentMeta {
-    pub name: String,
-    pub content_type: Option<String>,
-    pub size: u64,
-}
-
 /// A Discord message forwarded from the gateway to the MCP notification stream.
 #[derive(Debug, Clone)]
 pub struct MessageEvent {
@@ -86,7 +78,7 @@ pub struct MessageEvent {
     /// Typed targeting evidence captured at the Discord ingress boundary.
     pub targeting: MessageTargeting,
     pub timestamp: Timestamp,
-    pub attachments: Vec<AttachmentMeta>,
+    pub attachments: Vec<crate::core::AttachmentSummary>,
     pub is_voice_message: bool,
     /// If the message was sent in a thread, the parent channel ID.
     pub thread_parent_id: Option<ChannelId>,
@@ -1939,6 +1931,26 @@ fn serenity_ts_to_rfc3339(field: &str, ts: &serenity::model::Timestamp) -> Strin
     }
 }
 
+/// The notification and context record for one Discord attachment.
+///
+/// Discord omits the media type for some files; the summary then marks it `NotReported`.
+pub(crate) fn attachment_summary(attachment: &Attachment) -> crate::core::AttachmentSummary {
+    crate::core::AttachmentSummary::new(
+        attachment.filename.clone(),
+        attachment.content_type.clone().map_or(
+            crate::core::Availability::Unavailable(crate::core::UnavailableReason::NotReported),
+            crate::core::Availability::Known,
+        ),
+        u64::from(attachment.size),
+    )
+}
+
+/// True when Discord flags the message as a voice message.
+pub(crate) fn is_voice(msg: &Message) -> bool {
+    msg.flags
+        .is_some_and(|flags| flags.contains(MessageFlags::IS_VOICE_MESSAGE))
+}
+
 /// True when the reference denotes a genuine reply (not a forward/crosspost).
 fn is_reply_reference(reference: &MessageReference) -> bool {
     matches!(reference.kind, MessageReferenceKind::Default)
@@ -2005,13 +2017,10 @@ fn reply_context(
 /// For webhook messages (e.g. PluralKit), `author.name` is already the
 /// alter's display name, so the fallback is correct.
 fn display_name(msg: &Message) -> String {
-    let raw = msg
-        .member
-        .as_ref()
-        .and_then(|m| m.nick.as_ref())
-        .or(msg.author.global_name.as_ref())
-        .unwrap_or(&msg.author.name);
-    strip_invisible(raw)
+    match msg.member.as_ref().and_then(|m| m.nick.as_ref()) {
+        Some(nick) => strip_invisible(nick),
+        None => display_name_from_user(&msg.author),
+    }
 }
 
 /// Display name from a bare `User` (no guild member context).
@@ -2149,20 +2158,8 @@ fn build_message_event_with_coordinates(
     pronoun_display_name: Option<PronounDisplayName>,
     redact_reply_preview: bool,
 ) -> NotificationEvent {
-    let attachments = msg
-        .attachments
-        .iter()
-        .map(|a| AttachmentMeta {
-            name: a.filename.clone(),
-            content_type: a.content_type.clone(),
-            size: u64::from(a.size),
-        })
-        .collect();
-
-    let is_voice_message = msg
-        .flags
-        .map(|f| f.contains(MessageFlags::IS_VOICE_MESSAGE))
-        .unwrap_or(false);
+    let attachments = msg.attachments.iter().map(attachment_summary).collect();
+    let is_voice_message = is_voice(msg);
 
     let reply_to_message_id = msg.message_reference.as_ref().and_then(reply_to_id);
     let (reply_to_user_id, reply_to_user, mut reply_to_content_preview) =
@@ -4855,7 +4852,7 @@ mod tests {
                 .observations
                 .try_recv()
                 .unwrap()
-                .common
+                .common()
                 .context()
                 .content(),
             "edited"

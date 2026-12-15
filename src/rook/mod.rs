@@ -24,7 +24,7 @@ pub use model::{
     Settlement, Subscription, SubscriptionId, WakeRequest,
 };
 pub use observation::{
-    EventKey, NativeSupplement, ObservationError, ObservationErrorKind, RetainedObservation,
+    NativeSupplement, ObservationError, ObservationErrorKind, RetainedObservation,
 };
 pub use owner::{
     Authorizer, Clock, EventDisposition, EventStatus, RecipientStatus, RequiredAction, RookHandle,

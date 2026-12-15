@@ -1,9 +1,10 @@
 //! Principal-bound publication tools. Authentication never comes from tool arguments.
 
 use super::{
-    AuthenticatedRecipient, ClaimGrant, EventKey, OwnerError, PublicationError,
-    PublicationErrorKind, RookHandle, TextPublication,
+    AuthenticatedRecipient, ClaimGrant, OwnerError, PublicationError, PublicationErrorKind,
+    RookHandle, TextPublication,
 };
+use crate::core::SourceEventIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -16,7 +17,7 @@ struct PublishArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusArguments {
-    event: EventKey,
+    event: SourceEventIdentity,
 }
 
 /// A narrow text-publication dispatcher bound to one authenticated connection.

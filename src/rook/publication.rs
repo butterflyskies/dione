@@ -1,7 +1,6 @@
 //! One durable text-publication slot per recipient and source occurrence.
 
-use super::EventKey;
-use crate::core::{ActorRef, ConversationRef, MessageRef};
+use crate::core::{ActorRef, ConversationRef, MessageRef, SourceEventIdentity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, future::Future, pin::Pin};
@@ -82,7 +81,7 @@ pub enum MentionPolicy {
 #[serde(deny_unknown_fields)]
 pub struct TextPublication {
     /// Source occurrence whose sole default-reply slot owns this publication.
-    pub event: EventKey,
+    pub event: SourceEventIdentity,
     /// Retry identity scoped to the authenticated recipient.
     pub key: IdempotencyKey,
     /// Exact room or reply destination.
@@ -99,7 +98,7 @@ pub struct TextPublication {
 #[serde(try_from = "CanonicalPublicationWire")]
 pub struct CanonicalPublication {
     version: u8,
-    event: EventKey,
+    event: SourceEventIdentity,
     target: PublicationTarget,
     text: String,
     mentions: MentionPolicy,
@@ -108,7 +107,7 @@ pub struct CanonicalPublication {
 #[serde(deny_unknown_fields)]
 struct CanonicalPublicationWire {
     version: u8,
-    event: EventKey,
+    event: SourceEventIdentity,
     target: PublicationTarget,
     text: String,
     mentions: MentionPolicy,
@@ -142,7 +141,7 @@ impl CanonicalPublication {
         Ok((canonical, request.key))
     }
     /// The retained occurrence that authorizes this slot.
-    pub fn event(&self) -> &EventKey {
+    pub fn event(&self) -> &SourceEventIdentity {
         &self.event
     }
     /// The exact immutable destination.

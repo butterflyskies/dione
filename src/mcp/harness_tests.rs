@@ -426,20 +426,26 @@ async fn third_adapter_retains_opaque_scoped_records_and_unprojected_observation
                     ),
                     crate::core::MessageId::opaque("20").unwrap(),
                 ),
-                crate::core::events::ObservedAuthor::new(
+                crate::core::context::SenderObservation::new(
                     crate::core::ActorRef::new(module, crate::core::ActorId::opaque("30").unwrap()),
                     "same display".into(),
-                    crate::core::events::AuthorOrigin::VerifiedWebhook,
+                    crate::core::Availability::Unavailable(
+                        crate::core::UnavailableReason::NotReported,
+                    ),
+                    crate::core::Availability::Unavailable(
+                        crate::core::UnavailableReason::NotResolved,
+                    ),
                 ),
                 text.into(),
-                crate::core::events::Targeting::ReplyToConstruct,
                 crate::timestamp::Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             )
             .with_attachments(
-                vec![crate::core::events::ObservedAttachment::new(
+                vec![crate::core::AttachmentSummary::new(
                     "empty.bin".into(),
-                    None,
-                    crate::core::events::ByteSize::new(0),
+                    crate::core::Availability::Unavailable(
+                        crate::core::UnavailableReason::NotReported,
+                    ),
+                    0,
                 )],
                 true,
             ),
@@ -471,18 +477,10 @@ async fn third_adapter_retains_opaque_scoped_records_and_unprojected_observation
         };
         assert_eq!(message.source().local().as_opaque(), Some("20"));
         assert!(message.source().local().as_numeric().is_none());
-        assert_eq!(message.author().actor().local().as_opaque(), Some("30"));
-        assert_eq!(
-            message.author().origin(),
-            crate::core::events::AuthorOrigin::VerifiedWebhook
-        );
-        assert_eq!(
-            message.targeting(),
-            crate::core::events::Targeting::ReplyToConstruct
-        );
+        assert_eq!(message.author().reference().local().as_opaque(), Some("30"));
         assert_eq!(message.content().text(), expected_text);
         assert!(message.is_voice());
-        assert_eq!(message.attachments()[0].size().get(), 0);
-        assert_eq!(message.attachments()[0].media_type(), None);
+        assert_eq!(message.attachments()[0].size_bytes(), 0);
+        assert_eq!(message.attachments()[0].media_type().known(), None);
     }
 }

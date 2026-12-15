@@ -1,5 +1,8 @@
-//! Validated Discord IDs for external input boundaries.
+//! Validated Discord IDs for external input boundaries, and their common refs.
 
+use crate::core::{
+    ActorId, ActorRef, ConversationId, ConversationRef, MessageRef, ModuleInstanceId,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
@@ -113,6 +116,26 @@ impl<'de> Deserialize<'de> for Snowflake {
             .parse()
             .map_err(serde::de::Error::custom)
     }
+}
+
+/// The common conversation for a Discord channel in one configured module.
+pub(crate) fn conversation_ref(module: &ModuleInstanceId, channel: ChannelId) -> ConversationRef {
+    ConversationRef::new(module.clone(), ConversationId::numeric(channel.into()))
+}
+/// The common message ref for a Discord message in one configured module.
+pub(crate) fn message_ref(
+    module: &ModuleInstanceId,
+    channel: ChannelId,
+    message: MessageId,
+) -> MessageRef {
+    MessageRef::new(
+        conversation_ref(module, channel),
+        crate::core::MessageId::numeric(message.into()),
+    )
+}
+/// The common actor ref for a Discord user in one configured module.
+pub(crate) fn actor_ref(module: &ModuleInstanceId, user: UserId) -> ActorRef {
+    ActorRef::new(module.clone(), ActorId::numeric(user.into()))
 }
 
 #[cfg(test)]

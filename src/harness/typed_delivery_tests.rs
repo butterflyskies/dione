@@ -5,13 +5,11 @@ use crate::{
     attention::{delivery::AttentionDirective, types::RecordId},
     codex::{CodexEventQueue, LegacyDiscordScope, legacy_delivery},
     core::{
-        ActorId, ActorRef, ConversationId, ConversationRef, MessageId, MessageRef,
-        ModuleInstanceId, ModuleSlotId, ProviderId,
+        ActorId, ActorRef, AttachmentSummary, Availability, ConversationId, ConversationRef,
+        MessageId, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId, UnavailableReason,
+        context::SenderObservation,
         delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
-        events::{
-            AuthorOrigin, BellObservation, BellStatus, ByteSize, MessageCreated,
-            ObservedAttachment, ObservedAuthor, OrdinaryEvent, ReplyObservation, Targeting,
-        },
+        events::{BellObservation, BellStatus, MessageCreated, OrdinaryEvent, ReplyObservation},
     },
     timestamp::Timestamp,
 };
@@ -38,23 +36,26 @@ fn source(module: &ModuleInstanceId, channel: u64, id: u64) -> MessageRef {
 fn actor(module: &ModuleInstanceId, id: u64) -> ActorRef {
     ActorRef::new(module.clone(), ActorId::numeric(id.try_into().unwrap()))
 }
+fn sender(actor: ActorRef, name: &str) -> SenderObservation {
+    SenderObservation::new(
+        actor,
+        name.into(),
+        Availability::Unavailable(UnavailableReason::NotReported),
+        Availability::Unavailable(UnavailableReason::NotResolved),
+    )
+}
 fn message(module: &ModuleInstanceId, id: u64) -> MessageCreated {
     MessageCreated::new(
         source(module, 10, id),
-        ObservedAuthor::new(
-            actor(module, 30),
-            "author".into(),
-            AuthorOrigin::VerifiedWebhook,
-        ),
+        sender(actor(module, 30), "author"),
         "claim [🔍=v1:AAAAAAAAAAw]".into(),
-        Targeting::DirectMention,
         Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
     )
     .with_attachments(
-        vec![ObservedAttachment::new(
+        vec![AttachmentSummary::new(
             "voice.ogg".into(),
-            Some("audio/ogg".into()),
-            ByteSize::new(1025),
+            Availability::Known("audio/ogg".into()),
+            1025,
         )],
         true,
     )
@@ -286,13 +287,11 @@ fn opaque_provider_batches_group_by_complete_scope_without_mutating_records() {
                 ConversationRef::new(module.clone(), ConversationId::opaque("room/x").unwrap()),
                 MessageId::opaque("message/x").unwrap(),
             ),
-            ObservedAuthor::new(
+            sender(
                 ActorRef::new(module.clone(), ActorId::opaque("actor/x").unwrap()),
-                name.into(),
-                AuthorOrigin::DirectHuman,
+                name,
             ),
             "exact\n\n".into(),
-            Targeting::Ambient,
             Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
         )))
     };

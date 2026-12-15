@@ -167,6 +167,34 @@ mod tests {
     }
 
     #[test]
+    fn context_observation_bytes_are_pinned() {
+        let observation = ContextObservation::capture(&context())
+            .with_native_supplement(
+                NativeSupplement::new("test.context".into(), 1, vec![7]).unwrap(),
+            )
+            .unwrap();
+        let golden = concat!(
+            r#"{"reference":{"conversation":{"source":{"provider":"provider","slot":"slot"},"#,
+            r#""local":{"kind":"opaque","value":"room"}},"local":{"kind":"opaque","value":"message"}},"#,
+            r#""context":{"sender":{"reference":{"source":{"provider":"provider","slot":"slot"},"#,
+            r#""local":{"kind":"opaque","value":"sender"}},"name":"Sender","#,
+            r#""bot":{"availability":"known","value":false},"#,
+            r#""represented_identity":{"availability":"unavailable","value":"not_resolved"}},"#,
+            r#""content":"current authoritative body","created_at":"2026-10-13T12:00:00.123456789Z","#,
+            r#""workspace":{"availability":"known","value":{"source":{"provider":"provider","slot":"slot"},"#,
+            r#""local":{"kind":"opaque","value":"workspace"}}},"#,
+            r#""edited_at":{"availability":"known","value":"2026-10-13T13:00:00.987654321Z"},"#,
+            r#""relation":{"availability":"unavailable","value":"not_reported"},"#,
+            r#""attachments":{"availability":"known","value":[]},"#,
+            r#""extent":{"origin":"history","local_truncation":"none","provider_completeness":"unknown"}},"#,
+            r#""native":{"codec":"test.context","version":1,"bytes":[7]}}"#,
+        );
+        assert_eq!(serde_json::to_string(&observation).unwrap(), golden);
+        let restored: ContextObservation = serde_json::from_str(golden).unwrap();
+        assert_eq!(restored, observation);
+    }
+
+    #[test]
     fn context_decode_enforces_shared_source_and_unknown_field_rules() {
         let valid = serde_json::to_value(ContextObservation::capture(&context())).unwrap();
         let mut sender = valid.clone();

@@ -1,5 +1,5 @@
-use super::observation::{EventKey, RetainedObservation};
-use crate::core::{ActorRef, ConversationRef};
+use super::observation::RetainedObservation;
+use crate::core::{ActorRef, ConversationRef, SourceEventIdentity};
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -401,14 +401,14 @@ pub(super) struct EventRecord {
 #[serde(deny_unknown_fields)]
 pub(super) struct ClaimHistory {
     pub(super) id: RequestId,
-    pub(super) event: EventKey,
+    pub(super) event: SourceEventIdentity,
     pub(super) grant: Option<ClaimGrant>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReplayHistory {
     pub(super) id: RequestId,
-    pub(super) event: EventKey,
+    pub(super) event: SourceEventIdentity,
     pub(super) cycle: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -717,7 +717,7 @@ pub struct WakeRequest {
     /// Authenticated recipient whose shared handling state owns the occurrence.
     pub recipient: RecipientId,
     /// Stable source occurrence identity, preserved across retries and replay.
-    pub event: EventKey,
+    pub event: SourceEventIdentity,
     /// Subscription selected for this callback attempt.
     pub subscription: SubscriptionId,
     /// Verified binding version captured when dispatch was reserved.

@@ -144,7 +144,7 @@ fn message_projection(
 ) -> ChannelPresentation {
     let mut result = ChannelPresentation::new(message.content().text().to_owned());
     result.source(message.source());
-    result.actor(message.author().actor(), message.author().name());
+    result.actor(message.author().reference(), message.author().name());
     result.text("ts", message.occurred_at());
     result.flag("is_voice_message", message.is_voice());
     result.parent(message.thread_parent());
@@ -172,8 +172,11 @@ fn message_projection(
                     format!(
                         "{} ({}, {}KB)",
                         attachment.name(),
-                        attachment.media_type().unwrap_or("unknown"),
-                        attachment.size().get() / 1024
+                        attachment
+                            .media_type()
+                            .known()
+                            .map_or("unknown", String::as_str),
+                        attachment.size_bytes() / 1024
                     )
                 })
                 .collect::<Vec<_>>()
@@ -186,7 +189,7 @@ fn message_projection(
     if let Some(status) = message.bells().status() {
         result.text("bells_status", status.as_str());
     }
-    result.evidence(message.content(), message.author().actor(), evidence);
+    result.evidence(message.content(), message.author().reference(), evidence);
     result
 }
 fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresentation {
@@ -371,7 +374,7 @@ fn group(
     for event in events.clone() {
         match event {
             OrdinaryEvent::Message(message) => {
-                roster.insert((message.author().actor(), message.author().name()));
+                roster.insert((message.author().reference(), message.author().name()));
             }
             OrdinaryEvent::MessageEdited(edit) => {
                 roster.insert((edit.author(), edit.author_name()));

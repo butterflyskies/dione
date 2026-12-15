@@ -202,7 +202,7 @@ fn validate_message(
     scope: &LegacyDiscordScope,
 ) -> Result<(), LegacyDeliveryError> {
     validate_source(message.source(), scope)?;
-    validate_actor(message.author().actor(), scope)?;
+    validate_actor(message.author().reference(), scope)?;
     if let Some(parent) = message.thread_parent() {
         validate_conversation(parent, scope)?;
     }

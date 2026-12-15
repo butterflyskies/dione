@@ -1,11 +1,12 @@
 //! Private durable projection of common source observations.
 
 use crate::core::{
-    ActorRef, ConversationRef, MessageRef, WorkspaceRef,
+    ActorRef, ConversationRef, MessageRef, SourceEventIdentity, WorkspaceRef,
     context::{
-        Availability, ObservationOrigin, ReferenceConsistency, ReferenceRelation, UnavailableReason,
+        AttachmentSummary, Availability, ContextMetadata, ContextObservation, ObservationExtent,
+        ReferenceObservation, SenderObservation,
     },
-    observation::{MessageObservation, MessageOccurrence, SourceEventIdentity},
+    observation::MessageObservation,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -47,165 +48,6 @@ pub enum ObservationErrorKind {
     /// The resolved sender does not belong to the resolved message's module.
     #[error("resolved sender source differs from resolved message source")]
     ResolvedSenderSourceMismatch,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Occurrence {
-    Created,
-    Edited { revision: DateTime<Utc> },
-}
-
-/// An exact source message occurrence, independent of delivery order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EventKey {
-    message: MessageRef,
-    occurrence: Occurrence,
-}
-
-impl From<&SourceEventIdentity> for EventKey {
-    fn from(value: &SourceEventIdentity) -> Self {
-        let occurrence = match value.occurrence() {
-            MessageOccurrence::Created => Occurrence::Created,
-            MessageOccurrence::Edited { revision } => Occurrence::Edited {
-                revision: *revision,
-            },
-        };
-        Self {
-            message: value.message().clone(),
-            occurrence,
-        }
-    }
-}
-
-impl EventKey {
-    /// Returns the exact message associated with this occurrence.
-    pub fn message(&self) -> &MessageRef {
-        &self.message
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "availability",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum Observed<T> {
-    Known(T),
-    Unavailable(Missing),
-}
-
-impl<T> Observed<T> {
-    fn capture<U>(value: &Availability<U>, convert: impl FnOnce(&U) -> T) -> Self {
-        match value {
-            Availability::Known(value) => Self::Known(convert(value)),
-            Availability::Unavailable(reason) => Self::Unavailable(match reason {
-                UnavailableReason::NotReported => Missing::NotReported,
-                UnavailableReason::NotResolved => Missing::NotResolved,
-                UnavailableReason::Unsupported => Missing::Unsupported,
-            }),
-        }
-    }
-    fn known(&self) -> Option<&T> {
-        match self {
-            Self::Known(value) => Some(value),
-            Self::Unavailable(_) => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Missing {
-    NotReported,
-    NotResolved,
-    Unsupported,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Sender {
-    reference: ActorRef,
-    name: String,
-    bot: Observed<bool>,
-    represented_identity: Observed<ActorRef>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Resolved {
-    reference: MessageRef,
-    sender: ActorRef,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum RelationKind {
-    Reply,
-    Forward,
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Consistency {
-    NoResolvedObservation,
-    ResolvedOnly,
-    InsufficientEvidence,
-    Matches,
-    Conflicts,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Relation {
-    kind: RelationKind,
-    target: Observed<MessageRef>,
-    resolved: Observed<Resolved>,
-    consistency: Consistency,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Attachment {
-    name: String,
-    media_type: Observed<String>,
-    size_bytes: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Origin {
-    GatewayCreate,
-    GatewayEdit,
-    Exact,
-    History,
-    Pins,
-    NewSince,
-    Search,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Truncation {
-    None,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Completeness {
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Extent {
-    origin: Origin,
-    local_truncation: Truncation,
-    provider_completeness: Completeness,
 }
 
 /// Bounded adapter metadata that conveys no routing or reply authority.
@@ -255,81 +97,27 @@ impl NativeSupplement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ContextFields {
-    sender: Sender,
+    sender: SenderObservation,
     content: String,
     created_at: DateTime<Utc>,
-    workspace: Observed<WorkspaceRef>,
-    edited_at: Observed<Option<DateTime<Utc>>>,
-    relation: Observed<Relation>,
-    attachments: Observed<Vec<Attachment>>,
-    extent: Extent,
+    workspace: Availability<WorkspaceRef>,
+    edited_at: Availability<Option<DateTime<Utc>>>,
+    relation: Availability<ReferenceObservation>,
+    attachments: Availability<Vec<AttachmentSummary>>,
+    extent: ObservationExtent,
 }
 
 impl ContextFields {
-    pub(super) fn capture(context: &crate::core::context::ContextObservation) -> Self {
-        let sender = context.sender();
+    pub(super) fn capture(context: &ContextObservation) -> Self {
         Self {
-            sender: Sender {
-                reference: sender.reference().clone(),
-                name: sender.name().into(),
-                bot: Observed::capture(sender.bot(), |value| *value),
-                represented_identity: Observed::capture(
-                    sender.represented_identity(),
-                    Clone::clone,
-                ),
-            },
+            sender: context.sender().clone(),
             content: context.content().into(),
             created_at: *context.created_at(),
-            workspace: Observed::capture(context.workspace(), Clone::clone),
-            edited_at: Observed::capture(context.edited_at(), |value| *value),
-            relation: Observed::capture(context.relation(), |relation| Relation {
-                kind: match relation.kind() {
-                    ReferenceRelation::Reply => RelationKind::Reply,
-                    ReferenceRelation::Forward => RelationKind::Forward,
-                    ReferenceRelation::Unknown => RelationKind::Unknown,
-                },
-                target: Observed::capture(relation.target(), Clone::clone),
-                resolved: Observed::capture(relation.resolved(), |resolved| Resolved {
-                    reference: resolved.reference().clone(),
-                    sender: resolved.sender().clone(),
-                }),
-                consistency: match relation.consistency() {
-                    ReferenceConsistency::NoResolvedObservation => {
-                        Consistency::NoResolvedObservation
-                    }
-                    ReferenceConsistency::ResolvedOnly => Consistency::ResolvedOnly,
-                    ReferenceConsistency::InsufficientEvidence => Consistency::InsufficientEvidence,
-                    ReferenceConsistency::Matches => Consistency::Matches,
-                    ReferenceConsistency::Conflicts => Consistency::Conflicts,
-                },
-            }),
-            attachments: Observed::capture(context.attachments(), |attachments| {
-                attachments
-                    .iter()
-                    .map(|attachment| Attachment {
-                        name: attachment.name().into(),
-                        media_type: Observed::capture(attachment.media_type(), Clone::clone),
-                        size_bytes: attachment.size_bytes(),
-                    })
-                    .collect()
-            }),
-            extent: Extent {
-                origin: match context.observation().origin() {
-                    ObservationOrigin::GatewayCreate => Origin::GatewayCreate,
-                    ObservationOrigin::GatewayEdit => Origin::GatewayEdit,
-                    ObservationOrigin::Exact => Origin::Exact,
-                    ObservationOrigin::History => Origin::History,
-                    ObservationOrigin::Pins => Origin::Pins,
-                    ObservationOrigin::NewSince => Origin::NewSince,
-                    ObservationOrigin::Search => Origin::Search,
-                },
-                local_truncation: match context.observation().local_truncation() {
-                    crate::core::context::LocalTruncation::None => Truncation::None,
-                },
-                provider_completeness: match context.observation().provider_completeness() {
-                    crate::core::context::ProviderCompleteness::Unknown => Completeness::Unknown,
-                },
-            },
+            workspace: context.workspace().clone(),
+            edited_at: context.edited_at().clone(),
+            relation: context.relation().clone(),
+            attachments: context.attachments().clone(),
+            extent: context.observation().clone(),
         }
     }
 
@@ -337,7 +125,7 @@ impl ContextFields {
         validate_context(reference, &self.sender, &self.workspace, &self.relation)
     }
     pub(super) fn sender(&self) -> &ActorRef {
-        &self.sender.reference
+        self.sender.reference()
     }
     pub(super) fn workspace(&self) -> Option<&WorkspaceRef> {
         self.workspace.known()
@@ -352,12 +140,12 @@ impl ContextFields {
 
 fn validate_context(
     reference: &MessageRef,
-    sender: &Sender,
-    workspace: &Observed<WorkspaceRef>,
-    relation: &Observed<Relation>,
+    sender: &SenderObservation,
+    workspace: &Availability<WorkspaceRef>,
+    relation: &Availability<ReferenceObservation>,
 ) -> Result<(), ObservationError> {
     let source = reference.conversation().module();
-    if sender.reference.module() != source {
+    if sender.reference().module() != source {
         return Err(ObservationError::new(
             ObservationErrorKind::SenderSourceMismatch,
         ));
@@ -372,9 +160,9 @@ fn validate_context(
     }
     if relation
         .known()
-        .and_then(|relation| relation.resolved.known())
+        .and_then(|relation| relation.resolved().known())
         .is_some_and(|resolved| {
-            resolved.sender.module() != resolved.reference.conversation().module()
+            resolved.sender().module() != resolved.reference().conversation().module()
         })
     {
         return Err(ObservationError::new(
@@ -388,15 +176,15 @@ fn validate_context(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetainedObservation {
-    key: EventKey,
-    sender: Sender,
+    key: SourceEventIdentity,
+    sender: SenderObservation,
     content: String,
     created_at: DateTime<Utc>,
-    workspace: Observed<WorkspaceRef>,
-    edited_at: Observed<Option<DateTime<Utc>>>,
-    relation: Observed<Relation>,
-    attachments: Observed<Vec<Attachment>>,
-    extent: Extent,
+    workspace: Availability<WorkspaceRef>,
+    edited_at: Availability<Option<DateTime<Utc>>>,
+    relation: Availability<ReferenceObservation>,
+    attachments: Availability<Vec<AttachmentSummary>>,
+    extent: ObservationExtent,
     native: Option<NativeSupplement>,
 }
 
@@ -413,7 +201,7 @@ impl RetainedObservation {
             extent,
         } = ContextFields::capture(value.context());
         Self {
-            key: value.identity().into(),
+            key: value.identity().clone(),
             sender,
             content,
             created_at,
@@ -427,7 +215,7 @@ impl RetainedObservation {
     }
 
     /// Returns the source occurrence used for deduplication.
-    pub fn key(&self) -> &EventKey {
+    pub fn key(&self) -> &SourceEventIdentity {
         &self.key
     }
 
@@ -450,11 +238,11 @@ impl RetainedObservation {
     }
     /// Returns the common conversation used by routing policy.
     pub fn conversation(&self) -> &ConversationRef {
-        self.key.message.conversation()
+        self.key.message().conversation()
     }
     /// Returns the common sender used by routing policy.
     pub fn sender(&self) -> &ActorRef {
-        &self.sender.reference
+        self.sender.reference()
     }
     /// Returns the observed workspace when supplied by the source.
     pub fn workspace(&self) -> Option<&WorkspaceRef> {
@@ -465,7 +253,7 @@ impl RetainedObservation {
     /// A represented principal can belong to another provider or module; this
     /// descriptive identity does not replace the raw sender or grant authority.
     pub fn represented_sender(&self) -> Option<&ActorRef> {
-        self.sender.represented_identity.known()
+        self.sender.represented_identity().known()
     }
 
     /// Checks source coherence, edit revision, and native payload bounds.
@@ -474,6 +262,7 @@ impl RetainedObservation {
     /// principals and explicit references may identify other modules. A resolved
     /// sender must belong to its resolved message module; target/resolution
     /// disagreements remain observable through the retained consistency field.
+    /// The revision rule is the one `MessageObservation::new` applies on capture.
     ///
     /// # Errors
     /// Returns the violated source-coherence, revision, or payload bound.
@@ -487,14 +276,24 @@ impl RetainedObservation {
             &self.workspace,
             &self.relation,
         )?;
-        if let Occurrence::Edited { revision } = self.key.occurrence
-            && self.edited_at != Observed::Known(Some(revision))
-        {
-            return Err(ObservationError::new(
+        let context = ContextObservation::new(
+            self.key.message().clone(),
+            self.sender.clone(),
+            self.content.clone(),
+            self.created_at,
+            ContextMetadata::new(
+                self.workspace.clone(),
+                self.edited_at.clone(),
+                self.relation.clone(),
+                self.attachments.clone(),
+                self.extent.clone(),
+            ),
+        );
+        MessageObservation::new(context, self.key.occurrence().clone())
+            .map(drop)
+            .ok_or(ObservationError::new(
                 ObservationErrorKind::RevisionMismatch,
-            ));
-        }
-        Ok(())
+            ))
     }
 }
 
@@ -517,15 +316,15 @@ impl<'de> Deserialize<'de> for NativeSupplement {
 #[derive(Deserialize)]
 #[serde(remote = "RetainedObservation", deny_unknown_fields)]
 struct RetainedObservationWire {
-    key: EventKey,
-    sender: Sender,
+    key: SourceEventIdentity,
+    sender: SenderObservation,
     content: String,
     created_at: DateTime<Utc>,
-    workspace: Observed<WorkspaceRef>,
-    edited_at: Observed<Option<DateTime<Utc>>>,
-    relation: Observed<Relation>,
-    attachments: Observed<Vec<Attachment>>,
-    extent: Extent,
+    workspace: Availability<WorkspaceRef>,
+    edited_at: Availability<Option<DateTime<Utc>>>,
+    relation: Availability<ReferenceObservation>,
+    attachments: Availability<Vec<AttachmentSummary>>,
+    extent: ObservationExtent,
     native: Option<NativeSupplement>,
 }
 
@@ -541,11 +340,11 @@ impl<'de> Deserialize<'de> for RetainedObservation {
 mod tests {
     use super::*;
     use crate::core::{
-        ActorId, ConversationId, MessageId, ModuleInstanceId, ModuleSlotId, ProviderId,
-        WorkspaceId,
+        ActorId, ConversationId, MessageId, MessageOccurrence, ModuleInstanceId, ModuleSlotId,
+        ProviderId, WorkspaceId,
         context::{
-            AttachmentSummary, ContextMetadata, ContextObservation, ObservationExtent,
-            ReferenceObservation, ResolvedReference, SenderObservation,
+            ObservationOrigin, ReferenceConsistency, ReferenceRelation, ResolvedReference,
+            UnavailableReason,
         },
     };
     use std::num::NonZeroU64;
@@ -631,8 +430,8 @@ mod tests {
             assert_eq!(restored, retained);
             assert_eq!(restored.content, original.context().content());
             assert_eq!(restored.created_at, *original.context().created_at());
-            assert_eq!(restored.sender.name, "sender name");
-            assert_eq!(restored.sender.bot, Observed::Known(true));
+            assert_eq!(restored.sender.name(), "sender name");
+            assert_eq!(restored.sender.bot(), &Availability::Known(true));
             assert_ne!(restored.represented_sender(), Some(restored.sender()));
             assert_eq!(
                 restored.workspace(),
@@ -642,18 +441,21 @@ mod tests {
                 })
             );
             let attachment = &restored.attachments.known().unwrap()[0];
-            assert_eq!(attachment.name, "file.bin");
+            assert_eq!(attachment.name(), "file.bin");
             assert_eq!(
-                attachment.media_type,
-                Observed::Unavailable(Missing::NotReported)
+                attachment.media_type(),
+                &Availability::Unavailable(UnavailableReason::NotReported)
             );
-            assert_eq!(attachment.size_bytes, u64::MAX);
+            assert_eq!(attachment.size_bytes(), u64::MAX);
             let relation = restored.relation.known().unwrap();
-            assert_eq!(relation.kind, RelationKind::Reply);
-            assert_eq!(relation.consistency, Consistency::Matches);
+            assert_eq!(relation.kind(), ReferenceRelation::Reply);
+            assert_eq!(relation.consistency(), ReferenceConsistency::Matches);
             assert_eq!(
-                relation.target.known(),
-                relation.resolved.known().map(|value| &value.reference)
+                relation.target().known(),
+                relation
+                    .resolved()
+                    .known()
+                    .map(ResolvedReference::reference)
             );
         }
     }
@@ -689,6 +491,26 @@ mod tests {
         assert_eq!(serde_json::to_string(&retained).unwrap(), golden);
         let restored: RetainedObservation = serde_json::from_str(golden).unwrap();
         assert_eq!(restored, retained);
+    }
+
+    #[test]
+    fn store_record_event_bytes_are_pinned() {
+        let event = concat!(
+            r#"{"message":{"conversation":{"source":{"provider":"test/provider","slot":"secondary"},"#,
+            r#""local":{"kind":"opaque","value":"room:42"}},"local":{"kind":"opaque","value":"42"}},"#,
+            r#""occurrence":{"kind":"edited","revision":"2026-10-13T11:35:13.200000002Z"}}"#,
+        );
+        let request = r#""00000000-0000-4000-8000-000000000001""#;
+        let replay = format!(r#"{{"id":{request},"event":{event},"cycle":3}}"#);
+        let decoded: super::super::model::ReplayHistory = serde_json::from_str(&replay).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), replay);
+        let claim = format!(r#"{{"id":{request},"event":{event},"grant":null}}"#);
+        let decoded: super::super::model::ClaimHistory = serde_json::from_str(&claim).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), claim);
+        assert_eq!(
+            &serde_json::to_string(RetainedObservation::capture(&observation(true)).key()).unwrap(),
+            event
+        );
     }
 
     #[test]
@@ -752,7 +574,7 @@ mod tests {
     #[test]
     fn invalid_nested_identity_and_mismatched_revision_are_refused() {
         let mut retained = RetainedObservation::capture(&observation(true));
-        retained.edited_at = Observed::Known(None);
+        retained.edited_at = Availability::Known(None);
         assert_eq!(
             retained.validate(),
             Err(ObservationError::new(
@@ -777,20 +599,17 @@ mod tests {
             UnavailableReason::NotResolved,
             UnavailableReason::Unsupported,
         ] {
-            let observed = Observed::<Vec<Attachment>>::capture(
-                &Availability::<Vec<Attachment>>::Unavailable(reason),
-                Clone::clone,
-            );
-            assert_ne!(observed, Observed::Known(Vec::new()));
+            let observed = Availability::<Vec<AttachmentSummary>>::Unavailable(reason);
+            assert_ne!(observed, Availability::Known(Vec::new()));
             let bytes = serde_json::to_vec(&observed).unwrap();
             assert_eq!(
-                serde_json::from_slice::<Observed<Vec<Attachment>>>(&bytes).unwrap(),
+                serde_json::from_slice::<Availability<Vec<AttachmentSummary>>>(&bytes).unwrap(),
                 observed
             );
         }
         assert_ne!(
-            Observed::<Option<DateTime<Utc>>>::Known(None),
-            Observed::Unavailable(Missing::NotReported)
+            Availability::<Option<DateTime<Utc>>>::Known(None),
+            Availability::Unavailable(UnavailableReason::NotReported)
         );
     }
 
@@ -846,13 +665,13 @@ mod tests {
         let mut event =
             serde_json::to_value(RetainedObservation::capture(&observation(false)).key()).unwrap();
         event["message"]["local"]["value"] = "".into();
-        assert!(serde_json::from_value::<EventKey>(event).is_err());
+        assert!(serde_json::from_value::<SourceEventIdentity>(event).is_err());
     }
 
     #[test]
     fn snapshot_decode_rejects_revision_mismatch_without_separate_validation() {
         let mut retained = RetainedObservation::capture(&observation(true));
-        retained.edited_at = Observed::Known(None);
+        retained.edited_at = Availability::Known(None);
         assert!(
             serde_json::from_slice::<RetainedObservation>(&serde_json::to_vec(&retained).unwrap())
                 .is_err()
@@ -885,9 +704,14 @@ mod tests {
             );
         }
         let mut invalid = retained;
-        invalid.sender.reference = ActorRef::new(
-            source("another-instance"),
-            ActorId::numeric(NonZeroU64::new(42).unwrap()),
+        invalid.sender = SenderObservation::new(
+            ActorRef::new(
+                source("another-instance"),
+                ActorId::numeric(NonZeroU64::new(42).unwrap()),
+            ),
+            invalid.sender.name().into(),
+            invalid.sender.bot().clone(),
+            invalid.sender.represented_identity().clone(),
         );
         assert_eq!(
             invalid.validate().unwrap_err().kind,

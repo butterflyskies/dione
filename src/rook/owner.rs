@@ -1,12 +1,10 @@
 mod publication;
 
 use super::{
-    model::*,
-    observation::{EventKey, RetainedObservation},
-    private_dir::StorageErrorKind,
-    store::Disk,
+    model::*, observation::RetainedObservation, private_dir::StorageErrorKind, store::Disk,
 };
 pub use crate::clock::Clock;
+use crate::core::SourceEventIdentity;
 use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -134,7 +132,7 @@ pub enum RequiredAction {
 /// Inspectable event progress without message content or usable claim capabilities.
 pub struct EventStatus {
     /// Stable source occurrence identity.
-    pub event: EventKey,
+    pub event: SourceEventIdentity,
     /// Current shared handling state across matching subscriptions.
     pub disposition: EventDisposition,
     /// Current replay cycle identity.
@@ -164,21 +162,21 @@ pub struct RecipientStatus {
 enum Command {
     Admit(Box<RetainedObservation>),
     Publication(Box<publication::PublicationCommand>),
-    Claim(AuthenticatedRecipient, EventKey, RequestId),
+    Claim(AuthenticatedRecipient, SourceEventIdentity, RequestId),
     Settle(
         AuthenticatedRecipient,
-        EventKey,
+        SourceEventIdentity,
         GrantToken,
         RequestId,
         Settlement,
     ),
-    Replay(AuthorizedOperator, EventKey, RequestId),
+    Replay(AuthorizedOperator, SourceEventIdentity, RequestId),
     Configure(AuthorizedOperator, Vec<Subscription>),
     Limits(AuthorizedOperator, Limits),
     Status(AuthenticatedRecipient),
     ContextPermit(
         AuthenticatedRecipient,
-        EventKey,
+        SourceEventIdentity,
         Option<AuthorizationRevision>,
     ),
     Tick,
@@ -235,7 +233,7 @@ impl RookHandle {
     pub(super) async fn context_permit(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
         revision: Option<AuthorizationRevision>,
     ) -> Result<super::context::ReadPermit, OwnerError> {
         match self
@@ -269,7 +267,7 @@ impl RookHandle {
     pub async fn claim(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
         id: RequestId,
     ) -> Result<ClaimOutcome, OwnerError> {
         match self.request(Command::Claim(recipient, event, id)).await? {
@@ -281,7 +279,7 @@ impl RookHandle {
     pub async fn settle(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
         token: GrantToken,
         id: RequestId,
         kind: Settlement,
@@ -294,7 +292,7 @@ impl RookHandle {
     pub async fn replay(
         &self,
         operator: AuthorizedOperator,
-        event: EventKey,
+        event: SourceEventIdentity,
         id: RequestId,
     ) -> Result<ReplayOutcome, OwnerError> {
         match self.request(Command::Replay(operator, event, id)).await? {
@@ -572,16 +570,16 @@ struct Owner {
     sends: JoinSet<Completion>,
     publication_provider: Option<Arc<dyn super::publication::PublicationProvider>>,
     publication_tasks: JoinSet<publication::PublicationTaskResult>,
-    publication_followups: BTreeMap<EventKey, oneshot::Sender<()>>,
+    publication_followups: BTreeMap<SourceEventIdentity, oneshot::Sender<()>>,
     publication_bookkeeping: JoinSet<()>,
-    publication_active: BTreeSet<EventKey>,
+    publication_active: BTreeSet<SourceEventIdentity>,
     publication_completions: VecDeque<publication::PendingPublicationCompletion>,
     undispatched: Option<WakeRequest>,
     retry_completions: VecDeque<Completion>,
     cursor: usize,
-    capacity_blocked: BTreeSet<EventKey>,
+    capacity_blocked: BTreeSet<SourceEventIdentity>,
     recovery_capacity_blocked: bool,
-    active_event: Option<EventKey>,
+    active_event: Option<SourceEventIdentity>,
     recovering: bool,
 }
 impl Owner {
@@ -629,7 +627,7 @@ impl Owner {
             Err(OwnerError::new(OwnerErrorKind::Denied))
         }
     }
-    fn event_index(&self, key: &EventKey) -> Result<usize, OwnerError> {
+    fn event_index(&self, key: &SourceEventIdentity) -> Result<usize, OwnerError> {
         self.state
             .events
             .iter()
@@ -937,7 +935,11 @@ impl Owner {
         self.commit(next).await?;
         Ok(AdmissionOutcome::Inserted(count))
     }
-    async fn claim(&mut self, key: EventKey, id: RequestId) -> Result<ClaimOutcome, OwnerError> {
+    async fn claim(
+        &mut self,
+        key: SourceEventIdentity,
+        id: RequestId,
+    ) -> Result<ClaimOutcome, OwnerError> {
         let index = self.event_index(&key)?;
         self.require_access(&self.state.events[index].observation)
             .await?;
@@ -1013,7 +1015,7 @@ impl Owner {
     }
     async fn settle(
         &mut self,
-        key: EventKey,
+        key: SourceEventIdentity,
         token: GrantToken,
         id: RequestId,
         kind: Settlement,
@@ -1072,7 +1074,11 @@ impl Owner {
         }
         self.commit(next).await
     }
-    async fn replay(&mut self, key: EventKey, id: RequestId) -> Result<ReplayOutcome, OwnerError> {
+    async fn replay(
+        &mut self,
+        key: SourceEventIdentity,
+        id: RequestId,
+    ) -> Result<ReplayOutcome, OwnerError> {
         let index = self.event_index(&key)?;
         self.require_access(&self.state.events[index].observation)
             .await?;
