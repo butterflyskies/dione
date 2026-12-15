@@ -110,6 +110,38 @@ pub struct AdmissionPolicy {
     pub channels: BTreeMap<String, ChannelPolicy>,
 }
 
+/// Why a connector service URL fails Dione's service-origin rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceOriginRefusal {
+    /// Not a bare `https` origin on port 443.
+    Invalid,
+    /// A bare `https` origin whose host the policy does not allow.
+    HostDenied,
+}
+
+impl AdmissionPolicy {
+    /// The one service-origin rule for ingress and for stored reply authority.
+    pub(crate) fn check_service_origin(&self, url: &Url) -> Result<(), ServiceOriginRefusal> {
+        if url.scheme() != "https"
+            || url.cannot_be_a_base()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.port_or_known_default() != Some(443)
+        {
+            return Err(ServiceOriginRefusal::Invalid);
+        }
+        if url
+            .host_str()
+            .is_none_or(|host| !self.allowed_service_hosts.contains(host))
+        {
+            return Err(ServiceOriginRefusal::HostDenied);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 /// Whether a channel requires an endorsement on its connector signing key.
 pub struct ChannelPolicy {
@@ -524,26 +556,14 @@ pub(crate) fn authenticate_activity(
     let service_url = Url::parse(&activity.service_url).map_err(|source| ProbeError {
         kind: ProbeErrorKind::ServiceUrl(source),
     })?;
-    if service_url.scheme() != "https"
-        || service_url.cannot_be_a_base()
-        || !service_url.username().is_empty()
-        || service_url.password().is_some()
-        || service_url.query().is_some()
-        || service_url.fragment().is_some()
-        || service_url.port_or_known_default() != Some(443)
-    {
-        return Err(ProbeError {
-            kind: ProbeErrorKind::InvalidServiceUrl,
-        });
-    }
-    if service_url
-        .host_str()
-        .is_none_or(|host| !policy.allowed_service_hosts.contains(host))
-    {
-        return Err(ProbeError {
-            kind: ProbeErrorKind::ServiceHostDenied,
-        });
-    }
+    policy
+        .check_service_origin(&service_url)
+        .map_err(|refusal| ProbeError {
+            kind: match refusal {
+                ServiceOriginRefusal::Invalid => ProbeErrorKind::InvalidServiceUrl,
+                ServiceOriginRefusal::HostDenied => ProbeErrorKind::ServiceHostDenied,
+            },
+        })?;
     let conversation_id =
         ConversationId::parse(activity.conversation.id).map_err(|source| ProbeError {
             kind: ProbeErrorKind::Identity(source),

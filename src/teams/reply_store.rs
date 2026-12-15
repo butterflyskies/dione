@@ -115,17 +115,7 @@ impl SealedReplyAuthority {
         let url = Url::parse(&self.service_url).map_err(|source| ReplyStoreError {
             kind: ReplyStoreErrorKind::ServiceUrl(source),
         })?;
-        if url.scheme() != "https"
-            || url.cannot_be_a_base()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.port_or_known_default() != Some(443)
-            || url
-                .host_str()
-                .is_none_or(|host| !policy.allowed_service_hosts.contains(host))
-        {
+        if policy.check_service_origin(&url).is_err() {
             return Err(ReplyStoreError {
                 kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::ServiceOriginDenied),
             });

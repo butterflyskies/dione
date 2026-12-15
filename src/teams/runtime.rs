@@ -23,50 +23,23 @@ use axum::{
     response::IntoResponse,
     routing::post,
 };
-use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{future::Future, pin::Pin, sync::Arc};
 use thiserror::Error;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-const DEFAULT_PENDING_LIMIT: usize = 256;
-const REPLY_HANDLE_TTL: Duration = Duration::from_secs(15 * 60);
-
-struct PendingReply {
-    envelope: AuthenticatedTeamsEnvelope,
-    expires_at: Instant,
-}
+const REPLY_HANDLE_TTL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 #[derive(Clone)]
 /// Owns authenticated Teams ingress, resident notification, and single-use reply authority.
 pub struct TeamsResidentBridge<P> {
     edge: Arc<TeamsEdge<P>>,
     inbox: Inbox,
-    pending: Arc<Mutex<HashMap<ReplyHandle, PendingReply>>>,
-    pending_limit: usize,
-    durable: Option<AsyncTeamsReplyStore>,
+    store: AsyncTeamsReplyStore,
     admission: Arc<tokio::sync::Mutex<()>>,
     reply_tasks: TaskTracker,
 }
 
 impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
-    /// Construct an in-memory bridge for resident delivery.
-    pub(crate) fn new(edge: TeamsEdge<P>, inbox: Inbox) -> Self {
-        Self {
-            edge: Arc::new(edge),
-            inbox,
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            pending_limit: DEFAULT_PENDING_LIMIT,
-            durable: None,
-            admission: Arc::new(tokio::sync::Mutex::new(())),
-            reply_tasks: TaskTracker::new(),
-        }
-    }
-
     /// Restore reply authority before accepting new resident notifications.
     pub(crate) async fn new_durable(
         edge: TeamsEdge<P>,
@@ -74,25 +47,18 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
         state_dir: &camino::Utf8Path,
     ) -> Result<Self, TeamsRuntimeError> {
         let store = AsyncTeamsReplyStore::load(state_dir, edge.admission_policy().clone()).await?;
-        let mut bridge = Self::new(edge, inbox);
-        bridge.durable = Some(store);
-        Ok(bridge)
+        Ok(Self {
+            edge: Arc::new(edge),
+            inbox,
+            store,
+            admission: Arc::new(tokio::sync::Mutex::new(())),
+            reply_tasks: TaskTracker::new(),
+        })
     }
 
     #[cfg(test)]
     pub(super) fn authority_store_for_test(&self) -> AsyncTeamsReplyStore {
-        self.durable.as_ref().expect("durable test bridge").clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn poison_pending_for_test(&self) {
-        let pending = self.pending.clone();
-        let result = std::thread::spawn(move || {
-            let _guard = pending.lock().expect("test registry starts healthy");
-            panic!("deliberately poison reply registry");
-        })
-        .join();
-        assert!(result.is_err(), "test thread must poison the registry");
+        self.store.clone()
     }
 
     /// Authenticate a Teams Activity, retain its sealed reply authority, and
@@ -115,111 +81,68 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
             key.conversation_id.clone(),
             key.activity_id.clone(),
         );
-        if let Some(store) = &self.durable {
-            let now = chrono::Utc::now();
-            let existing = store.find_handle(key.clone(), now).await?;
-            let created = existing.is_none();
-            let handle = existing.unwrap_or_else(ReplyHandle::generate);
-            // Build the event first, so a refused shape mints no authority.
-            let event = resident_event(&envelope, &handle, provider_key, &Timestamp::now())?;
-            if created {
-                let authority = SealedReplyAuthority::seal(
-                    &envelope,
-                    &self.edge.admission_policy().app_id,
-                    now + chrono::TimeDelta::minutes(15),
-                );
-                match store.insert(handle.clone(), authority, now).await? {
-                    StoreReceipt::Persisted(()) => {}
-                    StoreReceipt::VisibleDurabilityUncertain((), error) => {
-                        return Err(TeamsRuntimeError {
-                            kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
-                                operation: ReplyAuthorityOperation::Mint,
-                                source: error,
-                            },
-                        });
-                    }
+        let now = chrono::Utc::now();
+        let existing = self.store.find_handle(key.clone(), now).await?;
+        let created = existing.is_none();
+        let handle = existing.unwrap_or_else(ReplyHandle::generate);
+        // Build the event first, so a refused shape mints no authority.
+        let event = resident_event(&envelope, &handle, provider_key, &Timestamp::now())?;
+        if created {
+            let authority = SealedReplyAuthority::seal(
+                &envelope,
+                &self.edge.admission_policy().app_id,
+                now + REPLY_HANDLE_TTL,
+            );
+            match self.store.insert(handle.clone(), authority, now).await? {
+                StoreReceipt::Persisted(()) => {}
+                StoreReceipt::VisibleDurabilityUncertain((), error) => {
+                    return Err(TeamsRuntimeError {
+                        kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
+                            operation: ReplyAuthorityOperation::Mint,
+                            source: error,
+                        },
+                    });
                 }
             }
-            return match self.inbox.admit(event).await {
-                Ok(admission) => {
-                    if !admission_inserted(admission)? && created {
-                        match store.discard(handle.clone(), now).await? {
-                            StoreReceipt::Persisted(()) => {}
-                            StoreReceipt::VisibleDurabilityUncertain((), error) => {
-                                return Err(TeamsRuntimeError {
-                                    kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
-                                        operation: ReplyAuthorityOperation::Discard,
-                                        source: error,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                Err(error) => {
-                    if created {
-                        let cleanup = match store.discard(handle.clone(), now).await {
-                            Ok(StoreReceipt::Persisted(())) => None,
-                            Ok(StoreReceipt::VisibleDurabilityUncertain((), source)) => {
-                                Some(AuthorityCleanupError {
-                                    kind: AuthorityCleanupErrorKind::CommittedDurabilityUncertain(
-                                        source,
-                                    ),
-                                })
-                            }
-                            Err(source) => Some(AuthorityCleanupError {
-                                kind: AuthorityCleanupErrorKind::Rejected(source),
-                            }),
-                        };
-                        if let Some(cleanup) = cleanup {
+        }
+        match self.inbox.admit(event).await {
+            Ok(admission) => {
+                if !admission_inserted(admission)? && created {
+                    match self.store.discard(handle.clone(), now).await? {
+                        StoreReceipt::Persisted(()) => {}
+                        StoreReceipt::VisibleDurabilityUncertain((), error) => {
                             return Err(TeamsRuntimeError {
-                                kind: TeamsRuntimeErrorKind::AdmissionCleanup {
-                                    delivery: error,
-                                    cleanup,
+                                kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
+                                    operation: ReplyAuthorityOperation::Discard,
+                                    source: error,
                                 },
                             });
                         }
                     }
-                    Err(TeamsRuntimeError {
-                        kind: TeamsRuntimeErrorKind::Resident(error),
-                    })
-                }
-            };
-        }
-        let handle = ReplyHandle::generate();
-        let event = resident_event(&envelope, &handle, provider_key, &Timestamp::now())?;
-        {
-            let mut pending = self.pending_replies()?;
-            pending.retain(|_, reply| reply.expires_at > Instant::now());
-            if pending.len() >= self.pending_limit {
-                return Err(TeamsRuntimeError {
-                    kind: TeamsRuntimeErrorKind::ReplyRegistryFull,
-                });
-            }
-            pending.insert(
-                handle.clone(),
-                PendingReply {
-                    envelope,
-                    expires_at: Instant::now() + REPLY_HANDLE_TTL,
-                },
-            );
-        }
-        match self.inbox.admit(event).await {
-            Ok(admission) => {
-                if !admission_inserted(admission)? {
-                    self.pending_replies()?.remove(&handle);
                 }
                 Ok(())
             }
             Err(error) => {
-                match self.pending_replies() {
-                    Ok(mut pending) => {
-                        pending.remove(&handle);
-                    }
-                    Err(_) => {
+                if created {
+                    let cleanup = match self.store.discard(handle.clone(), now).await {
+                        Ok(StoreReceipt::Persisted(())) => None,
+                        Ok(StoreReceipt::VisibleDurabilityUncertain((), source)) => {
+                            Some(AuthorityCleanupError {
+                                kind: AuthorityCleanupErrorKind::CommittedDurabilityUncertain(
+                                    source,
+                                ),
+                            })
+                        }
+                        Err(source) => Some(AuthorityCleanupError {
+                            kind: AuthorityCleanupErrorKind::Rejected(source),
+                        }),
+                    };
+                    if let Some(cleanup) = cleanup {
                         return Err(TeamsRuntimeError {
-                            kind: TeamsRuntimeErrorKind::AdmissionRegistryCleanup(error),
+                            kind: TeamsRuntimeErrorKind::AdmissionCleanup {
+                                delivery: error,
+                                cleanup,
+                            },
                         });
                     }
                 }
@@ -236,82 +159,41 @@ impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
         handle: &ReplyHandle,
         text: &str,
     ) -> Result<LiveReplyReceipt, TeamsRuntimeError> {
-        if let Some(store) = &self.durable {
-            let authority = store.get(handle.to_owned(), chrono::Utc::now()).await?;
-            let envelope = authority.open(self.edge.admission_policy())?;
-            let prepared = self.edge.prepare_reply(&envelope, text).await?;
-            let store = store.clone();
-            let edge = self.edge.clone();
-            let handle = handle.to_owned();
-            let task = self.reply_tasks.spawn(async move {
-                let result = async {
-                    match store.take(handle, chrono::Utc::now()).await? {
-                        StoreReceipt::Persisted(_) => {}
-                        StoreReceipt::VisibleDurabilityUncertain(_, error) => {
-                            return Err(TeamsRuntimeError {
-                                kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
-                                    operation: ReplyAuthorityOperation::Consume,
-                                    source: error,
-                                },
-                            });
-                        }
-                    }
-                    edge.send_prepared_reply(prepared)
-                        .await
-                        .map_err(|source| TeamsRuntimeError {
-                            kind: TeamsRuntimeErrorKind::ReplyOutcomeUncertain(source),
-                        })
-                }
-                .await;
-                if let Err(error) = &result {
-                    tracing::error!(%error, "Teams owned reply task failed");
-                }
-                result
-            });
-            return settle_reply(task).await;
-        }
-        let envelope = {
-            let mut replies = self.pending_replies()?;
-            replies.retain(|_, reply| reply.expires_at > Instant::now());
-            replies
-                .get(handle)
-                .ok_or(TeamsRuntimeError {
-                    kind: TeamsRuntimeErrorKind::UnknownReplyHandle,
-                })?
-                .envelope
-                .clone()
-        };
+        let authority = self
+            .store
+            .get(handle.to_owned(), chrono::Utc::now())
+            .await?;
+        let envelope = authority.open(self.edge.admission_policy())?;
         let prepared = self.edge.prepare_reply(&envelope, text).await?;
-        {
-            let mut replies = self.pending_replies()?;
-            replies.retain(|_, reply| reply.expires_at > Instant::now());
-            replies.remove(handle).ok_or(TeamsRuntimeError {
-                kind: TeamsRuntimeErrorKind::UnknownReplyHandle,
-            })?;
-        }
+        let store = self.store.clone();
         let edge = self.edge.clone();
+        let handle = handle.to_owned();
         let task = self.reply_tasks.spawn(async move {
-            let result =
+            let result = async {
+                match store.take(handle, chrono::Utc::now()).await? {
+                    StoreReceipt::Persisted(_) => {}
+                    StoreReceipt::VisibleDurabilityUncertain(_, error) => {
+                        return Err(TeamsRuntimeError {
+                            kind: TeamsRuntimeErrorKind::AuthorityCommittedUncertain {
+                                operation: ReplyAuthorityOperation::Consume,
+                                source: error,
+                            },
+                        });
+                    }
+                }
                 edge.send_prepared_reply(prepared)
                     .await
                     .map_err(|source| TeamsRuntimeError {
                         kind: TeamsRuntimeErrorKind::ReplyOutcomeUncertain(source),
-                    });
+                    })
+            }
+            .await;
             if let Err(error) = &result {
                 tracing::error!(%error, "Teams owned reply task failed");
             }
             result
         });
         settle_reply(task).await
-    }
-
-    fn pending_replies(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, HashMap<ReplyHandle, PendingReply>>, TeamsRuntimeError>
-    {
-        self.pending.lock().map_err(|_| TeamsRuntimeError {
-            kind: TeamsRuntimeErrorKind::RegistryPoisoned,
-        })
     }
 
     /// Wait for sends that already consumed a reply handle, including sends
@@ -566,9 +448,6 @@ pub enum TeamsRuntimeErrorKind {
         #[source]
         source: std::io::Error,
     },
-    /// Delivery was rejected and cleanup could not lock the poisoned registry.
-    #[error("resident delivery rejected and registry cleanup lock poisoned")]
-    AdmissionRegistryCleanup(#[source] InboxError),
     /// The durable authority registry reached capacity.
     #[error("teams reply registry is full")]
     StoreCapacity(#[source] ReplyStoreError),
@@ -584,9 +463,6 @@ pub enum TeamsRuntimeErrorKind {
         /// The independent failure while removing unused authority.
         cleanup: AuthorityCleanupError,
     },
-    /// The in-memory authority registry was poisoned.
-    #[error("reply registry lock poisoned")]
-    RegistryPoisoned,
     /// Platform authentication, preparation, or reply delivery failed.
     #[error(transparent)]
     Edge(#[from] TeamsEdgeError),
@@ -596,9 +472,6 @@ pub enum TeamsRuntimeErrorKind {
     /// Teams reply task failed.
     #[error("teams reply task failed")]
     ReplyTask(#[source] tokio::task::JoinError),
-    /// Teams reply registry is full.
-    #[error("teams reply registry is full")]
-    ReplyRegistryFull,
     /// Teams reply handle is unknown or already consumed.
     #[error("teams reply handle is unknown or already consumed")]
     UnknownReplyHandle,
@@ -665,7 +538,10 @@ mod tests {
     use std::{
         collections::BTreeSet,
         io::{self, Write},
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
     use tempfile::TempDir;
@@ -752,29 +628,102 @@ mod tests {
         assert!(!log.contains("private-error-sentinel"), "{log}");
     }
 
-    struct RecordedDelivery(Arc<AtomicUsize>);
+    /// Records the reply handle of each admitted event.
+    struct RecordedDelivery(Arc<Mutex<Vec<ReplyHandle>>>);
 
     impl crate::delivery::ResidentInbox for RecordedDelivery {
         fn admit(
             &self,
-            _event: InboxEvent,
+            event: InboxEvent,
             _deliver_after: Option<chrono::DateTime<chrono::Utc>>,
         ) -> futures_util::future::BoxFuture<'_, Result<Admission, InboxError>> {
-            Box::pin(async {
-                self.0.fetch_add(1, Ordering::SeqCst);
+            let handle = event.meta().iter().find_map(|(key, value)| match value {
+                MetaValue::Text(handle) if key == "reply_handle" => {
+                    Some(ReplyHandle::parse(handle).unwrap())
+                }
+                _ => None,
+            });
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(handle.expect("event carries a reply handle"));
                 Ok(Admission::Committed)
             })
         }
     }
 
+    fn utf8_dir(dir: &TempDir) -> camino::Utf8PathBuf {
+        camino::Utf8PathBuf::from_path_buf(dir.path().to_owned()).expect("UTF-8 state path")
+    }
+
+    /// Retains reply authority for the conversation the retry tests' policy admits.
+    async fn insert_test_authority<P: BotTokenProvider + 'static>(
+        bridge: &TeamsResidentBridge<P>,
+    ) -> ReplyHandle {
+        let handle = ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap();
+        let envelope = AuthenticatedTeamsEnvelope {
+            reference: AuthenticatedConversationReference {
+                service_url: "https://connector.test/".parse().unwrap(),
+                channel_id: "msteams".to_owned(),
+                conversation_id: "conversation".parse().unwrap(),
+                incoming_activity_id: "activity".parse().unwrap(),
+                bot_id: "bot".parse().unwrap(),
+                sender_id: "sender".parse().unwrap(),
+                dione_authorized_tenant_id: "tenant".parse().unwrap(),
+            },
+            text: "hello".to_owned(),
+        };
+        let now = chrono::Utc::now();
+        let receipt = bridge
+            .store
+            .insert(
+                handle.clone(),
+                SealedReplyAuthority::seal(
+                    &envelope,
+                    &"app".parse().unwrap(),
+                    now + REPLY_HANDLE_TTL,
+                ),
+                now,
+            )
+            .await
+            .expect("persist handle");
+        assert!(matches!(receipt, StoreReceipt::Persisted(())));
+        handle
+    }
+
+    /// The policy the retry tests' authority satisfies.
+    fn retry_test_policy() -> AdmissionPolicy {
+        let mut policy = AdmissionPolicy {
+            app_id: "app".parse().unwrap(),
+            tenant_id: "tenant".parse().unwrap(),
+            allowed_conversations: BTreeSet::from(["conversation".parse().unwrap()]),
+            allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
+            channels: Default::default(),
+        };
+        policy.channels.insert(
+            "msteams".to_owned(),
+            crate::teams::ChannelPolicy {
+                requires_key_endorsement: true,
+            },
+        );
+        policy
+    }
+
     #[tokio::test]
     async fn http_ingress_logs_rejections_without_changing_scoped_admission() {
         let fixture = crate::teams::edge::tests::ConnectorFixture::start().await;
-        let deliveries = Arc::new(AtomicUsize::new(0));
-        let bridge = Arc::new(TeamsResidentBridge::new(
-            fixture.edge.clone(),
-            Inbox::new(RecordedDelivery(deliveries.clone())),
-        ));
+        let state = TempDir::new().expect("create state directory");
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let bridge = Arc::new(
+            TeamsResidentBridge::new_durable(
+                fixture.edge.clone(),
+                Inbox::new(RecordedDelivery(deliveries.clone())),
+                &utf8_dir(&state),
+            )
+            .await
+            .expect("load durable bridge"),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -846,8 +795,7 @@ mod tests {
         ] {
             assert!(!captured.contains(private), "{captured}");
         }
-        assert!(bridge.pending.lock().unwrap().is_empty());
-        assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+        assert!(deliveries.lock().unwrap().is_empty());
         assert_eq!(fixture.token_requests(), 0);
         assert!(fixture.replies().is_empty());
 
@@ -859,17 +807,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
-        assert_eq!(bridge.pending.lock().unwrap().len(), 1);
         assert_eq!(fixture.token_requests(), 0);
-        let handle = bridge
-            .pending
-            .lock()
-            .unwrap()
-            .keys()
-            .next()
-            .unwrap()
-            .clone();
+        let handle = {
+            let deliveries = deliveries.lock().unwrap();
+            assert_eq!(deliveries.len(), 1);
+            deliveries[0].clone()
+        };
         let receipt = bridge.reply(&handle, "accepted reply").await.unwrap();
         assert_eq!(receipt.incoming_activity_id.as_str(), "accepted-activity");
         assert_eq!(
@@ -891,9 +834,9 @@ mod tests {
     #[test]
     fn teams_error_display_fragments_start_lowercase() {
         assert_eq!(
-            TeamsRuntimeError {
-                kind: TeamsRuntimeErrorKind::ReplyRegistryFull
-            }
+            TeamsRuntimeError::from(ReplyStoreError {
+                kind: crate::teams::ReplyStoreErrorKind::Full
+            })
             .to_string(),
             "teams reply registry is full"
         );
@@ -1038,37 +981,15 @@ mod tests {
                 started: started.clone(),
                 release: release.clone(),
             },
-            AdmissionPolicy {
-                app_id: "app".parse().unwrap(),
-                tenant_id: "tenant".parse().unwrap(),
-                allowed_conversations: BTreeSet::from(["conversation".parse().unwrap()]),
-                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
-                channels: Default::default(),
-            },
+            retry_test_policy(),
         )
         .expect("construct edge");
-        let bridge = Arc::new(TeamsResidentBridge::new(
-            edge,
-            crate::delivery::Inbox::new(queue),
-        ));
-        bridge.pending.lock().expect("Teams reply registry").insert(
-            ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
-            PendingReply {
-                envelope: AuthenticatedTeamsEnvelope {
-                    reference: AuthenticatedConversationReference {
-                        service_url: "https://connector.test/".parse().unwrap(),
-                        channel_id: "msteams".to_owned(),
-                        conversation_id: "conversation".parse().unwrap(),
-                        incoming_activity_id: "activity".parse().unwrap(),
-                        bot_id: "bot".parse().unwrap(),
-                        sender_id: "sender".parse().unwrap(),
-                        dione_authorized_tenant_id: "tenant".parse().unwrap(),
-                    },
-                    text: "hello".to_owned(),
-                },
-                expires_at: Instant::now() + REPLY_HANDLE_TTL,
-            },
+        let bridge = Arc::new(
+            TeamsResidentBridge::new_durable(edge, crate::delivery::Inbox::new(queue), &queue_path)
+                .await
+                .expect("load durable bridge"),
         );
+        insert_test_authority(&bridge).await;
 
         let in_flight = tokio::spawn({
             let bridge = bridge.clone();
@@ -1121,34 +1042,14 @@ mod tests {
         let edge = TeamsEdge::new(
             reqwest::Client::new(),
             FailingTokenProvider(attempts.clone()),
-            AdmissionPolicy {
-                app_id: "app".parse().unwrap(),
-                tenant_id: "tenant".parse().unwrap(),
-                allowed_conversations: BTreeSet::from(["conversation".parse().unwrap()]),
-                allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
-                channels: Default::default(),
-            },
+            retry_test_policy(),
         )
         .expect("construct edge");
-        let bridge = TeamsResidentBridge::new(edge, crate::delivery::Inbox::new(queue));
-        bridge.pending.lock().expect("Teams reply registry").insert(
-            ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
-            PendingReply {
-                envelope: AuthenticatedTeamsEnvelope {
-                    reference: AuthenticatedConversationReference {
-                        service_url: "https://connector.test/".parse().unwrap(),
-                        channel_id: "msteams".to_owned(),
-                        conversation_id: "conversation".parse().unwrap(),
-                        incoming_activity_id: "activity".parse().unwrap(),
-                        bot_id: "bot".parse().unwrap(),
-                        sender_id: "sender".parse().unwrap(),
-                        dione_authorized_tenant_id: "tenant".parse().unwrap(),
-                    },
-                    text: "hello".to_owned(),
-                },
-                expires_at: Instant::now() + REPLY_HANDLE_TTL,
-            },
-        );
+        let bridge =
+            TeamsResidentBridge::new_durable(edge, crate::delivery::Inbox::new(queue), &queue_path)
+                .await
+                .expect("load durable bridge");
+        insert_test_authority(&bridge).await;
 
         assert!(matches!(
             bridge
@@ -1240,15 +1141,13 @@ mod tests {
         .await
         .expect("load durable bridge");
         let receipt = bridge
-            .durable
-            .as_ref()
-            .expect("durable store")
+            .store
             .insert(
                 handle.clone(),
                 SealedReplyAuthority::seal(
                     &envelope,
                     &"app".parse().unwrap(),
-                    now + chrono::TimeDelta::minutes(15),
+                    now + REPLY_HANDLE_TTL,
                 ),
                 now,
             )
@@ -1310,10 +1209,15 @@ mod tests {
         .expect("construct edge");
         let lifecycle = CancellationToken::new();
         let error = run_listener(
-            Arc::new(TeamsResidentBridge::new(
-                edge,
-                crate::delivery::Inbox::new(queue),
-            )),
+            Arc::new(
+                TeamsResidentBridge::new_durable(
+                    edge,
+                    crate::delivery::Inbox::new(queue),
+                    &queue_path,
+                )
+                .await
+                .expect("load durable bridge"),
+            ),
             listen,
             lifecycle.clone(),
         )
@@ -1356,10 +1260,15 @@ mod tests {
         let lifecycle = CancellationToken::new();
         let task_lifecycle = lifecycle.clone();
         let mut listener = tokio::spawn(run_listener(
-            Arc::new(TeamsResidentBridge::new(
-                edge,
-                crate::delivery::Inbox::new(queue),
-            )),
+            Arc::new(
+                TeamsResidentBridge::new_durable(
+                    edge,
+                    crate::delivery::Inbox::new(queue),
+                    &queue_path,
+                )
+                .await
+                .expect("load durable bridge"),
+            ),
             listen,
             task_lifecycle,
         ));

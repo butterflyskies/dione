@@ -621,7 +621,6 @@ pub(crate) mod tests {
         let fixture = connector_fixture.state.clone();
         let edge = connector_fixture.edge.clone();
         let edge_for_legacy = edge.clone();
-        let edge_for_poison = edge.clone();
         let edge_for_failures = edge.clone();
         let authorization = signed_authorization("https://connector.test/");
 
@@ -1047,47 +1046,6 @@ pub(crate) mod tests {
             recovered_event.event["params"]["meta"]["message_id"],
             "legacy/activity"
         );
-
-        let poisoned = crate::teams::runtime::TeamsResidentBridge::new(
-            edge_for_poison,
-            crate::delivery::Inbox::new(queue.clone()),
-        );
-        poisoned.poison_pending_for_test();
-        let token_count = fixture.token_forms.lock().expect("token forms lock").len();
-        let reply_error = poisoned
-            .reply(
-                &crate::teams::ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000099")
-                    .unwrap(),
-                "reply",
-            )
-            .await
-            .expect_err("poisoned registry must return a tool error");
-        assert!(matches!(
-            reply_error,
-            crate::teams::runtime::TeamsRuntimeError {
-                kind: crate::teams::TeamsRuntimeErrorKind::RegistryPoisoned
-            }
-        ));
-        assert_eq!(
-            fixture.token_forms.lock().expect("token forms lock").len(),
-            token_count,
-            "registry poison must fail before token acquisition"
-        );
-        let queued_before = queue.status().await.queued;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "authorization",
-            authorization.parse().expect("signed Authorization header"),
-        );
-        let response = crate::teams::runtime::messages(
-            State(Arc::new(poisoned)),
-            headers,
-            Bytes::from(activity_with_id(TENANT_ID, "poisoned/activity")),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(queue.status().await.queued, queued_before);
 
         consumer.acknowledge(&second.delivery_token).await.unwrap();
         bridge
