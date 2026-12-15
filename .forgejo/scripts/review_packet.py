@@ -171,7 +171,9 @@ class Forge:
         for line in headers_raw.decode("utf-8", errors="replace").splitlines():
             if line.startswith("HTTP/"):
                 parts = line.split()
-                status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                if len(parts) < 2 or not re.fullmatch(r"[0-9]{3}", parts[1]):
+                    raise PacketError("malformed-http-status")
+                status = int(parts[1])
                 headers = {}
             elif ":" in line:
                 key, value = line.split(":", 1)
@@ -214,8 +216,10 @@ class Forge:
                 else:
                     batch = value
                     count_text = headers.get("x-total-count", "")
-                    if not count_text.isdecimal():
+                    if not count_text:
                         raise PacketError("list-total-unavailable")
+                    if not re.fullmatch(r"[0-9]{1,12}", count_text):
+                        raise PacketError("malformed-list-total")
                     count = int(count_text)
                 if total is not None and count != total:
                     raise PacketError("list-total-changed")

@@ -285,6 +285,18 @@ class PacketTests(unittest.TestCase):
                 with self.assertRaisesRegex(packet.PacketError, reason):
                     forge.get("")
 
+    def test_malformed_numeric_headers_stay_controlled_and_distinct_from_empty(self):
+        forge = packet.Forge(REPO, 7)
+        for invalid in ("9" * 5000, "²"):
+            with self.subTest(header="status", value_length=len(invalid)), patch.object(
+                    packet, "command", return_value=(b"{}", f"HTTP/1.1 {invalid} Bad\n".encode())):
+                with self.assertRaisesRegex(packet.PacketError, "malformed-http-status"):
+                    forge.get("")
+            fake = FakeForge()
+            fake.get = lambda _: ([], {"x-total-count": invalid})
+            result = fake.pages("reviews", HEAD, packet.review_entry)
+            self.assertEqual(("malformed", "malformed-list-total"), (result["state"], result["reason"]))
+
     def test_subprocess_timeout_and_pipe_size_are_bounded(self):
         with self.assertRaisesRegex(packet.PacketError, "request-timeout"):
             packet.command([sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.02)
