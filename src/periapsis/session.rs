@@ -80,7 +80,8 @@ pub(crate) enum Input {
     BadFrame(String),
     /// The inbox took the last `heard` event, durably or not.
     Admitted,
-    /// The inbox refused the last `heard` event.
+    /// The inbox refused the last `heard` event, or already held it and so
+    /// stored no reply handle the seat could answer with.
     AdmitRefused,
     /// A `periapsis_say` call.
     Say {
@@ -146,8 +147,8 @@ pub enum SayRefusal {
     /// An earlier call already answered the turn.
     #[error("the turn was already answered")]
     AlreadyAnswered,
-    /// The turn closed, by `interrupt`, `played`, `end` or an unavailable
-    /// seat, before it was answered.
+    /// The turn closed, by `interrupt`, `played`, `end`, an unavailable seat
+    /// or a `heard` the inbox already held, before it was answered.
     #[error("the turn closed before it was answered")]
     TurnClosed,
     /// No body is connected.
@@ -163,7 +164,8 @@ enum Reply {
     Pending,
     Said,
     TimedOut,
-    /// The inbox refused the event; the bridge was told `away`.
+    /// The inbox refused the event or already held it; the bridge was told
+    /// `away`.
     Away,
 }
 

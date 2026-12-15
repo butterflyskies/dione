@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.93.0-ci-selected-job-wait.1]
+## [0.93.0]
 
 ### Added
 
@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   setup; an optional validated startup-only `[ci]` TOML table enables it. Without
   that table no listener, CI tools, or wait-store effects occur. Credentials stay
   in the environment.
+
+## [0.92.2]
+
+### Fixed
+
+- Periapsis: a `heard` the inbox already holds (same body, conversation and
+  turn) is answered `state away` and `done` at once. The voice contract never
+  resends a turn, so only a misbehaving bridge produces this, and Dione now
+  logs it as a warning. Before, the inbox stored nothing new, so the seat
+  never saw the fresh reply handle and the person waited a whole turn
+  timeout. The wire contract is unchanged (#1030).
 
 ## [0.92.1]
 
