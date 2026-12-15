@@ -6,12 +6,12 @@ use super::{
     verify_message_target,
 };
 use crate::{
-    contradictionary::{Action, DiaryRecord, append_diary_record},
+    contradictionary::{Action, DiaryRecord},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     core::{
         ConversationId, ConversationRef, MessageRef, ModuleInstanceId, ModuleSlotId, ProviderId,
     },
-    no_rly::judge::{OutboundJudge, Verdict},
+    no_rly::judge::Verdict,
     rook::{
         CanonicalPublication, DispatchOutcome, MentionPolicy, PreparedPublication,
         PublicationCapabilities, PublicationDispatch, PublicationProvider, PublicationReceipt,
@@ -207,11 +207,12 @@ impl DiscordPublicationProvider {
         if let Some(judge) = &ctx.config.contradictionary
             && let Verdict::Bounce(reason) = judge.judge(&prepared.text)
         {
-            write_diary(
-                ctx.state_dir.clone(),
-                vec![DiaryRecord::held_now(&reason.to_string(), &prepared.text)],
-            )
-            .await;
+            ctx.consent()
+                .record(vec![DiaryRecord::held_now(
+                    &reason.to_string(),
+                    &prepared.text,
+                )])
+                .await;
             return Err(PublicationRejection::Policy);
         }
         let consent = ctx.consent();
@@ -363,11 +364,10 @@ impl DiscordPublicationProvider {
                         {
                             coordinator.done(reference, &id.get().to_string()).await;
                         }
-                        write_diary(
-                            current.state_dir,
-                            payload.diary.into_iter().map(DiaryRecord::from).collect(),
-                        )
-                        .await;
+                        current
+                            .consent()
+                            .record(payload.diary.into_iter().map(DiaryRecord::from).collect())
+                            .await;
                     }),
                 )
             }
@@ -543,22 +543,6 @@ impl From<DiaryEntry> for DiaryRecord {
             matched: record.matched,
             replacement: record.replacement,
         }
-    }
-}
-async fn write_diary(directory: camino::Utf8PathBuf, records: Vec<DiaryRecord>) {
-    if records.is_empty() {
-        return;
-    }
-    if let Err(error) = tokio::task::spawn_blocking(move || {
-        for record in records {
-            if let Err(error) = append_diary_record(directory.as_std_path(), &record) {
-                tracing::warn!(%error, "rook publication diary append failed");
-            }
-        }
-    })
-    .await
-    {
-        tracing::warn!(%error, "rook publication diary worker failed");
     }
 }
 

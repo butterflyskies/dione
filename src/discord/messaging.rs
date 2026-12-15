@@ -21,13 +21,13 @@ use crate::{
             ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
             Released, Rephrased, ReplyRequest,
         },
-        judge::{OutboundJudge, Verdict},
+        judge::Verdict,
         outbound::{Consent, Landed, due},
         queue::HoldHandle,
     },
     pre_send::{
-        ChannelType as HookChannelType, ConstructId, HookContext, HookDecision, HookName,
-        OutboundDestination, PreSendPipeline,
+        self, ChannelType as HookChannelType, ConstructId, Decided, HookContext, HookName,
+        OutboundDestination, PipelineError, PreSendPipeline,
     },
     state::State,
 };
@@ -388,11 +388,7 @@ impl MessagingCtx {
         no_rly: Arc<ConsentGate>,
         ingress_ledger: Arc<IngressLedger>,
     ) -> Self {
-        let pre_send_pipeline = config
-            .pre_send
-            .enabled
-            .then(crate::pre_send::installed_pipeline)
-            .flatten();
+        let pre_send_pipeline = pre_send::pipeline_for(&config);
         Self {
             author_id: config.pre_send_author_id,
             construct_id: config.pre_send_construct_id.clone(),
@@ -578,18 +574,13 @@ async fn prepare_outbound(
     } else {
         &disabled_handles
     };
-    let prepared_pipeline = match ctx.pre_send_pipeline.clone() {
-        Some(pipeline) => {
-            let no_rly = pipeline
-                .no_rly(draft.pre_send.bypasses)
-                .map_err(MessagingErrorKind::Pipeline)?;
-            Some((pipeline, no_rly))
-        }
-        None if !draft.pre_send.bypasses.is_empty() => {
-            return Err(MessagingErrorKind::HooksNotRegistered.into());
-        }
-        None => None,
-    };
+    let prepared_pipeline =
+        pre_send::bypass(ctx.pre_send_pipeline.clone(), draft.pre_send.bypasses).map_err(
+            |error| match error {
+                PipelineError::HooksNotRegistered => MessagingErrorKind::HooksNotRegistered,
+                error => MessagingErrorKind::Pipeline(error),
+            },
+        )?;
     if let OutboundDestination::Channel(channel_id) = draft.destination {
         check_outbound(ctx, channel_id).await?;
     }
@@ -611,7 +602,7 @@ async fn prepare_outbound(
     };
     let text = rewritten_text.as_deref().unwrap_or(draft.text);
     reject_raw_sentex_locators(text)?;
-    let Some((pipeline, no_rly)) = prepared_pipeline else {
+    let Some(pipeline) = prepared_pipeline else {
         return Ok(PreparedOutbound {
             destination: draft.destination,
             text: append_markers(text, sentex_handles, version),
@@ -659,58 +650,41 @@ async fn prepare_outbound(
         }
         hook_context = hook_context.with_metadata("sentex_transport", version.transport());
     }
-    let outcome =
-        match tokio::task::spawn_blocking(move || pipeline.run(&hook_context, &no_rly)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => return Err(MessagingErrorKind::Pipeline(error).into()),
-            Err(error) => {
-                return Err(MessagingErrorKind::PipelineTask(error).into());
-            }
-        };
-
-    for failure in outcome.sink_failures() {
-        tracing::warn!(
-            sink = failure.sink().as_str(),
-            error = failure.detail(),
-            "pre-send assessment sink degraded"
-        );
-    }
+    let decided = match tokio::task::spawn_blocking(move || pipeline.decide(&hook_context)).await {
+        Ok(Ok(decided)) => decided,
+        Ok(Err(error)) => return Err(MessagingErrorKind::Pipeline(error).into()),
+        Err(error) => {
+            return Err(MessagingErrorKind::PipelineTask(error).into());
+        }
+    };
 
     let mut destination = draft.destination;
     let mut reply_to = draft.reply_to;
-    match outcome.decision() {
-        HookDecision::Halt { reason } => {
-            let feedback: Vec<String> = outcome
-                .to_construct()
-                .as_slice()
-                .iter()
-                .map(|assessment| assessment.detail().to_owned())
-                .collect();
-            return Err(MessagingErrorKind::HookHalted {
-                reason: reason.clone(),
-                feedback,
-            }
-            .into());
+    let final_text = match decided {
+        Decided::Halted { reason, feedback } => {
+            return Err(MessagingErrorKind::HookHalted { reason, feedback }.into());
         }
-        HookDecision::Redirect { channel_id: target } => {
-            if let Some(error) = SurfacePolicy::for_surface(draft.pre_send.surface).redirect_error {
-                return Err(MessagingErrorKind::RedirectUnsupported(error).into());
+        Decided::Send { text, redirect } => {
+            if let Some(target) = redirect {
+                if let Some(error) =
+                    SurfacePolicy::for_surface(draft.pre_send.surface).redirect_error
+                {
+                    return Err(MessagingErrorKind::RedirectUnsupported(error).into());
+                }
+                check_outbound(ctx, target).await?;
+                if destination != OutboundDestination::Channel(target) {
+                    reply_to = None;
+                }
+                destination = OutboundDestination::Channel(target);
             }
-            let target = *target;
-            check_outbound(ctx, target).await?;
-            if destination != OutboundDestination::Channel(target) {
-                reply_to = None;
-            }
-            destination = OutboundDestination::Channel(target);
+            text
         }
-        HookDecision::Continue | HookDecision::Rewrite { .. } => {}
-    }
+    };
 
-    let final_text = outcome.final_text().unwrap_or(text);
-    reject_raw_sentex_locators(final_text)?;
+    reject_raw_sentex_locators(&final_text)?;
     Ok(PreparedOutbound {
         destination,
-        text: append_markers(final_text, sentex_handles, version),
+        text: append_markers(&final_text, sentex_handles, version),
         reply_to,
         surface: draft.pre_send.surface,
         auto,
@@ -1115,7 +1089,8 @@ async fn deliver_prepared_text(
                 report_reply_done(ctx, channel_id, ref_id, failure.sent.first()).await;
             }
             ctx.consent()
-                .record(&due(failure.diary, Landed::PartAbandoned));
+                .record(due(failure.diary, Landed::PartAbandoned))
+                .await;
             Ok(ReplyOutcome::PartiallyDelivered(PartialReceipt {
                 sent: failure.sent,
                 cause: failure.cause,
@@ -1322,7 +1297,8 @@ async fn deliver_reply(
             );
         }
         ctx.consent()
-            .record(&due(pending_diary_records, Landed::All));
+            .record(due(pending_diary_records, Landed::All))
+            .await;
     }
 
     // ── Contradictionary post-send: self-react on celebrate hits ───
@@ -1873,9 +1849,8 @@ mod tests {
         contradictionary::{Action, Entry, MatchMode},
         mute_store::{GuildMute, MuteState, MuteStore},
         pre_send::{
-            Assessment, AuditSink, AuditTrail, ConstructFeedback, FeedbackSink, HookContext,
-            HookDecision, HookOutput, PipelineMode, PreSendHook, PreSendPipeline, SinkError,
-            SinkFailurePolicy,
+            Assessment, AuditTrail, ConstructFeedback, HookContext, HookDecision, HookOutput,
+            PipelineMode, PreSendHook, PreSendPipeline,
         },
         state::new_state,
     };
@@ -1907,10 +1882,6 @@ mod tests {
     struct MetadataRewriteHook(Arc<std::sync::Mutex<Option<HookContext>>>);
 
     struct RawSentexRewriteHook(&'static str);
-
-    struct ContextAuditSink(Arc<std::sync::Mutex<Option<HookContext>>>);
-
-    struct QuietFeedbackSink;
 
     struct CountingDecisionHook {
         decision: HookDecision,
@@ -1979,23 +1950,6 @@ mod tests {
                 ConstructFeedback::default(),
                 AuditTrail::default(),
             )
-        }
-    }
-
-    impl FeedbackSink for QuietFeedbackSink {
-        fn record(
-            &self,
-            _feedback: &ConstructFeedback,
-            _context: &HookContext,
-        ) -> Result<(), SinkError> {
-            Ok(())
-        }
-    }
-
-    impl AuditSink for ContextAuditSink {
-        fn record(&self, _trail: &AuditTrail, context: &HookContext) -> Result<(), SinkError> {
-            *self.0.lock().expect("audit context lock") = Some(context.clone());
-            Ok(())
         }
     }
 
@@ -3040,17 +2994,11 @@ mod tests {
             ),
         ] {
             let hook_context = Arc::new(std::sync::Mutex::new(None));
-            let audit_context = Arc::new(std::sync::Mutex::new(None));
             let pipeline = PreSendPipeline::new(vec![Box::new(MetadataRewriteHook(Arc::clone(
                 &hook_context,
             )))])
             .unwrap()
-            .with_mode(PipelineMode::Enforce)
-            .with_sinks(
-                Box::new(QuietFeedbackSink),
-                Box::new(ContextAuditSink(Arc::clone(&audit_context))),
-                SinkFailurePolicy::FailClosed,
-            );
+            .with_mode(PipelineMode::Enforce);
             let mut raw = Config::default();
             raw.delivery.evidence_markers_enabled = true;
             raw.delivery.evidence_marker_version = version;
@@ -3092,11 +3040,6 @@ mod tests {
             assert_eq!(hook_context.metadata("citation_locators"), Some(citation));
             assert_eq!(hook_context.metadata("sentex_transport"), Some(transport));
 
-            let audit_context = audit_context.lock().unwrap().clone().unwrap();
-            assert_eq!(audit_context.text(), "rewritten");
-            assert_eq!(audit_context.metadata("claim_locators"), Some(claim));
-            assert_eq!(audit_context.metadata("citation_locators"), Some(citation));
-            assert_eq!(audit_context.metadata("sentex_transport"), Some(transport));
             assert_eq!(prepared.text, suffix);
         }
     }

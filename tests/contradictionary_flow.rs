@@ -786,7 +786,7 @@ async fn reply_held_block_appends_diary() {
     let result = messaging::reply(
         &ctx,
         ChannelId::new(42),
-        "this is straightforward",
+        "this is straightforward: I find myself admiring prejection",
         None,
         dione::discord::messaging::ReplyPing::from_suppressed(false),
     )
@@ -795,6 +795,8 @@ async fn reply_held_block_appends_diary() {
     // The message was held, not sent.
     assert!(matches!(result.unwrap().outcome, ReplyOutcome::Held(_)));
 
+    // The log and celebrate hits describe text that never reached the room,
+    // so the hold records only itself.
     let records = read_diary(&state_dir);
     assert_eq!(records.len(), 1, "exactly one block line recorded");
     assert_eq!(records[0]["action"], "block");

@@ -29,11 +29,11 @@
 //! its TTL is dead even if the background sweep has not caught it yet.
 
 use crate::{
-    contradictionary::DiaryRecord,
+    contradictionary::{Contradictionary, DiaryRecord},
     discord::FenceContext,
     no_rly::{
         journal::{self, JournalHandle, Outcome},
-        judge::{OutboundJudge, RejectReason, Verdict},
+        judge::{RejectReason, Verdict},
         queue::{ClaimError, Held, HoldHandle, HoldQueue},
     },
     slack::{SlackReplyHandle, SlackTs, runtime::SlackReplyReceipt},
@@ -561,10 +561,10 @@ impl ConsentGate {
     /// the replacement as written ([`Replacement::written`]), so a release
     /// sends it verbatim; only a partial delivery, whose sent text is already
     /// in the room, keeps the remainder of the text that was sent.
-    pub async fn rephrase<'r, D: DeliverReply, J: OutboundJudge + ?Sized>(
+    pub async fn rephrase<'r, D: DeliverReply>(
         &self,
         deliver: &D,
-        judge: &J,
+        judge: Option<&Contradictionary>,
         handle: &HoldHandle,
         replacement: impl Into<Replacement<'r>>,
         ttl: Duration,
@@ -587,7 +587,9 @@ impl ConsentGate {
             .payload
             .with_content(replacement.send.to_string(), diary);
 
-        match judge.judge(replacement.send) {
+        // With no contradictionary configured, the replacement judges clear.
+        let verdict = judge.map_or(Verdict::Clear, |judge| judge.judge(replacement.send));
+        match verdict {
             Verdict::Clear => match deliver_held(deliver, &request).await {
                 Ok(delivered) => {
                     {
@@ -814,7 +816,7 @@ mod tests {
         discord::{chunk_preserving_fences, chunk_preserving_fences_with_context},
         no_rly::{
             journal::{BounceRecord, JournalRecord, StatsFilter},
-            judge::{AlwaysClear, ReasonEntry},
+            judge::ReasonEntry,
         },
     };
     use camino::Utf8PathBuf;
@@ -1060,7 +1062,14 @@ mod tests {
             .await;
 
         match gate
-            .rephrase(&deliver, &judge(), &ticket.handle, "a solid plan", TTL, now)
+            .rephrase(
+                &deliver,
+                Some(&judge()),
+                &ticket.handle,
+                "a solid plan",
+                TTL,
+                now,
+            )
             .await
         {
             Err(RejectedHandle::SendFailed { handle, .. }) => assert_eq!(handle, ticket.handle),
@@ -1119,14 +1128,21 @@ mod tests {
             )
             .await;
 
-        gate.rephrase(&deliver, &judge(), &ticket.handle, "a solid plan", TTL, now)
-            .await
-            .expect_err("first delivery is scripted to fail");
+        gate.rephrase(
+            &deliver,
+            Some(&judge()),
+            &ticket.handle,
+            "a solid plan",
+            TTL,
+            now,
+        )
+        .await
+        .expect_err("first delivery is scripted to fail");
 
         let result = gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 "a revised plan",
                 TTL,
@@ -1160,7 +1176,7 @@ mod tests {
         let result = gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 "a solid plan",
                 TTL,
@@ -1208,7 +1224,7 @@ mod tests {
         let result = gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 "still a straightforward plan",
                 TTL,
@@ -1257,7 +1273,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rephrase_with_always_clear_judge_sends() {
+    async fn rephrase_without_a_judge_sends() {
         let (_dir, gate) = gate();
         let deliver = MockDeliver::ok();
         let now = Instant::now();
@@ -1273,7 +1289,7 @@ mod tests {
         let result = gate
             .rephrase(
                 &deliver,
-                &AlwaysClear,
+                None,
                 &ticket.handle,
                 "still a straightforward plan",
                 TTL,
@@ -1532,7 +1548,14 @@ mod tests {
             diary_records: records.clone(),
         };
         match gate
-            .rephrase(&deliver, &judge(), &ticket.handle, replacement, TTL, now)
+            .rephrase(
+                &deliver,
+                Some(&judge()),
+                &ticket.handle,
+                replacement,
+                TTL,
+                now,
+            )
             .await
         {
             Err(RejectedHandle::SendFailed { .. }) => {}
@@ -1676,7 +1699,7 @@ mod tests {
         match gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 replacement.content.as_str(),
                 TTL,
@@ -1689,7 +1712,7 @@ mod tests {
         }
         gate.rephrase(
             &deliver,
-            &judge(),
+            Some(&judge()),
             &ticket.handle,
             replacement.content.as_str(),
             TTL,
@@ -1722,9 +1745,16 @@ mod tests {
             )
             .await;
 
-        gate.rephrase(&deliver, &judge(), &ticket.handle, "a solid plan", ttl, now)
-            .await
-            .expect_err("scripted to fail delivery");
+        gate.rephrase(
+            &deliver,
+            Some(&judge()),
+            &ticket.handle,
+            "a solid plan",
+            ttl,
+            now,
+        )
+        .await
+        .expect_err("scripted to fail delivery");
 
         // The refreshed deadline is now + ttl; let it lapse.
         let expired = gate.expire_due(now + ttl + Duration::from_secs(1)).await;
@@ -1763,7 +1793,7 @@ mod tests {
         // Rephrase near the very end of the original window; delivery fails.
         gate.rephrase(
             &deliver,
-            &judge(),
+            Some(&judge()),
             &ticket.handle,
             "a solid plan",
             ttl,

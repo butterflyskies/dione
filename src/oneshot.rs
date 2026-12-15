@@ -23,9 +23,10 @@ use crate::{
     config::{ChunkMode, ConfigError, LoadedConfig, ReadOnlyConfigError},
     discord::chunk_preserving_fences,
     gate::OutboundGate,
-    no_rly::{OutboundJudge as _, Verdict},
+    no_rly::Verdict,
     pre_send::{
-        ChannelType, HookContext, HookDecision, NoRly, OutboundDestination, observe_pipeline,
+        self, ChannelType, Decided, HookContext, OutboundDestination, PipelineError,
+        observe_pipeline,
     },
     state::SharedState,
 };
@@ -511,13 +512,19 @@ pub fn judge_message(
     text: &str,
 ) -> Result<String, Refusal> {
     let mut final_text = text.to_string();
-    if config.raw.pre_send.enabled {
-        let pipeline = observe_pipeline(Vec::new()).map_err(|e| {
+    let pipeline = config
+        .raw
+        .pre_send
+        .enabled
+        .then(|| observe_pipeline(Vec::new()))
+        .transpose()
+        .map_err(|e| {
             Refusal::new(
                 Reason::ConfigInvalid,
                 format!("pre-send pipeline could not be built: {e}"),
             )
         })?;
+    if let Some(pipeline) = pre_send::bypass(pipeline, &[]).map_err(pipeline_failed)? {
         let context = HookContext::new(
             text,
             OutboundDestination::Channel(ChannelId::new(channel_id)),
@@ -526,39 +533,7 @@ pub fn judge_message(
         )
         .with_author_id(Some(UserId::new(identity.bot_user_id)))
         .with_metadata("outbound_surface", "oneshot");
-        let outcome = pipeline.run(&context, &NoRly::default()).map_err(|e| {
-            Refusal::new(
-                Reason::ConfigInvalid,
-                format!("pre-send pipeline failed: {e}"),
-            )
-        })?;
-        for failure in outcome.sink_failures() {
-            tracing::warn!(
-                sink = failure.sink().as_str(),
-                error = failure.detail(),
-                "pre-send assessment sink degraded"
-            );
-        }
-        match outcome.decision() {
-            HookDecision::Halt { reason } => {
-                return Err(Refusal::new(
-                    Reason::ContradictionaryBounce,
-                    format!("pre-send pipeline halted the message: {reason}"),
-                ));
-            }
-            HookDecision::Redirect { channel_id: target } => {
-                return Err(Refusal::new(
-                    Reason::NotPermittedTarget,
-                    format!(
-                        "pre-send pipeline redirected to channel {target}; redirects are unavailable in one-shot mode"
-                    ),
-                ));
-            }
-            HookDecision::Continue | HookDecision::Rewrite { .. } => {}
-        }
-        if let Some(rewritten) = outcome.final_text() {
-            final_text = rewritten.to_string();
-        }
+        final_text = hooked_text(pipeline.decide(&context).map_err(pipeline_failed)?)?;
     }
     if let Some(judge) = config.contradictionary.as_ref()
         && let Verdict::Bounce(reason) = judge.judge(&final_text)
@@ -571,6 +546,38 @@ pub fn judge_message(
         ));
     }
     Ok(final_text)
+}
+
+/// The refusal for a pre-send pipeline that failed to run.
+fn pipeline_failed(e: PipelineError) -> Refusal {
+    Refusal::new(
+        Reason::ConfigInvalid,
+        format!("pre-send pipeline failed: {e}"),
+    )
+}
+
+/// The text to send after the hooks, or the refusal for a halt or a
+/// redirect, which one-shot mode cannot follow.
+fn hooked_text(decided: Decided) -> Result<String, Refusal> {
+    match decided {
+        Decided::Halted { reason, .. } => Err(Refusal::new(
+            Reason::ContradictionaryBounce,
+            format!("pre-send pipeline halted the message: {reason}"),
+        )),
+        Decided::Send {
+            redirect: Some(target),
+            ..
+        } => Err(Refusal::new(
+            Reason::NotPermittedTarget,
+            format!(
+                "pre-send pipeline redirected to channel {target}; redirects are unavailable in one-shot mode"
+            ),
+        )),
+        Decided::Send {
+            text,
+            redirect: None,
+        } => Ok(text),
+    }
 }
 
 /// Per-chunk nonces derived from the caller's key: the key itself for a
@@ -1023,7 +1030,12 @@ mod tests {
             judge_message(&config, 42, &identity(), "this is straightforward").unwrap_err();
         assert_eq!(refusal.reason, Reason::ContradictionaryBounce);
         assert!(!refusal.retryable);
-        assert!(refusal.detail.contains("straightforward"));
+        // Trundle parses this text: its bytes are the contract.
+        assert_eq!(
+            refusal.detail,
+            "contradictionary blocked the message: straightforward (nothing ever is) \
+             (no hold ticket is issued in one-shot mode; revise and resend)"
+        );
         assert_eq!(
             judge_message(&config, 42, &identity(), "this is subtle").unwrap(),
             "this is subtle"
@@ -1046,6 +1058,48 @@ mod tests {
         let refusal = judge_message(&config, 42, &identity(), "we utilize it").unwrap_err();
         assert_eq!(refusal.reason, Reason::ContradictionaryBounce);
         assert!(refusal.detail.contains("utilize"));
+    }
+
+    /// Trundle parses these refusals: each reason and text is the contract.
+    #[test]
+    fn pre_send_refusals_keep_their_reason_and_text() {
+        let halted = hooked_text(Decided::Halted {
+            reason: "status packet unlinked".into(),
+            feedback: vec!["add the link".into()],
+        })
+        .unwrap_err();
+        assert_eq!(halted.reason, Reason::ContradictionaryBounce);
+        assert_eq!(
+            halted.detail,
+            "pre-send pipeline halted the message: status packet unlinked"
+        );
+
+        let redirected = hooked_text(Decided::Send {
+            text: "hello".into(),
+            redirect: Some(ChannelId::new(7)),
+        })
+        .unwrap_err();
+        assert_eq!(redirected.reason, Reason::NotPermittedTarget);
+        assert_eq!(
+            redirected.detail,
+            "pre-send pipeline redirected to channel 7; redirects are unavailable in one-shot mode"
+        );
+
+        let failed = pipeline_failed(PipelineError::HookPanicked("status-packet-lint".into()));
+        assert_eq!(failed.reason, Reason::ConfigInvalid);
+        assert_eq!(
+            failed.detail,
+            "pre-send pipeline failed: pre-send hook `status-packet-lint` panicked"
+        );
+
+        assert_eq!(
+            hooked_text(Decided::Send {
+                text: "hello".into(),
+                redirect: None,
+            })
+            .unwrap(),
+            "hello"
+        );
     }
 
     #[test]

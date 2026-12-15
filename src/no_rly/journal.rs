@@ -44,9 +44,26 @@ use tokio::sync::{mpsc, oneshot};
 /// (`~/.claude/channels/dione/no_rly_journal.jsonl`).
 pub const JOURNAL_FILE_NAME: &str = "no_rly_journal.jsonl";
 
-/// Maximum number of characters of message text retained per record. Longer
-/// messages are truncated with an ellipsis to bound line size.
-pub const JOURNAL_MAX_MESSAGE_LEN: usize = 2000;
+/// Maximum number of characters of message text retained per audit record,
+/// in this journal and in the contradictionary diary. Longer messages are
+/// truncated with an ellipsis to bound line size.
+pub const AUDIT_TEXT_MAX_CHARS: usize = 2000;
+
+/// Append `record` to `path` as one JSONL line, creating the file and any
+/// missing parent directories on demand. The journal and the diary both
+/// write through this.
+pub fn append_jsonl(path: &std::path::Path, record: &impl Serialize) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
+    line.push('\n');
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(line.as_bytes())
+}
 
 /// Terminal outcome of a bounce. Every held message resolves to exactly one
 /// of these.
@@ -97,7 +114,7 @@ pub struct BounceRecord {
     /// re-bounced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<HoldHandle>,
-    /// The held message text (truncated to [`JOURNAL_MAX_MESSAGE_LEN`]).
+    /// The held message text (truncated to [`AUDIT_TEXT_MAX_CHARS`]).
     pub message: String,
     /// The rules that fired.
     pub reason: RejectReason,
@@ -283,16 +300,7 @@ impl Journal {
     /// Append one record as a JSONL line, creating the file and any missing
     /// parent directories on demand.
     pub fn append(&self, record: &JournalRecord) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
-        line.push('\n');
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        file.write_all(line.as_bytes())
+        append_jsonl(self.path.as_std_path(), record)
     }
 
     /// Read and parse the whole journal. A missing file is an empty journal.
@@ -745,12 +753,12 @@ impl ResolvedBounce<'_> {
         JournalRecord::Bounce(BounceRecord {
             handle: HoldHandle::new(self.handle),
             parent: self.parent.map(HoldHandle::new),
-            message: truncate_chars(self.message, JOURNAL_MAX_MESSAGE_LEN),
+            message: truncate_chars(self.message, AUDIT_TEXT_MAX_CHARS),
             reason: self.reason,
             outcome: self.outcome,
             replacement: self
                 .replacement
-                .map(|r| truncate_chars(r, JOURNAL_MAX_MESSAGE_LEN)),
+                .map(|r| truncate_chars(r, AUDIT_TEXT_MAX_CHARS)),
             bounced_at: self.bounced_at,
             resolved_at: Timestamp::now(),
             latency_ms: self.latency_ms,
@@ -1293,7 +1301,7 @@ mod tests {
 
     #[test]
     fn bounce_record_truncates_long_messages() {
-        let long = "x".repeat(JOURNAL_MAX_MESSAGE_LEN + 100);
+        let long = "x".repeat(AUDIT_TEXT_MAX_CHARS + 100);
         let rec = ResolvedBounce {
             handle: "nr-0001-1",
             parent: None,
@@ -1308,11 +1316,11 @@ mod tests {
         let JournalRecord::Bounce(b) = rec else {
             panic!("expected bounce");
         };
-        assert_eq!(b.message.chars().count(), JOURNAL_MAX_MESSAGE_LEN + 1);
+        assert_eq!(b.message.chars().count(), AUDIT_TEXT_MAX_CHARS + 1);
         assert!(b.message.ends_with('\u{2026}'));
         assert_eq!(
             b.replacement.unwrap().chars().count(),
-            JOURNAL_MAX_MESSAGE_LEN + 1
+            AUDIT_TEXT_MAX_CHARS + 1
         );
     }
 
