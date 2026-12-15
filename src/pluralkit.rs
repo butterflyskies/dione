@@ -17,8 +17,10 @@
 //! - **Data minimization**: cache only the authorization projection (IDs),
 //!   not names, pronouns, or avatars.
 
-use crate::discord::verified_action::{EventBinding as VerifiedEventBinding, EventContext};
-use crate::http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429};
+use crate::{
+    discord::verified_action::{EventBinding as VerifiedEventBinding, EventContext},
+    http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429},
+};
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use std::{
     collections::{HashMap, VecDeque},

@@ -1,13 +1,12 @@
 //! Shared bounds for outbound HTTP: client policy, response-body caps, Retry-After parsing and
 //! the 429 retry loop used by PluralKit and the GAIE archive.
 
-use std::time::{Duration, Instant};
-
 use reqwest::{
     ClientBuilder, RequestBuilder, Response, StatusCode,
     header::{HeaderMap, RETRY_AFTER},
     redirect::Policy,
 };
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Longest Retry-After wait `send_retrying_429` honors.
@@ -125,19 +124,17 @@ pub(crate) fn safe_http_endpoint(url: &reqwest::Url) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use reqwest::header::HeaderValue;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-
-    use reqwest::header::HeaderValue;
     use test_case::test_case;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
-
-    use super::*;
 
     /// Serves each scripted raw response to one connection, in order, and counts requests.
     async fn scripted_server(responses: Vec<Vec<u8>>) -> (reqwest::Url, Arc<AtomicUsize>) {

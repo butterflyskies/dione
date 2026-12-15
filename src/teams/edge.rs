@@ -1,10 +1,12 @@
 //! Minimal live Microsoft Bot Connector edge used by the Teams canary.
 
 use super::{ActivityId, ApplicationId, ConversationId, TenantId};
-use crate::http_bounds::{CappedReadError, bounded_client_builder, read_capped};
-use crate::teams::{
-    AdmissionPolicy, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest, ProbeError,
-    authenticate_activity, correlated_reply, parse_connector_metadata,
+use crate::{
+    http_bounds::{CappedReadError, bounded_client_builder, read_capped},
+    teams::{
+        AdmissionPolicy, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest, ProbeError,
+        authenticate_activity, correlated_reply, parse_connector_metadata,
+    },
 };
 use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
