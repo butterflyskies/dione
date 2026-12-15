@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that table no listener, CI tools, or wait-store effects occur. Credentials stay
   in the environment.
 
+### Fixed
+
+- Claude resident inbox shutdown waits for accepted durable operations after
+  joining the delivery pump, including when the pump fails. Ingress must finish
+  before shutdown; canceling shutdown does not promise quiescence.
+
 ## [0.92.2]
 
 ### Fixed
