@@ -295,15 +295,21 @@ impl PeriapsisVoice {
                         let next = match self.inbox.admit(event).await {
                             // A duplicate stored nothing, so the seat never
                             // receives this turn's reply handle. Waiting on it
-                            // would only end in the turn timeout.
+                            // would only end in the turn timeout. The voice
+                            // contract never resends a turn, so this is a
+                            // misbehaving bridge.
                             Ok(Admission::Duplicate) => {
-                                tracing::info!(
+                                tracing::warn!(
                                     connection = id,
                                     "Periapsis heard event was already admitted; the body shows away"
                                 );
                                 Input::AdmitRefused
                             }
-                            Ok(admission) => {
+                            Ok(
+                                admission @ (Admission::Committed
+                                | Admission::CommittedDurabilityUncertain(_)
+                                | Admission::CompletionUnknown(_)),
+                            ) => {
                                 log_admission(id, &admission);
                                 Input::Admitted
                             }

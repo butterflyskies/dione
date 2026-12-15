@@ -8,6 +8,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{
     client_async,
@@ -46,8 +47,8 @@ fn no_seat() -> Result<Admission, InboxError> {
 /// as the inbox does for a resent `heard` with the same key. Only
 /// `a_resent_heard_the_inbox_already_holds_is_answered_away_and_done` uses it.
 fn committed_then_duplicate() -> Result<Admission, InboxError> {
-    static ADMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ADMITTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    static ADMITTED: AtomicBool = AtomicBool::new(false);
+    if ADMITTED.swap(true, Ordering::SeqCst) {
         Ok(Admission::Duplicate)
     } else {
         Ok(Admission::Committed)
