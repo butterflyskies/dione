@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 import json
 import os
@@ -105,7 +105,7 @@ class PullEvent:
 class StatusPayload(TypedDict):
     """The exact status fields sent to Forgejo."""
 
-    state: Literal["pending", "failure", "success"]
+    state: Literal["pending", "failure", "success", "error"]
     context: str
     description: str
     target_url: str
@@ -444,7 +444,8 @@ def official_reviewers(opener: OpenerDirector, base_url: str, token: str, repo: 
 
 
 def check_pr(opener: OpenerDirector, base_url: str, token: str, repo: str,
-             number: int, event: PullEvent | None = None) -> int:
+             number: int, event: PullEvent | None = None,
+             on_target: Callable[[PrStatusTarget], None] | None = None) -> int:
     path = f"repos/{repo}/pulls/{number}"
     try:
         pr = api_request(opener, base_url, token, path)
@@ -457,6 +458,8 @@ def check_pr(opener: OpenerDirector, base_url: str, token: str, repo: str,
     if target is None:
         print("PR is closed or targets another branch; no status needed")
         return 0
+    if on_target is not None:
+        on_target(target)
     status_path = f"repos/{repo}/statuses/{quote(target.head_sha)}"
     # Revoke any earlier success before reading mutable PR or review state.
     # If a refresh fails, the required context remains pending on this head.
@@ -509,6 +512,43 @@ def check_pr(opener: OpenerDirector, base_url: str, token: str, repo: str,
     return 0
 
 
+def annotation(level: str, message: str) -> str:
+    """Format a workflow command whose message cannot start another command."""
+    escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return f"::{level}::{escaped}"
+
+
+def check_dispatch(opener: OpenerDirector, base_url: str, repo: str, event: PullEvent) -> int:
+    """Check a dispatched PR, reporting errors on its head rather than on main."""
+    # Forgejo attaches a dispatched run's job status to main's commit, so a
+    # failed job would mark main's tip red for a reason about one PR. Report a
+    # checker error on the PR head instead, when the check got far enough to
+    # know it, and leave the job green.
+    targets: list[PrStatusTarget] = []
+    token = ""
+    try:
+        token = review_token(opener, os.environ.get("REVIEW_AUDIENCE", ""))
+        return check_pr(opener, base_url, token, repo, event.number, event, on_target=targets.append)
+    except Exception as error:
+        reason = str(error) or type(error).__name__
+    print(annotation("error", f"Receipt check for PR #{event.number} failed: {reason}"), flush=True)
+    if not targets:
+        print(f"PR #{event.number} head is unknown, so no status was posted; post a PR comment to rerun")
+        return 0
+    target = targets[-1]
+    try:
+        api_request(
+            opener, base_url, token, f"repos/{repo}/statuses/{quote(target.head_sha)}",
+            {"state": "error", "context": CONTEXT, "description": f"Rerun with a PR comment. Check errored: {reason}"[:140],
+             "target_url": target.html_url},
+        )
+    except Exception as error:
+        print(annotation("error", f"Could not mark {target.head_sha} as errored: {error}"), flush=True)
+        return 0
+    print(f"{CONTEXT}: error on {target.head_sha}")
+    return 0
+
+
 def main() -> int:
     base_url = os.environ["FORGEJO_API_URL"]
     repo = os.environ["FORGEJO_REPOSITORY"]
@@ -525,8 +565,10 @@ def main() -> int:
     # malformed one before requesting the integration token.
     dispatch = parse_event(raw_event, event_name) if event_name == "workflow_dispatch" else None
     opener = build_opener(NoRedirect())
+    if isinstance(dispatch, PullEvent):
+        return check_dispatch(opener, base_url, repo, dispatch)
     token = review_token(opener, os.environ.get("REVIEW_AUDIENCE", ""))
-    event = dispatch or parse_event(raw_event, event_name)
+    event = parse_event(raw_event, event_name)
     if isinstance(event, PushEvent):
         pulls = complete_list(opener, base_url, token, f"repos/{repo}/pulls?state=open&limit=50")
         failures = 0

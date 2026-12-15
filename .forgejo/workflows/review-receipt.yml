@@ -8,6 +8,8 @@ name: Dione review receipt
 # unprivileged review-nudge.yml instead dispatches this file at main with only
 # a PR number. The checker validates that number and re-reads the PR, head,
 # base and reviews from the API, exactly as for a pull_request_target event.
+# A dispatched run's job status lands on main's commit, so the checker reports
+# a dispatched run's errors on the PR head and exits successfully.
 on:
   push:
     branches: [main]

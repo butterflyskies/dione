@@ -40,17 +40,31 @@ jobs:
               ;;
           esac
           # The token goes through curl's config on stdin, not its arguments.
+          # Without --fail, curl exits 0 on an HTTP error response: its exit
+          # code reports transport failures and the HTTP code reports refusals.
+          curl_status=0
           code="$(printf 'header = "Authorization: token %s"\n' "$FORGEJO_TOKEN" |
             curl --config - --silent --show-error --proto '=https' \
               --connect-timeout 10 --max-time 30 \
               --header 'Content-Type: application/json' \
               --data "{\"ref\":\"main\",\"inputs\":{\"pr\":\"$PR_NUMBER\"}}" \
               --output /dev/null --write-out '%{http_code}' \
-              "$FORGEJO_API_URL/repos/$FORGEJO_REPOSITORY/actions/workflows/review-receipt.yml/dispatches")"
-          case "$code" in
-            201|204) echo "Asked main's review-receipt.yml to re-check PR #$PR_NUMBER" ;;
-            *)
-              echo "Dispatch for PR #$PR_NUMBER returned HTTP $code" >&2
-              exit 1
-              ;;
-          esac
+              "$FORGEJO_API_URL/repos/$FORGEJO_REPOSITORY/actions/workflows/review-receipt.yml/dispatches")" ||
+            curl_status=$?
+          if [ "$curl_status" -eq 0 ]; then
+            case "$code" in
+              201|204)
+                echo "Asked main's review-receipt.yml to re-check PR #$PR_NUMBER"
+                exit 0
+                ;;
+            esac
+            reason="HTTP $code"
+          else
+            reason="curl exit $curl_status"
+          fi
+          # A refused or failed dispatch, such as from a fork PR's read-only
+          # token, must not leave a failed nudge check on the PR. The nudge
+          # carries no authority, and the six-lens status stays as it was. (An
+          # integration rule that rejects the Actions user accepts the dispatch;
+          # the receipt run then reports the error on the PR head.)
+          echo "::warning::Could not dispatch main's review-receipt.yml for PR #$PR_NUMBER ($reason), so the six-lens gate was not re-run. Post a PR comment to refresh the Dione review / Six lenses status."

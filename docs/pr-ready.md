@@ -31,7 +31,10 @@ The Forgejo `main` branch rule must require each individual PR job, the
 job status Forgejo names after each triggering event, such as
 `Dione review receipt / Six lenses (pull_request_target)`. A dispatched run
 posts its job status on `main`'s commit, and a run that the concurrency group
-cancels leaves its job status failed until the same event recurs. Any member
+cancels leaves its job status failed until the same event recurs. So that a
+checker error about one PR cannot turn `main` red, a dispatched run logs the
+error, marks `Dione review / Six lenses` as `error` on the PR head if it has
+read that head, and exits successfully. Any member
 of `lacuna-constructs`, `friends-of-lacuna`, or `lacuna-blinkers` is an
 official reviewer and may review and approve a PR.
 Require one approval from one of these teams, never from the PR author, and
@@ -85,6 +88,8 @@ validate its TLS certificate.
    `workflow_dispatch` run that `review-nudge.yml` starts at `main` when a
    review is submitted. The nudge job's automatic token acts as Forgejo's
    Actions user, so any rule on the triggering user must allow that account.
+   If a rule refuses that account, the dispatched run logs the error and posts
+   no status.
 3. Select **Specific repositories**, add only `lacuna/dione`, and grant
    `read:issue` and `write:repository` API scopes. The job reads Forgejo's
    `official` PR review flag, which reflects whether an approval counts under
@@ -133,8 +138,9 @@ the explanation after `pass -` or `n/a -` must have at least eight characters.
 The `Head` and `Base` fields are the full commit IDs reviewed. Replace every
 placeholder and paste the lines without the Markdown fence. Submitting the
 review refreshes the status once the PR branch contains `review-nudge.yml`.
-On an older branch, post a PR comment to refresh the status; the comment's
-text is not used as the receipt.
+On an older branch, or if the nudge run warns that it could not dispatch the
+check, post a PR comment to refresh the status; the comment's text is not used
+as the receipt.
 
 ```text
 DIONE-SIX-LENS-RECEIPT v1
@@ -164,9 +170,10 @@ the `Dione review / Six lenses` commit status. It checks the receipt's structure
 and commit IDs; it does not perform the six-lens review or judge the evidence.
 A new head or base needs a new approval review with a new receipt body. Each
 refresh first marks the current head pending; failed review reads leave that
-required context pending instead of preserving an
-earlier success. After writing success, the checker reads the PR and review
-state again and retries a pending status if either changed during the write.
+required context pending, or `error` after a review-triggered refresh, instead
+of preserving an earlier success. After writing success, the checker reads the
+PR and review state again and retries a pending status if either changed during
+the write.
 If Forgejo cannot issue a token, read the PR, or accept any status write, an
 earlier success can remain visible. A failed receipt workflow on a `main` push
 means open PR statuses need a fresh check before merge; the blinker must check
@@ -182,7 +189,10 @@ workflow does not listen for the review event itself. Instead
 integration token, uses its automatic token to dispatch `review-receipt.yml`
 at `main` with only the PR number. The checker validates that number and reads the PR, head, base and
 reviews from the API as it does for any PR event. A PR that changes or removes
-its copy of the nudge can only delay a refresh or request extra ones. Dismissing
+its copy of the nudge can only delay a refresh or request extra ones. If
+Forgejo refuses or fails the dispatch, for example for a fork PR's read-only
+token, the nudge logs a warning and succeeds without a failed check on the PR,
+and the status stays as it was until the next comment, review or push. Dismissing
 a review fires no event, so an earlier receipt status may stay green until the
 next comment, review or push. The `main` branch rule's
 **block rejected reviews** setting is the merge authority for rejected reviews;

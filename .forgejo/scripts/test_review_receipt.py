@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 import io
 import json
 import os
@@ -140,6 +140,49 @@ def run_event(event: object, name: str) -> int:
                "FORGEJO_EVENT_NAME": name}
         with patch.dict(os.environ, env, clear=True), patch.object(review_receipt, "review_token", return_value="fake"):
             return review_receipt.main()
+
+
+def dispatch_api(pr_reads: list[object], posted: list[tuple[str, StatusPayload]],
+                 status_error: Exception | None = None) -> Callable[..., object]:
+    """Serve PR #1 from pr_reads, raising any exception entry, with one current approval."""
+    reads = iter(pr_reads)
+
+    def fake_api(_opener: OpenerDirector, _base_url: str, _token: str, path: str,
+                 payload: StatusPayload | None = None, with_total: bool = False) -> object:
+        if payload is not None:
+            posted.append((path, payload))
+            if status_error is not None and payload["state"] == "error":
+                raise status_error
+            return payload
+        if path == "repos/lacuna/dione/pulls/1":
+            read = next(reads)
+            if isinstance(read, Exception):
+                raise read
+            return read
+        if path == "repos/lacuna/dione/pulls/1/reviews?limit=50&page=1":
+            return [review()], 1
+        if path == "repos/lacuna/dione/pulls/1/reviews?limit=50&page=2":
+            return [], 1
+        raise AssertionError(f"unexpected API path: {path}")
+
+    return fake_api
+
+
+def run_with_api(api: Callable[..., object], name: str = "workflow_dispatch", event: object = None,
+                 token_error: Exception | None = None) -> tuple[int, str]:
+    """Run main() for PR #1 against a fake API, returning its exit code and stdout."""
+    stdout = io.StringIO()
+    with tempfile.TemporaryDirectory() as directory:
+        event_path = Path(directory) / "event.json"
+        event_path.write_text(json.dumps({"inputs": {"pr": "1"}} if event is None else event), encoding="utf-8")
+        env = {"FORGEJO_API_URL": review_receipt.PUBLIC_API, "FORGEJO_REPOSITORY": "lacuna/dione",
+               "FORGEJO_EVENT_PATH": str(event_path), "FORGEJO_EVENT_NAME": name}
+        token = (patch.object(review_receipt, "review_token", side_effect=token_error) if token_error
+                 else patch.object(review_receipt, "review_token", return_value="fake"))
+        with (patch.dict(os.environ, env, clear=True), token,
+              patch.object(review_receipt, "api_request", side_effect=api), redirect_stdout(stdout)):
+            code = review_receipt.main()
+    return code, stdout.getvalue()
 
 
 class ReceiptTests(unittest.TestCase):
@@ -1083,13 +1126,69 @@ class ReceiptTests(unittest.TestCase):
                 self.assertEqual(["pending", expected_state], [status["state"] for status in posted])
                 self.assertTrue(all(status["context"] == "Dione review / Six lenses" for status in posted))
 
-    def test_dispatch_for_a_missing_pr_fails_closed(self) -> None:
+    def test_dispatch_error_after_head_is_known_marks_that_head_not_main(self) -> None:
+        # A dispatched run's job status lands on main's commit, so its errors
+        # go to the PR head and the job exits 0.
+        unavailable = HTTPError("url", 503, "unavailable", Message(), None)
+        self.addCleanup(unavailable.close)
+        moved = pr()
+        moved["head"] = {"sha": "c" * 40}
+        cases: tuple[tuple[str, list[object], Exception | None, str], ...] = (
+            ("re-read fails", [pr(), unavailable], None, "HTTP Error 503: unavailable"),
+            ("PR moves", [pr(), moved], None, "PR moved during receipt check"),
+            ("error status write fails", [pr(), unavailable], ValueError("status refused"), "HTTP Error 503: unavailable"),
+        )
+        for label, reads, status_error, reason in cases:
+            posted: list[tuple[str, StatusPayload]] = []
+            with self.subTest(label):
+                code, stdout = run_with_api(dispatch_api(reads, posted, status_error))
+                self.assertEqual(0, code)
+                self.assertIn(f"::error::Receipt check for PR #1 failed: {reason}\n", stdout)
+                self.assertEqual([f"repos/lacuna/dione/statuses/{HEAD}"] * 2, [path for path, _ in posted])
+                self.assertEqual(["pending", "error"], [status["state"] for _, status in posted])
+                error = posted[1][1]
+                self.assertEqual("Dione review / Six lenses", error["context"])
+                self.assertEqual(pr()["html_url"], error["target_url"])
+                self.assertTrue(error["description"].startswith("Rerun with a PR comment. Check errored: "))
+                self.assertLessEqual(len(error["description"]), 140)
+                if status_error is None:
+                    self.assertIn(f"Dione review / Six lenses: error on {HEAD}\n", stdout)
+                else:
+                    self.assertIn(f"::error::Could not mark {HEAD} as errored: status refused\n", stdout)
+        # The same failure on any other event still fails the job as before.
+        posted = []
+        with self.assertRaises(HTTPError):
+            run_with_api(dispatch_api([pr(), unavailable], posted), "pull_request_target", {"number": 1})
+        self.assertEqual(["pending"], [status["state"] for _, status in posted])
+
+    def test_dispatch_error_before_head_is_known_posts_no_status(self) -> None:
         missing = HTTPError("url", 404, "missing", Message(), None)
-        self.addCleanup(missing.close)
-        with patch.object(review_receipt, "api_request", side_effect=missing) as request:
-            with self.assertRaises(HTTPError):
-                run_event({"inputs": {"pr": "1"}}, "workflow_dispatch")
-            request.assert_called_once()
+        unavailable = HTTPError("url", 503, "unavailable", Message(), None)
+        for response in (missing, unavailable):
+            self.addCleanup(response.close)
+        malformed = pr()
+        malformed["head"] = {"sha": "not-a-commit"}
+        cases: tuple[tuple[str, list[object], Exception | None, str], ...] = (
+            ("missing PR", [missing], None, "HTTP Error 404: missing"),
+            ("PR read fails", [unavailable], None, "HTTP Error 503: unavailable"),
+            ("malformed head", [malformed], None, "PR head or base is not a commit SHA"),
+            ("no integration token", [], ValueError("Forgejo OIDC request returned no JWT"),
+             "Forgejo OIDC request returned no JWT"),
+        )
+        for label, reads, token_error, reason in cases:
+            posted: list[tuple[str, StatusPayload]] = []
+            with self.subTest(label):
+                code, stdout = run_with_api(dispatch_api(reads, posted), token_error=token_error)
+                self.assertEqual(0, code)
+                self.assertIn(f"::error::Receipt check for PR #1 failed: {reason}\n", stdout)
+                self.assertIn("PR #1 head is unknown, so no status was posted", stdout)
+                self.assertEqual([], posted)
+        # A missing PR on another event still fails the job as before.
+        with self.assertRaises(HTTPError):
+            run_with_api(dispatch_api([missing], []), "pull_request_target", {"number": 1})
+
+    def test_dispatch_error_annotation_cannot_start_another_command(self) -> None:
+        self.assertEqual("::error::a%0A::add-mask::b%0Dc%25", review_receipt.annotation("error", "a\n::add-mask::b\rc%"))
 
     def test_dispatch_inputs_do_not_change_other_events(self) -> None:
         for name, event in (("pull_request_target", {"number": 2, "inputs": {"pr": "5"}}),
