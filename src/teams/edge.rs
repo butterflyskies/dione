@@ -1432,10 +1432,9 @@ pub(crate) mod tests {
                 self.store
                     .get()
                     .unwrap()
-                    .set_persist_failure_for_test(
-                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
-                        false,
-                    )
+                    .set_persist_failure_for_test(Some(
+                        crate::teams::reply_store::PersistFailure::AfterRename,
+                    ))
                     .await;
                 match self.outcome {
                     StoreFaultOutcome::Pass => unreachable!(),
@@ -1494,10 +1493,9 @@ pub(crate) mod tests {
             let before_sends = fixture.replies.lock().unwrap().len();
             if prior_commit {
                 store
-                    .set_persist_failure_for_test(
-                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
-                        true,
-                    )
+                    .set_persist_failure_for_test(Some(
+                        crate::teams::reply_store::PersistFailure::AfterRename,
+                    ))
                     .await;
                 let mint = bridge
                     .admit(
@@ -1520,10 +1518,9 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 store
-                    .set_persist_failure_for_test(
-                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
-                        false,
-                    )
+                    .set_persist_failure_for_test(Some(
+                        crate::teams::reply_store::PersistFailure::AfterRename,
+                    ))
                     .await;
             }
             let handle = stored_handle(&path).await;
@@ -1541,7 +1538,7 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(fixture.replies.lock().unwrap().len(), before_sends);
-            store.set_persist_failure_for_test(None, false).await;
+            store.set_persist_failure_for_test(None).await;
             let recovered = bridge
                 .reply(&handle, "safe only after rejected consumption")
                 .await;
@@ -1624,7 +1621,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_eq!(state["pending"].as_object().unwrap().len(), 0);
-            store.set_persist_failure_for_test(None, false).await;
+            store.set_persist_failure_for_test(None).await;
             let handle = captured_handle.get().unwrap().clone();
             let still_owned =
                 crate::teams::reply_store::AsyncTeamsReplyStore::load(&path, fixture_policy())

@@ -573,11 +573,11 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     }
     #[cfg(test)]
     pub(crate) async fn test_set_persist_failure(&self, failure: Option<PersistFailure>) {
-        self.store.lock().await.persist_failure = failure;
+        self.store.lock().await.directory.failure = failure;
     }
     #[cfg(test)]
     pub(crate) async fn test_directory_sync_attempts(&self) -> usize {
-        self.store.lock().await.directory_sync_attempts
+        self.store.lock().await.directory.sync_attempts
     }
     #[cfg(test)]
     pub(crate) async fn test_snapshot(&self) -> QueueSnapshot<P, K> {

@@ -2143,16 +2143,13 @@ fn accepted_live_turn_is_not_replayed_after_real_receipt_write_failure() {
                             .to_owned(),
                     );
                     if turns.len() == 1 {
-                        std::fs::rename(
-                            state_dir.join("attention"),
-                            state_dir.join("attention-retained"),
-                        )
-                        .unwrap();
-                        std::fs::write(
-                            state_dir.join("attention"),
-                            b"receipt path is not a directory",
-                        )
-                        .unwrap();
+                        // The store writes through its pinned directory, so the
+                        // failure must sit inside it: the rename target becomes
+                        // a directory.
+                        let store = state_dir.join("attention/records.json");
+                        std::fs::rename(&store, state_dir.join("attention/records-retained.json"))
+                            .unwrap();
+                        std::fs::create_dir(&store).unwrap();
                     }
                 }
                 let result = if request["method"] == "thread/read" {
@@ -2208,7 +2205,7 @@ fn accepted_live_turn_is_not_replayed_after_real_receipt_write_failure() {
             receipts,
             [ObservedReceipt {
                 outcome: crate::attention::delivery::AttentionDeliveryReceipt::Accepted,
-                failure: Some(std::io::ErrorKind::NotADirectory),
+                failure: Some(std::io::ErrorKind::IsADirectory),
             }]
         );
         assert_eq!(

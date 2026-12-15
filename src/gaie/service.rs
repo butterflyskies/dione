@@ -14,18 +14,14 @@ use crate::{
         },
     },
     http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429},
+    private_dir::{Legacy, PrivateDir, StorageError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::Write as _,
-    net::IpAddr,
-    time::Duration,
-};
+use std::os::unix::fs::DirBuilderExt as _;
+use std::{fs::DirBuilder, io::Write as _, net::IpAddr, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -520,13 +516,7 @@ impl DiscordArchiveClient {
         if !self.attachment_url_allowed(&url) {
             return Err(DiscordArchiveError::UnsafeAttachmentUrl);
         }
-        reject_symlink_ancestors(directory)?;
-        reject_symlink(directory)?;
-        fs::create_dir_all(directory.as_std_path())
-            .map_err(|source| attachment_io(directory, source))?;
-        #[cfg(unix)]
-        fs::set_permissions(directory.as_std_path(), fs::Permissions::from_mode(0o700))
-            .map_err(|source| attachment_io(directory, source))?;
+        let attachments = open_attachments_dir(directory)?;
         let response = send_with_retries(|| {
             self.client
                 .get(url.clone())
@@ -549,11 +539,12 @@ impl DiscordArchiveClient {
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let digest = hash_bytes(&bytes);
         let extension = safe_extension(url.path());
-        let destination = directory.join(format!("{digest}{extension}"));
-        reject_symlink(&destination)?;
-        if destination.exists() {
-            let stored = fs::read(destination.as_std_path())
-                .map_err(|source| attachment_io(&destination, source))?;
+        let name = format!("{digest}{extension}");
+        let destination = directory.join(&name);
+        if let Some(stored) = attachments
+            .read(&name, Legacy::Tighten, usize::MAX)
+            .map_err(|error| attachment_storage(&destination, error))?
+        {
             if hash_bytes(&stored) != digest {
                 return Err(DiscordArchiveError::AttachmentIntegrity);
             }
@@ -562,30 +553,29 @@ impl DiscordArchiveClient {
                 size,
             });
         }
-        let temporary = directory.join(format!(".download-{}", Uuid::new_v4().simple()));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut file = options
-            .open(temporary.as_std_path())
-            .map_err(|source| attachment_io(&temporary, source))?;
+        let temporary_name = format!(".download-{}", Uuid::new_v4().simple());
+        let temporary = directory.join(&temporary_name);
+        let mut file = attachments
+            .create_new(&temporary_name)
+            .map_err(|error| attachment_storage(&temporary, error))?;
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
             .map_err(|source| attachment_io(&temporary, source))?;
-        if hash_bytes(
-            &fs::read(temporary.as_std_path())
-                .map_err(|source| attachment_io(&temporary, source))?,
-        ) != digest
-        {
-            let _ = fs::remove_file(temporary.as_std_path());
+        drop(file);
+        let written = attachments
+            .read(&temporary_name, Legacy::Refuse, usize::MAX)
+            .map_err(|error| attachment_storage(&temporary, error))?
+            .unwrap_or_default();
+        if hash_bytes(&written) != digest {
+            let _ = attachments.unlink(&temporary_name);
             return Err(DiscordArchiveError::AttachmentIntegrity);
         }
-        fs::rename(temporary.as_std_path(), destination.as_std_path())
-            .map_err(|source| attachment_io(&destination, source))?;
-        File::open(directory.as_std_path())
-            .and_then(|file| file.sync_all())
-            .map_err(|source| attachment_io(directory, source))?;
+        attachments
+            .rename(&temporary_name, &name)
+            .map_err(|error| attachment_storage(&destination, error))?;
+        attachments
+            .sync_now()
+            .map_err(|error| attachment_storage(directory, error))?;
         Ok(DownloadedAttachment {
             sha256: digest,
             size,
@@ -871,35 +861,31 @@ fn safe_extension(path: &str) -> String {
         })
         .map_or_else(String::new, |extension| format!(".{extension}"))
 }
-fn reject_symlink(path: &Utf8Path) -> Result<(), DiscordArchiveError> {
-    match fs::symlink_metadata(path.as_std_path()) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err(DiscordArchiveError::AttachmentIo {
-                path: path.to_owned(),
-                source: std::io::Error::other("symlink rejected"),
-            })
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(attachment_io(path, source)),
-    }
+/// Opens the attachment directory as an owned 0700 child of its parent,
+/// creating missing ancestors at 0700.
+fn open_attachments_dir(directory: &Utf8Path) -> Result<PrivateDir, DiscordArchiveError> {
+    let (Some(parent), Some(name)) = (directory.parent(), directory.file_name()) else {
+        return Err(attachment_io(
+            directory,
+            std::io::ErrorKind::InvalidInput.into(),
+        ));
+    };
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(parent.as_std_path())
+        .map_err(|source| attachment_io(parent, source))?;
+    PrivateDir::open(parent.as_std_path())
+        .and_then(|parent| parent.owned_child(name))
+        .map_err(|error| attachment_storage(directory, error))
 }
-fn reject_symlink_ancestors(path: &Utf8Path) -> Result<(), DiscordArchiveError> {
-    for ancestor in path.ancestors().skip(1) {
-        match fs::symlink_metadata(ancestor.as_std_path()) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(attachment_io(
-                    ancestor,
-                    std::io::Error::other("symlink ancestor rejected"),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(attachment_io(ancestor, source)),
-        }
-    }
-    Ok(())
+
+fn attachment_storage(path: &Utf8Path, error: StorageError) -> DiscordArchiveError {
+    attachment_io(path, error.into_io())
 }
+
 fn attachment_io(path: &Utf8Path, source: std::io::Error) -> DiscordArchiveError {
     DiscordArchiveError::AttachmentIo {
         path: path.to_owned(),
@@ -917,9 +903,22 @@ fn redact_attachment_request_error(error: DiscordArchiveError) -> DiscordArchive
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
     use test_case::test_case;
     use tokio::task::JoinHandle;
+
+    /// A data directory must be exactly 0700, and a plain temporary directory
+    /// follows the umask.
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
 
     fn http_json(status: &str, body: &str) -> Vec<u8> {
         format!(
@@ -1322,7 +1321,7 @@ mod tests {
         });
         let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
         let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
         let download = client
             .download_attachment_limited(
@@ -1367,7 +1366,7 @@ mod tests {
         });
         let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
         let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
 
         let error = client
@@ -1408,7 +1407,7 @@ mod tests {
         });
         let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
         let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
         let signed_url = base.join("files/test.txt?ex=abc&sig=do-not-leak").unwrap();
 
@@ -1626,7 +1625,7 @@ mod tests {
     async fn test_v1_checkpoint_is_persisted_as_v2_once_on_remote_noop() {
         use crate::gaie::{Archive, ArchivePaths, BackfillOptions, CorpusId, run_backfill};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory.clone(), &corpus).unwrap();
@@ -1716,7 +1715,7 @@ mod tests {
             reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
         )
         .unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory.clone(), &corpus).unwrap();
@@ -1761,7 +1760,7 @@ mod tests {
             Archive, ArchivePaths, BackfillOptions, CorpusId, EventKind, run_backfill,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory.clone(), &corpus).unwrap();
@@ -1810,7 +1809,8 @@ mod tests {
         .unwrap();
         run_one_server.await.unwrap();
 
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let mut archive =
+            Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
         let events = archive.read_committed().unwrap().events;
         let create_ids: Vec<_> = events
             .iter()
@@ -1950,11 +1950,12 @@ mod tests {
         };
         use std::collections::BTreeMap;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let mut archive =
+            Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
         archive
             .save_checkpoint(&Checkpoint {
                 version: 2,
@@ -2016,7 +2017,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
@@ -2055,12 +2056,12 @@ mod tests {
         };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
         {
-            let archive =
+            let mut archive =
                 Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
             archive
                 .save_checkpoint(&Checkpoint {
@@ -2169,7 +2170,7 @@ mod tests {
         use std::collections::BTreeMap;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
@@ -2275,7 +2276,7 @@ mod tests {
             run_backfill,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();

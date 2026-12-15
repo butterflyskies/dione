@@ -81,7 +81,7 @@ fn failures_before_visibility_restore_memory_and_disk() {
         let codec = Arc::new(CounterCodec::default());
         let mut store = load(&directory, codec.clone());
         set_counter(&mut store, 1).unwrap();
-        store.persist_failure = Some(stage);
+        store.directory.failure = Some(stage);
         let error = set_counter(&mut store, 2).unwrap_err();
         assert!(matches!(error.kind, QueueErrorKind::Io(_)));
         assert_eq!(store.state.next_id, 1);
@@ -89,7 +89,7 @@ fn failures_before_visibility_restore_memory_and_disk() {
             fs::read(directory.path().join("counter.bin")).unwrap(),
             1_u64.to_le_bytes()
         );
-        assert_eq!(store.directory_sync_attempts, 1);
+        assert_eq!(store.directory.sync_attempts, 1);
         drop(store);
         assert_eq!(load(&directory, codec).state.next_id, 1);
     }
@@ -101,7 +101,7 @@ fn current_uncertainty_is_retained_and_prior_barrier_blocks_mutation() {
     let codec = Arc::new(CounterCodec::default());
     let mut store = load(&directory, codec.clone());
     set_counter(&mut store, 1).unwrap();
-    store.persist_failure = Some(PersistFailure::AfterRename);
+    store.directory.failure = Some(PersistFailure::AfterRename);
     let error = set_counter(&mut store, 2).unwrap_err();
     assert!(matches!(error.kind, QueueErrorKind::DurabilityUncertain(_)));
     assert_eq!(store.state.next_id, 2);
@@ -109,25 +109,25 @@ fn current_uncertainty_is_retained_and_prior_barrier_blocks_mutation() {
         fs::read(directory.path().join("counter.bin")).unwrap(),
         2_u64.to_le_bytes()
     );
-    assert_eq!(store.directory_sync_attempts, 2);
+    assert_eq!(store.directory.sync_attempts, 2);
     let error = store
         .transaction::<()>(|_, _| panic!("prior barrier must run first"))
         .unwrap_err();
     assert!(matches!(error.kind, QueueErrorKind::PriorSync(_)));
     assert_eq!(store.state.next_id, 2);
-    assert_eq!(store.directory_sync_attempts, 3);
-    store.persist_failure = None;
+    assert_eq!(store.directory.sync_attempts, 3);
+    store.directory.failure = None;
     store.sync_prior().unwrap();
-    assert_eq!(store.directory_sync_attempts, 4);
+    assert_eq!(store.directory.sync_attempts, 4);
     store.sync_prior().unwrap();
-    assert_eq!(store.directory_sync_attempts, 4);
+    assert_eq!(store.directory.sync_attempts, 4);
     set_counter(&mut store, 3).unwrap();
-    assert_eq!(store.directory_sync_attempts, 5);
+    assert_eq!(store.directory.sync_attempts, 5);
     drop(store);
     let mut reopened = load(&directory, codec);
     assert_eq!(reopened.state.next_id, 3);
     reopened.sync_prior().unwrap();
-    assert_eq!(reopened.directory_sync_attempts, 1);
+    assert_eq!(reopened.directory.sync_attempts, 1);
 }
 
 #[test]

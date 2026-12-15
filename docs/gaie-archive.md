@@ -30,9 +30,10 @@ content hashes and capture-context fields—corpus, guild, channel, context-only
 thread values, observation time, sequence, and event ID—are outside this
 response-body receipt's authentication claim when absent from the response.
 When Discord supplies `channel_id` or `guild_id`, the projection authenticates
-that value against the normalized source. Symlink and ancestor checks run
-again at validation and fsync boundaries; residual pathname check/use races
-remain until a future fd-relative storage redesign.
+that value against the normalized source. The archive opens its data
+directory by a descriptor walk from `/` that refuses symlinks, and reads and
+writes every file through that pinned directory, so a substituted path cannot
+redirect it.
 
 Append fails closed on any invalid receipt. Reads first recover the structural
 committed prefix, then partition origin failures into typed quarantined events.

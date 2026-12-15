@@ -1,5 +1,4 @@
 pub(crate) mod access;
-mod atomic_snapshot;
 pub mod attention;
 pub mod bell_rings;
 pub mod codex;
@@ -30,6 +29,7 @@ pub mod permissions;
 pub mod pluralkit;
 pub mod pre_send;
 pub mod principal_policy;
+pub(crate) mod private_dir;
 pub mod pronouns;
 pub mod queue;
 pub mod rate_limiter;
