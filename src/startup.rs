@@ -659,7 +659,7 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
 ///
 /// Periapsis is refused under Oh My Pi whatever the socket: the extension
 /// cannot consume voice events yet (lacuna/dione#929), so every one would be
-/// redelivered. Teams and Slack under Oh My Pi need the control socket.
+/// redelivered. Teams, Slack, and CI under Oh My Pi need the control socket.
 fn validate_teams_control(
     mode: HarnessSelection,
     teams_or_slack_enabled: bool,

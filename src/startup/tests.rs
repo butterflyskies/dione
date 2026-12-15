@@ -422,6 +422,49 @@ fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
 }
 
 #[test]
+fn ci_only_omp_control_boundary_names_ci_in_its_display() {
+    let config: crate::config::Config =
+        toml::from_str("[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'")
+            .unwrap();
+    let teams_enabled = false;
+    let slack_enabled = false;
+    let periapsis_enabled = false;
+    let resident_ingress = teams_enabled || slack_enabled || config.ci.is_some();
+    let absent = super::Cli::try_parse_from(["dione", "--mode", "oh-my-pi"]).unwrap();
+    let error = validate_teams_control(
+        absent.mode,
+        resident_ingress,
+        periapsis_enabled,
+        absent.resident_control_socket.as_deref(),
+    )
+    .unwrap_err();
+    assert!(matches!(error.kind, StartupErrorKind::OmpControlRequired));
+    assert_eq!(
+        error.to_string(),
+        "--resident-control-socket is required for Teams, Slack, or CI in --mode oh-my-pi"
+    );
+    let present = super::Cli::try_parse_from([
+        "dione",
+        "--mode",
+        "oh-my-pi",
+        "--resident-control-socket",
+        "/private/control.sock",
+    ])
+    .unwrap();
+    assert!(
+        validate_teams_control(
+            present.mode,
+            resident_ingress,
+            periapsis_enabled,
+            present.resident_control_socket.as_deref(),
+        )
+        .is_ok()
+    );
+    let omitted = crate::config::Config::default();
+    assert!(validate_teams_control(absent.mode, omitted.ci.is_some(), false, None).is_ok());
+}
+
+#[test]
 fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket() {
     let socket = Utf8Path::new("/private/control.sock");
     for (teams_or_slack, socket) in [

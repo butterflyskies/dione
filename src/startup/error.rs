@@ -93,9 +93,9 @@ pub enum StartupErrorKind {
         "teams.allowed_conversations must contain at least one native conversation ID when TEAMS_APP_ID is set"
     )]
     TeamsConversationsRequired,
-    /// Teams or Slack delivery to OMP needs the private saved-session control
+    /// Teams, Slack, or CI delivery to OMP needs the private saved-session control
     /// channel. Periapsis is refused under OMP before this is checked.
-    #[error("--resident-control-socket is required for Teams or Slack in --mode oh-my-pi")]
+    #[error("--resident-control-socket is required for Teams, Slack, or CI in --mode oh-my-pi")]
     OmpControlRequired,
     /// Periapsis was enabled under OMP, whose extension cannot consume voice
     /// events yet.

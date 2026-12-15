@@ -117,6 +117,9 @@ Only credentials remain in protected environment values (never reports/arguments
 - `DIONE_CI_WEBHOOK_SECRET`: independent random webhook secret, at least 32 bytes.
 
 Configured CI uses the same prepared resident host boundary as other platforms.
+In `--mode oh-my-pi`, CI also requires `--resident-control-socket <path>` for
+the private saved-session control channel. CI-only startup refuses to proceed
+without it, independently of whether Teams or Slack are enabled.
 Any non-loopback listener activation requires explicit reviewed exposure and
 normal service/network controls. TOML does not accept CI credential fields.
 
