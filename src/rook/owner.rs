@@ -6,6 +6,7 @@ use super::{
     private_dir::StorageErrorKind,
     store::Disk,
 };
+pub use crate::clock::Clock;
 use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -76,11 +77,6 @@ fn binding_progress<'a>(
     progress
 }
 
-/// Clock supplied by the resident application; persisted time never moves backward.
-pub trait Clock: Send + Sync + 'static {
-    /// Read current wall time; the owner clamps it to the retained high-water mark.
-    fn now(&self) -> DateTime<Utc>;
-}
 /// Current provider and recipient access, independent of retained message content.
 pub trait Authorizer: Send + Sync + 'static {
     /// Verify this recipient's current access using authoritative provider identity and policy.

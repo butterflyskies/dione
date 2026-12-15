@@ -354,7 +354,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             team_id: "T1".parse().unwrap(),
             bot_user_id: "UBOT".parse().unwrap(),
         },
-        names: std::sync::Mutex::default(),
+        names: name_cache(),
         windows: std::sync::Mutex::default(),
         access: crate::slack::test_support::access_queue(state(&temp)),
         threads: Arc::new(

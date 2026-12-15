@@ -21,28 +21,13 @@
 //! `Expire` receipts promptly. When no active mutes exist it parks on a
 //! `Notify` that `mute_guild` triggers.
 
+use crate::clock::{Clock, SystemClock};
 use arc_swap::ArcSwap;
 use camino::Utf8Path;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
-
-// ── Clock ───────────────────────────────────────────────────────────────────
-
-/// Abstraction over the system clock so tests can use deterministic time.
-pub trait Clock: Send + Sync + 'static {
-    fn now(&self) -> DateTime<Utc>;
-}
-
-/// Production clock — delegates to `chrono::Utc::now()`.
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
-}
 
 // ── Types ────────────────────────────────────────────────────────────────────
 

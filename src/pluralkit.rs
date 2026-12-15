@@ -20,10 +20,10 @@
 use crate::{
     discord::verified_action::{EventBinding as VerifiedEventBinding, EventContext},
     http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429},
+    recent_map::RecentMap,
 };
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use std::{
-    collections::{HashMap, VecDeque},
     num::NonZeroU64,
     sync::Arc,
     time::{Duration, Instant},
@@ -270,71 +270,6 @@ struct VerifiedResponseBinding {
 struct VerifiedCachedFacts {
     facts: VerifiedPkFacts,
     response_binding: VerifiedResponseBinding,
-    cached_at: Instant,
-}
-
-/// PluralKit-specific fact cache. Provider identity is implicit in the cache
-/// owner, while the typed message ID is the exact provider lookup key.
-struct VerifiedFactsCache {
-    entries: HashMap<VerifiedLookupKey, VerifiedCachedFacts>,
-    order: VecDeque<VerifiedLookupKey>,
-    capacity: usize,
-}
-
-impl VerifiedFactsCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
-        }
-    }
-
-    fn get(
-        &mut self,
-        key: VerifiedLookupKey,
-        binding: &impl VerifiedBindingView,
-        ttl: Duration,
-        now: Instant,
-    ) -> Result<Option<VerifiedPkFacts>, PkResolveError> {
-        self.remove_expired(ttl, now);
-        let Some(cached) = self.entries.get(&key) else {
-            return Ok(None);
-        };
-        verify_response_binding(binding, &cached.response_binding)?;
-        Ok(Some(cached.facts.clone()))
-    }
-
-    fn insert(
-        &mut self,
-        key: VerifiedLookupKey,
-        facts: VerifiedPkFacts,
-        response_binding: VerifiedResponseBinding,
-        now: Instant,
-    ) {
-        self.order.retain(|queued| *queued != key);
-        self.order.push_back(key);
-        self.entries.insert(
-            key,
-            VerifiedCachedFacts {
-                facts,
-                response_binding,
-                cached_at: now,
-            },
-        );
-        while self.entries.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-    }
-
-    fn remove_expired(&mut self, ttl: Duration, now: Instant) {
-        self.entries
-            .retain(|_, entry| now.saturating_duration_since(entry.cached_at) < ttl);
-        self.order.retain(|key| self.entries.contains_key(key));
-    }
 }
 
 /// PluralKit identity resolver with caching and concurrency limiting.
@@ -347,7 +282,7 @@ pub struct PkResolver {
     /// Forgejo issue #330.
     semaphore: Arc<Semaphore>,
     /// Facts-only cache used exclusively by the verified-action boundary.
-    verified_facts_cache: RwLock<VerifiedFactsCache>,
+    verified_facts_cache: RwLock<RecentMap<VerifiedLookupKey, VerifiedCachedFacts>>,
     #[cfg(test)]
     verified_fact_resolution_attempts: std::sync::atomic::AtomicUsize,
 }
@@ -512,12 +447,13 @@ impl PkResolver {
             .expect("reqwest client build should not fail");
 
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent));
+        let verified_facts_cache = RecentMap::new(Some(CACHE_CAP), Some(config.cache_ttl));
 
         Ok(Self {
             client,
             config,
             semaphore,
-            verified_facts_cache: RwLock::new(VerifiedFactsCache::new(CACHE_CAP)),
+            verified_facts_cache: RwLock::new(verified_facts_cache),
             #[cfg(test)]
             verified_fact_resolution_attempts: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -569,12 +505,7 @@ impl PkResolver {
         let key = VerifiedLookupKey {
             message_id: binding.message_id(),
         };
-        if let Some(facts) = self.verified_facts_cache.write().await.get(
-            key,
-            binding,
-            self.config.cache_ttl,
-            Instant::now(),
-        )? {
+        if let Some(facts) = self.cached_verified_facts(key, binding).await? {
             return Ok(facts);
         }
 
@@ -587,25 +518,37 @@ impl PkResolver {
         // A caller ahead of us may have published complete facts while this
         // action waited for a permit. Rechecking here bounds duplicate calls to
         // the requests that actually acquired permits before publication.
-        if let Some(facts) = self.verified_facts_cache.write().await.get(
-            key,
-            binding,
-            self.config.cache_ttl,
-            Instant::now(),
-        )? {
+        if let Some(facts) = self.cached_verified_facts(key, binding).await? {
             return Ok(facts);
         }
 
         let response = self.query_verified_pk_api(key.message_id).await?;
         let (facts, response_binding) = verified_facts_from_response(binding, response)?;
 
-        self.verified_facts_cache.write().await.insert(
+        let mut cache = self.verified_facts_cache.write().await;
+        cache.insert(
             key,
-            facts.clone(),
-            response_binding,
+            VerifiedCachedFacts {
+                facts: facts.clone(),
+                response_binding,
+            },
             Instant::now(),
         );
         Ok(facts)
+    }
+
+    /// Cached facts for `key`, re-checked against the asking binding.
+    async fn cached_verified_facts(
+        &self,
+        key: VerifiedLookupKey,
+        binding: &impl VerifiedBindingView,
+    ) -> Result<Option<VerifiedPkFacts>, PkResolveError> {
+        let mut cache = self.verified_facts_cache.write().await;
+        let Some(cached) = cache.get(&key, Instant::now()) else {
+            return Ok(None);
+        };
+        verify_response_binding(binding, &cached.response_binding)?;
+        Ok(Some(cached.facts.clone()))
     }
 
     async fn query_verified_pk_api(
@@ -667,10 +610,7 @@ impl PkResolver {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use std::{
-        collections::HashSet,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // ── PkResolverConfig defaults ───────────────────────────────────────────
 
@@ -1025,7 +965,7 @@ mod tests {
         };
         use serenity::model::{Timestamp, id::WebhookId};
 
-        let mut cache = VerifiedFactsCache::new(2);
+        let mut cache = RecentMap::new(Some(2), Some(Duration::from_secs(1)));
         let now = Instant::now();
         let first = guild_binding(5200);
         let second = guild_binding(5201);
@@ -1040,20 +980,29 @@ mod tests {
                 VerifiedLookupKey {
                     message_id: binding.message_id,
                 },
-                facts,
-                response_binding(binding),
+                VerifiedCachedFacts {
+                    facts,
+                    response_binding: response_binding(binding),
+                },
                 now,
             );
         }
 
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.order.len(), 2);
-        assert!(cache.entries.contains_key(&VerifiedLookupKey {
+        let first_key = VerifiedLookupKey {
             message_id: first.message_id,
-        }));
-        assert!(!cache.entries.contains_key(&VerifiedLookupKey {
-            message_id: second.message_id,
-        }));
+        };
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&first_key, now).is_some());
+        assert!(
+            cache
+                .get(
+                    &VerifiedLookupKey {
+                        message_id: second.message_id,
+                    },
+                    now,
+                )
+                .is_none()
+        );
 
         let ledger = IngressLedger::new();
         let lifecycle_facts = test_lifecycle_facts(
@@ -1082,22 +1031,12 @@ mod tests {
             TransitionResult::Admitted(_)
         ));
 
-        cache.remove_expired(Duration::from_secs(1), now + Duration::from_secs(2));
-        assert!(cache.entries.is_empty());
-        assert!(cache.order.is_empty());
         assert!(
             cache
-                .get(
-                    VerifiedLookupKey {
-                        message_id: first.message_id,
-                    },
-                    &first,
-                    Duration::from_secs(1),
-                    now + Duration::from_secs(2),
-                )
-                .expect("cache lookup")
+                .get(&first_key, now + Duration::from_secs(2))
                 .is_none()
         );
+        assert_eq!(cache.len(), 0);
 
         assert!(matches!(
             ledger.transition_passive_edit(
@@ -1140,8 +1079,7 @@ mod tests {
         assert_eq!(first.expect("first facts"), second.expect("second facts"));
         assert_eq!(server.request_count(), 2);
         let cache = resolver.verified_facts_cache.read().await;
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.len(), 1);
     }
 
     #[tokio::test]
@@ -1180,8 +1118,7 @@ mod tests {
 
         assert_eq!(server.request_count(), 1);
         let cache = resolver.verified_facts_cache.read().await;
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.len(), 1);
     }
 
     proptest! {
@@ -1245,7 +1182,7 @@ mod tests {
                     resolver.resolve_verified_facts_for(&first_binding),
                     resolver.resolve_verified_facts_for(&second_binding),
                 );
-                let crossed_cache_len = resolver.verified_facts_cache.read().await.entries.len();
+                let crossed_cache_len = resolver.verified_facts_cache.read().await.len();
 
                 server
                     .enqueue_for(
@@ -1281,7 +1218,6 @@ mod tests {
                 );
                 let cache = resolver.verified_facts_cache.read().await;
                 let cached = cache
-                    .entries
                     .iter()
                     .map(|(key, value)| (key.message_id.get(), value.facts.clone()))
                     .collect::<Vec<_>>();
@@ -1324,32 +1260,6 @@ mod tests {
                 } else {
                     prop_assert!(false, "unexpected cache key {message_id}");
                 }
-            }
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn verified_cache_fifo_and_map_remain_bijective_under_refreshes(
-            message_ids in proptest::collection::vec(1u64..50, 1..120),
-            capacity in 1usize..8,
-        ) {
-            let mut cache = VerifiedFactsCache::new(capacity);
-            let now = Instant::now();
-            for (index, message_id) in message_ids.into_iter().enumerate() {
-                let binding = guild_binding(message_id);
-                cache.insert(
-                    VerifiedLookupKey { message_id: binding.message_id },
-                    represented_facts((index as u64 % 100) + 1),
-                    response_binding(binding),
-                    now,
-                );
-
-                let queued: HashSet<_> = cache.order.iter().copied().collect();
-                prop_assert_eq!(queued.len(), cache.order.len());
-                prop_assert_eq!(queued.len(), cache.entries.len());
-                prop_assert!(queued.iter().all(|key| cache.entries.contains_key(key)));
-                prop_assert!(cache.entries.len() <= capacity);
             }
         }
     }

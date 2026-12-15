@@ -418,10 +418,10 @@ impl EventHandler for Handler {
                     }
                     let channel_id = msg.channel_id.get();
 
-                    // Record DM channel mapping.
+                    // Record the DM channel for the outbound gate.
                     {
                         let mut state = self.state.write().await;
-                        state.record_dm_channel(sender_id, channel_id);
+                        state.record_dm_channel(channel_id);
                     }
 
                     let pronoun_name = self.resolve_pronoun_name(&msg).await;
@@ -1099,7 +1099,7 @@ impl EventHandler for Handler {
         let sender_name = {
             let mut state = self.state.write().await;
             if is_dm {
-                state.record_dm_channel(author.id.get(), channel_id);
+                state.record_dm_channel(channel_id);
             }
             let resolved = new
                 .as_ref()

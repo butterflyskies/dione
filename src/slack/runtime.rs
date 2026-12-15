@@ -16,6 +16,7 @@ use crate::{
     no_rly::delivery::PostedMessages,
     queue::{AccessQueue, AccessRequest, AccessRequester},
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
+    recent_map::RecentMap,
 };
 use camino::Utf8Path;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -50,6 +51,11 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const NAME_TTL: Duration = Duration::from_secs(60 * 60);
 /// The longest a display-name lookup may delay an acknowledgement.
 const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// An empty sender-name cache: no count cap, [`NAME_TTL`] per answer.
+fn name_cache() -> std::sync::Mutex<RecentMap<SlackUserId, Option<String>>> {
+    std::sync::Mutex::new(RecentMap::new(None, Some(NAME_TTL)))
+}
 
 /// What Slack recorded for a sent reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,7 +142,8 @@ pub struct SlackBridge {
     key: SlackReplyKey,
     inbox: Inbox,
     rate_limiter: std::sync::Mutex<RateLimiter>,
-    names: std::sync::Mutex<HashMap<SlackUserId, (Instant, Option<String>)>>,
+    /// `users.info` answers, failed lookups included, reused for [`NAME_TTL`].
+    names: std::sync::Mutex<RecentMap<SlackUserId, Option<String>>>,
     /// Each conversation's open coalescing window: when its held events
     /// reach the host.
     windows: std::sync::Mutex<HashMap<(super::SlackChannelId, SlackTs), DateTime<Utc>>>,
@@ -179,7 +186,7 @@ impl SlackBridge {
             key,
             inbox,
             rate_limiter,
-            names: std::sync::Mutex::default(),
+            names: name_cache(),
             windows: std::sync::Mutex::default(),
             threads: Arc::new(threads),
             access,
@@ -425,9 +432,8 @@ impl SlackBridge {
             .names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(user)
-            .filter(|(at, _)| at.elapsed() < NAME_TTL)
-            .map(|(_, name)| name.clone());
+            .get(user, Instant::now())
+            .cloned();
         if let Some(name) = cached {
             return name;
         }
@@ -445,7 +451,7 @@ impl SlackBridge {
         self.names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(user.clone(), (Instant::now(), name.clone()));
+            .insert(user.clone(), name.clone(), Instant::now());
         name
     }
 

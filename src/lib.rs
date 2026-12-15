@@ -1,6 +1,7 @@
 pub(crate) mod access;
 pub mod attention;
 pub mod bell_rings;
+pub(crate) mod clock;
 pub mod codex;
 pub mod config;
 pub(crate) mod config_candidate;
@@ -33,6 +34,7 @@ pub(crate) mod private_dir;
 pub mod pronouns;
 pub mod queue;
 pub mod rate_limiter;
+pub(crate) mod recent_map;
 pub mod rook;
 pub mod slack;
 pub mod state;

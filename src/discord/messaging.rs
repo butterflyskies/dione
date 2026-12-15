@@ -1812,7 +1812,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
 
     {
         let mut state = ctx.state.write().await;
-        state.record_dm_channel(user_id.get(), channel_id.get());
+        state.record_dm_channel(channel_id.get());
     }
 
     let result = deliver_prepared_reply(
@@ -4899,16 +4899,15 @@ mod tests {
     // ── check_outbound ───────────────────────────────────────────────────────
 
     /// Mirrors the state write that `send_dm` performs on success:
-    ///   `state.record_dm_channel(user_id.get(), channel_id.get())`
+    ///   `state.record_dm_channel(channel_id.get())`
     /// After that write, outbound traffic to the DM channel must be permitted.
     #[tokio::test]
     async fn dm_channel_allowed_via_record_dm_channel() {
-        let user_id = 1000u64;
         let dm_channel = 2000u64;
         let ctx = messaging_ctx(test_config());
         {
             let mut state = ctx.state.write().await;
-            state.record_dm_channel(user_id, dm_channel);
+            state.record_dm_channel(dm_channel);
         }
         assert!(
             check_outbound(&ctx, ChannelId::new(dm_channel))

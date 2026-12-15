@@ -1027,7 +1027,7 @@ mod tests {
 
     // ── Outbound gate additional edge cases ──────────────────────────────────
 
-    // TC-10: Outbound to a known DM channel (in dm_channel_map) → allowed.
+    // TC-10: Outbound to a known DM channel (in dm_channel_ids) → allowed.
     #[test]
     fn test_outbound_allows_dm_channel_in_map() {
         let config = loaded(base_config());

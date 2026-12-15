@@ -22,11 +22,8 @@ use serenity::model::{
     id::{ChannelId, MessageId, UserId, WebhookId},
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
+use tokio::time::Instant;
 
 const ACTIVE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const TOMBSTONE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -36,18 +33,6 @@ const DEFAULT_MAX_TOMBSTONES: usize = 16_384;
 /// SHA-256 hash of message content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ContentHash([u8; 32]);
-
-trait Clock: Send + Sync {
-    fn now(&self) -> Instant;
-}
-
-struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> Instant {
-        Instant::now()
-    }
-}
 
 #[derive(Debug)]
 enum StoredLineage {
@@ -207,28 +192,22 @@ pub(crate) enum SourceDeliveryFailure {
 
 pub struct IngressLedger {
     state: Mutex<LedgerState>,
-    clock: Arc<dyn Clock>,
     active_retention: Duration,
     tombstone_retention: Duration,
     max_active: usize,
     max_tombstones: usize,
-    epoch: Instant,
     #[cfg(test)]
     observed_verifications: Mutex<Vec<VerifyResult>>,
 }
 
 impl Default for IngressLedger {
     fn default() -> Self {
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let epoch = clock.now();
         Self {
             state: Mutex::new(LedgerState::default()),
-            clock,
             active_retention: ACTIVE_RETENTION,
             tombstone_retention: TOMBSTONE_RETENTION,
             max_active: DEFAULT_MAX_ACTIVE,
             max_tombstones: DEFAULT_MAX_TOMBSTONES,
-            epoch,
             #[cfg(test)]
             observed_verifications: Mutex::new(Vec::new()),
         }
@@ -238,10 +217,6 @@ impl Default for IngressLedger {
 impl IngressLedger {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn epoch(&self) -> Instant {
-        self.epoch
     }
 
     fn hash_content(content: &str) -> ContentHash {
@@ -346,7 +321,7 @@ impl IngressLedger {
         version: Timestamp,
         lineage: StoredLineage,
     ) -> TransitionResult {
-        let now = self.clock.now();
+        let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
             return TransitionResult::Unavailable;
         };
@@ -432,7 +407,7 @@ impl IngressLedger {
         {
             return TransitionResult::Rejected;
         }
-        let now = self.clock.now();
+        let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
             return TransitionResult::Unavailable;
         };
@@ -485,7 +460,7 @@ impl IngressLedger {
         version: Timestamp,
         policy_allows: impl FnOnce(&LifecycleView<'_>) -> bool,
     ) -> TransitionResult {
-        let now = self.clock.now();
+        let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
             return TransitionResult::Unavailable;
         };
@@ -526,7 +501,7 @@ impl IngressLedger {
         channel_id: ChannelId,
         context: LifecycleContext,
     ) -> TransitionResult {
-        let now = self.clock.now();
+        let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
             return TransitionResult::Unavailable;
         };
@@ -562,7 +537,7 @@ impl IngressLedger {
     }
 
     pub fn verify(&self, message_id: MessageId, claimed_channel: ChannelId) -> VerifyResult {
-        let now = self.clock.now();
+        let now = Instant::now();
         let result = match self.state.lock() {
             Ok(mut state) => {
                 if state
@@ -615,7 +590,7 @@ impl IngressLedger {
         channel_id: ChannelId,
         context: LifecycleContext,
     ) -> Option<LifecycleSnapshot> {
-        let now = self.clock.now();
+        let now = Instant::now();
         let mut state = self.state.lock().ok()?;
         self.cleanup(&mut state, now);
         let record = state.active.get(&message_id)?;
@@ -637,7 +612,7 @@ impl IngressLedger {
             .state
             .lock()
             .map_err(|_| SourceDeliveryFailure::Unavailable)?;
-        self.cleanup(&mut state, self.clock.now());
+        self.cleanup(&mut state, Instant::now());
         if state.tombstones.contains_key(&message_id) {
             return Err(SourceDeliveryFailure::Invalidated);
         }
@@ -697,7 +672,7 @@ impl IngressLedger {
     }
 
     pub fn gc_expired(&self) {
-        let now = self.clock.now();
+        let now = Instant::now();
         if let Ok(mut state) = self.state.lock() {
             self.cleanup(&mut state, now);
         }
@@ -810,36 +785,13 @@ mod tests {
     use serenity::model::id::GuildId;
     use uuid::Uuid;
 
-    #[derive(Clone)]
-    struct ManualClock(Arc<Mutex<Instant>>);
-
-    impl ManualClock {
-        fn new() -> Self {
-            Self(Arc::new(Mutex::new(Instant::now())))
-        }
-        fn advance(&self, duration: Duration) {
-            if let Ok(mut now) = self.0.lock() {
-                *now += duration;
-            }
-        }
-    }
-
-    impl Clock for ManualClock {
-        fn now(&self) -> Instant {
-            self.0.lock().map_or_else(|e| **e.get_ref(), |now| *now)
-        }
-    }
-
-    fn ledger(clock: ManualClock, max_active: usize) -> IngressLedger {
-        let epoch = clock.now();
+    fn ledger(max_active: usize) -> IngressLedger {
         IngressLedger {
             state: Mutex::new(LedgerState::default()),
-            clock: Arc::new(clock),
             active_retention: ACTIVE_RETENTION,
             tombstone_retention: TOMBSTONE_RETENTION,
             max_active,
             max_tombstones: 2,
-            epoch,
             observed_verifications: Mutex::new(Vec::new()),
         }
     }
@@ -1012,15 +964,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn active_retention_is_seven_days_and_capacity_evicts_oldest() {
-        let clock = ManualClock::new();
-        let ledger = ledger(clock.clone(), 2);
+    #[tokio::test(start_paused = true)]
+    async fn active_retention_is_seven_days_and_capacity_evicts_oldest() {
+        let ledger = ledger(2);
         assert!(matches!(
             admit_direct(&ledger, 10, "a"),
             TransitionResult::Admitted(_)
         ));
-        clock.advance(Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert!(matches!(
             admit_direct(&ledger, 11, "b"),
             TransitionResult::Admitted(_)
@@ -1049,17 +1000,16 @@ mod tests {
             ledger.verify(MessageId::new(12), ChannelId::new(100)),
             VerifyResult::Admitted { .. }
         ));
-        clock.advance(ACTIVE_RETENTION);
+        tokio::time::advance(ACTIVE_RETENTION).await;
         assert_eq!(
             ledger.verify(MessageId::new(12), ChannelId::new(100)),
             VerifyResult::Expired
         );
     }
 
-    #[test]
-    fn tombstone_retention_is_bounded_to_one_day() {
-        let clock = ManualClock::new();
-        let ledger = ledger(clock.clone(), 2);
+    #[tokio::test(start_paused = true)]
+    async fn tombstone_retention_is_bounded_to_one_day() {
+        let ledger = ledger(2);
         assert!(matches!(
             admit_direct(&ledger, 10, "a"),
             TransitionResult::Admitted(_)
@@ -1073,22 +1023,21 @@ mod tests {
             admit_direct(&ledger, 10, "replay"),
             TransitionResult::Rejected
         );
-        clock.advance(TOMBSTONE_RETENTION);
+        tokio::time::advance(TOMBSTONE_RETENTION).await;
         assert!(matches!(
             admit_direct(&ledger, 10, "new after bounded retention"),
             TransitionResult::Admitted(_)
         ));
     }
 
-    #[test]
-    fn lazy_cleanup_does_not_refresh_expiry_tombstone_retention() {
-        let clock = ManualClock::new();
-        let ledger = ledger(clock.clone(), 2);
+    #[tokio::test(start_paused = true)]
+    async fn lazy_cleanup_does_not_refresh_expiry_tombstone_retention() {
+        let ledger = ledger(2);
         assert!(matches!(
             admit_direct(&ledger, 10, "a"),
             TransitionResult::Admitted(_)
         ));
-        clock.advance(ACTIVE_RETENTION + TOMBSTONE_RETENTION);
+        tokio::time::advance(ACTIVE_RETENTION + TOMBSTONE_RETENTION).await;
         ledger.gc_expired();
         assert!(matches!(
             admit_direct(&ledger, 10, "new after complete lifecycle window"),
@@ -1157,15 +1106,14 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn active_admission_survives_five_minutes_without_refresh() {
-        let clock = ManualClock::new();
-        let ledger = ledger(clock.clone(), 2);
+    #[tokio::test(start_paused = true)]
+    async fn active_admission_survives_five_minutes_without_refresh() {
+        let ledger = ledger(2);
         assert!(matches!(
             admit_direct(&ledger, 10, "a"),
             TransitionResult::Admitted(_)
         ));
-        clock.advance(Duration::from_secs(5 * 60 + 1));
+        tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
         assert!(matches!(
             ledger.verify(MessageId::new(10), ChannelId::new(100)),
             VerifyResult::Admitted { .. }
@@ -1446,8 +1394,13 @@ mod tests {
                 1..100,
             )
         ) {
-            let clock = ManualClock::new();
-            let ledger = ledger(clock.clone(), 3);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("paused test runtime");
+            let _paused_time = runtime.enter();
+            let ledger = ledger(3);
             for (kind, id, alternate_channel, dm, version, alternate_content) in operations {
                 let channel = ChannelId::new(if alternate_channel { 101 } else { 100 });
                 let context = if dm {
@@ -1496,11 +1449,11 @@ mod tests {
                         }
                     }
                     _ => {
-                        clock.advance(if alternate_content {
+                        runtime.block_on(tokio::time::advance(if alternate_content {
                             ACTIVE_RETENTION + TOMBSTONE_RETENTION
                         } else {
                             Duration::from_secs(5 * 60 + 1)
-                        });
+                        }));
                         ledger.gc_expired();
                     }
                 }
