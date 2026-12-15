@@ -309,6 +309,11 @@ impl Inbox {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "provider", content = "id", rename_all = "snake_case")]
 pub(crate) enum ProviderEventKey {
+    /// One explicit selected-job wait on the configured Forgejo source.
+    ForgejoCi {
+        scope: crate::ci::CiScope,
+        request: crate::ci::WaitId,
+    },
     Teams {
         tenant_id: TenantId,
         bot_id: BotId,

@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "dione"
-version = "0.92.1"
+version = "0.93.0-ci-selected-job-wait.1"
 dependencies = [
  "aho-corasick",
  "arc-swap",

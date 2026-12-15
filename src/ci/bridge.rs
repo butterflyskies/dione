@@ -1,0 +1,463 @@
+//! One serialized, owned operation preserves pending cancellation and admission ordering.
+use super::{
+    api::{JobSource, SourceError},
+    model::{CiScope, Decision, RunId, Selection, WaitId, decide},
+    store::{Store, StoreError, WaitState},
+};
+use crate::delivery::{
+    Admission, Inbox, InboxError, InboxEvent, InboxEventError, InboxMeta, ProviderEventKey,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::{
+    sync::{Mutex, Semaphore},
+    time::{Duration, Instant, timeout_at},
+};
+use tokio_util::task::TaskTracker;
+
+pub(super) enum Command {
+    Register(WaitId, Selection),
+    Withdraw(WaitId),
+    Hint(RunId),
+}
+pub(super) struct Bridge {
+    pub(super) source: Arc<dyn JobSource>,
+    pub(super) inbox: Inbox,
+    pub(super) scope: CiScope,
+    pub(super) store: Arc<Mutex<Store>>,
+    pub(super) tasks: TaskTracker,
+    pub(super) slots: Arc<Semaphore>,
+}
+impl Bridge {
+    pub(super) async fn execute(self: &Arc<Self>, command: Command) -> Result<Value, CiError> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| CiError::Busy)?;
+        let this = self.clone();
+        self.tasks.spawn(async move {
+            let _slot = slot;
+            let mut store = this.store.clone().lock_owned().await;
+            store.healthy()?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            match command {
+                Command::Register(id, selection) => {
+                    if let Some(wait) = store.find(&id) {
+                        if !store.same_selection(&id, &selection) { return Err(CiError::RequestConflict); }
+                        return Ok(json!({"request_id": id, "state": wait.state, "pins": wait.pins, "registered_status": wait.registered_status}));
+                    }
+                    let observed = timeout_at(deadline, this.source.observe(&selection)).await.map_err(|_| CiError::ObservationTimeout)??;
+                    let request = id.clone();
+                    store = persist(store, move |store| store.add(id, observed.pins, observed.status)).await?;
+                    store = this.check(store, &request, deadline).await?;
+                    let wait = store.find(&request).ok_or(CiError::RequestConflict)?;
+                    Ok(json!({"request_id": request, "state": wait.state, "pins": wait.pins, "registered_status": wait.registered_status}))
+                }
+                Command::Withdraw(id) => {
+                    let state = store.find(&id).map(|wait| wait.state).ok_or(CiError::UnknownWait)?;
+                    match state {
+                        WaitState::Pending => { let key = id.clone(); store = persist(store, move |s| s.set(&key, WaitState::Withdrawn)).await?; }
+                        WaitState::Withdrawn | WaitState::Stale => {}
+                        WaitState::Committed | WaitState::AdmissionUnknown => return Ok(json!({"request_id":id,"state":state,"cancellation":"too_late_or_unknown"})),
+                    }
+                    Ok(json!({"request_id":id,"state":store.find(&id).ok_or(CiError::UnknownWait)?.state}))
+                }
+                Command::Hint(run) => {
+                    let requests: Vec<_> = store.waits().iter().filter(|wait| wait.state == WaitState::Pending && wait.pins.selection.run == run).map(|wait| wait.request.clone()).collect();
+                    for request in requests { store = this.check(store, &request, deadline).await?; }
+                    Ok(json!({"hint":"processed"}))
+                }
+            }
+        }).await.map_err(CiError::OperationLost)?
+    }
+    async fn check(
+        &self,
+        mut store: tokio::sync::OwnedMutexGuard<Store>,
+        id: &WaitId,
+        deadline: Instant,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Store>, CiError> {
+        let wait = store.find(id).ok_or(CiError::UnknownWait)?.clone();
+        let fresh = match timeout_at(deadline, self.source.observe(&wait.pins.selection))
+            .await
+            .map_err(|_| CiError::ObservationTimeout)?
+        {
+            Ok(fresh) => fresh,
+            Err(SourceError::Unbound) => {
+                let key = id.clone();
+                return persist(store, move |s| s.set(&key, WaitState::Stale)).await;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match decide(&wait.pins, &fresh) {
+            Decision::Pending => Ok(store),
+            Decision::Stale => {
+                let key = id.clone();
+                persist(store, move |s| s.set(&key, WaitState::Stale)).await
+            }
+            Decision::Finished(outcome) => {
+                let content = format!(
+                    "Selected CI job finished. Outcome: {}. PR {} / run {} / job {} / task {}. Head {}. PR base pin {} (not tested-integration-base evidence). Branch-protection policy unknown; this is not all-required-green or merge readiness.",
+                    serde_json::to_string(&outcome)?.trim_matches('"'),
+                    wait.pins.selection.pull.0,
+                    wait.pins.selection.run.0,
+                    wait.pins.selection.job.0,
+                    wait.pins.task.0,
+                    wait.pins.head.as_str(),
+                    wait.pins.base.as_str()
+                );
+                let meta = InboxMeta::new([("provider", "forgejo_ci".into())])?;
+                let event = InboxEvent::new(
+                    ProviderEventKey::ForgejoCi {
+                        scope: self.scope.clone(),
+                        request: id.clone(),
+                    },
+                    content,
+                    meta,
+                )?;
+                let key = id.clone();
+                store = persist(store, move |s| s.set(&key, WaitState::AdmissionUnknown)).await?;
+                match self.inbox.admit(event).await? {
+                    Admission::Committed | Admission::Duplicate => {
+                        let key = id.clone();
+                        persist(store, move |s| s.set(&key, WaitState::Committed)).await
+                    }
+                    Admission::CommittedDurabilityUncertain(_)
+                    | Admission::CompletionUnknown(_) => Ok(store),
+                }
+            }
+        }
+    }
+    pub(super) async fn drain(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+}
+async fn persist(
+    mut store: tokio::sync::OwnedMutexGuard<Store>,
+    operation: impl FnOnce(&mut Store) -> Result<(), StoreError> + Send + 'static,
+) -> Result<tokio::sync::OwnedMutexGuard<Store>, CiError> {
+    tokio::task::spawn_blocking(move || {
+        operation(&mut store)?;
+        Ok(store)
+    })
+    .await
+    .map_err(CiError::OperationLost)?
+}
+#[derive(Debug, Error)]
+pub(crate) enum CiError {
+    #[error("CI operation observation deadline exceeded")]
+    ObservationTimeout,
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("CI inbox admission failed; completion may be unknown")]
+    Inbox(#[from] InboxError),
+    #[error("CI notification shape is invalid")]
+    Event(#[from] InboxEventError),
+    #[error("CI result encoding failed")]
+    Json(#[from] serde_json::Error),
+    #[error("CI owned operation completion is unknown")]
+    OperationLost(#[source] tokio::task::JoinError),
+    #[error("CI request key was reused for another selection")]
+    RequestConflict,
+    #[error("unknown CI wait request")]
+    UnknownWait,
+    #[error("CI request capacity exhausted")]
+    Busy,
+}
+
+#[cfg(test)]
+pub(in crate::ci) mod tests {
+    use super::*;
+    use crate::{
+        ci::model::{CiScope, JobStatus, Observation, Pins},
+        codex::{CodexEventQueue, CodexThreadId, LegacyDiscordScope},
+        core::{ModuleInstanceId, ModuleSlotId, ProviderId},
+    };
+    use camino::Utf8PathBuf;
+    use futures_util::future::BoxFuture;
+    use serde_json::json;
+    use std::{
+        sync::{
+            Mutex as StdMutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    pub(in crate::ci) struct FakeSource {
+        pub(in crate::ci) fresh: StdMutex<Observation>,
+        pub(in crate::ci) calls: AtomicUsize,
+    }
+    impl JobSource for FakeSource {
+        fn observe<'a>(
+            &'a self,
+            _: &'a Selection,
+        ) -> BoxFuture<'a, Result<Observation, SourceError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let fresh = self.fresh.lock().unwrap().clone();
+            Box::pin(async { Ok(fresh) })
+        }
+    }
+    pub(in crate::ci) struct Fixture {
+        _directory: tempfile::TempDir,
+        root: Utf8PathBuf,
+        pub(in crate::ci) bridge: Arc<Bridge>,
+        pub(in crate::ci) source: Arc<FakeSource>,
+        pub(in crate::ci) queue: CodexEventQueue,
+    }
+    pub(in crate::ci) async fn fixture(bound: bool) -> Fixture {
+        let directory = tempfile::TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+        let pins: Pins = serde_json::from_value(json!({"selection":{"pull":1,"run":2,"job":3},"head":"a".repeat(40),"base":"b".repeat(40),"task":4})).unwrap();
+        let source = Arc::new(FakeSource {
+            fresh: StdMutex::new(Observation {
+                pins,
+                status: JobStatus::Running,
+            }),
+            calls: AtomicUsize::new(0),
+        });
+        let queue = CodexEventQueue::open(
+            &root,
+            LegacyDiscordScope::new(ModuleInstanceId::new(
+                ProviderId::new("discord").unwrap(),
+                ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+        if bound {
+            let resident = queue.register_live_consumer().await.unwrap();
+            resident
+                .bind_live_thread(Some(CodexThreadId::parse("test-seat-thread").unwrap()))
+                .await
+                .unwrap();
+        }
+        let scope = CiScope::from_source("https://forgejo.test/", &["owner".into(), "repo".into()]);
+        let store = Store::load(&root, scope.clone()).unwrap();
+        let bridge = Arc::new(Bridge {
+            source: source.clone(),
+            inbox: Inbox::new(queue.clone()),
+            scope,
+            store: Arc::new(Mutex::new(store)),
+            tasks: TaskTracker::new(),
+            slots: Arc::new(Semaphore::new(8)),
+        });
+        Fixture {
+            _directory: directory,
+            root,
+            bridge,
+            source,
+            queue,
+        }
+    }
+    fn id(number: u8) -> WaitId {
+        WaitId::try_from(format!("a68e0022-3afe-414b-9e02-e5c7e9fad7{number:02}")).unwrap()
+    }
+    pub(in crate::ci) fn selection(f: &Fixture) -> Selection {
+        f.source.fresh.lock().unwrap().pins.selection.clone()
+    }
+    pub(in crate::ci) async fn register(f: &Fixture, number: u8) -> Value {
+        f.bridge
+            .execute(Command::Register(id(number), selection(f)))
+            .await
+            .unwrap()
+    }
+    async fn hint(f: &Fixture) {
+        f.bridge
+            .execute(Command::Hint(selection(f).run))
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn success_recover_and_request_retries_admit_once_through_actual_codex_codec() {
+        let f = fixture(true).await;
+        assert_eq!(register(&f, 1).await["state"], "pending");
+        f.source.fresh.lock().unwrap().status = JobStatus::Success;
+        hint(&f).await;
+        hint(&f).await;
+        assert_eq!(register(&f, 1).await["state"], "committed");
+        assert_eq!(f.queue.status().await.queued, 1);
+        let snapshot: Value = serde_json::from_slice(
+            &tokio::fs::read(f.root.join("codex-inbox.json"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(snapshot.to_string().contains("forgejo_ci"));
+        assert!(!snapshot.to_string().contains("merge-ready"));
+        let calls = f.source.calls.load(Ordering::SeqCst);
+        register(&f, 1).await;
+        assert_eq!(calls, f.source.calls.load(Ordering::SeqCst));
+        register(&f, 2).await;
+        assert_eq!(f.queue.status().await.queued, 2);
+        f.bridge.drain().await;
+    }
+    #[tokio::test]
+    async fn changed_head_base_task_and_withdrawal_never_admit() {
+        for change in 0..4 {
+            let f = fixture(true).await;
+            register(&f, 1).await;
+            if change == 3 {
+                assert_eq!(
+                    f.bridge.execute(Command::Withdraw(id(1))).await.unwrap()["state"],
+                    "withdrawn"
+                );
+            }
+            {
+                let mut fresh = f.source.fresh.lock().unwrap();
+                fresh.status = JobStatus::Success;
+                match change {
+                    0 => fresh.pins.head = "c".repeat(40).try_into().unwrap(),
+                    1 => fresh.pins.base = "c".repeat(40).try_into().unwrap(),
+                    2 => fresh.pins.task = serde_json::from_value(json!(5)).unwrap(),
+                    3 => {}
+                    _ => unreachable!(),
+                }
+            }
+            hint(&f).await;
+            assert_eq!(f.queue.status().await.queued, 0);
+            assert_eq!(
+                register(&f, 1).await["state"],
+                if change == 3 { "withdrawn" } else { "stale" }
+            );
+        }
+    }
+    #[tokio::test]
+    async fn unknown_admission_is_not_withdrawable_or_automatically_retried() {
+        let f = fixture(false).await;
+        register(&f, 1).await;
+        f.source.fresh.lock().unwrap().status = JobStatus::Failure;
+        assert!(
+            f.bridge
+                .execute(Command::Hint(selection(&f).run))
+                .await
+                .is_err()
+        );
+        let response = f.bridge.execute(Command::Withdraw(id(1))).await.unwrap();
+        assert_eq!(response["state"], "admission_unknown");
+        assert_eq!(response["cancellation"], "too_late_or_unknown");
+        let calls = f.source.calls.load(Ordering::SeqCst);
+        hint(&f).await;
+        assert_eq!(calls, f.source.calls.load(Ordering::SeqCst));
+        assert_eq!(f.queue.status().await.queued, 0);
+    }
+    #[tokio::test]
+    async fn conflicting_id_and_unselected_run_do_not_make_source_calls() {
+        let f = fixture(true).await;
+        register(&f, 1).await;
+        let mut other = selection(&f);
+        other.job = serde_json::from_value(json!(9)).unwrap();
+        assert!(matches!(
+            f.bridge.execute(Command::Register(id(1), other)).await,
+            Err(CiError::RequestConflict)
+        ));
+        let calls = f.source.calls.load(Ordering::SeqCst);
+        f.bridge
+            .execute(Command::Hint(serde_json::from_value(json!(9)).unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(calls, f.source.calls.load(Ordering::SeqCst));
+        assert_eq!(f.queue.status().await.queued, 0);
+    }
+    #[tokio::test]
+    async fn concurrent_terminal_hints_share_one_real_durable_admission() {
+        let f = fixture(true).await;
+        register(&f, 1).await;
+        f.source.fresh.lock().unwrap().status = JobStatus::Cancelled;
+        let (a, b) = tokio::join!(
+            f.bridge.execute(Command::Hint(selection(&f).run)),
+            f.bridge.execute(Command::Hint(selection(&f).run))
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(f.queue.status().await.queued, 1);
+        let resident = f.queue.register_live_consumer().await.unwrap();
+        resident
+            .bind_live_thread(Some(CodexThreadId::parse("next-seat-thread").unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(f.queue.status().await.queued, 1);
+        tokio::time::timeout(Duration::from_secs(2), f.bridge.drain())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn accepted_operation_survives_callers_cancellation_and_capacity_refuses_before_source_reads()
+     {
+        let f = fixture(true).await;
+        let all = f.bridge.slots.clone().acquire_many_owned(8).await.unwrap();
+        assert!(matches!(
+            f.bridge
+                .execute(Command::Register(id(1), selection(&f)))
+                .await,
+            Err(CiError::Busy)
+        ));
+        assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
+        drop(all);
+        let guard = f.bridge.store.lock().await;
+        let bridge = f.bridge.clone();
+        let selected = selection(&f);
+        let caller =
+            tokio::spawn(async move { bridge.execute(Command::Register(id(1), selected)).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.bridge.slots.available_permits() == 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        caller.abort();
+        drop(guard);
+        f.bridge.drain().await;
+        assert_eq!(
+            f.bridge.store.lock().await.find(&id(1)).unwrap().state,
+            WaitState::Pending
+        );
+        assert_eq!(f.source.calls.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn failed_pre_admission_persistence_never_reaches_the_real_inbox() {
+        let f = fixture(true).await;
+        register(&f, 1).await;
+        tokio::fs::write(
+            f.root.join("ci-selected-waits.tmp"),
+            b"retained crash evidence",
+        )
+        .await
+        .unwrap();
+        f.source.fresh.lock().unwrap().status = JobStatus::Success;
+        assert!(
+            f.bridge
+                .execute(Command::Hint(selection(&f).run))
+                .await
+                .is_err()
+        );
+        assert_eq!(f.queue.status().await.queued, 0);
+        assert!(f.bridge.execute(Command::Withdraw(id(1))).await.is_err());
+    }
+    struct StalledSource;
+    impl JobSource for StalledSource {
+        fn observe<'a>(
+            &'a self,
+            _: &'a Selection,
+        ) -> BoxFuture<'a, Result<Observation, SourceError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn an_observation_deadline_does_not_create_a_wait_or_notification() {
+        let mut f = fixture(true).await;
+        let selected = selection(&f);
+        Arc::get_mut(&mut f.bridge).unwrap().source = Arc::new(StalledSource);
+        assert!(matches!(
+            f.bridge.execute(Command::Register(id(1), selected)).await,
+            Err(CiError::ObservationTimeout)
+        ));
+        assert!(f.bridge.store.lock().await.waits().is_empty());
+        assert_eq!(f.queue.status().await.queued, 0);
+    }
+}

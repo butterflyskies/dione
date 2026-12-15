@@ -2,6 +2,7 @@ pub(crate) mod access;
 mod atomic_snapshot;
 pub mod attention;
 pub mod bell_rings;
+pub(crate) mod ci;
 pub mod codex;
 pub mod config;
 pub(crate) mod config_candidate;

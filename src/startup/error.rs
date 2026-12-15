@@ -34,6 +34,9 @@ impl From<HarnessSessionError> for StartupError {
 /// Exhaustive startup and offline-command failures.
 #[derive(Debug, Error)]
 pub enum StartupErrorKind {
+    /// The explicit CI informational endpoint could not be prepared.
+    #[error("failed to prepare CI endpoint")]
+    Ci(#[source] crate::ci::PrepareError),
     /// A configured Teams identity violates its wire constraints.
     #[error("invalid Teams configuration identity")]
     TeamsIdentity(#[source] crate::teams::IdentityError),

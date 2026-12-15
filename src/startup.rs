@@ -167,8 +167,9 @@ pub async fn run() -> Result<(), StartupError> {
     let teams_enabled = env::var("TEAMS_APP_ID").is_ok();
     let slack_enabled = env::var("SLACK_APP_TOKEN").is_ok();
     let periapsis_enabled = env::var_os("PERIAPSIS_BODY_TOKEN").is_some();
+    let ci_enabled = env::var_os("DIONE_CI_URL").is_some();
     let token = crate::config::resolve_token(&config);
-    if token.is_none() && !teams_enabled && !slack_enabled && !periapsis_enabled {
+    if token.is_none() && !teams_enabled && !slack_enabled && !periapsis_enabled && !ci_enabled {
         return Err(StartupErrorKind::DiscordToken.into());
     }
 
@@ -188,10 +189,10 @@ pub async fn run() -> Result<(), StartupError> {
         crate::core::ProviderId::new("discord").map_err(StartupErrorKind::ModuleIdentity)?,
         crate::core::ModuleSlotId::new("primary").map_err(StartupErrorKind::ModuleIdentity)?,
     );
-    let resident_enabled = teams_enabled || slack_enabled || periapsis_enabled;
+    let resident_enabled = teams_enabled || slack_enabled || periapsis_enabled || ci_enabled;
     validate_teams_control(
         cli.mode,
-        teams_enabled || slack_enabled,
+        teams_enabled || slack_enabled || ci_enabled,
         periapsis_enabled,
         cli.resident_control_socket.as_deref(),
     )?;
@@ -207,6 +208,14 @@ pub async fn run() -> Result<(), StartupError> {
             resident_enabled,
         )
         .await?;
+    let ci = if ci_enabled {
+        crate::ci::PreparedCi::prepare(&state_dir, session.resident_inbox()?)
+            .await
+            .map_err(StartupErrorKind::Ci)?
+            .map(Arc::new)
+    } else {
+        None
+    };
     let teams = prepare_teams(&session, &state_dir, &config.raw.teams, |key| env::var(key)).await?;
     let slack = prepare_slack(&session, &state_dir, &config, queue.clone(), |key| {
         env::var(key)
@@ -314,6 +323,13 @@ pub async fn run() -> Result<(), StartupError> {
         crate::periapsis::mcp_tools(periapsis.as_ref().map(|prepared| prepared.voice.clone()))
             .map_err(StartupErrorKind::ModuleToolDefinition)?,
     );
+    if let Some(prepared) = &ci {
+        tools.extend(
+            prepared
+                .tools()
+                .map_err(StartupErrorKind::ModuleToolDefinition)?,
+        );
+    }
     let server = if discord_client.is_some() {
         server
     } else {
@@ -341,6 +357,16 @@ pub async fn run() -> Result<(), StartupError> {
     } else {
         None
     };
+
+    let ci_handle = ci.map(|prepared| {
+        let ci_cancel = cancel.clone();
+        tokio::spawn(async move {
+            if let Err(error) = prepared.run(ci_cancel.clone()).await {
+                tracing::error!(%error, "CI listener failed");
+                ci_cancel.cancel();
+            }
+        })
+    });
 
     let slack_handle = slack.clone().map(|bridge| {
         let ingress_cancel = cancel.clone();
@@ -490,6 +516,11 @@ pub async fn run() -> Result<(), StartupError> {
         resident_control_handle,
         mcp_handle,
         async {
+            if let Some(handle) = ci_handle
+                && let Err(error) = handle.await
+            {
+                tracing::error!(%error, "CI listener drain failed");
+            }
             if let Some(prepared) = teams {
                 prepared.bridge.drain_replies().await;
             }

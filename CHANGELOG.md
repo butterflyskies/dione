@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.93.0-ci-selected-job-wait.1]
+
+### Added
+
+- Disabled-by-default informational Forgejo CI adapter. An explicit selected-job
+  wait pins an open PR head/base and native job/task identity to this Dione seat.
+  Signed native action hints trigger bounded fresh reads and existing durable
+  inbox admission; success/recover hints and registration retries deduplicate.
+  Pending waits may be withdrawn; admitted or uncertain work cannot be retracted.
+  This does not determine required checks, merge readiness, or recipient roles.
+  Activation requires separately configured read credentials and webhook/service
+  setup; no listener, CI tools, or wait-store effects occur without `DIONE_CI_URL`.
+
 ## [0.92.1]
 
 ### Changed

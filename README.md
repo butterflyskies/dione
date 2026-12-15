@@ -214,6 +214,14 @@ to repost them, and Dione enforces nothing with it. What was heard and played
 is written to the resident inbox on disk and stays there until the seat
 acknowledges it. Dione can run Periapsis without a Discord token.
 
+### Selected-job CI waits
+
+An optional Forgejo adapter lets this Dione seat explicitly wait for one native
+CI job/task at a pinned PR head and base. Signed action hooks trigger current
+read-only observations and the existing durable resident inbox. Results mean
+**selected job finished**, never all-required-green or merge ready. It is disabled
+by default; see [scope, limits, and activation](docs/ci-selected-job-waits.md).
+
 ## Configuration
 
 Dione keeps its state in `DIONE_STATE_DIR`, default `~/.claude/channels/dione`,

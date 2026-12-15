@@ -1,0 +1,108 @@
+# Selected-job CI waits (informational, opt-in)
+
+This adapter reports **selected CI job finished**, not a whole workflow finished,
+required checks green, review approved, or merge ready. Branch-protection policy
+and whether the caller is a PR author/reviewer are not determined here. Existing
+MCP tool access authorizes this seat's explicit request, not a broadcast.
+
+## Protocol and identity
+
+`ci_wait_selected_job` takes a fresh canonical non-nil UUID `request_id`, positive
+`pull`, `run`, and `job` IDs. Use the native API run ID, not a UI run index
+when those differ. One configured Forgejo repository is in scope.
+Registration reads the current open PR, native run and jobs, then rechecks the PR.
+It records the initial native job status separately from wait state; idempotent
+replies label it `registered_status`, not a fresh status claim.
+It verifies the run's PR payload head/base, not `run.commit_sha` (a target workflow
+may execute base-side source). The selected job must have a nonzero native
+`task_id`. That task identity is the attempt pin; no workflow run-attempt counter
+is invented. Unselected jobs may still have task zero.
+
+The wait belongs to this prepared Dione **seat/process/state directory**. It uses
+the existing resident inbox and follows that seat's current bound thread across
+rebind/molt, as the existing platform bridges do. It is NOT a frozen registration
+thread capability. There is no arbitrary recipient argument. Never activate this
+state directory under a different principal or copy its wait state to another
+seat.
+
+A repeated request ID with the same selection returns its existing pins/state;
+reusing it for a different selection refuses. An already-terminal new registration
+uses another fresh observation and may admit one event for that explicit new wait.
+Same-head reruns require a new wait: a later task, head, or base stales the old wait.
+Changed/closed/unbound PR evidence also stales it. API errors refuse the current
+observation without treating missing evidence as success. These are bounded HTTP
+snapshots, not an atomic Forgejo transaction or a guarantee that nothing changes
+after the final read. The PR base pin is current PR metadata, not proof of which merged base CI executed
+against; commit/start timestamps do not establish that. No gate or permission
+depends on the notification.
+
+`ci_withdraw_wait` takes `request_id`. It serializes against observation/admission
+and cancels pending work only. Already admitted or uncertain work returns
+`too_late_or_unknown`; it cannot retract an inbox event. Withdrawn and stale waits
+never automatically re-wait. No author/reviewer auto-subscription is implemented.
+
+## Trigger, persistence, and limits
+
+`POST /forgejo/ci` accepts the native `X-Forgejo-Signature` SHA-256 HMAC over the
+unchanged raw body and `X-Forgejo-Event-Type` action_run_success,
+action_run_failure, or action_run_recover. Payload run ID is a hint to find existing
+waits; payload outcomes, recipients, repository fields, and URLs grant no authority.
+Only fixed-origin, fixed-repository API refetches supply current observations.
+Those bounded API responses include full PR/run JSON in memory (including the
+run event payload); only validated pins/status/state are retained or delivered.
+Descriptions, raw response bodies, credentials, and payload URLs are not logged
+or forwarded.
+The endpoint accepts at most 64 KiB, each API response at most 1 MiB, and each API
+request has a ten-second timeout and no redirects. One observation uses four GETs.
+Registration uses two observations. Each owned operation has a shared thirty-second
+HTTP-observation budget across its batch; expiry refuses remaining observations.
+This is not an exact wall-clock guarantee for filesystem/inbox completion. At most eight accepted operations wait/run;
+operations serialize, and one hint examines at most 128 retained wait records.
+Large bodies and capacity failures refuse rather than strip or reinterpret data.
+
+There is **no timer, status polling, or startup network sweep**. A run-completion
+hint may notice a selected job later than the instant that job finishes. Lost
+hooks mean delayed/missing notification until another applicable hint; native
+recover is a second hint for the same semantic job result, not a new wait.
+Pending waits survive restart, but there is no autonomous restart scan or retry.
+
+The private `ci-selected-waits.json` and exclusive lock share the host state-dir.
+At most 128 request IDs (including completed/withdrawn/stale tombstones) are
+retained. Capacity exhaustion requires an explicit operator retention decision;
+this unit does not delete evidence or automatically recycle request keys. The
+fixed-source scope is stored and checked on reload. Request IDs, SHA pins, and
+native positive numeric IDs validate on construction and restore.
+
+Before admission the wait is durably marked `admission_unknown`. Existing Inbox
+admission then owns durable delivery and replay suppression with a typed
+`forgejo_ci` key (fixed-source scope plus explicit request ID). Only committed or
+known duplicate admission advances to `committed`. Error, crash, or lost completion
+leaves unknown, which never automatically retries; a new explicit wait is a new
+user decision and could duplicate an earlier uncertain notification. Storage
+uncertainty freezes mutations; a retained temporary file blocks restart pending
+operator review, with no automatic cleanup. Accepted operations outlive caller
+cancellation and drain through existing shutdown ordering.
+
+## Activation remains separate
+
+Without `DIONE_CI_URL`, no CI tools, listener, or CI store are prepared. Configured
+CI uses the same prepared resident host boundary as the other platforms. Required
+startup environment (secret values must never be put in reports or command args):
+
+- `DIONE_CI_URL`: HTTPS origin only, no userinfo/path/query/fragment.
+- `DIONE_CI_REPOSITORY`: one literal owner/repository.
+- `DIONE_CI_READ_TOKEN`: credential restricted to needed PR/action reads.
+- `DIONE_CI_WEBHOOK_SECRET`: independent random webhook secret, at least 32 bytes.
+- `DIONE_CI_LISTEN_ADDR`: default `127.0.0.1:3981`; any non-loopback activation
+  requires explicit reviewed exposure and the normal service/network controls.
+
+A suitably equipped human/admin must choose the seat/state-dir, configure secret
+provisioning and read access, expose the authenticated endpoint, register the
+native action hooks, deploy the reviewed bytes, and perform a bounded smoke check
+with a deliberately opted-in test job. None is activated by this patch. Exact
+remaining asks should be consolidated at lacuna/docs#137 with the existing
+`trundle/needs-decision` convention, not fragmented pings. Disable by removing CI
+enablement and restarting through the normal operator path; preserve state.
+
+Lain's PR-history notifier, review gates, release flow, and required-check policy
+remain separate components and owners.
