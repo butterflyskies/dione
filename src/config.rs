@@ -2133,30 +2133,23 @@ struct CanonicalSnapshot {
 /// the security feature there.
 ///
 /// "Exactly one LKG" falls out of rename replacing rather than accumulating.
-fn promote_lkg_from(
-    config_path: &Utf8Path,
-    bytes: &[u8],
-    permissions: &std::fs::Permissions,
-) -> std::io::Result<()> {
-    let tmp = unique_sibling(config_path, "lkg.tmp");
-    let copy = (|| {
-        let mut file = create_secret_temp(&tmp, permissions)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(tmp.as_std_path(), lkg_path(config_path).as_std_path())
-    })();
-    if let Err(e) = copy {
-        let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(e);
-    }
-    fsync_parent_dir(config_path)
-}
-
-/// Best-effort LKG promotion used by the success paths: a promotion failure
-/// never fails a reload/mutation that already validated, persisted, and
-/// published — it only degrades future recovery, so it warns.
+///
+/// Best-effort, used by the success paths: a promotion failure never fails a
+/// reload/mutation that already validated, persisted, and published — it
+/// only degrades future recovery, so it warns.
 fn promote_lkg_or_warn(config_path: &Utf8Path, bytes: &[u8], permissions: &std::fs::Permissions) {
-    if let Err(e) = promote_lkg_from(config_path, bytes, permissions) {
+    let failure = match replace_secret(
+        config_path,
+        "lkg.tmp",
+        &lkg_path(config_path),
+        bytes,
+        permissions,
+        || Ok(()),
+    ) {
+        Ok(durability_error) => durability_error,
+        Err(e) => Some(e),
+    };
+    if let Some(e) = failure {
         tracing::warn!(
             path = %config_path,
             error = %e,
@@ -2214,9 +2207,8 @@ fn quarantine_canonical(config_path: &Utf8Path) -> std::io::Result<bool> {
 /// token-bearing config on every recovery.
 enum RestoreOutcome {
     Missing,
-    Applied {
-        durability_error: Option<std::io::Error>,
-    },
+    /// The restore renamed; carries the parent-directory fsync error, if any.
+    Applied(Option<std::io::Error>),
 }
 
 fn restore_from_lkg(config_path: &Utf8Path) -> std::io::Result<RestoreOutcome> {
@@ -2230,25 +2222,17 @@ fn restore_from_lkg(config_path: &Utf8Path) -> std::io::Result<RestoreOutcome> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RestoreOutcome::Missing),
         Err(e) => return Err(e),
     };
-    let good_tmp = unique_sibling(config_path, "good.tmp");
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = create_secret_temp(&good_tmp, &permissions)?;
-            file.write_all(&bytes)?;
-            // fsync(good.tmp): the restored bytes are durable before any
-            // rename can expose them as the canonical.
-            file.sync_all()?;
-        }
-        // ENOENT inside → Ok(false): nothing to quarantine, proceed.
-        quarantine_canonical(config_path)?;
-        std::fs::rename(good_tmp.as_std_path(), config_path.as_std_path())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(good_tmp.as_std_path());
-    }
-    result.map(|()| RestoreOutcome::Applied {
-        durability_error: fsync_recovery_parent(config_path).err(),
-    })
+    // The quarantine runs after good.tmp is durable and before the rename
+    // exposes it. ENOENT inside → Ok(false): nothing to quarantine, proceed.
+    replace_secret(
+        config_path,
+        "good.tmp",
+        config_path,
+        &bytes,
+        &permissions,
+        || quarantine_canonical(config_path).map(drop),
+    )
+    .map(RestoreOutcome::Applied)
 }
 
 /// Durable canonical persist for the mutation path: write a `mut.tmp`
@@ -2266,11 +2250,6 @@ struct PersistedCanonical {
     durability_error: Option<std::io::Error>,
 }
 
-#[derive(Debug)]
-struct AppliedFile {
-    durability_error: Option<std::io::Error>,
-}
-
 fn persist_canonical(config_path: &Utf8Path, bytes: &[u8]) -> std::io::Result<PersistedCanonical> {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -2281,23 +2260,52 @@ fn persist_canonical(config_path: &Utf8Path, bytes: &[u8]) -> std::io::Result<Pe
         }
         Err(e) => return Err(e),
     };
-    let tmp_path = unique_sibling(config_path, "mut.tmp");
-    let staged = (|| {
-        let mut file = create_secret_temp(&tmp_path, &permissions)?;
-        file.write_all(bytes)?;
-        // fsync(tmp): contents are durable before the rename exposes them.
-        file.sync_all()?;
-        std::fs::rename(tmp_path.as_std_path(), config_path.as_std_path())
-    })();
-    if let Err(e) = staged {
-        let _ = std::fs::remove_file(tmp_path.as_std_path());
-        return Err(e);
-    }
-    let durability_error = fsync_mutation_parent(config_path).err();
+    let durability_error = replace_secret(
+        config_path,
+        "mut.tmp",
+        config_path,
+        bytes,
+        &permissions,
+        || Ok(()),
+    )?;
     Ok(PersistedCanonical {
         permissions,
         durability_error,
     })
+}
+
+/// The one secret replace behind every config artifact write: write `bytes`
+/// to a fresh `tag` [`unique_sibling`] of `config_path` created at
+/// `permissions` (see [`create_secret_temp`]), fsync it, run
+/// `before_rename`, rename it over `target`, then fsync the parent directory.
+///
+/// A failure before the rename removes the temp and leaves `target` as it
+/// was. Once the rename applied, a parent-directory fsync failure is not a
+/// non-application: it comes back as `Ok(Some(error))`, durability unknown.
+fn replace_secret(
+    config_path: &Utf8Path,
+    tag: &str,
+    target: &Utf8Path,
+    bytes: &[u8],
+    permissions: &std::fs::Permissions,
+    before_rename: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<Option<std::io::Error>> {
+    let tmp = unique_sibling(config_path, tag);
+    let staged = (|| {
+        {
+            let mut file = create_secret_temp(&tmp, permissions)?;
+            file.write_all(bytes)?;
+            // fsync(tmp): contents are durable before the rename exposes them.
+            file.sync_all()?;
+        }
+        before_rename()?;
+        std::fs::rename(tmp.as_std_path(), target.as_std_path())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return Err(e);
+    }
+    Ok(fsync_replaced_parent(target).err())
 }
 
 /// The single publisher for every config pipeline.
@@ -2381,26 +2389,13 @@ fn load_sidecar_for(config_path: &Utf8Path, raw: &Config) -> Result<Vec<Entry>, 
         return Ok(Vec::new());
     }
     let sidecar = resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path);
-    match load_sidecar_entries(sidecar.as_std_path()) {
-        Ok(entries) => {
-            if !entries.is_empty() {
-                tracing::info!(
-                    path = %sidecar,
-                    count = entries.len(),
-                    "loaded contradictionary sidecar entries"
-                );
-            }
-            Ok(entries)
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %sidecar,
-                error = %e,
-                "contradictionary sidecar parse error"
-            );
-            Err(e)
-        }
-    }
+    load_sidecar_entries(sidecar.as_std_path()).inspect_err(|e| {
+        tracing::warn!(
+            path = %sidecar,
+            error = %e,
+            "contradictionary sidecar parse error"
+        );
+    })
 }
 
 impl ConfigRuntime {
@@ -2447,12 +2442,42 @@ impl ConfigRuntime {
     /// publish serialized against `mutate`.
     fn reload_locked(&self) -> (LoadedConfig, Option<String>) {
         let config_path = config_path(&self.state_dir);
-        match try_load_config(&config_path) {
-            Ok((raw, snapshot)) => self.finish(&config_path, raw, None, Some(snapshot)),
-            Err(ConfigError::NotFound { .. }) => match write_default_config(&config_path) {
-                Ok(applied) => {
-                    let warning = default_durability_warning(&config_path, applied);
-                    self.finish(&config_path, Config::default(), warning, None)
+        match self.load_locked(&config_path) {
+            Ok(result) => result,
+            Err(e) => {
+                let error_msg = format!("config parse error: {e}");
+                let cached = (**CONFIG.borrow()).clone();
+                tracing::warn!(
+                    path = %config_path,
+                    error = %e,
+                    "config parse error and no last-known-good to restore, continuing with last valid config"
+                );
+                (cached, Some(error_msg))
+            }
+        }
+    }
+
+    /// The load process shared by reload and startup. Callers MUST hold
+    /// [`CONFIG_WRITER`].
+    ///
+    /// - Valid config → normal pipeline (and LKG maintenance).
+    /// - Missing file → write the default template and publish defaults,
+    ///   surfacing a failed or unsynced write instead of "generated".
+    /// - Invalid config + LKG → quarantine, restore, publish the restored
+    ///   config.
+    /// - Invalid config + no LKG (or a failed restore) → `Err` with the parse
+    ///   error and nothing published; each caller applies its own rule.
+    /// - Unreadable file → publish defaults and report the I/O error.
+    fn load_locked(
+        &self,
+        config_path: &Utf8Path,
+    ) -> Result<(LoadedConfig, Option<String>), toml::de::Error> {
+        match try_load_config(config_path) {
+            Ok((raw, snapshot)) => Ok(self.finish(config_path, raw, None, Some(snapshot))),
+            Err(ConfigError::NotFound { .. }) => match write_default_config(config_path) {
+                Ok(durability_error) => {
+                    let warning = default_durability_warning(config_path, durability_error);
+                    Ok(self.finish(config_path, Config::default(), warning, None))
                 }
                 Err(e) => {
                     // Defaults are still published (the seat keeps running),
@@ -2461,40 +2486,24 @@ impl ConfigRuntime {
                     let error_msg =
                         format!("config file not found and writing the default config failed: {e}");
                     tracing::warn!(path = %config_path, error = %e, "failed to write default config");
-                    self.finish(&config_path, Config::default(), Some(error_msg), None)
+                    Ok(self.finish(config_path, Config::default(), Some(error_msg), None))
                 }
             },
-            Err(ConfigError::Parse(e)) => match self.recover_and_finish(&config_path, &e) {
-                Some(result) => result,
-                None => {
-                    let error_msg = format!("config parse error: {e}");
-                    let cached = (**CONFIG.borrow()).clone();
-                    tracing::warn!(
-                        path = %config_path,
-                        error = %e,
-                        "config parse error and no last-known-good to restore, continuing with last valid config"
-                    );
-                    (cached, Some(error_msg))
-                }
-            },
+            Err(ConfigError::Parse(e)) => self.recover_and_finish(config_path, &e).ok_or(e),
             Err(ConfigError::Io(e)) => {
                 let error_msg = format!("config IO error: {e}");
                 tracing::warn!(path = %config_path, error = %e, "failed to read config, using defaults");
-                self.finish(&config_path, Config::default(), Some(error_msg), None)
+                Ok(self.finish(config_path, Config::default(), Some(error_msg), None))
             }
         }
     }
 
-    /// Startup-time load with boot-brick-proof recovery.
-    ///
-    /// - Valid config → normal pipeline (and LKG maintenance).
-    /// - Missing file → today's first-boot path: write the default template
-    ///   and proceed. This is NOT open decision #1.
-    /// - Invalid config + LKG present → quarantine + restore + boot from the
-    ///   restored config.
-    /// - Invalid config + NO LKG → governed by `no_lkg_policy`
-    ///   (PROVISIONAL default: [`NoLkgPolicy::FailStartup`]; open decision
-    ///   #1, owner 🦋, unresolved).
+    /// Startup-time load with boot-brick-proof recovery: sweep leftover temp
+    /// siblings, then run the shared load process ([`Self::load_locked`]).
+    /// A missing file is today's first-boot path (write the default template
+    /// and proceed), NOT open decision #1. An invalid config with NO LKG is
+    /// governed by `no_lkg_policy` (PROVISIONAL default:
+    /// [`NoLkgPolicy::FailStartup`]; open decision #1, owner 🦋, unresolved).
     ///
     /// Startup is single-threaded, so taking `CONFIG_WRITER` here is
     /// trivially uncontended — held anyway for uniformity: every canonical
@@ -2516,75 +2525,51 @@ impl ConfigRuntime {
                 "swept leftover config temp siblings from a previous crash"
             );
         }
-        match try_load_config(&config_path) {
-            Ok((raw, snapshot)) => Ok(self.finish(&config_path, raw, None, Some(snapshot))),
-            Err(ConfigError::NotFound { .. }) => match write_default_config(&config_path) {
-                Ok(applied) => {
-                    let warning = default_durability_warning(&config_path, applied);
-                    Ok(self.finish(&config_path, Config::default(), warning, None))
+        let e = match self.load_locked(&config_path) {
+            Ok(result) => return Ok(result),
+            Err(e) => e,
+        };
+        match no_lkg_policy {
+            NoLkgPolicy::FailStartup => Err(StartupConfigError::InvalidConfigNoLkg {
+                path: config_path.clone(),
+                // Sanitized one-liner: this string is stored on the
+                // typed error and may be forwarded; it must never
+                // embed a source-line snippet of the config.
+                parse_error: sanitize_toml_error(&e),
+            }),
+            NoLkgPolicy::RegenerateDefaults => {
+                // Quarantine first: the bad file may hold the only
+                // copy of the Discord token. Then regenerate the
+                // template — which cannot regenerate that token
+                // (mute-but-running seat; see the threat model).
+                if let Err(qe) = quarantine_canonical(&config_path) {
+                    tracing::warn!(path = %config_path, error = %qe, "failed to quarantine invalid config");
                 }
-                Err(e) => {
-                    // Boot proceeds on published defaults, but the degraded
-                    // state — no config file on disk — is surfaced instead
-                    // of reported as "generated".
-                    let error_msg =
-                        format!("config file not found and writing the default config failed: {e}");
-                    tracing::warn!(path = %config_path, error = %e, "failed to write default config");
-                    Ok(self.finish(&config_path, Config::default(), Some(error_msg), None))
-                }
-            },
-            Err(ConfigError::Parse(e)) => {
-                if let Some(result) = self.recover_and_finish(&config_path, &e) {
-                    return Ok(result);
-                }
-                match no_lkg_policy {
-                    NoLkgPolicy::FailStartup => Err(StartupConfigError::InvalidConfigNoLkg {
-                        path: config_path.clone(),
-                        // Sanitized one-liner: this string is stored on the
-                        // typed error and may be forwarded; it must never
-                        // embed a source-line snippet of the config.
-                        parse_error: sanitize_toml_error(&e),
-                    }),
-                    NoLkgPolicy::RegenerateDefaults => {
-                        // Quarantine first: the bad file may hold the only
-                        // copy of the Discord token. Then regenerate the
-                        // template — which cannot regenerate that token
-                        // (mute-but-running seat; see the threat model).
-                        if let Err(qe) = quarantine_canonical(&config_path) {
-                            tracing::warn!(path = %config_path, error = %qe, "failed to quarantine invalid config");
+                // Sanitized one-liner: this message is returned to
+                // the caller and may be forwarded; it must never
+                // embed a source-line snippet of the config.
+                let msg = match write_default_config(&config_path) {
+                    Ok(durability_error) => {
+                        let base = format!(
+                            "config parse error: {}; regenerated default config (the Discord token cannot be regenerated)",
+                            sanitize_toml_error(&e)
+                        );
+                        match durability_error {
+                            None => base,
+                            Some(error) => format!(
+                                "{base}; the rename applied but parent-directory durability is unknown: {error}"
+                            ),
                         }
-                        // Sanitized one-liner: this message is returned to
-                        // the caller and may be forwarded; it must never
-                        // embed a source-line snippet of the config.
-                        let msg = match write_default_config(&config_path) {
-                            Ok(applied) => {
-                                let base = format!(
-                                    "config parse error: {}; regenerated default config (the Discord token cannot be regenerated)",
-                                    sanitize_toml_error(&e)
-                                );
-                                match applied.durability_error {
-                                    None => base,
-                                    Some(error) => format!(
-                                        "{base}; the rename applied but parent-directory durability is unknown: {error}"
-                                    ),
-                                }
-                            }
-                            Err(we) => {
-                                tracing::warn!(path = %config_path, error = %we, "failed to write regenerated default config");
-                                format!(
-                                    "config parse error: {}; writing the regenerated default config failed: {we}",
-                                    sanitize_toml_error(&e)
-                                )
-                            }
-                        };
-                        Ok(self.finish(&config_path, Config::default(), Some(msg), None))
                     }
-                }
-            }
-            Err(ConfigError::Io(e)) => {
-                let error_msg = format!("config IO error: {e}");
-                tracing::warn!(path = %config_path, error = %e, "failed to read config, using defaults");
-                Ok(self.finish(&config_path, Config::default(), Some(error_msg), None))
+                    Err(we) => {
+                        tracing::warn!(path = %config_path, error = %we, "failed to write regenerated default config");
+                        format!(
+                            "config parse error: {}; writing the regenerated default config failed: {we}",
+                            sanitize_toml_error(&e)
+                        )
+                    }
+                };
+                Ok(self.finish(&config_path, Config::default(), Some(msg), None))
             }
         }
     }
@@ -2617,6 +2602,13 @@ impl ConfigRuntime {
                 return (cached, Some(config_error.unwrap_or(e)));
             }
         };
+        if !sidecar_entries.is_empty() {
+            tracing::info!(
+                path = %resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path),
+                count = sidecar_entries.len(),
+                "loaded contradictionary sidecar entries"
+            );
+        }
 
         let loaded = match compose_candidate(raw, sidecar_entries, &NEXT_CONFIG_GENERATION) {
             Ok(loaded) => loaded,
@@ -2647,7 +2639,7 @@ impl ConfigRuntime {
         parse_error: &toml::de::Error,
     ) -> Option<(LoadedConfig, Option<String>)> {
         let durability_error = match restore_from_lkg(config_path) {
-            Ok(RestoreOutcome::Applied { durability_error }) => durability_error,
+            Ok(RestoreOutcome::Applied(durability_error)) => durability_error,
             Ok(RestoreOutcome::Missing) => return None,
             Err(e) => {
                 tracing::warn!(
@@ -2803,15 +2795,13 @@ pub enum ReadOnlyConfigError {
 ///
 /// Nothing on this path logs a raw parse/IO error: their `Display` can
 /// embed the offending source line (a `token = "..."` line included), and
-/// one-shot callers treat stderr as human-readable but not secret-safe.
+/// one-shot callers treat stderr as human-readable but not secret-safe. The
+/// one log line here is a corrupt sidecar's warning, whose error text is the
+/// sidecar loader's own value-free summary.
 pub fn load_config_readonly(config_path: &Utf8Path) -> Result<LoadedConfig, ReadOnlyConfigError> {
     let (raw, _snapshot) = try_load_config(config_path)?;
-    let sidecar_entries = if raw.contradictionary.enabled {
-        let sidecar = resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path);
-        load_sidecar_entries(sidecar.as_std_path()).map_err(ReadOnlyConfigError::Sidecar)?
-    } else {
-        Vec::new()
-    };
+    let sidecar_entries =
+        load_sidecar_for(config_path, &raw).map_err(ReadOnlyConfigError::Sidecar)?;
     Ok(compose_candidate(
         raw,
         sidecar_entries,
@@ -2830,26 +2820,23 @@ pub fn resolve_token(config: &Config) -> Option<String> {
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
 
-/// Test-only failure injection for [`write_default_config`]'s final
-/// parent-directory fsync — that step has no natural filesystem-level
-/// trigger a test can arrange, unlike create (missing parent dir) and
-/// rename (directory occupying the canonical path). Checked ONLY by
-/// `write_default_config`; tests that flip it hold the config-cache lock.
+/// Test-only failure injection for the parent-directory fsync inside
+/// [`replace_secret`] — that step has no natural filesystem-level trigger a
+/// test can arrange, unlike create (missing parent dir) and rename
+/// (directory occupying the target). Keyed by the rename target, so failing
+/// the canonical's fsync (mutation, restore, default template) never fails
+/// the LKG promotion that follows.
 #[cfg(test)]
-static FAIL_DEFAULT_CONFIG_DIR_FSYNC: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-static FAIL_MUTATION_DIR_FSYNC_PATH: std::sync::Mutex<Option<Utf8PathBuf>> =
+static FAIL_CONFIG_DIR_FSYNC_PATH: std::sync::Mutex<Option<Utf8PathBuf>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) struct MutationDirFsyncFailureGuard(Utf8PathBuf);
+pub(crate) struct ConfigDirFsyncFailureGuard(Utf8PathBuf);
 
 #[cfg(test)]
-impl Drop for MutationDirFsyncFailureGuard {
+impl Drop for ConfigDirFsyncFailureGuard {
     fn drop(&mut self) {
-        let mut path = FAIL_MUTATION_DIR_FSYNC_PATH
+        let mut path = FAIL_CONFIG_DIR_FSYNC_PATH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if path.as_ref() == Some(&self.0) {
@@ -2858,92 +2845,60 @@ impl Drop for MutationDirFsyncFailureGuard {
     }
 }
 
+/// Fails the parent-directory fsync of every replace onto `target` until
+/// the guard drops.
 #[cfg(test)]
-pub(crate) fn fail_mutation_dir_fsync_for_test(
-    config_path: Utf8PathBuf,
-) -> MutationDirFsyncFailureGuard {
-    let mut path = FAIL_MUTATION_DIR_FSYNC_PATH
+pub(crate) fn fail_config_dir_fsync_for_test(target: Utf8PathBuf) -> ConfigDirFsyncFailureGuard {
+    let mut path = FAIL_CONFIG_DIR_FSYNC_PATH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(path.is_none(), "mutation fsync injector already in use");
-    *path = Some(config_path.clone());
-    MutationDirFsyncFailureGuard(config_path)
+    assert!(path.is_none(), "config dir fsync injector already in use");
+    *path = Some(target.clone());
+    ConfigDirFsyncFailureGuard(target)
 }
 
-#[cfg(test)]
-static FAIL_RECOVERY_DIR_FSYNC: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn fsync_mutation_parent(config_path: &Utf8Path) -> std::io::Result<()> {
+fn fsync_replaced_parent(target: &Utf8Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if FAIL_MUTATION_DIR_FSYNC_PATH
+    if FAIL_CONFIG_DIR_FSYNC_PATH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_deref()
-        == Some(config_path)
+        == Some(target)
     {
-        return Err(std::io::Error::other(
-            "injected mutation parent-directory fsync failure",
-        ));
-    }
-    fsync_parent_dir(config_path)
-}
-
-fn fsync_recovery_parent(config_path: &Utf8Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if FAIL_RECOVERY_DIR_FSYNC.load(Ordering::Relaxed) {
-        return Err(std::io::Error::other(
-            "injected recovery parent-directory fsync failure",
-        ));
-    }
-    fsync_parent_dir(config_path)
-}
-
-/// Writes the default config template: write a `template.tmp` temp sibling,
-/// fsync it, rename it over the canonical, fsync the parent directory.
-/// Every failure — create, write, fsync, rename, directory fsync — is
-/// returned to the caller: startup and reload must not report "generated
-/// default config" when nothing durable landed on disk.
-fn write_default_config(config_path: &Utf8Path) -> std::io::Result<AppliedFile> {
-    const TEMPLATE: &str = include_str!("config_template.toml");
-    use std::os::unix::fs::PermissionsExt as _;
-    // Replace by rename (NEW inode), never in place: the canonical's inode
-    // may be shared with `config.toml.bad` (after a startup quarantine) or
-    // with the LKG, and an in-place truncate+write would rewrite those
-    // artifacts through the shared inode.
-    let tmp = unique_sibling(config_path, "template.tmp");
-    let result = (|| {
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        let mut file = create_secret_temp(&tmp, &permissions)?;
-        file.write_all(TEMPLATE.as_bytes())?;
-        // fsync(tmp): the template bytes are durable before the rename can
-        // expose them as the canonical — same discipline as every other
-        // canonical writer.
-        file.sync_all()?;
-        std::fs::rename(tmp.as_std_path(), config_path.as_std_path())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(e);
-    }
-    // fsync(parent dir): the rename that exposed the template is durable —
-    // same discipline as every other completed link/rename sequence.
-    let durability_error = fsync_default_parent(config_path).err();
-    Ok(AppliedFile { durability_error })
-}
-
-fn fsync_default_parent(config_path: &Utf8Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if FAIL_DEFAULT_CONFIG_DIR_FSYNC.load(Ordering::Relaxed) {
         return Err(std::io::Error::other(
             "injected parent-directory fsync failure",
         ));
     }
-    fsync_parent_dir(config_path)
+    fsync_parent_dir(target)
 }
 
-fn default_durability_warning(config_path: &Utf8Path, applied: AppliedFile) -> Option<String> {
-    match applied.durability_error {
+/// Writes the default config template at 0600 through [`replace_secret`]
+/// with a `template.tmp` temp. Every failure before the rename — create,
+/// write, fsync, rename — is returned to the caller: startup and reload must
+/// not report "generated default config" when nothing landed on disk. A
+/// parent-directory fsync failure after the rename is `Ok(Some(error))`.
+///
+/// Replace by rename (NEW inode), never in place: the canonical's inode may
+/// be shared with `config.toml.bad` (after a startup quarantine), and an
+/// in-place truncate+write would rewrite it through the shared inode.
+fn write_default_config(config_path: &Utf8Path) -> std::io::Result<Option<std::io::Error>> {
+    const TEMPLATE: &str = include_str!("config_template.toml");
+    use std::os::unix::fs::PermissionsExt as _;
+    replace_secret(
+        config_path,
+        "template.tmp",
+        config_path,
+        TEMPLATE.as_bytes(),
+        &std::fs::Permissions::from_mode(0o600),
+        || Ok(()),
+    )
+}
+
+fn default_durability_warning(
+    config_path: &Utf8Path,
+    durability_error: Option<std::io::Error>,
+) -> Option<String> {
+    match durability_error {
         None => {
             tracing::info!(path = %config_path, "config file not found, generated default config");
             None
@@ -2976,9 +2931,6 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
         }
         Err(e) => return Err(ConfigError::Io(e)),
     };
-
-    // Best-effort shared lock — if another process holds an exclusive lock, skip.
-    let _ = file.try_lock();
 
     let permissions = file.metadata()?.permissions();
     let mut contents = String::new();
@@ -3626,7 +3578,7 @@ mod tests {
         let (_dir, state_dir) = temp_state_dir();
         let config_path = state_dir.join("config.toml");
         fs::write(config_path.as_std_path(), b"").unwrap();
-        let _fsync_failure = fail_mutation_dir_fsync_for_test(config_path.clone());
+        let _fsync_failure = fail_config_dir_fsync_for_test(config_path.clone());
         let outcome = single_thread_rt()
             .block_on(
                 ConfigRuntime::new(state_dir.clone())
@@ -3665,9 +3617,9 @@ mod tests {
         assert!(prime_error.is_none());
 
         replace_file(&config_path, b"broken {{{{");
-        FAIL_RECOVERY_DIR_FSYNC.store(true, Ordering::Relaxed);
+        let fsync_failure = fail_config_dir_fsync_for_test(config_path.clone());
         let (loaded, warning) = reload_now(&runtime);
-        FAIL_RECOVERY_DIR_FSYNC.store(false, Ordering::Relaxed);
+        drop(fsync_failure);
 
         let warning = warning.expect("recovery reports its degraded durability");
         assert!(warning.contains("durability is unknown"), "got: {warning}");
@@ -4445,7 +4397,7 @@ mod tests {
 
         let restored = restore_from_lkg(&config_path).expect("ENOENT canonical must not error");
         assert!(
-            matches!(restored, RestoreOutcome::Applied { .. }),
+            matches!(restored, RestoreOutcome::Applied(_)),
             "an LKG was present, so restore must report application"
         );
         assert_eq!(
@@ -4712,12 +4664,12 @@ mod tests {
 
         // (c) parent-directory fsync failure (injected — no natural
         // filesystem trigger exists for this step alone).
-        FAIL_DEFAULT_CONFIG_DIR_FSYNC.store(true, Ordering::Relaxed);
+        let fsync_failure = fail_config_dir_fsync_for_test(config_path.clone());
         let result = write_default_config(&config_path);
-        FAIL_DEFAULT_CONFIG_DIR_FSYNC.store(false, Ordering::Relaxed);
-        let applied = result.expect("rename-applied default write returns an applied outcome");
-        let err = applied
-            .durability_error
+        drop(fsync_failure);
+        let durability_error =
+            result.expect("rename-applied default write returns an applied outcome");
+        let err = durability_error
             .expect("parent-directory fsync failure must surface on the applied outcome");
         assert!(
             err.to_string()
@@ -4764,6 +4716,49 @@ mod tests {
                 .is_some_and(|w| w.contains("writing the default config failed")),
             "reload must surface the failed default write, got {warning:?}"
         );
+    }
+
+    /// A canonical that exists but cannot be read publishes defaults and
+    /// reports the I/O error, at startup and on reload alike — it does not
+    /// keep the last valid config the way a parse error without an LKG does.
+    #[test]
+    fn unreadable_config_publishes_defaults_at_startup_and_reload() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let config_path = state_dir.join("config.toml");
+        let runtime = ConfigRuntime::new(state_dir.clone());
+
+        for load in [
+            (|runtime| startup_load_now(runtime, NoLkgPolicy::default()).unwrap())
+                as fn(&ConfigRuntime) -> (LoadedConfig, Option<String>),
+            reload_now,
+        ] {
+            if config_path.is_dir() {
+                fs::remove_dir(config_path.as_std_path()).unwrap();
+            }
+            fs::write(config_path.as_std_path(), VALID_DROP.as_bytes()).unwrap();
+            let (_, prime_error) = reload_now(&runtime);
+            assert!(prime_error.is_none());
+            assert_eq!(load_config(&state_dir).access.dm_policy, DmPolicy::Drop);
+
+            // A directory at the canonical path opens but cannot be read.
+            fs::remove_file(config_path.as_std_path()).unwrap();
+            fs::create_dir(config_path.as_std_path()).unwrap();
+            let (loaded, warning) = load(&runtime);
+
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|w| w.starts_with("config IO error")),
+                "an unreadable canonical must be reported, got {warning:?}"
+            );
+            assert_eq!(
+                loaded.access.dm_policy,
+                DmPolicy::Queue,
+                "defaults published"
+            );
+            assert_eq!(load_config(&state_dir).access.dm_policy, DmPolicy::Queue);
+        }
     }
 
     /// Token-canary oracle for the `RegenerateDefaults` startup branch: the

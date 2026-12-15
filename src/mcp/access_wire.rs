@@ -313,13 +313,13 @@ allowed_channels = ['C1']
         let (_dir, ctx) = access_fixture("");
         assert!(ctx.queue.lock().await.enqueue(pending(42), 50));
         let failure =
-            crate::config::fail_mutation_dir_fsync_for_test(ctx.state_dir.join("config.toml"));
+            crate::config::fail_config_dir_fsync_for_test(ctx.state_dir.join("config.toml"));
         let mut receipt = approval(ctx.access.approve(UserId::new(42)).await);
         let first_generation = normalize_generation(&mut receipt);
         assert_eq!(
             receipt["warning"],
             format!(
-                "config applied at generation {first_generation}, but parent-directory fsync failed: injected mutation parent-directory fsync failure"
+                "config applied at generation {first_generation}, but parent-directory fsync failed: injected parent-directory fsync failure"
             )
         );
         receipt["warning"] = json!("<warning with verified generation>");
