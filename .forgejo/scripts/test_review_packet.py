@@ -257,6 +257,29 @@ class PacketTests(unittest.TestCase):
                     self.assertEqual([expected], [item["field"] for item in changes])
                     self.assertNotEqual(changes[0]["before_sha256"], changes[0]["after_sha256"])
 
+    def test_malformed_previous_state_types_are_controlled_not_unhashable(self):
+        current = packet.collect(FakeForge())
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "old.json"
+            for invalid in (None, False, 1, [], {}, ["observed"]):
+                with self.subTest(state=invalid):
+                    old = copy.deepcopy(current)
+                    old["sections"]["rules"]["state"] = invalid
+                    path.write_bytes(packet.canonical(old))
+                    with self.assertRaises(packet.PacketError):
+                        packet.previous(path, current)
+            for raw in (b'{"number":1e999}', b'{"number":-1e999}'):
+                with self.assertRaisesRegex(packet.PacketError, "malformed-json-number"):
+                    packet.strict_json(raw)
+
+    def test_lone_surrogate_review_body_is_malformed_evidence_not_a_crash(self):
+        responses = wire()
+        responses["pulls/7/reviews?limit=50&page=1"][0]["body"] = "\ud800"
+        result = packet.collect(FakeForge(responses))
+        self.assertEqual(("malformed", "malformed-string-encoding"),
+                         (result["sections"]["reviews"]["state"], result["sections"]["reviews"]["reason"]))
+        self.assertEqual("not-established", result["consistency"]["state"])
+
     def test_endpoint_and_identity_guards_before_any_command(self):
         for repo in ("https://example.invalid/a/b", "-x/y", "a/../b", "a/b?x", "a/$(id)"):
             with self.subTest(repo=repo), self.assertRaises(packet.PacketError):

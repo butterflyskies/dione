@@ -6,6 +6,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -61,6 +62,10 @@ def sha(value: object) -> str:
 def text(value: object) -> str:
     if not isinstance(value, str):
         raise PacketError("malformed-string")
+    try:
+        value.encode("utf-8")
+    except UnicodeError as error:
+        raise PacketError("malformed-string-encoding") from error
     return value
 
 
@@ -85,8 +90,13 @@ def fields(value: object) -> dict:
 def strict_json(raw: bytes) -> object:
     def invalid_constant(_: str) -> None:
         raise PacketError("malformed-json-constant")
+    def finite_number(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise PacketError("malformed-json-number")
+        return number
     try:
-        return json.loads(raw, parse_constant=invalid_constant)
+        return json.loads(raw, parse_constant=invalid_constant, parse_float=finite_number)
     except (ValueError, UnicodeError, RecursionError) as error:
         raise PacketError("malformed-json") from error
 
@@ -400,7 +410,8 @@ def previous(path: Path, current: dict) -> dict:
         raise PacketError("previous-sections-mismatch")
     for section in sections.values():
         obj = fields(section)
-        if obj.get("state") not in STATES or set(obj) - {"state", "value", "reason"}:
+        state = obj.get("state")
+        if not isinstance(state, str) or state not in STATES or set(obj) - {"state", "value", "reason"}:
             raise PacketError("previous-observation-mismatch")
         if obj["state"] == "observed" and "value" not in obj:
             raise PacketError("previous-observation-mismatch")
