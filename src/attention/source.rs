@@ -146,13 +146,8 @@ impl SourceResolver {
         };
         let current = load_config(&self.state_dir);
         let state = self.state.read().await;
-        let channel_allowed = OutboundGate::check_channel_with_threads(
-            &current,
-            key.channel_id.get(),
-            &state.dm_channel_ids,
-            &state.thread_parents,
-        ) || parent
-            .is_some_and(|parent| current.channel_policy(parent.get()).is_some());
+        let channel_allowed = OutboundGate::allows(&current, &state, key.channel_id.get())
+            || parent.is_some_and(|parent| current.channel_policy(parent.get()).is_some());
         drop(state);
         if !channel_allowed
             || (for_provider && !current.raw.attention.provider_eligible(key.channel_id))

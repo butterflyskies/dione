@@ -18,6 +18,7 @@ use crate::{
         context::ObservationOrigin,
         observation::{MessageObservation, MessageOccurrence},
     },
+    rook::SenderFilter,
 };
 use chrono::Utc;
 use serenity::{
@@ -94,18 +95,6 @@ impl DiscordMessageObservation {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "recipient modes are constructed by the subsequent durable owner"
-    )
-)]
-#[derive(Clone, Debug)]
-pub(crate) enum SenderFilter {
-    EveryoneInRoom,
-    Only(HashSet<UserId>),
-}
 #[derive(Clone, Debug)]
 pub(crate) struct RoomScope {
     pub(crate) guild: GuildId,
@@ -116,15 +105,13 @@ pub(crate) struct RoomScope {
 pub(crate) struct ObservationPolicy {
     pub(crate) rooms: Vec<RoomScope>,
     pub(crate) denied_rooms: HashSet<(GuildId, ChannelId)>,
-    pub(crate) senders: SenderFilter,
+    pub(crate) senders: SenderFilter<UserId>,
     pub(crate) own_actors: HashSet<UserId>,
     pub(crate) own_webhooks: HashSet<WebhookId>,
 }
 impl ObservationPolicy {
     fn valid(&self) -> bool {
-        !self.rooms.is_empty()
-            && !self.own_actors.is_empty()
-            && !matches!(&self.senders, SenderFilter::Only(actors) if actors.is_empty())
+        !self.rooms.is_empty() && !self.own_actors.is_empty() && self.senders.is_valid()
     }
     fn room(&self, guild: Option<GuildId>, channel: ChannelId, parent: Option<u64>) -> bool {
         if guild.is_some_and(|guild| self.denied_rooms.contains(&(guild, channel))) {
@@ -135,12 +122,6 @@ impl ObservationPolicy {
                 && (scope.channel == channel
                     || scope.include_threads && Some(scope.channel.get()) == parent)
         })
-    }
-    fn sender(&self, actor: UserId) -> bool {
-        match &self.senders {
-            SenderFilter::EveryoneInRoom => true,
-            SenderFilter::Only(actors) => actors.contains(&actor),
-        }
     }
 }
 
@@ -312,7 +293,7 @@ impl ObservationIngress {
             return Err(DispatchOutcome::Filtered(Exclusion::SelfMessage));
         }
         let gate = parent.map_or(channel.get(), |parent| {
-            super::events::select_gate_channel(config, channel.get(), parent)
+            crate::gate::gate_channel(config, channel.get(), parent)
         });
         let channel_policy = config.channel_policy(gate);
         if parent.is_some() && channel_policy.is_none() {
@@ -326,10 +307,10 @@ impl ObservationIngress {
                 if config.is_ignored(author.id.get()) {
                     return Err(DispatchOutcome::Filtered(Exclusion::Ignored));
                 }
-                if !policy.sender(author.id)
-                    || author.bot && !config.is_allowed(author.id.get())
+                if !policy.senders.admits(&author.id)
+                    || crate::gate::bot_author_dropped(config, author.bot, author.id.get())
                     || channel_policy.is_some_and(|policy| {
-                        !crate::gate::direct_sender_allowed(policy, author.id.get())
+                        !crate::gate::channel_admits(policy, author.id.get(), None)
                     })
                 {
                     return Err(DispatchOutcome::Filtered(Exclusion::Sender));
@@ -618,7 +599,7 @@ impl ObservationIngress {
                     DispatchOutcome::Incomplete(ObservationFailure::ConflictingFields);
                 return prepared;
             }
-            let gate = super::events::select_gate_channel(&fresh, message.channel_id.get(), parent);
+            let gate = crate::gate::gate_channel(&fresh, message.channel_id.get(), parent);
             let Some(policy) = fresh_policy_snapshot(&fresh, gate) else {
                 prepared.outcome = DispatchOutcome::Filtered(Exclusion::Scope);
                 return prepared;
@@ -702,14 +683,18 @@ impl ObservationIngress {
         }) {
             return DispatchOutcome::Filtered(Exclusion::Muted);
         }
-        let gate = super::events::select_gate_channel(config, message.channel_id.get(), parent);
+        let gate = crate::gate::gate_channel(config, message.channel_id.get(), parent);
         let Some(channel) = config.channel_policy(gate) else {
             return DispatchOutcome::Filtered(Exclusion::Scope);
         };
-        if !policy.sender(principal)
+        if !policy.senders.admits(&principal)
             || (!verified
-                && (!crate::gate::direct_sender_allowed(channel, principal.get())
-                    || message.author.bot && !config.is_allowed(message.author.id.get())))
+                && (!crate::gate::channel_admits(channel, principal.get(), None)
+                    || crate::gate::bot_author_dropped(
+                        config,
+                        message.author.bot,
+                        message.author.id.get(),
+                    )))
         {
             return DispatchOutcome::Filtered(Exclusion::Sender);
         }
@@ -872,7 +857,7 @@ mod tests {
         core::{ModuleSlotId, ProviderId},
         gate::{GateDecision, InboundGate},
     };
-    use std::num::NonZeroUsize;
+    use std::{collections::BTreeSet, num::NonZeroUsize};
 
     fn source() -> ModuleInstanceId {
         ModuleInstanceId::new(
@@ -998,7 +983,7 @@ mod tests {
             .unwrap()
             .own_actors
             .remove(&candidate.author.id);
-        policy.write().unwrap().senders = SenderFilter::Only(HashSet::from([UserId::new(22)]));
+        policy.write().unwrap().senders = SenderFilter::Only(BTreeSet::from([UserId::new(22)]));
         assert_eq!(
             offer(&ingress, &candidate, MessageOccurrence::Created),
             DispatchOutcome::Filtered(Exclusion::Sender)
@@ -1514,7 +1499,7 @@ mod tests {
                 || cfg.clone(),
                 async {
                     policy.write().unwrap().senders =
-                        SenderFilter::Only(HashSet::from([UserId::new(21)]));
+                        SenderFilter::Only(BTreeSet::from([UserId::new(21)]));
                     None
                 },
                 no_verification,

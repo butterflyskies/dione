@@ -9,6 +9,7 @@ use crate::{
         },
     },
     gate::OutboundGate,
+    state::SharedState,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,10 +17,7 @@ use serenity::model::{
     channel::Message,
     id::{ChannelId, GuildId, MessageId, UserId},
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    fmt,
-};
+use std::fmt;
 use thiserror::Error;
 
 /// A rejected search input, before HTTP execution.
@@ -534,15 +532,8 @@ async fn execute_search(
             request.limit,
         ));
     };
-    let state = ctx.state.read().await;
-    let messages = filter_results(
-        &ctx.config,
-        &state.dm_channel_ids,
-        &state.thread_parents,
-        raw_messages,
-    )
-    .map_err(|source| error(SearchErrorKind::Observation(source)))?;
-    drop(state);
+    let messages = filter_results(&ctx.config, &*ctx.state.read().await, raw_messages)
+        .map_err(|source| error(SearchErrorKind::Observation(source)))?;
     Ok(SearchPage::new(
         messages,
         request.offset,
@@ -552,8 +543,7 @@ async fn execute_search(
 }
 fn filter_results(
     config: &LoadedConfig,
-    dm_channel_ids: &HashSet<u64>,
-    thread_parents: &BTreeMap<u64, Option<u64>>,
+    state: &SharedState,
     raw_messages: &[Value],
 ) -> Result<Vec<SearchHit>, ObservationError> {
     let mut messages: Vec<SearchHit> = Vec::new();
@@ -573,12 +563,7 @@ fn filter_results(
             continue;
         };
 
-        if !OutboundGate::check_channel_with_threads(
-            config,
-            channel.get(),
-            dm_channel_ids,
-            thread_parents,
-        ) {
+        if !OutboundGate::allows(config, state, channel.get()) {
             continue;
         }
 
@@ -701,14 +686,9 @@ mod tests {
         (search_wire::result(result), received)
     }
 
-    fn filtered_wire(
-        config: &LoadedConfig,
-        dm: &HashSet<u64>,
-        threads: &BTreeMap<u64, Option<u64>>,
-        raw: &[Value],
-    ) -> Vec<Value> {
+    fn filtered_wire(config: &LoadedConfig, state: &SharedState, raw: &[Value]) -> Vec<Value> {
         let page = SearchPage::new(
-            filter_results(config, dm, threads, raw).unwrap(),
+            filter_results(config, state, raw).unwrap(),
             SearchOffset::default(),
             raw.len(),
             SearchLimit::default(),
@@ -1131,10 +1111,9 @@ mod tests {
         });
         let raw_messages = vec![json!([configured_msg]), json!([unconfigured_msg])];
 
-        let dm_ids = HashSet::new();
-        let thread_parents = BTreeMap::new();
+        let state = SharedState::new();
 
-        let results = filtered_wire(&config, &dm_ids, &thread_parents, &raw_messages);
+        let results = filtered_wire(&config, &state, &raw_messages);
 
         assert_eq!(
             results.len(),
@@ -1156,11 +1135,10 @@ mod tests {
         let thread_msg = wire_search_message("100", "77");
 
         let raw_messages = vec![json!([thread_msg])];
-        let dm_ids = HashSet::new();
-        let mut thread_parents = BTreeMap::new();
-        thread_parents.insert(77u64, Some(42u64));
+        let mut state = SharedState::new();
+        state.thread_parents.insert(77, Some(42));
 
-        let results = filtered_wire(&config, &dm_ids, &thread_parents, &raw_messages);
+        let results = filtered_wire(&config, &state, &raw_messages);
 
         assert_eq!(results.len(), 1, "thread of configured channel should pass");
     }
@@ -1172,11 +1150,10 @@ mod tests {
         let dm_msg = wire_search_message("101", "55");
 
         let raw_messages = vec![json!([dm_msg])];
-        let mut dm_ids = HashSet::new();
-        dm_ids.insert(55u64);
-        let thread_parents = BTreeMap::new();
+        let mut state = SharedState::new();
+        state.dm_channel_ids.insert(55);
 
-        let results = filtered_wire(&config, &dm_ids, &thread_parents, &raw_messages);
+        let results = filtered_wire(&config, &state, &raw_messages);
 
         assert_eq!(results.len(), 1, "known DM channel should pass");
     }
@@ -1217,12 +1194,9 @@ mod tests {
             json!([{"channel_id":"42","id":"invalid"}]),
             json!([wire_search_message("10", "42")]),
         ];
-        let results = filtered_wire(
-            &config,
-            &HashSet::from([42]),
-            &BTreeMap::new(),
-            &raw_messages,
-        );
+        let mut state = SharedState::new();
+        state.dm_channel_ids.insert(42);
+        let results = filtered_wire(&config, &state, &raw_messages);
         assert_eq!(
             results,
             vec![
@@ -1318,11 +1292,10 @@ mod tests {
         let page1_raw = vec![json!([make_msg("100")]), json!([make_msg("101")])];
         let page2_raw = vec![json!([make_msg("200")]), json!([make_msg("201")])];
 
-        let dm_ids = HashSet::new();
-        let thread_parents = BTreeMap::new();
+        let state = SharedState::new();
 
-        let page1 = filtered_wire(&config, &dm_ids, &thread_parents, &page1_raw);
-        let page2 = filtered_wire(&config, &dm_ids, &thread_parents, &page2_raw);
+        let page1 = filtered_wire(&config, &state, &page1_raw);
+        let page2 = filtered_wire(&config, &state, &page2_raw);
 
         assert_eq!(page1.len(), 2);
         assert_eq!(page2.len(), 2);

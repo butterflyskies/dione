@@ -64,13 +64,7 @@ pub(crate) enum ManagementErrorKind {
 }
 
 async fn check_outbound(ctx: &ManagementCtx, channel: ChannelId) -> Result<(), ManagementError> {
-    let state = ctx.state.read().await;
-    if !OutboundGate::check_channel_with_threads(
-        &ctx.config,
-        channel.get(),
-        &state.dm_channel_ids,
-        &state.thread_parents,
-    ) {
+    if !OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel.get()) {
         return Err(ManagementError {
             channel,
             kind: ManagementErrorKind::OutboundDenied,

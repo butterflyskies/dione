@@ -59,16 +59,7 @@ async fn send_authorized_typing(
     config: &LoadedConfig,
     channel: ChannelId,
 ) -> Result<(), TypingError> {
-    let allowed = {
-        let state = state.read().await;
-        OutboundGate::check_channel_with_threads(
-            config,
-            channel.get(),
-            &state.dm_channel_ids,
-            &state.thread_parents,
-        )
-    };
-    if !allowed {
+    if !OutboundGate::allows(config, &*state.read().await, channel.get()) {
         return Err(TypingError::Denied);
     }
     transport.broadcast_typing(channel).await.map_err(|source| {

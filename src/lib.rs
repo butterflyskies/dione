@@ -30,7 +30,6 @@ pub mod periapsis;
 pub mod permissions;
 pub mod pluralkit;
 pub mod pre_send;
-pub mod principal_policy;
 pub(crate) mod private_dir;
 pub mod pronouns;
 pub mod queue;

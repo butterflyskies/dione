@@ -136,7 +136,6 @@ Webhook identity follows a separate path. The
 creator and resolves supported PluralKit identity before the
 [verified-action gate](src/discord/verified_action.rs) admits an action.
 Display names and webhook payload IDs alone are not user authority.
-[principal_policy.rs](src/principal_policy.rs) holds the typed principal policy.
 The [ingress ledger](src/ingress_ledger.rs) retains admitted lifecycle evidence
 for edits, deletes, reply context, and subsequent reads.
 

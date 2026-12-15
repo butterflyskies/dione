@@ -1,4 +1,8 @@
-use crate::config::{DmPolicy, LoadedConfig};
+use crate::{
+    config::{ChannelPolicy, DmPolicy, LoadedConfig},
+    discord::verified_action::LifecycleProvenance,
+    state::SharedState,
+};
 use camino::Utf8Path;
 use regex::RegexSet;
 use std::fs;
@@ -196,36 +200,21 @@ impl InboundGate {
             );
             return GateDecision::Drop;
         }
-        if let Some(gid) = guild_id
-            && let Some(store) = crate::mute_store::global()
-            && store.is_guild_muted(gid)
-        {
-            tracing::debug!(
-                guild_id = gid,
-                channel_id,
-                "guild message dropped: guild muted"
-            );
-            return GateDecision::Drop;
-        }
-
-        let Some(policy) = config.channel_policy(channel_id) else {
-            tracing::debug!(channel_id, "guild message dropped: channel not opted in");
-            return GateDecision::Drop;
+        let muted = guild_id.is_some_and(|gid| {
+            crate::mute_store::global().is_some_and(|store| store.is_guild_muted(gid))
+        });
+        let policy = match channel_envelope(config, channel_id, muted, is_mentioned) {
+            Ok(policy) => policy,
+            Err(reason) => {
+                tracing::debug!(channel_id, sender_id, ?reason, "guild message dropped");
+                return GateDecision::Drop;
+            }
         };
-
-        if policy.require_mention && !is_mentioned {
-            tracing::debug!(
-                channel_id,
-                sender_id,
-                "guild message dropped: mention required"
-            );
-            return GateDecision::Drop;
-        }
 
         // When any identity filter is active, a direct user must be explicitly
         // present in `allow_from`. Provider-specific selectors cannot authorize
         // a direct transport.
-        if !direct_sender_allowed(policy, sender_id) {
+        if !channel_admits(policy, sender_id, None) {
             tracing::debug!(
                 channel_id,
                 sender_id,
@@ -279,45 +268,14 @@ impl InboundGate {
 pub struct OutboundGate;
 
 impl OutboundGate {
-    /// Returns `true` if the bot may send to `channel_id`.
-    ///
-    /// Convenience wrapper that passes an empty thread-parent cache.
-    pub fn check_channel(
-        config: &LoadedConfig,
-        channel_id: u64,
-        dm_channel_ids: &std::collections::HashSet<u64>,
-    ) -> bool {
-        Self::check_channel_with_threads(
-            config,
-            channel_id,
-            dm_channel_ids,
-            &std::collections::BTreeMap::new(),
-        )
-    }
-
-    /// Like [`check_channel`](Self::check_channel) but also checks thread parent mappings.
-    pub fn check_channel_with_threads(
-        config: &LoadedConfig,
-        channel_id: u64,
-        dm_channel_ids: &std::collections::HashSet<u64>,
-        thread_parents: &std::collections::BTreeMap<u64, Option<u64>>,
-    ) -> bool {
-        // O(1) check: is this an established DM channel?
-        if dm_channel_ids.contains(&channel_id) {
-            return true;
-        }
-
-        // O(log n) check: is this an opted-in guild channel?
-        if config.channel_policy(channel_id).is_some() {
-            return true;
-        }
-
-        // O(log n) check: is this a thread whose parent is opted in?
-        if let Some(Some(parent_id)) = thread_parents.get(&channel_id) {
-            return config.channel_policy(*parent_id).is_some();
-        }
-
-        false
+    /// Returns `true` if the bot may send to `channel_id`: a recorded DM
+    /// channel, an opted-in channel, or a cached thread of an opted-in parent.
+    pub fn allows(config: &LoadedConfig, state: &SharedState, channel_id: u64) -> bool {
+        let parent = state.thread_parents.get(&channel_id).copied().flatten();
+        state.dm_channel_ids.contains(&channel_id)
+            || config
+                .channel_policy(gate_channel(config, channel_id, parent))
+                .is_some()
     }
 
     /// Returns `true` if `path` may be sent as a file attachment.
@@ -460,21 +418,94 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+// ── Channel and sender rules ──────────────────────────────────────────────────
 
-/// Provider-specific identity selectors cannot authorize a direct Discord author.
-pub(crate) fn direct_sender_allowed(policy: &crate::config::ChannelPolicy, sender_id: u64) -> bool {
-    !policy.has_identity_filter() || policy.allow_from.contains(&sender_id)
+/// The channel whose policy governs `channel_id`: the channel itself when it
+/// is configured, otherwise its thread parent, otherwise the channel.
+pub(crate) fn gate_channel(config: &LoadedConfig, channel_id: u64, parent: Option<u64>) -> u64 {
+    if config.channel_policy(channel_id).is_some() {
+        channel_id
+    } else {
+        parent.unwrap_or(channel_id)
+    }
 }
+
+/// Why a guild message did not proceed past the cheap preflight checks, or
+/// confirmation that it did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GuildPreflight {
+    /// Direct reply to a recorded dropped message: inherits the drop.
+    InheritedDrop,
+    /// The gate channel is not opted in to delivery.
+    NotOptedIn,
+    /// The guild is muted.
+    GuildMuted,
+    /// The channel requires a mention and the message carries none.
+    MentionRequired,
+    /// No preflight drop applies; continue to the full gate.
+    Proceed,
+}
+
+/// The guild envelope, checked in order: the gate channel is opted in, the
+/// guild is not muted, and a required mention is present.
+pub(crate) fn channel_envelope(
+    config: &LoadedConfig,
+    gate_channel: u64,
+    muted: bool,
+    mentioned: bool,
+) -> Result<&ChannelPolicy, GuildPreflight> {
+    let policy = config
+        .channel_policy(gate_channel)
+        .ok_or(GuildPreflight::NotOptedIn)?;
+    if muted {
+        return Err(GuildPreflight::GuildMuted);
+    }
+    if policy.require_mention && !mentioned {
+        return Err(GuildPreflight::MentionRequired);
+    }
+    Ok(policy)
+}
+
+/// The channel identity rule. A channel without an identity filter admits
+/// everyone. A direct author (`provenance` is `None`) must be in
+/// `allow_from`: provider-specific selectors cannot authorize a direct
+/// transport. A represented sender needs a listed user, system or member.
+/// App-only and unavailable senders are refused.
+pub(crate) fn channel_admits(
+    policy: &ChannelPolicy,
+    actor_id: u64,
+    provenance: Option<&LifecycleProvenance>,
+) -> bool {
+    if !policy.has_identity_filter() {
+        return true;
+    }
+    match provenance {
+        None => policy.allow_from.contains(&actor_id),
+        Some(LifecycleProvenance::Represented {
+            discord_user_id,
+            system_id,
+            member_id,
+        }) => {
+            policy.allow_from.contains(&discord_user_id.get())
+                || system_id.is_some_and(|id| policy.allow_pk_systems.contains(&id.to_string()))
+                || member_id.is_some_and(|id| policy.allow_pk_members.contains(&id.to_string()))
+        }
+        Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable(_)) => false,
+    }
+}
+
+/// Returns `true` when a bot author is not on the global allow list. Human
+/// authors always pass.
+pub(crate) fn bot_author_dropped(config: &LoadedConfig, is_bot: bool, user_id: u64) -> bool {
+    is_bot && !config.is_allowed(user_id)
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::{AccessConfig, ChannelConfig, Config, DmPolicy, MentionConfig},
-        principal_policy::{Admission, Attention, LegacyGuildPolicyInput, LegacyPolicyTranslation},
-    };
-    use std::collections::HashSet;
+    use crate::config::{AccessConfig, ChannelConfig, Config, DmPolicy, MentionConfig};
 
     fn base_config() -> Config {
         Config {
@@ -532,31 +563,6 @@ mod tests {
         assert_eq!(InboundGate::check_dm(&config, 999), GateDecision::Drop);
         // Allowed user still delivers.
         assert_eq!(InboundGate::check_dm(&config, 100), GateDecision::Deliver);
-    }
-
-    #[test]
-    fn legacy_dm_translation_matches_the_runtime_gate() {
-        for dm_policy in [DmPolicy::Queue, DmPolicy::Drop, DmPolicy::Disabled] {
-            for sender_is_allowed in [false, true] {
-                let mut raw = base_config();
-                raw.access.dm_policy = dm_policy;
-                raw.access.allow_from = sender_is_allowed
-                    .then(|| "999".to_owned())
-                    .into_iter()
-                    .collect();
-                let config = loaded(raw);
-                let legacy = InboundGate::check_dm(&config, 999);
-                let typed = LegacyPolicyTranslation::dm(dm_policy, sender_is_allowed);
-                let translated = match typed.admission {
-                    Admission::Admit => GateDecision::Deliver,
-                    Admission::Request => GateDecision::Queue,
-                    Admission::Reject => GateDecision::Drop,
-                };
-
-                assert_eq!(translated, legacy);
-                assert_eq!(typed.attention, Attention::Normal);
-            }
-        }
     }
 
     // ── Identity-level ignore tests (#369) ────────────────────────────────────
@@ -835,77 +841,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_guild_translation_matches_the_runtime_gate() {
-        for channel_is_configured in [false, true] {
-            for require_mention in [false, true] {
-                for identity_filter_is_active in [false, true] {
-                    for sender_is_allowed in [false, true] {
-                        for mentioned in [false, true] {
-                            let mut raw = base_config();
-                            raw.channels.clear();
-                            if channel_is_configured {
-                                raw.channels.push(ChannelConfig {
-                                    id: "500".to_owned(),
-                                    require_mention,
-                                    allow_from: if identity_filter_is_active && sender_is_allowed {
-                                        vec!["999".to_owned()]
-                                    } else if identity_filter_is_active {
-                                        vec!["200".to_owned()]
-                                    } else {
-                                        Vec::new()
-                                    },
-                                    ..Default::default()
-                                });
-                            }
-                            let config = loaded(raw);
-                            let legacy =
-                                InboundGate::check_guild(&config, 500, 999, mentioned, None);
-                            let typed = LegacyPolicyTranslation::guild(LegacyGuildPolicyInput {
-                                channel_is_configured,
-                                require_mention,
-                                identity_filter_is_active,
-                                sender_is_allowed,
-                            });
-                            let attention_allows = match typed.attention {
-                                Attention::Normal => true,
-                                Attention::MentionOnly => mentioned,
-                                Attention::Quiet => false,
-                            };
-                            let translated =
-                                if typed.admission == Admission::Admit && attention_allows {
-                                    GateDecision::Deliver
-                                } else {
-                                    GateDecision::Drop
-                                };
-
-                            assert_eq!(
-                                translated, legacy,
-                                "configured={channel_is_configured}, mention_required={require_mention}, identity_filter={identity_filter_is_active}, sender_allowed={sender_is_allowed}, mentioned={mentioned}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // ── Outbound gate tests ───────────────────────────────────────────────────
 
-    fn dm_ids(ids: &[u64]) -> HashSet<u64> {
-        ids.iter().copied().collect()
+    fn outbound_state(dms: &[u64], threads: &[(u64, Option<u64>)]) -> SharedState {
+        let mut state = SharedState::new();
+        state.dm_channel_ids.extend(dms);
+        state.thread_parents.extend(threads.iter().copied());
+        state
     }
 
     #[test]
     fn test_outbound_allowed_dm() {
         let config = loaded(base_config());
-        assert!(OutboundGate::check_channel(&config, 600, &dm_ids(&[600])));
+        assert!(OutboundGate::allows(
+            &config,
+            &outbound_state(&[600], &[]),
+            600
+        ));
     }
 
     #[test]
     fn test_outbound_rejected_channel() {
         let config = loaded(base_config());
-        assert!(!OutboundGate::check_channel(&config, 9999, &dm_ids(&[])));
+        assert!(!OutboundGate::allows(
+            &config,
+            &outbound_state(&[], &[]),
+            9999
+        ));
     }
 
     // ── File send tests ───────────────────────────────────────────────────────
@@ -1032,7 +994,7 @@ mod tests {
     fn test_outbound_allows_dm_channel_in_map() {
         let config = loaded(base_config());
         assert!(
-            OutboundGate::check_channel(&config, 800, &dm_ids(&[800])),
+            OutboundGate::allows(&config, &outbound_state(&[800], &[]), 800),
             "DM channel present in dm_channel_ids must be allowed"
         );
     }
@@ -1042,7 +1004,7 @@ mod tests {
     fn test_outbound_rejects_channel_not_in_map_nor_config() {
         let config = loaded(base_config());
         assert!(
-            !OutboundGate::check_channel(&config, 9999, &dm_ids(&[600])),
+            !OutboundGate::allows(&config, &outbound_state(&[600], &[]), 9999),
             "channel absent from both dm_channel_ids and config must be rejected"
         );
     }
@@ -1052,7 +1014,7 @@ mod tests {
     fn test_outbound_allows_opted_in_guild_channel() {
         let config = loaded(base_config()); // channel 500 is in config
         assert!(
-            OutboundGate::check_channel(&config, 500, &dm_ids(&[])),
+            OutboundGate::allows(&config, &outbound_state(&[], &[]), 500),
             "opted-in guild channel from config must be allowed for outbound"
         );
     }
@@ -1084,17 +1046,13 @@ mod tests {
 
     // ── Thread-aware outbound gate tests ────────────────────────────────────
 
-    fn thread_map(entries: &[(u64, Option<u64>)]) -> std::collections::BTreeMap<u64, Option<u64>> {
-        entries.iter().copied().collect()
-    }
-
     // Thread whose parent is allowed → allowed.
     #[test]
     fn test_outbound_thread_parent_allowed() {
         let config = loaded(base_config()); // channel 500 is in config
-        let threads = thread_map(&[(700, Some(500))]);
+        let state = outbound_state(&[], &[(700, Some(500))]);
         assert!(
-            OutboundGate::check_channel_with_threads(&config, 700, &dm_ids(&[]), &threads),
+            OutboundGate::allows(&config, &state, 700),
             "thread whose parent channel is opted in must be allowed"
         );
     }
@@ -1103,9 +1061,9 @@ mod tests {
     #[test]
     fn test_outbound_thread_parent_not_allowed() {
         let config = loaded(base_config());
-        let threads = thread_map(&[(700, Some(9999))]);
+        let state = outbound_state(&[], &[(700, Some(9999))]);
         assert!(
-            !OutboundGate::check_channel_with_threads(&config, 700, &dm_ids(&[]), &threads),
+            !OutboundGate::allows(&config, &state, 700),
             "thread whose parent channel is not opted in must be rejected"
         );
     }
@@ -1114,9 +1072,9 @@ mod tests {
     #[test]
     fn test_outbound_thread_not_in_map() {
         let config = loaded(base_config());
-        let threads = thread_map(&[]);
+        let state = outbound_state(&[], &[]);
         assert!(
-            !OutboundGate::check_channel_with_threads(&config, 700, &dm_ids(&[]), &threads),
+            !OutboundGate::allows(&config, &state, 700),
             "thread not in cache must be rejected"
         );
     }
@@ -1125,9 +1083,9 @@ mod tests {
     #[test]
     fn test_outbound_thread_negatively_cached() {
         let config = loaded(base_config());
-        let threads = thread_map(&[(700, None)]);
+        let state = outbound_state(&[], &[(700, None)]);
         assert!(
-            !OutboundGate::check_channel_with_threads(&config, 700, &dm_ids(&[]), &threads),
+            !OutboundGate::allows(&config, &state, 700),
             "negatively cached channel (not a thread) must be rejected"
         );
     }
@@ -1140,34 +1098,10 @@ mod tests {
     #[test]
     fn test_outbound_direct_channel_policy_takes_precedence_over_thread_map() {
         let config = loaded(base_config()); // channel 500 is in config
-        let threads = thread_map(&[(500, Some(9999))]); // thread map says parent is 9999 (not configured)
+        let state = outbound_state(&[], &[(500, Some(9999))]); // thread map says parent is 9999 (not configured)
         assert!(
-            OutboundGate::check_channel_with_threads(&config, 500, &dm_ids(&[]), &threads),
+            OutboundGate::allows(&config, &state, 500),
             "directly configured channel must pass even when thread map maps it elsewhere"
-        );
-    }
-
-    // ── check_channel delegates with empty thread map ────────────────────
-
-    // check_channel (convenience wrapper) passes an empty thread map, so a
-    // thread channel ID that would be allowed via thread_parents is rejected.
-    #[test]
-    fn test_outbound_check_channel_does_not_use_thread_map() {
-        let config = loaded(base_config()); // channel 500 is in config
-        // Thread 700 → parent 500 would pass check_channel_with_threads.
-        assert!(
-            OutboundGate::check_channel_with_threads(
-                &config,
-                700,
-                &dm_ids(&[]),
-                &thread_map(&[(700, Some(500))])
-            ),
-            "sanity: thread 700 with parent 500 should pass check_channel_with_threads"
-        );
-        // But check_channel (which passes empty map) should reject it.
-        assert!(
-            !OutboundGate::check_channel(&config, 700, &dm_ids(&[])),
-            "check_channel must not consult thread parents — it passes an empty map"
         );
     }
 

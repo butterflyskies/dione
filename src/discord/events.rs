@@ -16,8 +16,9 @@ use crate::{
         },
     },
     gate::{
-        GateDecision, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
-        ReplyParentResolution, classify_reply_parent_ignore_default,
+        GateDecision, GuildPreflight, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
+        ReplyParentResolution, bot_author_dropped, channel_admits, channel_envelope,
+        classify_reply_parent_ignore_default, gate_channel,
     },
     queue::AccessRequest,
     timestamp::Timestamp,
@@ -366,7 +367,7 @@ impl EventHandler for Handler {
 
         // Quick bot filter for non-webhook bots — no expensive lookups needed.
         let is_webhook = msg.webhook_id.is_some();
-        if msg.author.bot && !config.is_allowed(msg.author.id.get()) && !is_webhook {
+        if bot_author_dropped(&config, msg.author.bot, msg.author.id.get()) && !is_webhook {
             return;
         }
 
@@ -505,17 +506,15 @@ impl EventHandler for Handler {
                     .as_ref()
                     .and_then(|r| r.message_id)
                     .or_else(|| msg.referenced_message.as_deref().map(|m| m.id));
-                let policy = config.channel_policy(resolved.gate_channel_id);
                 let guild_muted = msg.guild_id.map(|g| g.get()).is_some_and(|gid| {
                     crate::mute_store::global().is_some_and(|store| store.is_guild_muted(gid))
                 });
                 match guild_message_preflight(
                     crate::drop_ledger::global(),
+                    &config,
                     ChannelId::new(resolved.gate_channel_id),
                     msg.id,
                     reply_parent_id,
-                    policy.is_some(),
-                    policy.is_some_and(|p| p.require_mention),
                     guild_muted,
                     mention_kind.is_some(),
                 ) {
@@ -629,7 +628,7 @@ impl EventHandler for Handler {
             let config = crate::config::load_config(&self.state_dir);
             let resolved = ResolvedChannel {
                 thread_parent_id,
-                gate_channel_id: select_gate_channel(&config, channel_id, thread_parent_id),
+                gate_channel_id: gate_channel(&config, channel_id, thread_parent_id),
             };
             let mention_kind = MentionDetector::classify(
                 bot_user_id,
@@ -908,7 +907,7 @@ impl EventHandler for Handler {
         let is_webhook = webhook_id.is_some();
 
         // Quick bot filter for non-webhook bots.
-        if author.bot && !config.is_allowed(author.id.get()) && !is_webhook {
+        if bot_author_dropped(&config, author.bot, author.id.get()) && !is_webhook {
             return;
         }
 
@@ -1036,7 +1035,7 @@ impl EventHandler for Handler {
                 None => resolve_thread_parent(&ctx.http, &self.state, channel_id).await,
             };
             let config = crate::config::load_config(&self.state_dir);
-            let gate_channel_id = select_gate_channel(&config, channel_id, thread_parent_id);
+            let gate_channel_id = gate_channel(&config, channel_id, thread_parent_id);
             let message_mentions = event
                 .mentions
                 .as_ref()
@@ -1243,24 +1242,6 @@ impl EventHandler for Handler {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Why a guild message did not proceed past the cheap preflight checks, or
-/// confirmation that it did. Every non-[`GuildPreflight::Proceed`] variant
-/// has already been recorded in the drop ledger by
-/// [`guild_message_preflight`], so direct replies inherit the drop (#361).
-#[derive(Debug, PartialEq, Eq)]
-enum GuildPreflight {
-    /// Direct reply to a recorded dropped message: inherits the drop.
-    InheritedDrop,
-    /// The gate channel is not opted in to delivery.
-    NotOptedIn,
-    /// The guild is muted.
-    GuildMuted,
-    /// The channel requires a mention and the message carries none.
-    MentionRequired,
-    /// No preflight drop applies; continue to the full gate.
-    Proceed,
-}
-
 /// The preflight authority for direct guild messages: the #361
 /// reply-inheritance check runs **before** every policy check, and every
 /// drop in a **configured** gate scope — inherited or root — is recorded in
@@ -1273,17 +1254,12 @@ enum GuildPreflight {
 /// channel is configured mid-chain, replies to pre-configuration messages
 /// fall back to the ordinary gate — the same fail-open contract as a
 /// process restart.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one preflight fact; bundling them would hide which check consumes which fact"
-)]
 fn guild_message_preflight(
     ledger: &crate::drop_ledger::DropLedger,
+    config: &crate::config::LoadedConfig,
     gate_scope: ChannelId,
     message_id: MessageId,
     reply_parent_id: Option<MessageId>,
-    channel_opted_in: bool,
-    require_mention: bool,
     guild_muted: bool,
     mentioned: bool,
 ) -> GuildPreflight {
@@ -1291,18 +1267,14 @@ fn guild_message_preflight(
         ledger.record(gate_scope, message_id);
         return GuildPreflight::InheritedDrop;
     }
-    if !channel_opted_in {
-        return GuildPreflight::NotOptedIn;
+    match channel_envelope(config, gate_scope.get(), guild_muted, mentioned) {
+        Ok(_) => GuildPreflight::Proceed,
+        Err(GuildPreflight::NotOptedIn) => GuildPreflight::NotOptedIn,
+        Err(reason) => {
+            ledger.record(gate_scope, message_id);
+            reason
+        }
     }
-    if guild_muted {
-        ledger.record(gate_scope, message_id);
-        return GuildPreflight::GuildMuted;
-    }
-    if require_mention && !mentioned {
-        ledger.record(gate_scope, message_id);
-        return GuildPreflight::MentionRequired;
-    }
-    GuildPreflight::Proceed
 }
 
 /// Timeout for the tier-3 live parent fetch in [`resolve_reply_parent_ignore`].
@@ -1505,21 +1477,19 @@ fn admit_direct_guild_message(
     author_id: u64,
     mention_kind: Option<MentionKind>,
 ) -> DirectGuildAdmission {
-    let policy = config.channel_policy(gate_scope.get());
     let preflight = guild_message_preflight(
         ledger,
+        config,
         gate_scope,
         message_id,
         reply_parent_id,
-        policy.is_some(),
-        policy.is_some_and(|p| p.require_mention),
         guild_muted,
         mention_kind.is_some(),
     );
     if preflight != GuildPreflight::Proceed {
         return DirectGuildAdmission::Preflight(preflight);
     }
-    if should_drop_bot_message(author_is_bot, author_id, config) {
+    if bot_author_dropped(config, author_is_bot, author_id) {
         // Preflight returned Proceed above, so this scope is configured:
         // recording here cannot mint an untrusted scope. Identity-list
         // drops are roots like any other — replies inherit them.
@@ -1612,7 +1582,7 @@ where
     let thread_parent_id = topology.await;
     let config = load_fresh_config();
     let channel_id = msg.channel_id.get();
-    let gate_channel_id = select_gate_channel(&config, channel_id, thread_parent_id);
+    let gate_channel_id = gate_channel(&config, channel_id, thread_parent_id);
     let mentions = msg
         .mentions
         .iter()
@@ -1629,7 +1599,7 @@ where
     let muted = msg
         .guild_id
         .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
-    if !fresh_guild_envelope_allows_with_mute(&config, gate_channel_id, mention_kind, muted) {
+    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
         return None;
     }
     let facts = match prepared.take(config.generation()).ok()? {
@@ -1723,7 +1693,7 @@ where
     };
     let thread_parent_id = topology.await;
     let config = load_fresh_config();
-    let gate_channel_id = select_gate_channel(&config, event.channel_id.get(), thread_parent_id);
+    let gate_channel_id = gate_channel(&config, event.channel_id.get(), thread_parent_id);
     let mentions = event
         .mentions
         .as_ref()
@@ -1749,7 +1719,7 @@ where
     let muted = event
         .guild_id
         .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
-    if !fresh_guild_envelope_allows_with_mute(&config, gate_channel_id, mention_kind, muted) {
+    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
         return None;
     }
     let facts = match prepared.take(config.generation()).ok()? {
@@ -1795,46 +1765,6 @@ where
     Some(VerifiedEditPlan { admission, config })
 }
 
-pub(super) fn select_gate_channel(
-    config: &crate::config::LoadedConfig,
-    channel_id: u64,
-    thread_parent_id: Option<u64>,
-) -> u64 {
-    if config.channel_policy(channel_id).is_some() {
-        channel_id
-    } else {
-        thread_parent_id.unwrap_or(channel_id)
-    }
-}
-
-#[cfg(test)]
-fn fresh_guild_envelope_allows(
-    config: &crate::config::LoadedConfig,
-    gate_channel_id: u64,
-    guild_id: Option<u64>,
-    mention_kind: Option<MentionKind>,
-) -> bool {
-    let muted = guild_id.is_some_and(|guild_id| {
-        crate::mute_store::global().is_some_and(|store| store.is_guild_muted(guild_id))
-    });
-    fresh_guild_envelope_allows_with_mute(config, gate_channel_id, mention_kind, muted)
-}
-
-fn fresh_guild_envelope_allows_with_mute(
-    config: &crate::config::LoadedConfig,
-    gate_channel_id: u64,
-    mention_kind: Option<MentionKind>,
-    muted: bool,
-) -> bool {
-    let Some(policy) = config.channel_policy(gate_channel_id) else {
-        return false;
-    };
-    if muted {
-        return false;
-    }
-    !policy.require_mention || mention_kind.is_some()
-}
-
 pub(crate) fn passive_edit_policy_allows(
     config: &crate::config::LoadedConfig,
     gate_channel_id: u64,
@@ -1855,33 +1785,11 @@ pub(crate) fn passive_edit_policy_allows(
     if config.is_ignored(effective_author) {
         return false;
     }
-    if guild_id.is_some_and(|guild_id| {
+    let muted = guild_id.is_some_and(|guild_id| {
         crate::mute_store::global().is_some_and(|store| store.is_guild_muted(guild_id))
-    }) {
-        return false;
-    }
-    let Some(policy) = config.channel_policy(gate_channel_id) else {
-        return false;
-    };
-    if policy.require_mention && mention_kind.is_none() {
-        return false;
-    }
-    if !policy.has_identity_filter() {
-        return true;
-    }
-    match lineage.provenance() {
-        None => policy.allow_from.contains(&lineage.actor_id().get()),
-        Some(LifecycleProvenance::Represented {
-            discord_user_id,
-            system_id,
-            member_id,
-        }) => {
-            policy.allow_from.contains(&discord_user_id.get())
-                || system_id.is_some_and(|id| policy.allow_pk_systems.contains(&id.to_string()))
-                || member_id.is_some_and(|id| policy.allow_pk_members.contains(&id.to_string()))
-        }
-        Some(LifecycleProvenance::AppOnly) | Some(LifecycleProvenance::Unavailable(_)) => false,
-    }
+    });
+    channel_envelope(config, gate_channel_id, muted, mention_kind.is_some())
+        .is_ok_and(|policy| channel_admits(policy, lineage.actor_id().get(), lineage.provenance()))
 }
 
 /// Resolves thread parentage for a channel and returns the effective gate
@@ -1904,10 +1812,9 @@ async fn resolve_guild_channel(
     } else {
         None
     };
-    let gate_channel_id = thread_parent_id.unwrap_or(channel_id);
     ResolvedChannel {
         thread_parent_id,
-        gate_channel_id,
+        gate_channel_id: gate_channel(config, channel_id, thread_parent_id),
     }
 }
 
@@ -2297,19 +2204,6 @@ fn gateway_reactor(user_id: Option<UserId>, bot_id: u64) -> Option<UserId> {
     user_id.filter(|id| id.get() != bot_id)
 }
 
-/// Returns `true` if the message should be dropped because the author is a bot
-/// whose user ID is **not** in the `allow_from` list.
-///
-/// Human messages (is_bot = false) always pass through. Bot messages pass
-/// through only if the bot's user ID is in the config's allow_from list.
-fn should_drop_bot_message(
-    is_bot: bool,
-    user_id: u64,
-    config: &crate::config::LoadedConfig,
-) -> bool {
-    is_bot && !config.is_allowed(user_id)
-}
-
 fn is_direct_dm_transport(is_dm: bool, is_webhook: bool) -> bool {
     is_dm && !is_webhook
 }
@@ -2321,8 +2215,8 @@ mod tests {
         config::{AccessConfig, Config, DmPolicy, LoadedConfig},
         discord::observation::{
             DispatchOutcome, Exclusion, ObservationIngress, ObservationPolicy, RoomScope,
-            SenderFilter,
         },
+        rook::SenderFilter,
     };
     use std::{collections::HashSet, num::NonZeroUsize};
 
@@ -2336,6 +2230,37 @@ mod tests {
         ChannelId::new(SCOPE)
     }
 
+    /// Runs the preflight against a config where the scope is configured
+    /// (`opted_in`) with the given `require_mention`.
+    fn preflight(
+        ledger: &crate::drop_ledger::DropLedger,
+        message_id: MessageId,
+        reply_parent_id: Option<MessageId>,
+        opted_in: bool,
+        require_mention: bool,
+        guild_muted: bool,
+        mentioned: bool,
+    ) -> GuildPreflight {
+        let mut raw = Config::default();
+        if opted_in {
+            raw.channels.push(crate::config::ChannelConfig {
+                id: SCOPE.to_string(),
+                require_mention,
+                ..Default::default()
+            });
+        }
+        let config = LoadedConfig::from_raw(raw);
+        guild_message_preflight(
+            ledger,
+            &config,
+            scope(),
+            message_id,
+            reply_parent_id,
+            guild_muted,
+            mentioned,
+        )
+    }
+
     /// The configured drop roots — guild muted, mention required — are
     /// recorded, and a direct reply to any of them inherits the drop even
     /// when the reply itself would pass every policy check. Chains stay
@@ -2344,20 +2269,19 @@ mod tests {
     fn preflight_records_configured_drop_roots_and_replies_inherit() {
         let ledger = crate::drop_ledger::DropLedger::new();
         assert_eq!(
-            guild_message_preflight(&ledger, scope(), mid(2), None, true, false, true, false),
+            preflight(&ledger, mid(2), None, true, false, true, false),
             GuildPreflight::GuildMuted
         );
         assert_eq!(
-            guild_message_preflight(&ledger, scope(), mid(3), None, true, true, false, false),
+            preflight(&ledger, mid(3), None, true, true, false, false),
             GuildPreflight::MentionRequired
         );
         // Replies to each recorded root inherit, even with a mention and a
         // fully clean policy state.
         for parent in [2u64, 3] {
             assert_eq!(
-                guild_message_preflight(
+                preflight(
                     &ledger,
-                    scope(),
                     mid(100 + parent),
                     Some(mid(parent)),
                     true,
@@ -2371,16 +2295,7 @@ mod tests {
         }
         // A reply to an inherited-drop hop stays dropped: the chain holds.
         assert_eq!(
-            guild_message_preflight(
-                &ledger,
-                scope(),
-                mid(201),
-                Some(mid(102)),
-                true,
-                false,
-                false,
-                true
-            ),
+            preflight(&ledger, mid(201), Some(mid(102)), true, false, false, true),
             GuildPreflight::InheritedDrop
         );
     }
@@ -2394,37 +2309,19 @@ mod tests {
     fn unconfigured_channels_suppress_without_minting_scopes() {
         let ledger = crate::drop_ledger::DropLedger::new();
         assert_eq!(
-            guild_message_preflight(&ledger, scope(), mid(1), None, false, false, false, false),
+            preflight(&ledger, mid(1), None, false, false, false, false),
             GuildPreflight::NotOptedIn
         );
         assert!(!ledger.contains(scope(), mid(1)), "nothing recorded");
         // Same-channel reply while unconfigured: suppressed by NotOptedIn.
         assert_eq!(
-            guild_message_preflight(
-                &ledger,
-                scope(),
-                mid(2),
-                Some(mid(1)),
-                false,
-                false,
-                false,
-                true
-            ),
+            preflight(&ledger, mid(2), Some(mid(1)), false, false, false, true),
             GuildPreflight::NotOptedIn
         );
         // If the channel is configured mid-chain, the reply falls back to
         // the ordinary gate (same fail-open contract as a restart).
         assert_eq!(
-            guild_message_preflight(
-                &ledger,
-                scope(),
-                mid(3),
-                Some(mid(1)),
-                true,
-                false,
-                false,
-                false
-            ),
+            preflight(&ledger, mid(3), Some(mid(1)), true, false, false, false),
             GuildPreflight::Proceed
         );
     }
@@ -2436,39 +2333,21 @@ mod tests {
     fn preflight_negatives_proceed_and_record_nothing() {
         let ledger = crate::drop_ledger::DropLedger::new();
         assert_eq!(
-            guild_message_preflight(&ledger, scope(), mid(1), None, true, false, false, false),
+            preflight(&ledger, mid(1), None, true, false, false, false),
             GuildPreflight::Proceed
         );
         assert_eq!(
-            guild_message_preflight(
-                &ledger,
-                scope(),
-                mid(2),
-                Some(mid(999)),
-                true,
-                false,
-                false,
-                false
-            ),
+            preflight(&ledger, mid(2), Some(mid(999)), true, false, false, false),
             GuildPreflight::Proceed
         );
         assert_eq!(
-            guild_message_preflight(&ledger, scope(), mid(3), None, true, true, false, true),
+            preflight(&ledger, mid(3), None, true, true, false, true),
             GuildPreflight::Proceed
         );
         // None of the proceeding messages were recorded: replying to them
         // does not inherit anything.
         assert_eq!(
-            guild_message_preflight(
-                &ledger,
-                scope(),
-                mid(4),
-                Some(mid(1)),
-                true,
-                false,
-                false,
-                false
-            ),
+            preflight(&ledger, mid(4), Some(mid(1)), true, false, false, false),
             GuildPreflight::Proceed
         );
     }
@@ -2740,7 +2619,7 @@ mod tests {
     fn test_bot_not_in_allow_from_is_dropped() {
         let config = config_with_allow_from(vec!["100"]);
         assert!(
-            should_drop_bot_message(true, 999, &config),
+            bot_author_dropped(&config, true, 999),
             "bot user 999 is not in allow_from and must be dropped"
         );
     }
@@ -2750,7 +2629,7 @@ mod tests {
     fn test_bot_in_allow_from_passes_through() {
         let config = config_with_allow_from(vec!["100", "200"]);
         assert!(
-            !should_drop_bot_message(true, 200, &config),
+            !bot_author_dropped(&config, true, 200),
             "bot user 200 is in allow_from and must not be dropped"
         );
     }
@@ -2761,12 +2640,12 @@ mod tests {
         let config = config_with_allow_from(vec!["100"]);
         // Human in allow_from.
         assert!(
-            !should_drop_bot_message(false, 100, &config),
+            !bot_author_dropped(&config, false, 100),
             "human user in allow_from must not be dropped"
         );
         // Human NOT in allow_from.
         assert!(
-            !should_drop_bot_message(false, 999, &config),
+            !bot_author_dropped(&config, false, 999),
             "human user not in allow_from must not be dropped by bot filter"
         );
     }
@@ -2776,7 +2655,7 @@ mod tests {
     fn test_bot_with_empty_allow_from_is_dropped() {
         let config = config_with_allow_from(vec![]);
         assert!(
-            should_drop_bot_message(true, 42, &config),
+            bot_author_dropped(&config, true, 42),
             "bot must be dropped when allow_from is empty"
         );
     }
@@ -2802,8 +2681,8 @@ mod tests {
         };
         let before_wait = config("20", false, vec!["old-name"]);
         let after_wait = config("30", true, vec!["new-name"]);
-        assert_eq!(select_gate_channel(&before_wait, 20, Some(30)), 20);
-        assert_eq!(select_gate_channel(&after_wait, 20, Some(30)), 30);
+        assert_eq!(gate_channel(&before_wait, 20, Some(30)), 20);
+        assert_eq!(gate_channel(&after_wait, 20, Some(30)), 30);
 
         let mention = MentionDetector::classify(
             999,
@@ -2813,12 +2692,15 @@ mod tests {
             after_wait.mention_patterns.as_ref(),
         );
         assert!(mention.is_some());
-        assert!(fresh_guild_envelope_allows(
-            &after_wait,
-            select_gate_channel(&after_wait, 20, Some(30)),
-            Some(40),
-            mention,
-        ));
+        assert!(
+            channel_envelope(
+                &after_wait,
+                gate_channel(&after_wait, 20, Some(30)),
+                false,
+                mention.is_some(),
+            )
+            .is_ok()
+        );
     }
 
     const TEST_PK_CREATOR: u64 = 466_378_653_216_014_359;

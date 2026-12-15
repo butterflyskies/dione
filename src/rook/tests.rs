@@ -1734,3 +1734,25 @@ async fn shutdown_wake_drop_panic_retains_typed_join_and_uncertain_state() {
 async fn shutdown_expected_wake_cancellation_drains_without_error() {
     shutdown_drop_case(false).await;
 }
+
+#[test]
+fn sender_filter_keeps_its_wire_shape() {
+    let source = ModuleInstanceId::new(
+        ProviderId::new("test").unwrap(),
+        ModuleSlotId::new("primary").unwrap(),
+    );
+    let actor = ActorRef::new(source, ActorId::opaque("author").unwrap());
+    let only = SenderFilter::Only(BTreeSet::from([actor.clone()]));
+    let wire = serde_json::to_value(&only).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({"mode": "only", "actors": [serde_json::to_value(&actor).unwrap()]})
+    );
+    assert_eq!(serde_json::from_value::<SenderFilter>(wire).unwrap(), only);
+    let everyone = serde_json::to_value(SenderFilter::<ActorRef>::EveryoneInRoom).unwrap();
+    assert_eq!(everyone, serde_json::json!({"mode": "everyone_in_room"}));
+    assert_eq!(
+        serde_json::from_value::<SenderFilter>(everyone).unwrap(),
+        SenderFilter::EveryoneInRoom
+    );
+}

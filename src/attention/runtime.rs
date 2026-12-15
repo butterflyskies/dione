@@ -1571,10 +1571,10 @@ mod tests {
 
             let fixture = NoticeFixture::new(AttentionMode::Log, NoticeMode::Failures, 200).await;
             let current = load_config(&fixture.path);
-            assert!(crate::gate::OutboundGate::check_channel(
+            assert!(crate::gate::OutboundGate::allows(
                 &current,
-                101,
-                &std::collections::HashSet::new()
+                &crate::state::SharedState::new(),
+                101
             ));
             let mut settings = current.raw.attention.clone();
             settings.notice_channel = Some(ChannelId::new(101));

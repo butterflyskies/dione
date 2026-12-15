@@ -185,7 +185,11 @@ async fn verify_message_target_with_mute_store(
                 if !unrestricted
                     || config.is_ignored(message.author.id.get())
                     || message.webhook_id.is_some()
-                    || (message.author.bot && !config.is_allowed(message.author.id.get()))
+                    || crate::gate::bot_author_dropped(
+                        config,
+                        message.author.bot,
+                        message.author.id.get(),
+                    )
                 {
                     return Err(TargetError::CanonicalRequiresIngress);
                 }
@@ -424,13 +428,7 @@ impl MessagingCtx {
 
 /// Check current outbound policy before delivery.
 async fn ensure_outbound(ctx: &MessagingCtx, channel_id: ChannelId) -> Result<(), DeliveryCause> {
-    let state = ctx.state.read().await;
-    if OutboundGate::check_channel_with_threads(
-        &ctx.config,
-        channel_id.get(),
-        &state.dm_channel_ids,
-        &state.thread_parents,
-    ) {
+    if OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel_id.get()) {
         Ok(())
     } else {
         Err(DeliveryCause::OutboundDenied(channel_id))

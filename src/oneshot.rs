@@ -27,6 +27,7 @@ use crate::{
     pre_send::{
         ChannelType, HookContext, HookDecision, NoRly, OutboundDestination, observe_pipeline,
     },
+    state::SharedState,
 };
 use camino::Utf8Path;
 use serde::Serialize;
@@ -38,10 +39,7 @@ use serenity::{
         id::{ChannelId, UserId},
     },
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    fmt,
-};
+use std::fmt;
 
 /// Where the bot token is read from. Ambient `DISCORD_BOT_TOKEN` never
 /// wins by default: the environment is consulted only when named.
@@ -436,12 +434,7 @@ pub async fn verify_identity(
 /// allowed parents need gateway caches that a one-shot never populates, so
 /// they are refused here by construction, and the detail says so.
 pub fn check_target(config: &LoadedConfig, channel_id: u64) -> Result<(), Refusal> {
-    let permitted = OutboundGate::check_channel_with_threads(
-        config,
-        channel_id,
-        &HashSet::new(),
-        &BTreeMap::new(),
-    );
+    let permitted = OutboundGate::allows(config, &SharedState::new(), channel_id);
     if permitted {
         return Ok(());
     }

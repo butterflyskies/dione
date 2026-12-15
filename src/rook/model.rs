@@ -194,14 +194,31 @@ impl Limits {
     tag = "mode",
     content = "actors",
     rename_all = "snake_case",
-    deny_unknown_fields
+    deny_unknown_fields,
+    bound(deserialize = "K: Deserialize<'de> + Ord")
 )]
 /// Sender admission policy within explicitly configured rooms.
-pub enum SenderFilter {
+pub enum SenderFilter<K = ActorRef> {
     /// Admit every sender in an allowed room, without requiring a mention.
     EveryoneInRoom,
     /// Admit only the listed native or represented sender identities.
-    Only(BTreeSet<ActorRef>),
+    Only(BTreeSet<K>),
+}
+impl<K: Ord> SenderFilter<K> {
+    /// Whether `sender` may be admitted.
+    pub fn admits(&self, sender: &K) -> bool {
+        match self {
+            Self::EveryoneInRoom => true,
+            Self::Only(actors) => actors.contains(sender),
+        }
+    }
+    /// Whether the filter can admit anyone: an `Only` list must name someone.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::EveryoneInRoom => true,
+            Self::Only(actors) => !actors.is_empty(),
+        }
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -240,22 +257,13 @@ impl Subscription {
     pub(super) fn admits(&self, observation: &RetainedObservation) -> bool {
         self.enabled
             && self.rooms.contains(observation.conversation())
-            && match &self.senders {
-                SenderFilter::EveryoneInRoom => true,
-                SenderFilter::Only(actors) => {
-                    actors.contains(observation.sender())
-                        || observation
-                            .represented_sender()
-                            .is_some_and(|actor| actors.contains(actor))
-                }
-            }
+            && (self.senders.admits(observation.sender())
+                || observation
+                    .represented_sender()
+                    .is_some_and(|actor| self.senders.admits(actor)))
     }
     pub(super) fn valid(&self) -> bool {
-        !self.rooms.is_empty()
-            && match &self.senders {
-                SenderFilter::EveryoneInRoom => true,
-                SenderFilter::Only(actors) => !actors.is_empty(),
-            }
+        !self.rooms.is_empty() && self.senders.is_valid()
     }
 }
 
