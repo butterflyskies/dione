@@ -78,6 +78,9 @@ class PacketTests(unittest.TestCase):
         self.assertEqual("unavailable", result["sections"]["branch_policy"]["state"])
         self.assertEqual({"state": "unchanged-observed", "changed": [], "atomic": False},
                          result["consistency"])
+        self.assertEqual({"state": "unavailable", "reason": "not-collected"}, result["merge_base"])
+        self.assertIn("target-branch tip, not a merge base", result["base_semantics"])
+        self.assertIn("not an established target-tip diff", result["files_basis"])
         statuses = result["sections"]["statuses"]["value"]["items"]
         self.assertEqual([("Example review / Six lenses", "success"),
                           ("Example review receipt / Six lenses (pull_request_target)", "failure")],
@@ -112,6 +115,11 @@ class PacketTests(unittest.TestCase):
         result = packet.collect(FakeForge(responses))
         self.assertEqual({"state": "missing", "reason": "forge-verification-not-reported"},
                          result["sections"]["commits"]["value"]["items"][0]["forge_verification"])
+        responses[f"git/commits/{HEAD}"]["commit"]["verification"] = {
+            "verified": True, "reason": "example-signer-key"}
+        result = packet.collect(FakeForge(responses))
+        self.assertEqual({"state": "observed", "value": {"verified": True, "reason": "example-signer-key"}},
+                         result["sections"]["commits"]["value"]["items"][0]["forge_verification"])
 
     def test_team_review_request_preserves_attribution_without_inventing_a_user(self):
         responses = wire()
@@ -121,6 +129,22 @@ class PacketTests(unittest.TestCase):
         item = next(r for r in result["sections"]["reviews"]["value"]["items"] if r["id"] == 3)
         self.assertEqual((None, {"id": 10, "name": "example-team"}, "REQUEST_REVIEW"),
                          (item["login"], item["team"], item["state"]))
+
+    def test_renamed_policy_paths_include_both_sides_or_expose_unknown_source(self):
+        for source, destination in (("AGENTS.md", "archive/AGENTS.md"),
+                                    ("policy.md", "AGENTS.md")):
+            responses = wire()
+            responses["pulls/7/files?limit=50&page=1"] = [{
+                "filename": destination, "previous_filename": source,
+                "status": "renamed", "additions": 0, "deletions": 0}]
+            result = packet.collect(FakeForge(responses))
+            self.assertEqual({"state": "observed", "value": ["AGENTS.md"]},
+                             result["candidate_changed_rules"])
+            self.assertEqual(source, result["sections"]["files"]["value"]["items"][0]["previous_filename"])
+        del responses["pulls/7/files?limit=50&page=1"][0]["previous_filename"]
+        result = packet.collect(FakeForge(responses))
+        self.assertEqual({"state": "partial", "reason": "renamed-source-not-reported", "value": ["AGENTS.md"]},
+                         result["candidate_changed_rules"])
 
     def test_head_base_and_mutable_evidence_changes_are_visible(self):
         for field in ("head", "base", "reviews", "statuses"):
@@ -170,6 +194,20 @@ class PacketTests(unittest.TestCase):
         result = forge.pages("commits", HEAD, packet.commit_entry)
         self.assertEqual((20, "partial", "page-limit"), (len(calls), result["state"], result["reason"]))
 
+    def test_changed_pagination_total_preserves_only_the_first_page_as_partial(self):
+        forge = FakeForge()
+        pages = iter((
+            ([{"sha": f"{n:040x}"} for n in range(50)], {"x-total-count": "100"}),
+            ([{"sha": f"{n:040x}"} for n in range(50, 99)], {"x-total-count": "99"})))
+        forge.get = lambda _: next(pages)
+        result = forge.pages("commits", HEAD, packet.commit_entry)
+        self.assertEqual("partial", result["state"])
+        self.assertEqual(("partial", "list-total-changed", 100, 50),
+                         (result["state"], result["reason"], result["value"]["reported_total"],
+                          len(result["value"]["items"])))
+        self.assertEqual([f"{n:040x}" for n in range(50)],
+                         sorted(item["sha"] for item in result["value"]["items"]))
+
     def test_previous_only_compares_evidence_and_rejects_wrong_targets(self):
         current = packet.collect(FakeForge())
         with tempfile.TemporaryDirectory() as temp:
@@ -197,6 +235,28 @@ class PacketTests(unittest.TestCase):
             with self.assertRaisesRegex(packet.PacketError, "previous-not-regular-file"):
                 packet.previous(fifo, current)
 
+    def test_previous_tracks_rules_checks_reviews_signatures_additions_and_removals(self):
+        old = packet.collect(FakeForge())
+        cases = (
+            ("rules", lambda p: p["sections"]["rules"]["value"]["AGENTS.md"]["value"].update(sha256="0" * 64)),
+            ("statuses", lambda p: p["sections"]["statuses"]["value"]["items"][0].update(status="pending")),
+            ("reviews", lambda p: p["sections"]["reviews"]["value"]["items"][0].update(dismissed=True)),
+            ("commits", lambda p: p["sections"]["commits"]["value"]["items"][0]["forge_verification"]["value"].update(verified=True)),
+            ("statuses", lambda p: p["sections"]["statuses"]["value"]["items"].pop()),
+            ("reviews", lambda p: p["sections"]["reviews"]["value"]["items"].append({
+                **p["sections"]["reviews"]["value"]["items"][0], "id": 11})),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "old.json"
+            path.write_bytes(packet.canonical(old))
+            for expected, mutate in cases:
+                with self.subTest(section=expected):
+                    current = copy.deepcopy(old)
+                    mutate(current)
+                    changes = packet.previous(path, current)["value"]["changes"]
+                    self.assertEqual([expected], [item["field"] for item in changes])
+                    self.assertNotEqual(changes[0]["before_sha256"], changes[0]["after_sha256"])
+
     def test_endpoint_and_identity_guards_before_any_command(self):
         for repo in ("https://example.invalid/a/b", "-x/y", "a/../b", "a/b?x", "a/$(id)"):
             with self.subTest(repo=repo), self.assertRaises(packet.PacketError):
@@ -207,7 +267,7 @@ class PacketTests(unittest.TestCase):
         forge = packet.Forge(REPO, 7)
         for tail in ("https://example.invalid", "branch_protections", "../secrets",
                      "pulls/8", "pulls/7/reviews?limit=50&page=0"):
-            with self.subTest(tail=tail), patch.object(packet, "command") as run:
+            with self.subTest(tail=tail), patch.object(packet, "command", return_value=(b"{}", b"HTTP/1.1 200 OK\n")) as run:
                 with self.assertRaisesRegex(packet.PacketError, "refused-endpoint"):
                     forge.get(tail)
                 run.assert_not_called()

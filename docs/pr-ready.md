@@ -64,8 +64,12 @@ python3 -B .forgejo/scripts/review_packet.py --repo lacuna/dione --pull 123 --pr
 
 The versioned JSON binds the PR head and base, hashes the named base repository
 rules, lists changed rule files, and records changed-file statistics, outgoing
-commits, Forgejo signature observations, statuses and review metadata. Exact
-status contexts stay separate, including event job contexts and the stable
+commits, Forgejo signature observations, statuses and review metadata.
+`base.sha` is the current target-branch tip, not the Git merge base. The merge
+base is explicitly not collected. File statistics are attributed to Forgejo's
+PR changed-files endpoint, not asserted to be a diff against that target tip.
+The comparison link is Forgejo's comparison view, not a measured diff basis.
+Exact status contexts stay separate, including event job contexts and the stable
 receipt context. It hashes review bodies rather than exporting their prose or
 synthesizing lens evidence. These named repository files are not the caller's
 complete governing instructions. Signature metadata is Forgejo's observation,

@@ -248,7 +248,10 @@ class Forge:
 
 
 def file_entry(value: dict) -> dict:
-    return {"filename": text(value.get("filename")), "status": text(value.get("status")),
+    original = value.get("previous_filename")
+    return {"filename": text(value.get("filename")),
+            "previous_filename": text(original) if original is not None else None,
+            "status": text(value.get("status")),
             "additions": integer(value.get("additions")), "deletions": integer(value.get("deletions"))}
 
 
@@ -347,13 +350,19 @@ def collect(forge: Forge) -> dict:
     consistency = {"state": "changed" if changed else "unchanged-observed" if complete
                    and again_pin["state"] == "observed" else "not-established",
                    "changed": sorted(changed), "atomic": False}
-    changed_rules = {"state": sections["files"]["state"],
-                     "value": sorted(item["filename"] for item in sections["files"]["value"]["items"]
-                                     if item["filename"] in RULES)}
+    changed_paths = {path for item in sections["files"]["value"]["items"]
+                     for path in (item["filename"], item["previous_filename"]) if path in RULES}
+    changed_rules = {"state": sections["files"]["state"], "value": sorted(changed_paths)}
     if "reason" in sections["files"]:
         changed_rules["reason"] = sections["files"]["reason"]
+    elif any(item["status"] == "renamed" and item["previous_filename"] is None
+             for item in sections["files"]["value"]["items"]):
+        changed_rules.update(state="partial", reason="renamed-source-not-reported")
     return {"format": FORMAT, "repository": forge.repo, "pull": forge.number,
             "pins": pin, "notice": NOTICE, "sections": sections,
+            "base_semantics": "Forgejo PR base.sha is the current target-branch tip, not a merge base",
+            "merge_base": gap("unavailable", "not-collected"),
+            "files_basis": "Forgejo PR changed-files metadata; not an established target-tip diff",
             "candidate_changed_rules": changed_rules,
             "comparison_url": f"{FORGE}/{forge.repo}/compare/{base}...{head}",
             "consistency": consistency, "previous": gap("missing", "not-supplied")}
