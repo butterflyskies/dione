@@ -2,6 +2,12 @@ name: Dione review receipt
 
 # This workflow is loaded from main for PR and comment events. It reads receipt
 # text from official review bodies, never from editable issue comments.
+#
+# Submitting a review cannot start it directly: Forgejo loads
+# pull_request_review workflows from the reviewed PR head, not from main. The
+# unprivileged review-nudge.yml instead dispatches this file at main with only
+# a PR number. The checker validates that number and re-reads the PR, head,
+# base and reviews from the API, exactly as for a pull_request_target event.
 on:
   push:
     branches: [main]
@@ -10,9 +16,12 @@ on:
     types: [opened, synchronize, reopened, edited]
   issue_comment:
     types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr: {description: PR number to re-check, type: string, required: true}
 
 concurrency:
-  group: dione-six-lens-${{ forgejo.repository }}-${{ forgejo.event.number || forgejo.event.issue.number || forgejo.ref }}
+  group: dione-six-lens-${{ forgejo.repository }}-${{ forgejo.event.number || forgejo.event.issue.number || forgejo.event.inputs.pr || forgejo.ref }}
   cancel-in-progress: true
 
 jobs:

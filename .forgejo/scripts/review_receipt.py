@@ -156,6 +156,15 @@ def targets_other_branch(value: object, event_name: str) -> bool:
     return isinstance(ref, str) and bool(ref) and ref != "main"
 
 
+def dispatched_pr(fields: Mapping[str, object]) -> int:
+    """Read the one PR number a dispatch may name; the API supplies the rest."""
+    inputs = object_fields(fields.get("inputs"), "event.inputs")
+    value = inputs.get("pr")
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+        raise ValueError("event.inputs.pr must be a PR number of one to ten digits")
+    return int(value)
+
+
 def parse_event(value: object, event_name: str) -> PushEvent | PullEvent:
     """Project only the routing evidence supplied by supported events."""
     fields = object_fields(value, "event")
@@ -164,6 +173,8 @@ def parse_event(value: object, event_name: str) -> PushEvent | PullEvent:
         if ref != "refs/heads/main":
             raise ValueError("unexpected push branch")
         return PushEvent(ref)
+    if event_name == "workflow_dispatch":
+        return PullEvent(dispatched_pr(fields))
     if event_name not in {"pull_request_target", "issue_comment"}:
         raise ValueError("unexpected Forgejo event name")
     number = fields.get("number")
@@ -506,12 +517,16 @@ def main() -> int:
         raise ValueError(f"unexpected Forgejo repository: {repo!r}")
     with open(os.environ["FORGEJO_EVENT_PATH"], encoding="utf-8") as handle:
         raw_event: object = json.load(handle)
-    if targets_other_branch(raw_event, os.environ.get("FORGEJO_EVENT_NAME", "")):
+    event_name = os.environ.get("FORGEJO_EVENT_NAME", "")
+    if targets_other_branch(raw_event, event_name):
         print("PR targets another branch; no status needed")
         return 0
+    # A dispatch names its PR only through a caller-chosen input. Reject a
+    # malformed one before requesting the integration token.
+    dispatch = parse_event(raw_event, event_name) if event_name == "workflow_dispatch" else None
     opener = build_opener(NoRedirect())
     token = review_token(opener, os.environ.get("REVIEW_AUDIENCE", ""))
-    event = parse_event(raw_event, os.environ.get("FORGEJO_EVENT_NAME", ""))
+    event = dispatch or parse_event(raw_event, event_name)
     if isinstance(event, PushEvent):
         pulls = complete_list(opener, base_url, token, f"repos/{repo}/pulls?state=open&limit=50")
         failures = 0

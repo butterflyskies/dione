@@ -1,0 +1,56 @@
+name: Dione review nudge
+
+# This workflow carries no authority. Forgejo loads pull_request_review
+# workflows from the reviewed commit on the PR head, not from main, so a PR can
+# edit or delete its own copy of this file. All it does is ask main's
+# review-receipt.yml to re-check one PR number through workflow_dispatch at
+# main. A tampered copy can only skip the nudge, which leaves the six-lens
+# status as it was until the next comment or push, or send extra nudges, which
+# the receipt workflow's per-PR concurrency group cancels. The verdict always
+# comes from main's review-receipt.yml, which re-reads the PR, head, base and
+# reviews from the API and trusts nothing else from the dispatch.
+#
+# Forgejo 16 matches this event on a types filter only; any other filter (such
+# as branches) stops it from ever firing, so the job checks the base branch.
+on:
+  pull_request_review:
+    types: [submitted]
+
+jobs:
+  nudge:
+    name: Re-check six-lens receipt
+    if: ${{ forgejo.event.pull_request.base.ref == 'main' }}
+    # Same in-cluster runner as review-receipt.yml: there the API URL is
+    # Forgejo's in-cluster service, which off-cluster runners cannot resolve.
+    runs-on: [docker, docs-release]
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch main's review receipt for this PR
+        env:
+          FORGEJO_API_URL: ${{ forgejo.api_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+          PR_NUMBER: ${{ forgejo.event.pull_request.number }}
+        run: |
+          set -eu
+          case "$PR_NUMBER" in
+            ''|0*|*[!0-9]*|???????????*)
+              echo "PR number is not one to ten digits; not dispatching" >&2
+              exit 1
+              ;;
+          esac
+          # The token goes through curl's config on stdin, not its arguments.
+          code="$(printf 'header = "Authorization: token %s"\n' "$FORGEJO_TOKEN" |
+            curl --config - --silent --show-error --proto '=https' \
+              --connect-timeout 10 --max-time 30 \
+              --header 'Content-Type: application/json' \
+              --data "{\"ref\":\"main\",\"inputs\":{\"pr\":\"$PR_NUMBER\"}}" \
+              --output /dev/null --write-out '%{http_code}' \
+              "$FORGEJO_API_URL/repos/$FORGEJO_REPOSITORY/actions/workflows/review-receipt.yml/dispatches")"
+          case "$code" in
+            201|204) echo "Asked main's review-receipt.yml to re-check PR #$PR_NUMBER" ;;
+            *)
+              echo "Dispatch for PR #$PR_NUMBER returned HTTP $code" >&2
+              exit 1
+              ;;
+          esac
