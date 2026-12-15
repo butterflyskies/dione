@@ -472,7 +472,7 @@ fn group(
 #[cfg(test)]
 mod single_tests {
     use crate::{
-        bell_rings::BellStatus,
+        core::BellStatus,
         discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
         harness::test_support::FixtureNotification,
         timestamp::Timestamp,

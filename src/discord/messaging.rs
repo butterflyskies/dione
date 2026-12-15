@@ -2916,11 +2916,9 @@ mod tests {
             (EvidenceMarkerVersion::V2, "text [🔍=v2:claim:AAAAAAAAAAw]"),
             (EvidenceMarkerVersion::V3, "text [🔍=v3:claim:DA]"),
         ] {
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({"claim_handles":["12"]}),
-                version,
-            )
-            .unwrap();
+            let handles =
+                crate::evidence::parse_tool_sentex_handles(&json!({"claim_handles":["12"]}))
+                    .unwrap();
             for enabled in [false, true] {
                 let mut raw = Config::default();
                 raw.delivery.evidence_markers_enabled = enabled;
@@ -2997,13 +2995,10 @@ mod tests {
             });
             let ctx = messaging_ctx(LoadedConfig::from_raw(raw))
                 .with_pre_send_pipeline(Arc::new(pipeline));
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({
-                    "claim_handles": ["34"],
-                    "citation_handles": ["12"]
-                }),
-                version,
-            )
+            let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+                "claim_handles": ["34"],
+                "citation_handles": ["12"]
+            }))
             .unwrap();
 
             let prepared = prepare_outbound(
@@ -3204,11 +3199,9 @@ mod tests {
         });
         raw.delivery.text_chunk_limit = 8;
         let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({ "claim_handles": ["12"] }),
-            EvidenceMarkerVersion::V3,
-        )
-        .expect("valid sentex handle");
+        let handles =
+            crate::evidence::parse_tool_sentex_handles(&json!({ "claim_handles": ["12"] }))
+                .expect("valid sentex handle");
 
         let response = crate::discord::messaging_wire::reply(
             reply_with_evidence_and_hook_overrides(
@@ -3240,11 +3233,9 @@ mod tests {
             ..Default::default()
         });
         let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({ "claim_handles": ["12"] }),
-            EvidenceMarkerVersion::V3,
-        )
-        .unwrap();
+        let handles =
+            crate::evidence::parse_tool_sentex_handles(&json!({ "claim_handles": ["12"] }))
+                .unwrap();
 
         let prepared = prepare_outbound(
             &ctx,
@@ -3269,12 +3260,9 @@ mod tests {
     #[tokio::test]
     async fn sentex_bearing_reply_cannot_enter_held_lifecycle() {
         let ctx = messaging_ctx(blocking_test_config());
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({
-                "citation_handles": ["12"]
-            }),
-            EvidenceMarkerVersion::V3,
-        )
+        let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+            "citation_handles": ["12"]
+        }))
         .expect("valid sentex handle");
 
         let response = crate::discord::messaging_wire::reply(
@@ -3645,12 +3633,9 @@ mod tests {
             raw.delivery.evidence_markers_enabled = true;
             raw.delivery.evidence_marker_version = version;
             let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({
-                    "claim_handles": ["34"], "citation_handles": ["12"]
-                }),
-                version,
-            )
+            let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+                "claim_handles": ["34"], "citation_handles": ["12"]
+            }))
             .unwrap();
 
             let response = crate::discord::messaging_wire::reply(
@@ -3696,12 +3681,9 @@ mod tests {
             reason: None,
         });
         let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({
-                "citation_handles": ["12"]
-            }),
-            EvidenceMarkerVersion::V3,
-        )
+        let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+            "citation_handles": ["12"]
+        }))
         .unwrap();
 
         let response = crate::discord::messaging_wire::reply(
@@ -3808,11 +3790,8 @@ mod tests {
         raw.delivery.evidence_markers_enabled = true;
         raw.delivery.text_chunk_limit = 24;
         let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({"claim_handles": ["12"]}),
-            EvidenceMarkerVersion::V3,
-        )
-        .unwrap();
+        let handles =
+            crate::evidence::parse_tool_sentex_handles(&json!({"claim_handles": ["12"]})).unwrap();
         let preflight = crate::discord::messaging_wire::dm(
             send_dm_with_evidence_and_hook_overrides(
                 &ctx,
@@ -4127,13 +4106,10 @@ mod tests {
                 Arc::new(ConsentGate::new(state_dir)),
                 Arc::new(crate::ingress_ledger::IngressLedger::new()),
             );
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({
-                    "claim_handles": ["34"],
-                    "citation_handles": ["12"]
-                }),
-                version,
-            )
+            let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+                "claim_handles": ["34"],
+                "citation_handles": ["12"]
+            }))
             .expect("valid sentex handles");
 
             let result = crate::discord::messaging_wire::dm(
@@ -4533,7 +4509,6 @@ mod tests {
             .with_pre_send_pipeline(Arc::new(pipeline));
         let handles = crate::evidence::parse_tool_sentex_handles(
             &json!({"claim_handles":["34"],"citation_handles":["12"]}),
-            EvidenceMarkerVersion::V3,
         )
         .unwrap();
         let result = send_dm_with_evidence_and_hook_overrides(

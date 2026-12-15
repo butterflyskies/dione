@@ -5,7 +5,6 @@ use super::{
     ids::{actor_ref, conversation_ref, message_ref},
 };
 use crate::{
-    bell_rings,
     coordination::CoordinationEvent,
     core::{
         ActorId, ActorRef, Availability, ConversationId, ConversationRef, MessageId, MessageRef,
@@ -13,8 +12,8 @@ use crate::{
         context::SenderObservation,
         delivery::{Delivery, PresentationContext},
         events::{
-            BellObservation, BellStatus, ControlError, ControlEvent, CoordinationNotice,
-            MessageCreated, MessageEdited, OrdinaryEvent, PermissionDecision, PermissionRequestId,
+            BellObservation, ControlError, ControlEvent, CoordinationNotice, MessageCreated,
+            MessageEdited, OrdinaryEvent, PermissionDecision, PermissionRequestId,
             ReplyObservation,
         },
     },
@@ -27,13 +26,6 @@ pub(crate) enum ConvertedEvent {
 }
 
 pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> MessageCreated {
-    let status = event.bells_status.map(|status| match status {
-        bell_rings::BellStatus::Ok => BellStatus::Ok,
-        bell_rings::BellStatus::PartialTimeout => BellStatus::PartialTimeout,
-        bell_rings::BellStatus::PartialError => BellStatus::PartialError,
-        bell_rings::BellStatus::Timeout => BellStatus::Timeout,
-        bell_rings::BellStatus::Error => BellStatus::Error,
-    });
     let reply = ReplyObservation::new(
         event
             .reply_to_message_id
@@ -60,7 +52,7 @@ pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> Message
             .map(|id| conversation_ref(module, id)),
         reply,
     )
-    .with_bells(BellObservation::new(event.bells, status))
+    .with_bells(BellObservation::new(event.bells, event.bells_status))
 }
 
 pub(crate) fn convert(

@@ -189,11 +189,8 @@ pub(crate) async fn call_tool(
                 let user_id = parse_id(&args, "user_id")?.user();
                 let content = required_str(&args, "content")?;
                 let no_rly_hooks = parse_hook_overrides(&args)?;
-                let sentex_handles = parse_enabled_sentex_handles(
-                    &args,
-                    config.delivery.evidence_markers_enabled,
-                    config.delivery.evidence_marker_version,
-                )?;
+                let sentex_handles =
+                    parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
                 messaging_wire::dm(
                     send_dm_with_evidence_and_hook_overrides(
                         &ctx,

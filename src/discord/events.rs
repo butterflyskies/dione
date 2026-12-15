@@ -1,7 +1,6 @@
 use super::observation::PreparedAdmission;
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
-    bell_rings::BellStatus,
     discord::{
         presence::{
             ActivityType as PresenceActivityType, OnlineStatus as PresenceStatus, PresenceRequest,
@@ -92,7 +91,7 @@ pub struct MessageEvent {
     /// Pre-rendered bell metadata (live mode only).
     pub bells: Option<String>,
     /// Retrieval status for bell evaluation.
-    pub bells_status: Option<BellStatus>,
+    pub bells_status: Option<crate::core::BellStatus>,
 }
 
 /// Whether Discord ingress had explicit evidence that a message targeted this construct.

@@ -31,8 +31,9 @@ impl ObservedText {
     }
 }
 
+/// Retrieval status for one bell evaluation, independent of whether any bell rang.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BellStatus {
+pub enum BellStatus {
     Ok,
     PartialTimeout,
     PartialError,

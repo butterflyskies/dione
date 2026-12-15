@@ -4,7 +4,7 @@ use crate::{
         delivery::AttentionDirective,
         types::{RecordId, SourceAuthorKind},
     },
-    core::{AttachmentSummary, delivery::DeliveryKind},
+    core::{AttachmentSummary, BellStatus, delivery::DeliveryKind},
     discord::events::MessageTargeting,
     gate::MentionKind,
     harness::test_support,
@@ -39,7 +39,7 @@ fn fixture() -> MessageEvent {
         reply_to_user: Some("original author".into()),
         reply_to_content_preview: Some("preview\n".into()),
         bells: Some("bell text".into()),
-        bells_status: Some(bell_rings::BellStatus::PartialTimeout),
+        bells_status: Some(BellStatus::PartialTimeout),
     }
 }
 
@@ -125,30 +125,6 @@ fn independent_reply_observations_and_attachment_only_text_remain_representable(
         assert_eq!(converted.reply().author().is_some(), mask & 2 != 0);
         assert_eq!(converted.reply().name().is_some(), mask & 4 != 0);
         assert_eq!(converted.reply().preview().is_some(), mask & 8 != 0);
-    }
-}
-
-#[test]
-fn bell_classes_convert_exhaustively() {
-    for (raw, expected) in [
-        (bell_rings::BellStatus::Ok, BellStatus::Ok),
-        (
-            bell_rings::BellStatus::PartialTimeout,
-            BellStatus::PartialTimeout,
-        ),
-        (
-            bell_rings::BellStatus::PartialError,
-            BellStatus::PartialError,
-        ),
-        (bell_rings::BellStatus::Timeout, BellStatus::Timeout),
-        (bell_rings::BellStatus::Error, BellStatus::Error),
-    ] {
-        let mut event = fixture();
-        event.bells_status = Some(raw);
-        assert_eq!(
-            message(&test_support::module(), event).bells().status(),
-            Some(expected)
-        );
     }
 }
 

@@ -601,22 +601,21 @@ pub async fn get_message(
         .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
     check_exact_target(&message, channel_id, message_id)?;
     let message = MessageView::from_discord(&ctx.config, &message, ObservationOrigin::Exact)?;
-    let receipt = if ctx.config.vaelii.is_enabled() {
-        match crate::vaelii::write_get_message_receipt(
-            &ctx.config.vaelii,
-            message_id.get(),
-            ctx.construct_id.as_str(),
-        )
-        .await
-        {
-            Ok(receipt) => receipt.map(Ok),
-            Err(error) => {
+    let receipt = match ctx.config.vaelii.enabled_url() {
+        Some(server_url) => {
+            let receipt = crate::vaelii::write_get_message_receipt(
+                &ctx.config.vaelii,
+                server_url,
+                message_id.get(),
+                ctx.construct_id.as_str(),
+            )
+            .await;
+            if let Err(error) = &receipt {
                 tracing::warn!(%error, message_id = message_id.get(), "Vaelii receipt write failed");
-                Some(Err(error))
             }
+            Some(receipt)
         }
-    } else {
-        None
+        None => None,
     };
     Ok(RetrievedMessage { message, receipt })
 }
