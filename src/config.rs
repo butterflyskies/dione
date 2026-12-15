@@ -1066,27 +1066,21 @@ impl TrustedWebhookCreators {
         Self(
             ids.iter()
                 .enumerate()
-                .filter_map(|(index, s)| match s.parse::<u64>() {
-                    Ok(0) => {
-                        tracing::error!(
-                            field = "trusted_webhook_creators",
-                            index,
-                            "zero is not a Discord user ID — entry rejected"
-                        );
-                        None
-                    }
-                    Ok(id) => Some(id),
-                    Err(error) => {
-                        tracing::error!(
-                            field = "trusted_webhook_creators",
-                            index,
-                            len = s.len(),
-                            %error,
-                            "invalid trusted webhook creator ID in config — entry rejected"
-                        );
-                        None
-                    }
-                })
+                .filter_map(
+                    |(index, s)| match s.parse::<crate::discord::ids::Snowflake>() {
+                        Ok(id) => Some(id.get()),
+                        Err(error) => {
+                            tracing::error!(
+                                field = "trusted_webhook_creators",
+                                index,
+                                len = s.len(),
+                                %error,
+                                "invalid trusted webhook creator ID in config — entry rejected"
+                            );
+                            None
+                        }
+                    },
+                )
                 .collect(),
         )
     }
@@ -1485,11 +1479,6 @@ impl ChannelPolicy {
             || !self.allow_pk_systems.is_empty()
             || !self.allow_pk_members.is_empty()
             || self.raw_had_identity_entries
-    }
-
-    /// Whether raw user/system/member selectors expressed restriction intent.
-    pub(crate) fn raw_had_identity_entries(&self) -> bool {
-        self.raw_had_identity_entries
     }
 }
 

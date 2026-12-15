@@ -1,16 +1,12 @@
 #[path = "../../../src/discord/verified_action.rs"]
 mod verified_action;
 
-use verified_action::{AdmissionFacts, PrincipalResolver};
+use verified_action::{LifecycleAdmissionFacts, VerifiedActionGate};
 
-fn facts() -> AdmissionFacts {
-    loop {}
-}
-
-fn resolver() -> PrincipalResolver {
+fn facts() -> LifecycleAdmissionFacts {
     loop {}
 }
 
 fn main() {
-    let _ = resolver().begin(facts());
+    VerifiedActionGate::evaluate(facts(), |_| true);
 }

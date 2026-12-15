@@ -9,11 +9,10 @@ use crate::{
             PresenceSink, SharedPresence, run_presence_commands,
         },
         verified_action::{
-            LifecycleContext, LifecycleProvenance, VerifiedActionGate, VerifiedGateVerdict,
+            EventBinding, EventContext, LifecycleAdmissionFacts, VerifiedActionGate,
+            VerifiedAppAction, VerifiedGateVerdict, effective_user_id,
         },
-        verified_action_runtime::{
-            VerifiedUpdateCandidate, fresh_policy_snapshot, resolve_webhook_action,
-        },
+        verified_action_runtime::{resolve, update_binding},
     },
     gate::{
         GateDecision, GuildPreflight, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
@@ -207,7 +206,7 @@ pub struct Handler {
     /// Ingress ledger — records messages admitted by the gateway for egress verification.
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
     /// PluralKit identity resolver for proxy webhook messages.
-    pub pk_resolver: Option<Arc<crate::pluralkit::PkResolver>>,
+    pub pk_resolver: Arc<crate::pluralkit::PkResolver>,
     pub(crate) observation: super::observation::ObservationIngress,
 }
 
@@ -281,7 +280,7 @@ async fn emit_lifecycle_delete_to(
     {
         return;
     }
-    let context = guild_id.map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
+    let context = guild_id.map_or(EventContext::DirectMessage, EventContext::Guild);
     let crate::ingress_ledger::TransitionResult::Admitted(admission) =
         ingress_ledger.transition_delete(message_id, channel_id, context)
     else {
@@ -312,7 +311,7 @@ async fn send_gateway_admitted_message(
 ) {
     let context = msg
         .guild_id
-        .map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
+        .map_or(EventContext::DirectMessage, EventContext::Guild);
     if !matches!(
         ingress_ledger.admit_direct_create(
             msg.id,
@@ -554,15 +553,14 @@ impl EventHandler for Handler {
             if is_webhook {
                 let delivery_msg = msg.clone();
                 let resolution = async {
-                    let action = crate::discord::verified_action::DiscordTransportVerifier::new()
-                        .verify(
-                            &ctx.http,
-                            &self.state,
-                            &config.trusted_webhook_creators,
-                            msg,
-                        )
-                        .await?;
-                    resolve_webhook_action(self.pk_resolver.as_deref(), action).await
+                    resolve(
+                        &ctx.http,
+                        &self.state,
+                        &config.trusted_webhook_creators,
+                        &self.pk_resolver,
+                        EventBinding::from_message(&msg)?,
+                    )
+                    .await
                 };
                 let Some(plan) = admit_verified_create_after_wait(
                     prepared.admission,
@@ -867,12 +865,9 @@ impl EventHandler for Handler {
             return;
         };
 
-        let verified_candidate = match VerifiedUpdateCandidate::from_gateway(
-            &event,
-            old_if_available.as_ref(),
-            new.as_ref(),
-        ) {
-            Ok(candidate) => candidate,
+        let verified_binding = match update_binding(&event, old_if_available.as_ref(), new.as_ref())
+        {
+            Ok(binding) => binding,
             Err(reason) => {
                 tracing::debug!(
                     reason,
@@ -945,7 +940,7 @@ impl EventHandler for Handler {
 
         let lifecycle_context = event
             .guild_id
-            .map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
+            .map_or(EventContext::DirectMessage, EventContext::Guild);
         let (final_config, admission) = if is_dm {
             // #369: author-level identity ignore still applies to DM edits.
             if !matches!(
@@ -986,21 +981,17 @@ impl EventHandler for Handler {
                 | crate::ingress_ledger::TransitionResult::Unavailable => return,
             };
             (config, admission)
-        } else if let Some(candidate) = verified_candidate {
+        } else if let Some(binding) = verified_binding {
             let Some(webhook_id) = webhook_id.filter(|id| *id != 0).map(WebhookId::new) else {
                 return;
             };
-            let resolution = async {
-                let action = crate::discord::verified_action::DiscordTransportVerifier::new()
-                    .verify_update(
-                        &ctx.http,
-                        &self.state,
-                        &config.trusted_webhook_creators,
-                        candidate,
-                    )
-                    .await?;
-                resolve_webhook_action(self.pk_resolver.as_deref(), action).await
-            };
+            let resolution = resolve(
+                &ctx.http,
+                &self.state,
+                &config.trusted_webhook_creators,
+                &self.pk_resolver,
+                binding,
+            );
             let Some(plan) = admit_verified_edit_after_wait(
                 prepared.admission,
                 &event,
@@ -1353,30 +1344,18 @@ async fn resolve_reply_parent_resolution(
     // Resolve the principal from the ledger snapshot, keyed by the REPLY's guild
     // context: Discord omits `guild_id` on the nested `referenced_message`, so the
     // parent's own is None -- a reply is same-channel, so `msg.guild_id` matches
-    // the context the parent was admitted under. Only a Represented (proxied)
-    // snapshot yields a human principal; an AppOnly snapshot's effective id is the
-    // app itself (safe to check); an Unavailable snapshot (PK resolution failed)
-    // collapses to the transport id, which must never drive the ignore decision,
-    // so it -- and any absent/Direct snapshot -- resolves Unresolvable (fail-open
-    // redacts, never leaks).
+    // the context the parent was admitted under. An Unavailable snapshot (PK
+    // resolution failed) has no attributable sender, so it -- and an absent
+    // snapshot -- resolves Unresolvable (fail-open redacts, never leaks).
     if let Some(parent) = msg.referenced_message.as_deref() {
         if parent.webhook_id.is_some() {
             let context = msg
                 .guild_id
-                .map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
-            return match ingress_ledger.active_snapshot(parent.id, parent.channel_id, context) {
-                Some(snapshot)
-                    if matches!(
-                        snapshot.provenance(),
-                        Some(
-                            LifecycleProvenance::Represented { .. } | LifecycleProvenance::AppOnly
-                        )
-                    ) =>
-                {
-                    ignored(snapshot.effective_user_id().get())
-                }
-                _ => ReplyParentResolution::Unresolvable,
-            };
+                .map_or(EventContext::DirectMessage, EventContext::Guild);
+            return ingress_ledger
+                .active_snapshot(parent.id, parent.channel_id, context)
+                .and_then(|snapshot| snapshot.attributable_user_id())
+                .map_or(ReplyParentResolution::Unresolvable, |id| ignored(id.get()));
         }
         return ignored(parent.author.id.get());
     }
@@ -1393,12 +1372,15 @@ async fn resolve_reply_parent_resolution(
     let parent_channel = reference.channel_id;
     let context = msg
         .guild_id
-        .map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
+        .map_or(EventContext::DirectMessage, EventContext::Guild);
 
     // tier2: ingress-ledger active snapshot — an immutable authorship fact,
-    // retained ≤7d, surviving a Discord-side deletion of the parent.
+    // retained ≤7d, surviving a Discord-side deletion of the parent. Like tier 1,
+    // an Unavailable parent has no attributable sender (#1010).
     if let Some(snapshot) = ingress_ledger.active_snapshot(parent_id, parent_channel, context) {
-        return ignored(snapshot.effective_user_id().get());
+        return snapshot
+            .attributable_user_id()
+            .map_or(ReplyParentResolution::Unresolvable, |id| ignored(id.get()));
     }
 
     // tier3: one bounded, best-effort live fetch (no retries), with a timeout.
@@ -1414,19 +1396,6 @@ async fn resolve_reply_parent_resolution(
         Ok(Ok(parent)) => ignored(parent.author.id.get()),
         // Fetch error, or the timeout elapsed → parent author unknown.
         Ok(Err(_)) | Err(_) => ReplyParentResolution::Unresolvable,
-    }
-}
-
-/// Effective Discord principal behind a verified (webhook/PK) action, mirroring
-/// [`crate::ingress_ledger::LifecycleSnapshot::effective_user_id`]: a
-/// represented (proxied) action collapses to the represented user; app-only or
-/// unavailable actions retain the observed transport author.
-fn verified_principal_id(provenance: &LifecycleProvenance, observed_author: UserId) -> u64 {
-    match provenance {
-        LifecycleProvenance::Represented {
-            discord_user_id, ..
-        } => discord_user_id.get(),
-        LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable(_) => observed_author.get(),
     }
 }
 
@@ -1547,6 +1516,42 @@ struct VerifiedEditPlan {
     config: Arc<crate::config::LoadedConfig>,
 }
 
+/// The verified admission decision shared by creates and edits: take the
+/// verdict observation prepared under this config generation, or gate this
+/// handler's own resolution against the live channel policy. Then drop an
+/// ignored principal (#369): the blocklist applies to the represented user
+/// behind a proxy, never the webhook transport id, and runs before the ledger
+/// records anything.
+fn verified_admission(
+    prepared: PreparedAdmission,
+    action: Option<VerifiedAppAction>,
+    config: &crate::config::LoadedConfig,
+    gate_channel_id: u64,
+    observed_author: UserId,
+) -> Option<LifecycleAdmissionFacts> {
+    let facts = match prepared.take(config.generation()).ok()? {
+        Some(facts) => facts,
+        None => {
+            let policy = config.channel_policy(gate_channel_id)?;
+            match VerifiedActionGate::evaluate(action?, |provenance| {
+                channel_admits(policy, observed_author.get(), Some(provenance))
+            }) {
+                VerifiedGateVerdict::Allow(facts) => facts,
+                VerifiedGateVerdict::Deny => return None,
+            }
+        }
+    };
+    let principal_id = effective_user_id(Some(facts.provenance()), observed_author).get();
+    if config.is_ignored(principal_id) {
+        tracing::trace!(
+            principal_id,
+            "verified guild message dropped: principal on identity ignore list"
+        );
+        return None;
+    }
+    Some(facts)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared prepared verdict is separate from the existing legacy admission inputs"
@@ -1562,13 +1567,7 @@ async fn admit_verified_create_after_wait<RF, TF, LF, MF>(
     observe_current_mute: MF,
 ) -> Option<VerifiedCreatePlan>
 where
-    RF: std::future::Future<
-            Output = Option<
-                crate::discord::verified_action::VerifiedAppAction<
-                    crate::discord::verified_action::Resolved,
-                >,
-            >,
-        >,
+    RF: std::future::Future<Output = Option<VerifiedAppAction>>,
     TF: std::future::Future<Output = Option<u64>>,
     LF: FnOnce() -> Arc<crate::config::LoadedConfig>,
     MF: FnOnce(u64, u64) -> bool,
@@ -1602,33 +1601,11 @@ where
     if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
         return None;
     }
-    let facts = match prepared.take(config.generation()).ok()? {
-        Some(facts) => facts,
-        None => {
-            let policy = fresh_policy_snapshot(&config, gate_channel_id)?;
-            match VerifiedActionGate::evaluate(action?, policy) {
-                VerifiedGateVerdict::Allow(facts) => facts,
-                VerifiedGateVerdict::Deny => return None,
-            }
-        }
-    };
-    // #369 (P1 fix): the identity-ignore blocklist applies to the RESOLVED
-    // PRINCIPAL behind the proxy (the represented Discord user), never the
-    // webhook transport id. Checked before the ledger record so no admitted
-    // entry is minted for content we are dropping.
-    let lifecycle = facts.into_lifecycle();
-    let principal_id = verified_principal_id(lifecycle.provenance(), msg.author.id);
-    if config.is_ignored(principal_id) {
-        tracing::trace!(
-            principal_id,
-            "verified guild create dropped: principal on identity ignore list"
-        );
-        return None;
-    }
+    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, msg.author.id)?;
     let webhook_id = msg.webhook_id?;
     let context = msg
         .guild_id
-        .map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
+        .map_or(EventContext::DirectMessage, EventContext::Guild);
     let admission = match ledger.admit_verified_create(
         lifecycle,
         msg.id,
@@ -1674,13 +1651,7 @@ async fn admit_verified_edit_after_wait<RF, TF, LF, MF>(
     observe_current_mute: MF,
 ) -> Option<VerifiedEditPlan>
 where
-    RF: std::future::Future<
-            Output = Option<
-                crate::discord::verified_action::VerifiedAppAction<
-                    crate::discord::verified_action::Resolved,
-                >,
-            >,
-        >,
+    RF: std::future::Future<Output = Option<VerifiedAppAction>>,
     TF: std::future::Future<Output = Option<u64>>,
     LF: FnOnce() -> Arc<crate::config::LoadedConfig>,
     MF: FnOnce(u64, u64) -> bool,
@@ -1722,31 +1693,10 @@ where
     if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
         return None;
     }
-    let facts = match prepared.take(config.generation()).ok()? {
-        Some(facts) => facts,
-        None => {
-            let policy = fresh_policy_snapshot(&config, gate_channel_id)?;
-            match VerifiedActionGate::evaluate(action?, policy) {
-                VerifiedGateVerdict::Allow(facts) => facts,
-                VerifiedGateVerdict::Deny => return None,
-            }
-        }
-    };
-    // #369 (P1 fix): the identity-ignore blocklist applies to the RESOLVED
-    // PRINCIPAL behind the proxy, never the webhook transport id. An ignored
-    // principal's edit of an already-admitted message must not slip through.
-    let lifecycle = facts.into_lifecycle();
-    let principal_id = verified_principal_id(lifecycle.provenance(), author.id);
-    if config.is_ignored(principal_id) {
-        tracing::trace!(
-            principal_id,
-            "verified guild edit dropped: principal on identity ignore list"
-        );
-        return None;
-    }
+    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, author.id)?;
     let context = event
         .guild_id
-        .map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
+        .map_or(EventContext::DirectMessage, EventContext::Guild);
     let admission = match ledger.transition_verified_edit(
         lifecycle,
         event.id,
@@ -1776,13 +1726,7 @@ pub(crate) fn passive_edit_policy_allows(
     // EDITS. An ignored author editing a previously-admitted message was a
     // bypass — resolve the effective author (represented principal for proxied
     // lineage, else the observed actor) and drop before any policy check.
-    let effective_author = match lineage.provenance() {
-        Some(LifecycleProvenance::Represented {
-            discord_user_id, ..
-        }) => discord_user_id.get(),
-        _ => lineage.actor_id().get(),
-    };
-    if config.is_ignored(effective_author) {
+    if config.is_ignored(effective_user_id(lineage.provenance(), lineage.actor_id()).get()) {
         return false;
     }
     let muted = guild_id.is_some_and(|guild_id| {
@@ -1897,21 +1841,14 @@ fn reply_context(
     let preview = reply_preview(&parent.content);
     let reply_to_user_id = if parent.webhook_id.is_some() {
         // Same resolution as tier1 of `resolve_reply_parent_resolution`: key on the
-        // REPLY's guild (the nested parent carries no `guild_id`), and trust only a
-        // Represented/AppOnly snapshot -- an Unavailable one collapses to the
-        // transport id.
+        // REPLY's guild (the nested parent carries no `guild_id`), and never
+        // attribute an Unavailable parent to its transport id.
         let context = msg
             .guild_id
-            .map_or(LifecycleContext::DirectMessage, LifecycleContext::Guild);
+            .map_or(EventContext::DirectMessage, EventContext::Guild);
         ingress_ledger
             .active_snapshot(parent.id, parent.channel_id, context)
-            .filter(|snapshot| {
-                matches!(
-                    snapshot.provenance(),
-                    Some(LifecycleProvenance::Represented { .. } | LifecycleProvenance::AppOnly)
-                )
-            })
-            .map(|snapshot| snapshot.effective_user_id())
+            .and_then(|snapshot| snapshot.attributable_user_id())
     } else {
         Some(parent.author.id)
     };
@@ -2213,8 +2150,11 @@ mod tests {
     use super::*;
     use crate::{
         config::{AccessConfig, Config, DmPolicy, LoadedConfig},
-        discord::observation::{
-            DispatchOutcome, Exclusion, ObservationIngress, ObservationPolicy, RoomScope,
+        discord::{
+            observation::{
+                DispatchOutcome, Exclusion, ObservationIngress, ObservationPolicy, RoomScope,
+            },
+            verified_action::LifecycleProvenance,
         },
         rook::SenderFilter,
     };
@@ -2733,7 +2673,7 @@ mod tests {
     }
 
     fn represented_test_facts(user_id: u64) -> crate::pluralkit::VerifiedPkFacts {
-        crate::pluralkit::VerifiedPkFacts::Represented {
+        crate::pluralkit::VerifiedPkFacts {
             discord_user_id: UserId::new(user_id),
             system_id: None,
             member_id: None,
@@ -2988,7 +2928,7 @@ mod tests {
         );
 
         let event = verified_update_event(130, 500, Some(60), Some(40));
-        let candidate = VerifiedUpdateCandidate::from_gateway(&event, None, None)
+        let candidate = update_binding(&event, None, None)
             .expect("consistent raw update")
             .expect("raw update is sufficient");
         let action = crate::discord::verified_action_runtime::resolve_test_update_with_sources(
@@ -3019,9 +2959,7 @@ mod tests {
 
         let conflicting_new = verified_message(130, "edited", Some(60));
         let conflict = verified_update_event(130, 501, Some(60), Some(40));
-        assert!(
-            VerifiedUpdateCandidate::from_gateway(&conflict, None, Some(&conflicting_new)).is_err()
-        );
+        assert!(update_binding(&conflict, None, Some(&conflicting_new)).is_err());
     }
 
     #[tokio::test]
@@ -3051,7 +2989,7 @@ mod tests {
             );
 
             let event = verified_update_event(id, 500, Some(60), Some(40));
-            let candidate = VerifiedUpdateCandidate::from_gateway(&event, None, None)
+            let candidate = update_binding(&event, None, None)
                 .expect("consistent raw update")
                 .expect("raw update is sufficient");
             let action = crate::discord::verified_action_runtime::resolve_test_update_with_sources(
@@ -3093,7 +3031,7 @@ mod tests {
                 ledger.admit_direct_create(
                     MessageId::new(id),
                     ChannelId::new(20),
-                    LifecycleContext::DirectMessage,
+                    EventContext::DirectMessage,
                     UserId::new(500),
                     DirectAuthorKind::Human,
                     None,
@@ -3107,7 +3045,7 @@ mod tests {
             ledger.transition_passive_edit(
                 MessageId::new(140),
                 ChannelId::new(20),
-                LifecycleContext::DirectMessage,
+                EventContext::DirectMessage,
                 UserId::new(500),
                 "dm edited",
                 serenity::model::Timestamp::parse("2026-01-01T00:00:01Z").unwrap(),
@@ -3183,7 +3121,7 @@ mod tests {
         assert!(!invoked.load(AtomicOrdering::Relaxed));
 
         let event = verified_update_event(150, 500, None, Some(40));
-        let candidate = VerifiedUpdateCandidate::from_gateway(&event, None, None)
+        let candidate = update_binding(&event, None, None)
             .expect("consistent")
             .expect("sufficient");
         let invoked_update = Arc::clone(&invoked);
@@ -3247,7 +3185,7 @@ mod tests {
                 facts,
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 WebhookId::new(400),
                 UserId::new(500),
                 None,
@@ -3260,7 +3198,7 @@ mod tests {
             ledger.transition_passive_edit(
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 UserId::new(500),
                 "two",
                 serenity::model::Timestamp::parse("2026-01-01T00:00:01Z").unwrap(),
@@ -3272,7 +3210,7 @@ mod tests {
             ledger.transition_passive_edit(
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 UserId::new(500),
                 "two",
                 serenity::model::Timestamp::parse("2026-01-01T00:00:01Z").unwrap(),
@@ -3428,19 +3366,20 @@ mod tests {
         payload["guild_id"] = serde_json::json!("30");
         payload["webhook_id"] = serde_json::json!("40");
         let message = message_from_wire(payload);
-        let facts = crate::discord::verified_action::test_admission_facts(
+        let facts = crate::discord::verified_action::test_lifecycle_facts(
             MessageId::new(10),
             ChannelId::new(message.channel_id.get()),
             GuildId::new(30),
             WebhookId::new(40),
+            LifecycleProvenance::AppOnly,
         );
         let ledger = crate::ingress_ledger::IngressLedger::new();
         assert_eq!(
             ledger.admit_verified_create(
-                facts.into_lifecycle(),
+                facts,
                 message.id,
                 message.channel_id,
-                LifecycleContext::Guild(GuildId::new(30)),
+                EventContext::Guild(GuildId::new(30)),
                 WebhookId::new(40),
                 message.author.id,
                 None,
@@ -3625,7 +3564,7 @@ mod tests {
                 facts,
                 MessageId::new(999),
                 ChannelId::new(1),
-                LifecycleContext::Guild(GuildId::new(30)),
+                EventContext::Guild(GuildId::new(30)),
                 WebhookId::new(40),
                 UserId::new(500),
                 None,
@@ -3800,6 +3739,59 @@ mod tests {
             resolution,
             ReplyParentResolution::ParentIgnored,
             "tier2 ledger snapshot resolves the ignored parent author"
+        );
+    }
+
+    /// #1010: tier 2 applies tier 1's provenance rule. A webhook parent whose
+    /// PluralKit lookup failed has no attributable sender, so a reply to it is
+    /// Unresolvable even when the webhook's transport author is ignored.
+    #[tokio::test]
+    async fn tier2_reply_to_unavailable_webhook_parent_is_unresolvable() {
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        let http = unused_http();
+        let parent_msg = {
+            let mut p = wire_message_body(999, wire_author(500, "proxy"), "parent");
+            p["channel_id"] = serde_json::json!("20");
+            p["guild_id"] = serde_json::json!("60");
+            p["webhook_id"] = serde_json::json!("40");
+            message_from_wire(p)
+        };
+        let create_action =
+            crate::discord::verified_action_runtime::resolve_test_create_with_sources(
+                parent_msg.clone(),
+                std::future::ready(Some(TEST_PK_CREATOR)),
+                std::future::ready(Err(crate::pluralkit::PkResolveError::NotFound)),
+            );
+        assert!(
+            admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
+                &parent_msg,
+                999,
+                &ledger,
+                create_action,
+                std::future::ready(None),
+                || handler_policy_config(20, &[], false, &[]),
+                |_, _| false,
+            )
+            .await
+            .is_some(),
+            "an unavailable parent admits on an unrestricted channel"
+        );
+
+        // The reply carries only a reference, so tier 2 reads the ledger.
+        let reply = {
+            let mut r = wire_message_body(100, wire_author(1, "alice"), "my reply");
+            r["guild_id"] = serde_json::json!("60");
+            r["channel_id"] = serde_json::json!("20");
+            r["message_reference"] =
+                serde_json::json!({ "type": 0, "channel_id": "20", "message_id": "999" });
+            message_from_wire(r)
+        };
+        let transport_ignored = ignore_channel_config(20, &[], &[500], false);
+        assert_eq!(
+            resolve_reply_parent_resolution(&transport_ignored, &ledger, &http, &reply).await,
+            ReplyParentResolution::Unresolvable,
+            "the transport id (500) never decides an unavailable parent"
         );
     }
 
@@ -4055,7 +4047,7 @@ mod tests {
         );
 
         let event = verified_update_event(150, 500, Some(60), Some(40));
-        let candidate = VerifiedUpdateCandidate::from_gateway(&event, None, None)
+        let candidate = update_binding(&event, None, None)
             .expect("consistent raw update")
             .expect("raw update is sufficient");
         let action = crate::discord::verified_action_runtime::resolve_test_update_with_sources(
@@ -4123,7 +4115,7 @@ mod tests {
                 facts,
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 WebhookId::new(400),
                 UserId::new(500),
                 None,
@@ -4139,7 +4131,7 @@ mod tests {
             ledger.transition_passive_edit(
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 UserId::new(500),
                 "two",
                 serenity::model::Timestamp::parse("2026-01-01T00:00:01Z").unwrap(),
@@ -4197,7 +4189,7 @@ mod tests {
                 facts,
                 represented_message.id,
                 represented_message.channel_id,
-                LifecycleContext::Guild(GuildId::new(30)),
+                EventContext::Guild(GuildId::new(30)),
                 WebhookId::new(40),
                 represented_message.author.id,
                 None,
@@ -4449,7 +4441,7 @@ mod tests {
             pronoun_service: None,
             nameplate_service: None,
             ingress_ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
-            pk_resolver: None,
+            pk_resolver: Arc::new(crate::pluralkit::PkResolver::with_defaults()),
             observation,
         };
         ObservationFixture {

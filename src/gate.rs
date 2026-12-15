@@ -490,7 +490,7 @@ pub(crate) fn channel_admits(
                 || system_id.is_some_and(|id| policy.allow_pk_systems.contains(&id.to_string()))
                 || member_id.is_some_and(|id| policy.allow_pk_members.contains(&id.to_string()))
         }
-        Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable(_)) => false,
+        Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable) => false,
     }
 }
 

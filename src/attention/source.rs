@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     config::load_config,
-    discord::{events::MessageTargeting, verified_action::LifecycleContext},
+    discord::{events::MessageTargeting, verified_action::EventContext},
     gate::{GateDecision, InboundGate, OutboundGate},
     ingress_ledger::IngressLedger,
     state::State,
@@ -139,9 +139,9 @@ impl SourceResolver {
                 } else {
                     None
                 };
-                (LifecycleContext::Guild(channel.guild_id), parent)
+                (EventContext::Guild(channel.guild_id), parent)
             }
-            Channel::Private(_) => (LifecycleContext::DirectMessage, None),
+            Channel::Private(_) => (EventContext::DirectMessage, None),
             _ => return Err(SourceFailure::Unknown),
         };
         let current = load_config(&self.state_dir);
@@ -230,11 +230,11 @@ impl SourceResolver {
                 return Err(SourceFailure::Unknown);
             }
             let allowed = match context {
-                LifecycleContext::DirectMessage => matches!(
+                EventContext::DirectMessage => matches!(
                     InboundGate::check_dm(&current, author.get()),
                     GateDecision::Deliver
                 ),
-                LifecycleContext::Guild(guild) => {
+                EventContext::Guild(guild) => {
                     let scope = if current.channel_policy(key.channel_id.get()).is_some() {
                         key.channel_id
                     } else {

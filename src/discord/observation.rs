@@ -4,12 +4,10 @@ use super::{
     events::Handler,
     messaging::queries::{DiscordNativeObservation, MessageView, source_instant},
     verified_action::{
-        AdmissionFacts, DiscordTransportVerifier, Resolved, VerifiedActionGate, VerifiedAppAction,
-        VerifiedGateVerdict,
+        EventBinding, EventContext, LifecycleAdmissionFacts, LifecycleProvenance,
+        VerifiedActionGate, VerifiedAppAction, VerifiedGateVerdict, effective_user_id,
     },
-    verified_action_runtime::{
-        VerifiedUpdateCandidate, fresh_policy_snapshot, resolve_webhook_action,
-    },
+    verified_action_runtime::{resolve, update_binding},
 };
 use crate::{
     config::LoadedConfig,
@@ -142,12 +140,12 @@ pub(super) enum PreparedAdmission {
     Unobserved,
     Rejected,
     Admitted {
-        facts: AdmissionFacts,
+        facts: LifecycleAdmissionFacts,
         generation: u64,
     },
 }
 impl PreparedAdmission {
-    pub(super) fn take(self, generation: u64) -> Result<Option<AdmissionFacts>, ()> {
+    pub(super) fn take(self, generation: u64) -> Result<Option<LifecycleAdmissionFacts>, ()> {
         match self {
             Self::Unobserved => Ok(None),
             Self::Rejected => Err(()),
@@ -335,15 +333,14 @@ impl ObservationIngress {
             super::events::resolve_thread_parent(http, &handler.state, message.channel_id.get()),
             |message: Message| async move {
                 let config = crate::config::load_config(&handler.state_dir);
-                let action = DiscordTransportVerifier::new()
-                    .verify(
-                        http,
-                        &handler.state,
-                        &config.trusted_webhook_creators,
-                        message,
-                    )
-                    .await?;
-                resolve_webhook_action(handler.pk_resolver.as_deref(), action).await
+                resolve(
+                    http,
+                    &handler.state,
+                    &config.trusted_webhook_creators,
+                    &handler.pk_resolver,
+                    EventBinding::from_message(&message)?,
+                )
+                .await
             },
         )
         .await
@@ -361,7 +358,7 @@ impl ObservationIngress {
         L: Fn() -> Arc<LoadedConfig>,
         T: std::future::Future<Output = Option<u64>>,
         V: FnOnce(Message) -> VF,
-        VF: std::future::Future<Output = Option<VerifiedAppAction<Resolved>>>,
+        VF: std::future::Future<Output = Option<VerifiedAppAction>>,
     {
         self.bounded(async {
             if let Err(outcome) = self.preflight(
@@ -409,15 +406,14 @@ impl ObservationIngress {
             http.get_message(event.channel_id, event.id),
             |message: Message| async move {
                 let config = crate::config::load_config(&handler.state_dir);
-                let action = DiscordTransportVerifier::new()
-                    .verify(
-                        http,
-                        &handler.state,
-                        &config.trusted_webhook_creators,
-                        message,
-                    )
-                    .await?;
-                resolve_webhook_action(handler.pk_resolver.as_deref(), action).await
+                resolve(
+                    http,
+                    &handler.state,
+                    &config.trusted_webhook_creators,
+                    &handler.pk_resolver,
+                    EventBinding::from_message(&message)?,
+                )
+                .await
             },
         )
         .await
@@ -443,13 +439,13 @@ impl ObservationIngress {
         T: std::future::Future<Output = Option<u64>>,
         R: std::future::Future<Output = Result<Message, serenity::Error>>,
         V: FnOnce(Message) -> VF,
-        VF: std::future::Future<Output = Option<VerifiedAppAction<Resolved>>>,
+        VF: std::future::Future<Output = Option<VerifiedAppAction>>,
     {
         self.bounded(async {
             let Some(revision) = event.edited_timestamp else {
                 return PreparedObservation::new(DispatchOutcome::Filtered(Exclusion::NonEdit));
             };
-            if VerifiedUpdateCandidate::from_gateway(event, old, new).is_err() {
+            if update_binding(event, old, new).is_err() {
                 return PreparedObservation::new(DispatchOutcome::Incomplete(
                     ObservationFailure::ConflictingFields,
                 ));
@@ -543,7 +539,7 @@ impl ObservationIngress {
     where
         L: Fn() -> Arc<LoadedConfig>,
         V: FnOnce(Message) -> VF,
-        VF: std::future::Future<Output = Option<VerifiedAppAction<Resolved>>>,
+        VF: std::future::Future<Output = Option<VerifiedAppAction>>,
     {
         let config = load();
         if let Err(outcome) = self.preflight(
@@ -582,29 +578,26 @@ impl ObservationIngress {
                     DispatchOutcome::Incomplete(ObservationFailure::UnverifiedTransport);
                 return prepared;
             };
-            let binding = action.binding();
-            let context_matches = match (binding.context(), message.guild_id) {
-                (super::verified_action::EventContext::Guild(bound), Some(guild)) => {
-                    *bound == guild
-                }
-                (super::verified_action::EventContext::DirectMessage, None) => true,
-                _ => false,
-            };
-            if binding.message_id() != message.id
-                || binding.channel_id() != message.channel_id
-                || Some(binding.webhook_id()) != message.webhook_id
-                || !context_matches
-            {
+            let context = message
+                .guild_id
+                .map_or(EventContext::DirectMessage, EventContext::Guild);
+            if !message.webhook_id.is_some_and(|webhook_id| {
+                action
+                    .binding()
+                    .matches(message.id, message.channel_id, context, webhook_id)
+            }) {
                 prepared.outcome =
                     DispatchOutcome::Incomplete(ObservationFailure::ConflictingFields);
                 return prepared;
             }
             let gate = crate::gate::gate_channel(&fresh, message.channel_id.get(), parent);
-            let Some(policy) = fresh_policy_snapshot(&fresh, gate) else {
+            let Some(policy) = fresh.channel_policy(gate) else {
                 prepared.outcome = DispatchOutcome::Filtered(Exclusion::Scope);
                 return prepared;
             };
-            match VerifiedActionGate::evaluate(action, policy) {
+            match VerifiedActionGate::evaluate(action, |provenance| {
+                crate::gate::channel_admits(policy, message.author.id.get(), Some(provenance))
+            }) {
                 VerifiedGateVerdict::Allow(facts) => Some(facts),
                 VerifiedGateVerdict::Deny => {
                     prepared.outcome = DispatchOutcome::Filtered(Exclusion::Sender);
@@ -639,14 +632,11 @@ impl ObservationIngress {
         let (principal, verified) = match author {
             ObservationAuthor::Direct => (message.author.id, false),
             ObservationAuthor::Verified(facts) => {
-                let provenance = facts.provenance();
-                if provenance.unavailable().is_some() {
+                if facts.provenance() == &LifecycleProvenance::Unavailable {
                     return DispatchOutcome::Incomplete(ObservationFailure::UnverifiedTransport);
                 }
                 (
-                    provenance
-                        .represented()
-                        .map_or(message.author.id, |principal| principal.discord_user_id()),
+                    effective_user_id(Some(facts.provenance()), message.author.id),
                     true,
                 )
             }
@@ -715,7 +705,7 @@ impl ObservationIngress {
 
 enum ObservationAuthor<'a> {
     Direct,
-    Verified(&'a AdmissionFacts),
+    Verified(&'a LifecycleAdmissionFacts),
 }
 
 fn read_failure(error: serenity::Error) -> ObservationFailure {
@@ -737,8 +727,7 @@ fn validate_edit(
     old: Option<&Message>,
     current: &Message,
 ) -> Result<(), ObservationFailure> {
-    VerifiedUpdateCandidate::from_gateway(event, old, Some(current))
-        .map_err(|_| ObservationFailure::ConflictingFields)?;
+    update_binding(event, old, Some(current)).map_err(|_| ObservationFailure::ConflictingFields)?;
     if event.edited_timestamp.is_none() || current.edited_timestamp != event.edited_timestamp {
         return Err(ObservationFailure::RevisionMismatch);
     }
@@ -1137,7 +1126,7 @@ mod tests {
             pronoun_service: None,
             nameplate_service: None,
             ingress_ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
-            pk_resolver: None,
+            pk_resolver: Arc::new(crate::pluralkit::PkResolver::with_defaults()),
             observation: ObservationIngress::disabled(source()),
         };
         let http = Http::new("unused-local-fixture");
@@ -1190,7 +1179,7 @@ mod tests {
         assert!(absent.message_reference.is_none());
         assert!(explicit_null.message_reference.is_none());
     }
-    fn no_verification(_: Message) -> std::future::Ready<Option<VerifiedAppAction<Resolved>>> {
+    fn no_verification(_: Message) -> std::future::Ready<Option<VerifiedAppAction>> {
         std::future::ready(None)
     }
 

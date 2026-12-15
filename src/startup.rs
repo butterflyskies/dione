@@ -239,9 +239,7 @@ pub async fn run() -> Result<(), StartupError> {
 
     let ingress_ledger = std::sync::Arc::new(crate::ingress_ledger::IngressLedger::new());
 
-    let pk_resolver = Some(std::sync::Arc::new(
-        crate::pluralkit::PkResolver::with_defaults(),
-    ));
+    let pk_resolver = std::sync::Arc::new(crate::pluralkit::PkResolver::with_defaults());
 
     let (shared_presence, server_presence) = crate::discord::presence::wire_shared_presence();
     let handler = Handler {

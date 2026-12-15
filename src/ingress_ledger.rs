@@ -14,7 +14,9 @@
 
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
-    discord::verified_action::{LifecycleAdmissionFacts, LifecycleContext, LifecycleProvenance},
+    discord::verified_action::{
+        EventContext, LifecycleAdmissionFacts, LifecycleProvenance, effective_user_id,
+    },
     rate_limiter::ChannelRef,
 };
 use serenity::model::{
@@ -53,7 +55,7 @@ impl StoredLineage {
 #[derive(Debug)]
 struct ActiveRecord {
     channel_id: ChannelId,
-    context: LifecycleContext,
+    context: EventContext,
     actor_id: UserId,
     thread_parent_id: Option<ChannelId>,
     content_hash: ContentHash,
@@ -66,14 +68,14 @@ struct ActiveRecord {
 #[derive(Debug)]
 struct Tombstone {
     channel_id: ChannelId,
-    context: LifecycleContext,
+    context: EventContext,
     lineage_confirmed: bool,
     terminal_at: Instant,
     expires_at: Instant,
 }
 
 impl Tombstone {
-    fn binding_matches(&self, channel_id: ChannelId, context: LifecycleContext) -> bool {
+    fn binding_matches(&self, channel_id: ChannelId, context: EventContext) -> bool {
         self.channel_id == channel_id && self.context == context
     }
 }
@@ -114,7 +116,7 @@ pub enum VerifyResult {
 pub(crate) struct LifecycleSnapshot {
     channel_id: ChannelId,
     message_id: MessageId,
-    context: LifecycleContext,
+    context: EventContext,
     actor_id: UserId,
     author_kind: SourceAuthorKind,
     thread_parent_id: Option<ChannelId>,
@@ -139,23 +141,22 @@ impl LifecycleSnapshot {
     /// Verified represented actions collapse to the represented Discord user;
     /// direct, app-only, and unavailable actions retain the observed author.
     pub(crate) fn effective_user_id(&self) -> UserId {
-        match self.provenance.as_ref() {
-            Some(LifecycleProvenance::Represented {
-                discord_user_id, ..
-            }) => *discord_user_id,
-            Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable(_)) | None => {
-                self.actor_id
-            }
+        effective_user_id(self.provenance.as_ref(), self.actor_id)
+    }
+
+    /// The parent sender a reply may be attributed to: `None` when the
+    /// represented sender could not be resolved, otherwise the effective
+    /// participant.
+    pub(crate) fn attributable_user_id(&self) -> Option<UserId> {
+        match self.provenance {
+            Some(LifecycleProvenance::Unavailable) => None,
+            _ => Some(self.effective_user_id()),
         }
     }
 
     /// Returns the verified transport-aware author class captured at admission.
     pub(crate) fn author_kind(&self) -> SourceAuthorKind {
         self.author_kind
-    }
-
-    pub(crate) fn provenance(&self) -> Option<&LifecycleProvenance> {
-        self.provenance.as_ref()
     }
 }
 
@@ -235,7 +236,7 @@ impl IngressLedger {
         let _ = self.admit_direct_create(
             message_id,
             channel_id,
-            LifecycleContext::DirectMessage,
+            EventContext::DirectMessage,
             user_id,
             DirectAuthorKind::Human,
             None,
@@ -252,7 +253,7 @@ impl IngressLedger {
         &self,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
         actor_id: UserId,
         author_kind: DirectAuthorKind,
         thread_parent_id: Option<ChannelId>,
@@ -280,17 +281,16 @@ impl IngressLedger {
         facts: LifecycleAdmissionFacts,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
         webhook_id: WebhookId,
         actor_id: UserId,
         thread_parent_id: Option<ChannelId>,
         content: &str,
         version: Timestamp,
     ) -> TransitionResult {
-        if facts.message_id() != message_id
-            || facts.channel_id() != channel_id
-            || facts.context() != context
-            || facts.webhook_id() != webhook_id
+        if !facts
+            .binding()
+            .matches(message_id, channel_id, context, webhook_id)
         {
             return TransitionResult::Rejected;
         }
@@ -314,7 +314,7 @@ impl IngressLedger {
         &self,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
         actor_id: UserId,
         thread_parent_id: Option<ChannelId>,
         content: &str,
@@ -394,16 +394,15 @@ impl IngressLedger {
         facts: LifecycleAdmissionFacts,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
         webhook_id: WebhookId,
         actor_id: UserId,
         content: &str,
         version: Timestamp,
     ) -> TransitionResult {
-        if facts.message_id() != message_id
-            || facts.channel_id() != channel_id
-            || facts.context() != context
-            || facts.webhook_id() != webhook_id
+        if !facts
+            .binding()
+            .matches(message_id, channel_id, context, webhook_id)
         {
             return TransitionResult::Rejected;
         }
@@ -454,7 +453,7 @@ impl IngressLedger {
         &self,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
         actor_id: UserId,
         content: &str,
         version: Timestamp,
@@ -499,7 +498,7 @@ impl IngressLedger {
         &self,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
     ) -> TransitionResult {
         let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
@@ -588,7 +587,7 @@ impl IngressLedger {
         &self,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
     ) -> Option<LifecycleSnapshot> {
         let now = Instant::now();
         let mut state = self.state.lock().ok()?;
@@ -644,11 +643,11 @@ impl IngressLedger {
         }
         let lineage = LifecycleView { record };
         match record.context {
-            LifecycleContext::DirectMessage => matches!(
+            EventContext::DirectMessage => matches!(
                 crate::gate::InboundGate::check_dm(config, record.actor_id.get()),
                 crate::gate::GateDecision::Deliver
             ),
-            LifecycleContext::Guild(guild) => {
+            EventContext::Guild(guild) => {
                 let scope = if config.channel_policy(channel_id.get()).is_some() {
                     channel_id
                 } else {
@@ -717,7 +716,7 @@ impl IngressLedger {
         state: &mut LedgerState,
         message_id: MessageId,
         channel_id: ChannelId,
-        context: LifecycleContext,
+        context: EventContext,
         lineage_confirmed: bool,
         terminal_at: Instant,
         now: Instant,
@@ -778,9 +777,7 @@ impl IngressLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discord::verified_action::{
-        LifecycleProvenance, ResolutionFailureClass, test_lifecycle_facts,
-    };
+    use crate::discord::verified_action::{LifecycleProvenance, test_lifecycle_facts};
     use proptest::prelude::*;
     use serenity::model::id::GuildId;
     use uuid::Uuid;
@@ -800,7 +797,7 @@ mod tests {
         ledger.admit_direct_create(
             MessageId::new(id),
             ChannelId::new(100),
-            LifecycleContext::Guild(GuildId::new(200)),
+            EventContext::Guild(GuildId::new(200)),
             UserId::new(300),
             DirectAuthorKind::Human,
             None,
@@ -833,7 +830,7 @@ mod tests {
             facts,
             MessageId::new(10),
             ChannelId::new(100),
-            LifecycleContext::Guild(GuildId::new(200)),
+            EventContext::Guild(GuildId::new(200)),
             WebhookId::new(400),
             UserId::new(500),
             Some(ChannelId::new(99)),
@@ -889,7 +886,7 @@ mod tests {
             admit_direct(&ledger, 10, "other"),
             TransitionResult::Rejected
         );
-        let context = LifecycleContext::Guild(GuildId::new(200));
+        let context = EventContext::Guild(GuildId::new(200));
         assert!(matches!(
             ledger.transition_passive_edit(
                 MessageId::new(10),
@@ -1014,7 +1011,7 @@ mod tests {
             admit_direct(&ledger, 10, "a"),
             TransitionResult::Admitted(_)
         ));
-        let context = LifecycleContext::Guild(GuildId::new(200));
+        let context = EventContext::Guild(GuildId::new(200));
         assert!(matches!(
             ledger.transition_delete(MessageId::new(10), ChannelId::new(100), context),
             TransitionResult::Admitted(_)
@@ -1048,7 +1045,7 @@ mod tests {
     #[test]
     fn tombstone_binding_mismatch_is_rejected_without_suppressing_later_create() {
         let ledger = IngressLedger::new();
-        let guild = LifecycleContext::Guild(GuildId::new(200));
+        let guild = EventContext::Guild(GuildId::new(200));
         assert_eq!(
             ledger.transition_delete(MessageId::new(10), ChannelId::new(999), guild),
             TransitionResult::Rejected
@@ -1147,7 +1144,7 @@ mod tests {
                 webhook_drift,
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 WebhookId::new(401),
                 UserId::new(500),
                 "two",
@@ -1160,7 +1157,7 @@ mod tests {
                 represented_facts(10, 601),
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 WebhookId::new(400),
                 UserId::new(500),
                 "two",
@@ -1173,14 +1170,14 @@ mod tests {
             ChannelId::new(100),
             GuildId::new(200),
             WebhookId::new(400),
-            LifecycleProvenance::Unavailable(ResolutionFailureClass::Deadline),
+            LifecycleProvenance::Unavailable,
         );
         assert_eq!(
             ledger.transition_verified_edit(
                 unavailable,
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 WebhookId::new(400),
                 UserId::new(500),
                 "two",
@@ -1193,7 +1190,7 @@ mod tests {
                 represented_facts(10, 600),
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 WebhookId::new(400),
                 UserId::new(500),
                 "two",
@@ -1214,7 +1211,7 @@ mod tests {
             ledger.transition_passive_edit(
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 UserId::new(500),
                 "two",
                 Timestamp::from_unix_timestamp(11).unwrap(),
@@ -1232,7 +1229,7 @@ mod tests {
             ledger.transition_passive_edit(
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::DirectMessage,
+                EventContext::DirectMessage,
                 UserId::new(500),
                 "two",
                 Timestamp::from_unix_timestamp(11).unwrap(),
@@ -1244,7 +1241,7 @@ mod tests {
             ledger.transition_passive_edit(
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 UserId::new(500),
                 "two",
                 Timestamp::from_unix_timestamp(11).unwrap(),
@@ -1271,7 +1268,7 @@ mod tests {
             admit_direct(&ledger, 11, "b"),
             TransitionResult::Admitted(_)
         ));
-        let context = LifecycleContext::Guild(GuildId::new(200));
+        let context = EventContext::Guild(GuildId::new(200));
         let first: Vec<_> = [10, 99, 11]
             .into_iter()
             .map(|id| ledger.transition_delete(MessageId::new(id), ChannelId::new(100), context))
@@ -1318,7 +1315,7 @@ mod tests {
                 ),
                 MessageId::new(11),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
                 WebhookId::new(400),
                 UserId::new(500),
                 None,
@@ -1331,7 +1328,7 @@ mod tests {
             ledger.transition_delete(
                 MessageId::new(10),
                 ChannelId::new(100),
-                LifecycleContext::Guild(GuildId::new(200)),
+                EventContext::Guild(GuildId::new(200)),
             ),
             TransitionResult::Admitted(_)
         ));
@@ -1363,9 +1360,9 @@ mod tests {
             let raw_message = MessageId::new(if dimension == 0 { alternate(message) } else { message });
             let raw_channel = ChannelId::new(if dimension == 1 { alternate(channel) } else { channel });
             let raw_context = if dimension == 3 {
-                LifecycleContext::DirectMessage
+                EventContext::DirectMessage
             } else {
-                LifecycleContext::Guild(GuildId::new(
+                EventContext::Guild(GuildId::new(
                     if dimension == 2 { alternate(guild) } else { guild },
                 ))
             };
@@ -1404,9 +1401,9 @@ mod tests {
             for (kind, id, alternate_channel, dm, version, alternate_content) in operations {
                 let channel = ChannelId::new(if alternate_channel { 101 } else { 100 });
                 let context = if dm {
-                    LifecycleContext::DirectMessage
+                    EventContext::DirectMessage
                 } else {
-                    LifecycleContext::Guild(GuildId::new(200))
+                    EventContext::Guild(GuildId::new(200))
                 };
                 let content = if alternate_content { "alternate" } else { "content" };
                 match kind {
