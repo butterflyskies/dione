@@ -50,43 +50,59 @@ impl Store {
     pub(super) fn load(directory: &Utf8Path, scope: CiScope) -> Result<Self, StoreError> {
         let metadata = std::fs::symlink_metadata(directory)?;
         if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o022 != 0 {
-            return Err(StoreError::UnsafeFile);
+            return Err(StoreError {
+                kind: StoreErrorKind::UnsafeFile,
+            });
         }
         let lock = open_private(&directory.join("ci-selected-waits.lock"), true)?;
         lock.try_lock_exclusive()?;
         match std::fs::symlink_metadata(directory.join(TEMP_NAME)) {
-            Ok(_) => return Err(StoreError::Uncertain),
+            Ok(_) => {
+                return Err(StoreError {
+                    kind: StoreErrorKind::Uncertain,
+                });
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         let snapshot = match open_private(&directory.join(FILE_NAME), false) {
             Ok(mut file) => {
                 if file.metadata()?.len() > MAX_BYTES {
-                    return Err(StoreError::Invalid);
+                    return Err(StoreError {
+                        kind: StoreErrorKind::Invalid,
+                    });
                 }
                 let mut bytes = Vec::new();
                 file.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() > usize::try_from(MAX_BYTES).map_err(|_| StoreError::Invalid)? {
-                    return Err(StoreError::Invalid);
+                if bytes.len() > usize::try_from(MAX_BYTES).map_err(|_| StoreErrorKind::Invalid)? {
+                    return Err(StoreError {
+                        kind: StoreErrorKind::Invalid,
+                    });
                 }
                 let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
                 if snapshot.version != 1
                     || snapshot.scope != scope
                     || snapshot.waits.len() > MAX_RECORDS
                 {
-                    return Err(StoreError::Invalid);
+                    return Err(StoreError {
+                        kind: StoreErrorKind::Invalid,
+                    });
                 }
                 for (index, wait) in snapshot.waits.iter().enumerate() {
                     if snapshot.waits[..index]
                         .iter()
                         .any(|prior| prior.request == wait.request)
                     {
-                        return Err(StoreError::Invalid);
+                        return Err(StoreError {
+                            kind: StoreErrorKind::Invalid,
+                        });
                     }
                 }
                 snapshot
             }
-            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Snapshot {
+            Err(StoreError {
+                kind: StoreErrorKind::Io(error),
+            }) if error.kind() == io::ErrorKind::NotFound => Snapshot {
                 version: 1,
                 scope,
                 waits: Vec::new(),
@@ -102,7 +118,9 @@ impl Store {
     }
     pub(super) fn healthy(&self) -> Result<(), StoreError> {
         if self.uncertain {
-            Err(StoreError::Uncertain)
+            Err(StoreError {
+                kind: StoreErrorKind::Uncertain,
+            })
         } else {
             Ok(())
         }
@@ -123,7 +141,9 @@ impl Store {
         registered_status: JobStatus,
     ) -> Result<(), StoreError> {
         if self.snapshot.waits.len() >= MAX_RECORDS || self.find(&request).is_some() {
-            return Err(StoreError::Full);
+            return Err(StoreError {
+                kind: StoreErrorKind::Full,
+            });
         }
         let mut next = self.snapshot.clone();
         next.waits.push(Wait {
@@ -140,7 +160,7 @@ impl Store {
             .waits
             .iter_mut()
             .find(|wait| &wait.request == request)
-            .ok_or(StoreError::Invalid)?;
+            .ok_or(StoreErrorKind::Invalid)?;
         wait.state = state;
         self.replace(next)
     }
@@ -150,11 +170,15 @@ impl Store {
     }
     fn replace(&mut self, next: Snapshot) -> Result<(), StoreError> {
         if self.uncertain {
-            return Err(StoreError::Uncertain);
+            return Err(StoreError {
+                kind: StoreErrorKind::Uncertain,
+            });
         }
         let bytes = serde_json::to_vec(&next)?;
-        if bytes.len() > usize::try_from(MAX_BYTES).map_err(|_| StoreError::Invalid)? {
-            return Err(StoreError::Invalid);
+        if bytes.len() > usize::try_from(MAX_BYTES).map_err(|_| StoreErrorKind::Invalid)? {
+            return Err(StoreError {
+                kind: StoreErrorKind::Invalid,
+            });
         }
         let temporary_path = self.directory.join(TEMP_NAME);
         let mut temporary = OpenOptions::new()
@@ -166,15 +190,15 @@ impl Store {
         let result = atomic_snapshot::replace(
             &mut temporary,
             &bytes,
-            StoreError::Io,
+            StoreErrorKind::Io,
             || {
                 std::fs::rename(&temporary_path, self.directory.join(FILE_NAME))
-                    .map_err(StoreError::Io)
+                    .map_err(StoreErrorKind::Io)
             },
             || {
                 File::open(&self.directory)?
                     .sync_all()
-                    .map_err(StoreError::Io)
+                    .map_err(StoreErrorKind::Io)
             },
         );
         match result {
@@ -184,12 +208,14 @@ impl Store {
             }
             Err(ReplaceError::BeforeCommit(error)) => {
                 self.uncertain = true;
-                Err(error)
+                Err(error.into())
             }
             Err(ReplaceError::VisibleDurabilityUncertain(_)) => {
                 self.snapshot = next;
                 self.uncertain = true;
-                Err(StoreError::Uncertain)
+                Err(StoreError {
+                    kind: StoreErrorKind::Uncertain,
+                })
             }
         }
     }
@@ -213,13 +239,36 @@ fn open_private(path: &Utf8Path, create: bool) -> Result<File, StoreError> {
         || metadata.mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
-        return Err(StoreError::UnsafeFile);
+        return Err(StoreError {
+            kind: StoreErrorKind::UnsafeFile,
+        });
     }
     Ok(file)
 }
 #[derive(Debug, Error)]
+#[error(transparent)]
 /// A typed failure at the CI store boundary.
-pub enum StoreError {
+pub struct StoreError {
+    #[from]
+    pub kind: StoreErrorKind,
+}
+impl From<io::Error> for StoreError {
+    fn from(source: io::Error) -> Self {
+        Self {
+            kind: StoreErrorKind::Io(source),
+        }
+    }
+}
+impl From<serde_json::Error> for StoreError {
+    fn from(source: serde_json::Error) -> Self {
+        Self {
+            kind: StoreErrorKind::Json(source),
+        }
+    }
+}
+#[derive(Debug, Error)]
+/// A typed failure at the CI store boundary.
+pub enum StoreErrorKind {
     #[error("CI wait storage failed")]
     Io(#[from] io::Error),
     #[error("invalid CI wait storage encoding")]
@@ -254,6 +303,25 @@ mod tests {
             .unwrap()
     }
     #[test]
+    fn retained_record_capacity_is_enforced_on_write_and_reload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = root(&dir);
+        let mut store = Store::load(&root, scope()).unwrap();
+        for number in 0..128 {
+            let id = WaitId::try_from(format!("a68e0022-3afe-414b-9e02-{number:012}")).unwrap();
+            store.add(id, pins(), JobStatus::Running).unwrap();
+        }
+        assert!(matches!(
+            store.add(id(), pins(), JobStatus::Running),
+            Err(StoreError {
+                kind: StoreErrorKind::Full
+            })
+        ));
+        drop(store);
+        let store = Store::load(&root, scope()).unwrap();
+        assert_eq!(store.waits().len(), 128);
+    }
+    #[test]
     fn a_private_snapshot_roundtrips_pending_and_committed_and_rejects_wrong_source_scope() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = root(&dir);
@@ -270,7 +338,9 @@ mod tests {
         let other = CiScope::from_source("https://other.test/", &["owner".into(), "repo".into()]);
         assert!(matches!(
             Store::load(&root, other),
-            Err(StoreError::Invalid)
+            Err(StoreError {
+                kind: StoreErrorKind::Invalid
+            })
         ));
     }
     #[test]
@@ -280,7 +350,9 @@ mod tests {
         std::fs::write(root.join(TEMP_NAME), b"crash evidence").unwrap();
         assert!(matches!(
             Store::load(&root, scope()),
-            Err(StoreError::Uncertain)
+            Err(StoreError {
+                kind: StoreErrorKind::Uncertain
+            })
         ));
         assert_eq!(
             std::fs::read(root.join(TEMP_NAME)).unwrap(),

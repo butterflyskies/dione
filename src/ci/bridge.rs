@@ -1,11 +1,12 @@
 //! One serialized, owned operation preserves pending cancellation and admission ordering.
 use super::{
-    api::{JobSource, SourceError},
+    api::{JobSource, SourceError, SourceErrorKind},
     model::{CiScope, Decision, RunId, Selection, SourceLabel, WaitId, decide},
     store::{Store, StoreError, WaitState},
 };
 use crate::delivery::{
-    Admission, Inbox, InboxError, InboxEvent, InboxEventError, InboxMeta, ProviderEventKey,
+    Admission, Inbox, InboxError, InboxErrorKind, InboxEvent, InboxEventError, InboxMeta,
+    ProviderEventKey,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex as AdmissionMutex};
@@ -61,53 +62,115 @@ impl Bridge {
 
     pub(super) async fn execute(self: &Arc<Self>, command: Command) -> Result<Value, CiError> {
         let task = {
-            let accepting = self.accepting.lock().map_err(|_| CiError::Stopped)?;
+            let accepting = self.accepting.lock().map_err(|_| CiErrorKind::Stopped)?;
             if !*accepting {
-                return Err(CiError::Stopped);
+                return Err(CiError {
+                    kind: CiErrorKind::Stopped,
+                });
             }
             let slot = self
                 .slots
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| CiError::Busy)?;
+                .map_err(|_| CiErrorKind::Busy)?;
             let this = self.clone();
             self.tasks.spawn(async move {
-
-            let _slot = slot;
-            let mut store = this.store.clone().lock_owned().await;
-            store.healthy()?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            match command {
-                Command::Register(id, selection) => {
-                    if let Some(wait) = store.find(&id) {
-                        if !store.same_selection(&id, &selection) { return Err(CiError::RequestConflict); }
-                        return Ok(json!({"request_id": id, "state": wait.state, "pins": wait.pins, "registered_status": wait.registered_status}));
+                let _slot = slot;
+                this.execute_owned(command).await
+            })
+        };
+        task.await.map_err(CiErrorKind::OperationLost)?
+    }
+    async fn execute_owned(&self, command: Command) -> Result<Value, CiError> {
+        let mut store = self.store.clone().lock_owned().await;
+        store.healthy()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        match command {
+            Command::Register(id, selection) => {
+                if let Some(wait) = store.find(&id) {
+                    if !store.same_selection(&id, &selection) {
+                        return Err(CiError {
+                            kind: CiErrorKind::RequestConflict,
+                        });
                     }
-                    let observed = timeout_at(deadline, this.source.observe(&selection)).await.map_err(|_| CiError::ObservationTimeout)??;
-                    let request = id.clone();
-                    store = persist(store, move |store| store.add(id, observed.pins, observed.status)).await?;
-                    store = this.check(store, &request, deadline).await?;
-                    let wait = store.find(&request).ok_or(CiError::RequestConflict)?;
-                    Ok(json!({"request_id": request, "state": wait.state, "pins": wait.pins, "registered_status": wait.registered_status}))
+                    return Ok(json!({
+                        "request_id": id,
+                        "state": wait.state,
+                        "pins": wait.pins,
+                        "registered_status": wait.registered_status,
+                    }));
                 }
-                Command::Withdraw(id) => {
-                    let state = store.find(&id).map(|wait| wait.state).ok_or(CiError::UnknownWait)?;
-                    match state {
-                        WaitState::Pending => { let key = id.clone(); store = persist(store, move |s| s.set(&key, WaitState::Withdrawn)).await?; }
-                        WaitState::Withdrawn | WaitState::Stale => {}
-                        WaitState::Committed | WaitState::AdmissionUnknown => return Ok(json!({"request_id":id,"state":state,"cancellation":"too_late_or_unknown"})),
+                let observed = timeout_at(deadline, self.source.observe(&selection))
+                    .await
+                    .map_err(|_| CiErrorKind::ObservationTimeout)??;
+                let request = id.clone();
+                store = persist(store, move |store| {
+                    store.add(id, observed.pins, observed.status)
+                })
+                .await?;
+                store = self.check(store, &request, deadline).await?;
+                let wait = store.find(&request).ok_or(CiErrorKind::RequestConflict)?;
+                Ok(json!({
+                    "request_id": request,
+                    "state": wait.state,
+                    "pins": wait.pins,
+                    "registered_status": wait.registered_status,
+                }))
+            }
+            Command::Withdraw(id) => {
+                let state = store
+                    .find(&id)
+                    .map(|wait| wait.state)
+                    .ok_or(CiErrorKind::UnknownWait)?;
+                match state {
+                    WaitState::Pending => {
+                        let key = id.clone();
+                        store = persist(store, move |s| s.set(&key, WaitState::Withdrawn)).await?;
                     }
-                    Ok(json!({"request_id":id,"state":store.find(&id).ok_or(CiError::UnknownWait)?.state}))
+                    WaitState::Withdrawn | WaitState::Stale => {}
+                    WaitState::Committed | WaitState::AdmissionUnknown => {
+                        return Ok(json!({
+                            "request_id": id,
+                            "state": state,
+                            "cancellation": "too_late_or_unknown",
+                        }));
+                    }
                 }
-                Command::Hint(run) => {
-                    let requests: Vec<_> = store.waits().iter().filter(|wait| wait.state == WaitState::Pending && wait.pins.selection.run == run).map(|wait| wait.request.clone()).collect();
-                    for request in requests { store = this.check(store, &request, deadline).await?; }
-                    Ok(json!({"hint":"processed"}))
+                Ok(json!({
+                    "request_id": id,
+                    "state": store.find(&id).ok_or(CiErrorKind::UnknownWait)?.state,
+                }))
+            }
+            Command::Hint(run) => {
+                let requests: Vec<_> = store
+                    .waits()
+                    .iter()
+                    .filter(|wait| {
+                        wait.state == WaitState::Pending && wait.pins.selection.run == run
+                    })
+                    .map(|wait| wait.request.clone())
+                    .collect();
+                let mut first_error = None;
+                for request in requests {
+                    // A per-wait observation/refusal must not starve other waits.
+                    // Persistence uncertainty remains a registry-wide stop.
+                    match self.check(store, &request, deadline).await {
+                        Ok(next) => store = next,
+                        Err(error) => {
+                            store = self.store.clone().lock_owned().await;
+                            store.healthy()?;
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(json!({"hint":"processed"})),
                 }
             }
-        })
-        };
-        task.await.map_err(CiError::OperationLost)?
+        }
     }
     async fn check(
         &self,
@@ -115,13 +178,18 @@ impl Bridge {
         id: &WaitId,
         deadline: Instant,
     ) -> Result<tokio::sync::OwnedMutexGuard<Store>, CiError> {
-        let wait = store.find(id).ok_or(CiError::UnknownWait)?.clone();
+        let wait = store.find(id).ok_or(CiErrorKind::UnknownWait)?.clone();
+        if wait.state != WaitState::Pending {
+            return Ok(store);
+        }
         let fresh = match timeout_at(deadline, self.source.observe(&wait.pins.selection))
             .await
-            .map_err(|_| CiError::ObservationTimeout)?
+            .map_err(|_| CiErrorKind::ObservationTimeout)?
         {
             Ok(fresh) => fresh,
-            Err(SourceError::Unbound) => {
+            Err(SourceError {
+                kind: SourceErrorKind::Unbound,
+            }) => {
                 let key = id.clone();
                 return persist(store, move |s| s.set(&key, WaitState::Stale)).await;
             }
@@ -161,13 +229,23 @@ impl Bridge {
                 )?;
                 let key = id.clone();
                 store = persist(store, move |s| s.set(&key, WaitState::AdmissionUnknown)).await?;
-                match self.inbox.admit(event).await? {
-                    Admission::Committed | Admission::Duplicate => {
+                match self.inbox.admit(event).await {
+                    Err(error) if error.kind == InboxErrorKind::Unavailable => {
+                        // InboxError is a precommit refusal; an unavailable resident did not
+                        // admit this event. Preserve the explicit wait for a later hint.
+                        let key = id.clone();
+                        persist(store, move |s| s.set(&key, WaitState::Pending)).await?;
+                        Err(error.into())
+                    }
+                    Err(error) => Err(error.into()),
+                    Ok(Admission::Committed | Admission::Duplicate) => {
                         let key = id.clone();
                         persist(store, move |s| s.set(&key, WaitState::Committed)).await
                     }
-                    Admission::CommittedDurabilityUncertain(_)
-                    | Admission::CompletionUnknown(_) => Ok(store),
+                    Ok(
+                        Admission::CommittedDurabilityUncertain(_)
+                        | Admission::CompletionUnknown(_),
+                    ) => Ok(store),
                 }
             }
         }
@@ -186,10 +264,52 @@ async fn persist(
         Ok(store)
     })
     .await
-    .map_err(CiError::OperationLost)?
+    .map_err(CiErrorKind::OperationLost)?
 }
 #[derive(Debug, Error)]
-pub(crate) enum CiError {
+#[error(transparent)]
+/// A typed failure at the CI bridge boundary.
+pub(crate) struct CiError {
+    #[from]
+    pub kind: CiErrorKind,
+}
+impl From<SourceError> for CiError {
+    fn from(source: SourceError) -> Self {
+        Self {
+            kind: CiErrorKind::Source(source),
+        }
+    }
+}
+impl From<StoreError> for CiError {
+    fn from(source: StoreError) -> Self {
+        Self {
+            kind: CiErrorKind::Store(source),
+        }
+    }
+}
+impl From<InboxError> for CiError {
+    fn from(source: InboxError) -> Self {
+        Self {
+            kind: CiErrorKind::Inbox(source),
+        }
+    }
+}
+impl From<InboxEventError> for CiError {
+    fn from(source: InboxEventError) -> Self {
+        Self {
+            kind: CiErrorKind::Event(source),
+        }
+    }
+}
+impl From<serde_json::Error> for CiError {
+    fn from(source: serde_json::Error) -> Self {
+        Self {
+            kind: CiErrorKind::Json(source),
+        }
+    }
+}
+#[derive(Debug, Error)]
+pub(crate) enum CiErrorKind {
     #[error("CI admission has stopped")]
     Stopped,
     #[error("CI operation observation deadline exceeded")]
@@ -332,13 +452,61 @@ pub(in crate::ci) mod tests {
         )
         .unwrap();
         assert!(snapshot.to_string().contains("forgejo_ci"));
-        assert!(!snapshot.to_string().contains("merge-ready"));
+        assert!(
+            snapshot
+                .to_string()
+                .contains("not all-required-green or merge readiness")
+        );
         let calls = f.source.calls.load(Ordering::SeqCst);
         register(&f, 1).await;
         assert_eq!(calls, f.source.calls.load(Ordering::SeqCst));
         register(&f, 2).await;
         assert_eq!(f.queue.status().await.queued, 2);
         f.bridge.drain().await;
+    }
+    struct FailFirstObservation {
+        fresh: Observation,
+        calls: AtomicUsize,
+    }
+    impl JobSource for FailFirstObservation {
+        fn observe<'a>(
+            &'a self,
+            _: &'a Selection,
+        ) -> BoxFuture<'a, Result<Observation, SourceError>> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let fresh = self.fresh.clone();
+            Box::pin(async move {
+                if first {
+                    Err(SourceError {
+                        kind: SourceErrorKind::Shape,
+                    })
+                } else {
+                    Ok(fresh)
+                }
+            })
+        }
+    }
+    #[tokio::test]
+    async fn one_wait_observation_error_does_not_starve_the_next_wait() {
+        let mut f = fixture(true).await;
+        register(&f, 1).await;
+        register(&f, 2).await;
+        let mut fresh = f.source.fresh.lock().unwrap().clone();
+        fresh.status = JobStatus::Success;
+        Arc::get_mut(&mut f.bridge).unwrap().source = Arc::new(FailFirstObservation {
+            fresh,
+            calls: AtomicUsize::new(0),
+        });
+        assert!(
+            f.bridge
+                .execute(Command::Hint(selection(&f).run))
+                .await
+                .is_err()
+        );
+        let store = f.bridge.store.lock().await;
+        assert_eq!(store.find(&id(1)).unwrap().state, WaitState::Pending);
+        assert_eq!(store.find(&id(2)).unwrap().state, WaitState::Committed);
+        assert_eq!(f.queue.status().await.queued, 1);
     }
     #[tokio::test]
     async fn changed_head_base_task_and_withdrawal_never_admit() {
@@ -371,7 +539,7 @@ pub(in crate::ci) mod tests {
         }
     }
     #[tokio::test]
-    async fn unknown_admission_is_not_withdrawable_or_automatically_retried() {
+    async fn unavailable_precommit_admission_preserves_pending_and_is_withdrawable() {
         let f = fixture(false).await;
         register(&f, 1).await;
         f.source.fresh.lock().unwrap().status = JobStatus::Failure;
@@ -382,8 +550,7 @@ pub(in crate::ci) mod tests {
                 .is_err()
         );
         let response = f.bridge.execute(Command::Withdraw(id(1))).await.unwrap();
-        assert_eq!(response["state"], "admission_unknown");
-        assert_eq!(response["cancellation"], "too_late_or_unknown");
+        assert_eq!(response["state"], "withdrawn");
         let calls = f.source.calls.load(Ordering::SeqCst);
         hint(&f).await;
         assert_eq!(calls, f.source.calls.load(Ordering::SeqCst));
@@ -397,7 +564,9 @@ pub(in crate::ci) mod tests {
         other.job = serde_json::from_value(json!(9)).unwrap();
         assert!(matches!(
             f.bridge.execute(Command::Register(id(1), other)).await,
-            Err(CiError::RequestConflict)
+            Err(CiError {
+                kind: CiErrorKind::RequestConflict
+            })
         ));
         let calls = f.source.calls.load(Ordering::SeqCst);
         f.bridge
@@ -438,7 +607,9 @@ pub(in crate::ci) mod tests {
             f.bridge
                 .execute(Command::Register(id(1), selection(&f)))
                 .await,
-            Err(CiError::Busy)
+            Err(CiError {
+                kind: CiErrorKind::Busy
+            })
         ));
         assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
         drop(all);
@@ -499,7 +670,9 @@ pub(in crate::ci) mod tests {
         Arc::get_mut(&mut f.bridge).unwrap().source = Arc::new(StalledSource);
         assert!(matches!(
             f.bridge.execute(Command::Register(id(1), selected)).await,
-            Err(CiError::ObservationTimeout)
+            Err(CiError {
+                kind: CiErrorKind::ObservationTimeout
+            })
         ));
         assert!(f.bridge.store.lock().await.waits().is_empty());
         assert_eq!(f.queue.status().await.queued, 0);
@@ -516,7 +689,9 @@ pub(in crate::ci) mod tests {
         ] {
             assert!(matches!(
                 f.bridge.execute(command).await,
-                Err(CiError::Stopped)
+                Err(CiError {
+                    kind: CiErrorKind::Stopped
+                })
             ));
         }
         assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
@@ -547,7 +722,9 @@ pub(in crate::ci) mod tests {
         assert!(!drain.is_finished());
         assert!(matches!(
             f.bridge.execute(Command::Withdraw(id(1))).await,
-            Err(CiError::Stopped)
+            Err(CiError {
+                kind: CiErrorKind::Stopped
+            })
         ));
         drop(guard);
         tokio::time::timeout(Duration::from_secs(2), drain)
@@ -588,7 +765,9 @@ pub(in crate::ci) mod tests {
                     assert_eq!(f.source.calls.load(Ordering::SeqCst), 2);
                     assert_eq!(f.bridge.store.lock().await.waits().len(), 1);
                 }
-                Err(CiError::Stopped) => {
+                Err(CiError {
+                    kind: CiErrorKind::Stopped,
+                }) => {
                     assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
                     assert!(f.bridge.store.lock().await.waits().is_empty());
                 }
@@ -597,7 +776,9 @@ pub(in crate::ci) mod tests {
             assert_eq!(f.bridge.slots.available_permits(), 8);
             assert!(matches!(
                 f.bridge.execute(Command::Withdraw(id(1))).await,
-                Err(CiError::Stopped)
+                Err(CiError {
+                    kind: CiErrorKind::Stopped
+                })
             ));
         }
     }

@@ -249,3 +249,33 @@ fn startup_cli_invalid_log_filter_is_a_reported_error() {
         json!(true)
     );
 }
+
+#[test]
+fn startup_cli_ci_only_reaches_actual_resident_control_gate_without_discord_token() {
+    let fixture = CliFixture::new();
+    fs::write(
+        fixture.state.join("config.toml"),
+        "[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'\n",
+    )
+    .unwrap();
+    rejected(
+        fixture.run(&["--mode", "oh-my-pi"], b""),
+        "--resident-control-socket is required for Teams, Slack, or CI",
+    );
+    assert!(!fixture.state.join("ci-selected-waits.lock").exists());
+}
+
+#[test]
+fn startup_cli_ci_only_prepares_a_resident_inbox_before_secret_validation() {
+    let fixture = CliFixture::new();
+    fs::write(
+        fixture.state.join("config.toml"),
+        "[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'\n",
+    )
+    .unwrap();
+    rejected(
+        fixture.run(&["--mode", "claude-code"], b""),
+        "failed to prepare CI endpoint",
+    );
+    assert!(!fixture.state.join("ci-selected-waits.lock").exists());
+}

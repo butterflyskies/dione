@@ -35,14 +35,12 @@ pub(super) struct ForgejoSource {
 impl ForgejoSource {
     pub(super) fn new(config: &CiConfig, token: SecretString) -> Result<Self, SourceError> {
         if token.expose_secret().is_empty() {
-            return Err(SourceError::Configuration);
+            return Err(SourceError {
+                kind: SourceErrorKind::Configuration,
+            });
         }
         Ok(Self {
-            client: Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()?,
+            client: client_builder().build()?,
             base: config.source_url().clone(),
             repository: config.repository().clone(),
             token,
@@ -63,7 +61,7 @@ impl ForgejoSource {
         logged_get(operation, async {
             let mut url = self.base.clone();
             url.path_segments_mut()
-                .map_err(|_| SourceError::Configuration)?
+                .map_err(|_| SourceErrorKind::Configuration)?
                 .extend([
                     "api",
                     "v1",
@@ -82,18 +80,26 @@ impl ForgejoSource {
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await? {
                 if chunk.len() > MAX_RESPONSE - bytes.len() {
-                    return Err(SourceError::ResponseLimit);
+                    return Err(SourceError {
+                        kind: SourceErrorKind::ResponseLimit,
+                    });
                 }
                 bytes.extend_from_slice(&chunk);
             }
             let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-            let value =
-                serde_path_to_error::deserialize(&mut decoder).map_err(|_| SourceError::Shape)?;
-            decoder.end().map_err(|_| SourceError::Shape)?;
+            let value = serde_path_to_error::deserialize(&mut decoder)
+                .map_err(|_| SourceErrorKind::Shape)?;
+            decoder.end().map_err(|_| SourceErrorKind::Shape)?;
             Ok(value)
         })
         .await
     }
+}
+fn client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
 }
 #[derive(Clone, Copy)]
 enum GetOperation {
@@ -139,11 +145,21 @@ async fn logged_get<T>(
     let result = request.await;
     timing.outcome = match &result {
         Ok(_) => "ok",
-        Err(SourceError::Configuration) => "configuration_error",
-        Err(SourceError::Http(_)) => "http_error",
-        Err(SourceError::ResponseLimit) => "response_limit",
-        Err(SourceError::Shape) => "invalid_response",
-        Err(SourceError::Unbound) => "unbound",
+        Err(SourceError {
+            kind: SourceErrorKind::Configuration,
+        }) => "configuration_error",
+        Err(SourceError {
+            kind: SourceErrorKind::Http(_),
+        }) => "http_error",
+        Err(SourceError {
+            kind: SourceErrorKind::ResponseLimit,
+        }) => "response_limit",
+        Err(SourceError {
+            kind: SourceErrorKind::Shape,
+        }) => "invalid_response",
+        Err(SourceError {
+            kind: SourceErrorKind::Unbound,
+        }) => "unbound",
     };
     result
 }
@@ -221,7 +237,9 @@ impl JobSource for ForgejoSource {
                 || pull.base.sha != verified.base.sha
                 || verified.state != "open"
             {
-                return Err(SourceError::Unbound);
+                return Err(SourceError {
+                    kind: SourceErrorKind::Unbound,
+                });
             }
             bind(selection, pull, run, jobs)
         })
@@ -244,12 +262,14 @@ fn bind(
         run.trigger_event.as_str(),
         "pull_request" | "pull_request_target"
     ) {
-        return Err(SourceError::Unbound);
+        return Err(SourceError {
+            kind: SourceErrorKind::Unbound,
+        });
     }
     let payload: RunPull =
-        serde_json::from_str(&run.event_payload).map_err(|_| SourceError::Shape)?;
+        serde_json::from_str(&run.event_payload).map_err(|_| SourceErrorKind::Shape)?;
     let mut selected = jobs.iter().filter(|j| j.id == selection.job);
-    let job = selected.next().ok_or(SourceError::Unbound)?;
+    let job = selected.next().ok_or(SourceErrorKind::Unbound)?;
     if selected.next().is_some()
         || pull.state != "open"
         || pull.number != selection.pull
@@ -260,21 +280,37 @@ fn bind(
         || payload.pull_request.head.sha != pull.head.sha
         || payload.pull_request.base.sha != pull.base.sha
     {
-        return Err(SourceError::Unbound);
+        return Err(SourceError {
+            kind: SourceErrorKind::Unbound,
+        });
     }
     Ok(Observation {
         pins: Pins {
             selection: selection.clone(),
             head: pull.head.sha,
             base: pull.base.sha,
-            task: TaskId::parse(job.task_id).map_err(|_| SourceError::Unbound)?,
+            task: TaskId::parse(job.task_id).map_err(|_| SourceErrorKind::Unbound)?,
         },
         status: job.status,
     })
 }
 #[derive(Debug, Error)]
+#[error(transparent)]
 /// A typed failure at the CI api boundary.
-pub enum SourceError {
+pub struct SourceError {
+    #[from]
+    pub kind: SourceErrorKind,
+}
+impl From<reqwest::Error> for SourceError {
+    fn from(source: reqwest::Error) -> Self {
+        Self {
+            kind: SourceErrorKind::Http(source),
+        }
+    }
+}
+#[derive(Debug, Error)]
+/// A typed failure at the CI api boundary.
+pub enum SourceErrorKind {
     #[error("invalid fixed CI source configuration")]
     Configuration,
     #[error("CI source HTTP request failed")]
@@ -341,11 +377,21 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            assert!(matches!(observed(&s, p, r, j), Err(SourceError::Unbound)));
+            assert!(matches!(
+                observed(&s, p, r, j),
+                Err(SourceError {
+                    kind: SourceErrorKind::Unbound
+                })
+            ));
         }
         let (s, p, r, mut j) = wire();
         j[0]["task_id"] = 0.into();
-        assert!(matches!(observed(&s, p, r, j), Err(SourceError::Unbound)));
+        assert!(matches!(
+            observed(&s, p, r, j),
+            Err(SourceError {
+                kind: SourceErrorKind::Unbound
+            })
+        ));
     }
     #[test]
     fn fixed_origin_and_repo_configuration_has_no_path_or_redirect_escape() {
@@ -366,6 +412,102 @@ mod tests {
             )
             .is_ok()
         );
+    }
+    #[tokio::test]
+    async fn actual_https_reads_enforce_response_limit_timeout_and_no_redirect() {
+        use axum::{Router, response::Redirect, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+            key.cert.pem().into_bytes(),
+            key.key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let target_calls = Arc::new(AtomicUsize::new(0));
+        let calls = target_calls.clone();
+        let router = Router::new()
+            .route(
+                "/api/v1/repos/a/b/large",
+                get(|| async { "x".repeat(MAX_RESPONSE + 1) }),
+            )
+            .route(
+                "/api/v1/repos/a/b/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    "{}"
+                }),
+            )
+            .route(
+                "/api/v1/repos/a/b/redirect",
+                get(|| async { Redirect::temporary("/target") }),
+            )
+            .route(
+                "/target",
+                get(move || {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        "{}"
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .unwrap()
+                .serve(router.into_make_service())
+                .await
+                .unwrap();
+        });
+        let mut source = ForgejoSource::new(
+            &settings("https://localhost/", "a/b").unwrap(),
+            SecretString::from("fake".to_owned()),
+        )
+        .unwrap();
+        // Only endpoint trust/routing differs; all production policy settings come
+        // from the same builder used by new(), including the literal 10s timeout.
+        source.client = client_builder()
+            .no_proxy()
+            .add_root_certificate(
+                reqwest::Certificate::from_pem(key.cert.pem().as_bytes()).unwrap(),
+            )
+            .resolve("localhost", address)
+            .build()
+            .unwrap();
+        source.base.set_port(Some(address.port())).unwrap();
+        assert!(matches!(
+            source
+                .get::<Value>(GetOperation::Jobs, &["large".into()])
+                .await,
+            Err(SourceError {
+                kind: SourceErrorKind::ResponseLimit
+            })
+        ));
+        assert!(matches!(
+            source
+                .get::<Value>(GetOperation::Jobs, &["redirect".into()])
+                .await,
+            Err(SourceError {
+                kind: SourceErrorKind::Shape
+            })
+        ));
+        assert_eq!(target_calls.load(Ordering::SeqCst), 0);
+        let started = Instant::now();
+        assert!(
+            matches!(source.get::<Value>(GetOperation::Jobs, &["slow".into()]).await,
+            Err(SourceError { kind: SourceErrorKind::Http(error) }) if error.is_timeout())
+        );
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        assert!(started.elapsed() < Duration::from_secs(15));
+        server.abort();
+        let _ = server.await;
     }
     struct LogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for LogWriter {
@@ -401,7 +543,9 @@ mod tests {
             )
             .await;
         match failure {
-            Err(SourceError::Http(cause)) => assert!(cause.is_builder()),
+            Err(SourceError {
+                kind: SourceErrorKind::Http(cause),
+            }) => assert!(cause.is_builder()),
             other => panic!("typed builder cause lost: {other:?}"),
         }
         let value = logged_get(GetOperation::PrBefore, async {
@@ -411,8 +555,15 @@ mod tests {
         .unwrap();
         assert_eq!(value["title"], "TITLE_BODY_CANARY_DO_NOT_LOG");
         assert!(matches!(
-            logged_get::<u8>(GetOperation::PrAfter, async { Err(SourceError::Shape) }).await,
-            Err(SourceError::Shape)
+            logged_get::<u8>(GetOperation::PrAfter, async {
+                Err(SourceError {
+                    kind: SourceErrorKind::Shape,
+                })
+            })
+            .await,
+            Err(SourceError {
+                kind: SourceErrorKind::Shape
+            })
         ));
         let mut pending = Box::pin(logged_get(
             GetOperation::Jobs,

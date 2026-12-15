@@ -22,7 +22,7 @@ use camino::Utf8Path;
 use ring::hmac;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use std::{env, net::SocketAddr, sync::Arc};
+use std::{env, future::IntoFuture, net::SocketAddr, sync::Arc};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -39,13 +39,15 @@ impl PreparedCi {
         environment: impl Fn(&str) -> Result<String, env::VarError>,
     ) -> Result<Self, PrepareError> {
         let token = SecretString::from(
-            environment("DIONE_CI_READ_TOKEN").map_err(|_| PrepareError::Configuration)?,
+            environment("DIONE_CI_READ_TOKEN").map_err(|_| PrepareErrorKind::Configuration)?,
         );
         let secret = SecretString::from(
-            environment("DIONE_CI_WEBHOOK_SECRET").map_err(|_| PrepareError::Configuration)?,
+            environment("DIONE_CI_WEBHOOK_SECRET").map_err(|_| PrepareErrorKind::Configuration)?,
         );
         if secret.expose_secret().len() < 32 {
-            return Err(PrepareError::Configuration);
+            return Err(PrepareError {
+                kind: PrepareErrorKind::Configuration,
+            });
         }
         let listen = config.listen();
         let source = ForgejoSource::new(config, token)?;
@@ -55,7 +57,7 @@ impl PreparedCi {
         let stored_scope = scope.clone();
         let store = tokio::task::spawn_blocking(move || Store::load(&directory, stored_scope))
             .await
-            .map_err(PrepareError::Worker)??;
+            .map_err(PrepareErrorKind::Worker)??;
         Ok(Self {
             bridge: Arc::new(Bridge::new(Arc::new(source), inbox, scope, label, store)),
             secret,
@@ -77,14 +79,39 @@ impl PreparedCi {
     }
     async fn serve(self: &Arc<Self>, cancel: CancellationToken) -> Result<(), std::io::Error> {
         let listener = tokio::net::TcpListener::bind(self.listen).await?;
-        let router = Router::new()
+        self.serve_listener(listener, cancel).await
+    }
+    async fn serve_listener(
+        self: &Arc<Self>,
+        listener: tokio::net::TcpListener,
+        cancel: CancellationToken,
+    ) -> Result<(), std::io::Error> {
+        tracing::info!("CI hint listener bound");
+        let router = self.router();
+        let serving = axum::serve(listener, router)
+            .with_graceful_shutdown(cancel.clone().cancelled_owned())
+            .into_future();
+        tokio::pin!(serving);
+        tokio::select! {
+            result = &mut serving => result?,
+            () = cancel.cancelled() => {
+                // Slow or incomplete unauthenticated HTTP requests must not keep
+                // the listener alive indefinitely. Bridge-owned accepted work is
+                // drained separately by run(), even if its HTTP caller is dropped.
+                match tokio::time::timeout(std::time::Duration::from_secs(5), &mut serving).await {
+                    Ok(result) => result?,
+                    Err(_) => tracing::warn!("CI listener connection drain deadline exceeded"),
+                }
+            }
+        }
+        tracing::info!("CI hint listener stopped");
+        Ok(())
+    }
+    fn router(self: &Arc<Self>) -> Router {
+        Router::new()
             .route("/forgejo/ci", post(hint))
             .layer(DefaultBodyLimit::max(64 * 1024))
-            .with_state(self.clone());
-        axum::serve(listener, router)
-            .with_graceful_shutdown(cancel.cancelled_owned())
-            .await?;
-        Ok(())
+            .with_state(self.clone())
     }
 }
 #[derive(Deserialize)]
@@ -161,8 +188,29 @@ fn decode_signature(value: &str) -> Option<[u8; 32]> {
     Some(decoded)
 }
 #[derive(Debug, Error)]
+#[error(transparent)]
 /// A typed failure at the CI runtime boundary.
-pub enum PrepareError {
+pub struct PrepareError {
+    #[from]
+    pub kind: PrepareErrorKind,
+}
+impl From<super::api::SourceError> for PrepareError {
+    fn from(source: super::api::SourceError) -> Self {
+        Self {
+            kind: PrepareErrorKind::Source(source),
+        }
+    }
+}
+impl From<super::store::StoreError> for PrepareError {
+    fn from(source: super::store::StoreError) -> Self {
+        Self {
+            kind: PrepareErrorKind::Store(source),
+        }
+    }
+}
+#[derive(Debug, Error)]
+/// A typed failure at the CI runtime boundary.
+pub enum PrepareErrorKind {
     #[error("invalid CI endpoint configuration")]
     Configuration,
     #[error(transparent)]
@@ -190,6 +238,65 @@ mod tests {
             "action_run_success".parse().unwrap(),
         );
         headers
+    }
+    #[tokio::test]
+    async fn actual_router_rejects_oversized_body_before_authentication_or_observation() {
+        use crate::ci::bridge::tests::fixture;
+        use std::sync::atomic::Ordering;
+        let f = fixture(true).await;
+        let runtime = Arc::new(PreparedCi {
+            bridge: f.bridge.clone(),
+            secret: SecretString::from("a".repeat(32)),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        });
+        let listener = tokio::net::TcpListener::bind(runtime.listen).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, runtime.router()).into_future());
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/forgejo/ci"))
+            .body(vec![b' '; 65537])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
+        server.abort();
+        let _ = server.await;
+    }
+    #[tokio::test]
+    async fn cancelled_listener_bounds_a_stalled_unauthenticated_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let f = crate::ci::bridge::tests::fixture(true).await;
+        let runtime = Arc::new(PreparedCi {
+            bridge: f.bridge.clone(),
+            secret: SecretString::from("a".repeat(32)),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        });
+        let listener = tokio::net::TcpListener::bind(runtime.listen).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let stopped = cancel.clone();
+        let server = tokio::spawn(async move { runtime.serve_listener(listener, stopped).await });
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        // Expect/continue acknowledges that the actual handler is waiting for the
+        // incomplete body before cancellation, without a timing sleep.
+        stream.write_all(b"POST /forgejo/ci HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n").await.unwrap();
+        let mut acknowledgement = [0; 25];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stream.read_exact(&mut acknowledgement),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&acknowledgement, b"HTTP/1.1 100 Continue\r\n\r\n");
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(7), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.source.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
     #[test]
     fn native_signatures_accept_valid_hints_but_never_unsigned_or_modified_bodies() {
@@ -292,7 +399,7 @@ mod tests {
     #[tokio::test]
     async fn listener_failure_seals_ingress_and_cancels_before_waiting_for_accepted_work() {
         use crate::ci::bridge::{
-            CiError,
+            CiError, CiErrorKind,
             tests::{fixture, selection},
         };
         let f = fixture(true).await;
@@ -334,7 +441,9 @@ mod tests {
         assert!(!running.is_finished());
         assert!(matches!(
             f.bridge.execute(Command::Hint(selection(&f).run)).await,
-            Err(CiError::Stopped)
+            Err(CiError {
+                kind: CiErrorKind::Stopped
+            })
         ));
         drop(guard);
         caller.await.unwrap().unwrap();

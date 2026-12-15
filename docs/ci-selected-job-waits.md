@@ -84,11 +84,12 @@ native positive numeric IDs validate on construction and restore.
 Before admission the wait is durably marked `admission_unknown`. Existing Inbox
 admission then owns durable delivery and replay suppression with a typed
 `forgejo_ci` key (fixed-source scope plus explicit request ID). Only committed or
-known duplicate admission advances to `committed`. Error, crash, or lost completion
+known duplicate admission advances to `committed`. A definite `Unavailable` precommit
+refusal restores `pending` (without an automatic retry). Other error, crash, or lost completion
 leaves unknown, which never automatically retries; a new explicit wait is a new
 user decision and could duplicate an earlier uncertain notification. Storage
-uncertainty freezes mutations; a retained temporary file blocks restart pending
-operator review, with no automatic cleanup. Accepted operations outlive caller
+uncertainty freezes mutations; a retained temporary file blocks startup of the entire Dione process, including
+Discord, pending operator review, with no automatic cleanup. Accepted operations outlive caller
 cancellation. A single synchronized admission seal covers the open check, permit
 acquisition, and tracked spawn; sealing rejects later commands before any source,
 store, or Inbox effects. Listener termination seals and signals ingress cancellation
@@ -131,5 +132,27 @@ remaining asks should be consolidated at lacuna/docs#137 with the existing
 `trundle/needs-decision` convention, not fragmented pings. Disable by removing CI
 enablement and restarting through the normal operator path; preserve state.
 
-Lain's PR-history notifier, review gates, release flow, and required-check policy
+The existing PR-history notifier, review gates, release flow, and required-check policy
 remain separate components and owners.
+
+## Failure and availability limits
+
+A failed second registration observation leaves the newly persisted wait pending;
+the error is returned, not silently accepted as a completion. A later genuine hint
+may observe it; there is no automatic observation retry. An idempotent registration
+retry reports the retained state, not a fresh observation. An operator can withdraw
+that pending wait and explicitly select a new wait if desired.
+
+Per-wait observation or known admission failures do not prevent other pending waits
+from being examined in the same hint's remaining observation budget. An unhealthy
+registry still stops mutation globally. The 30-second observation budget begins
+after the serialization lock is acquired: eight accepted operations can therefore
+consume roughly four minutes of observation time on shutdown. Storage and Inbox
+operations have no hard wall-clock bound. Incomplete HTTP connections get a separate
+five-second drain allowance; dropping such a request does not abandon bridge-owned
+accepted work.
+
+Signed hook replay is not an outcome authority and cannot duplicate an admitted wait,
+but can consume bounded observation slots and cause Busy responses. This endpoint
+does not claim replay-resistant availability: deploy it behind the operator's normal
+network access and rate controls. No hook replay cache or automatic re-wait is used.
