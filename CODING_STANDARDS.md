@@ -457,17 +457,23 @@ lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
 
 A feature PR does not set the version (#1035). If it changes `src/`, it adds
 an entry under `## [Unreleased]` in `CHANGELOG.md` and leaves `Cargo.toml` and
-`Cargo.lock` alone. Release hygiene requires that new entry. This keeps two
-PRs in flight from claiming the same version and forcing one of them to
-rebase, re-run CI and be reviewed again.
+`Cargo.lock` alone. Release hygiene requires a new entry line there (editing
+or deleting existing ones does not count) and exactly one Unreleased heading,
+and it rejects a PR into `main` that changes `src/` and also moves the
+version. This keeps two PRs in flight from claiming the same version and
+forcing one of them to rebase, re-run CI and be reviewed again.
 
 A release is its own PR. On a branch cut from `main`, run
 `scripts/prepare-release.sh <version>`: it moves the Unreleased entries under
 `## [<version>]`, leaves an empty `## [Unreleased]` above it, and sets the
 version in `Cargo.toml` and `Cargo.lock`. Review and test it like any other
-PR. Release hygiene requires the version to exceed `main`'s and to have a
-matching heading, and the `release-tag` job tags it once it merges. Nothing
-edits the version or changelog after a reviewed, green head.
+PR. Release hygiene requires the version to exceed `main`'s, a matching
+heading, an Unreleased section that had entries before and is empty after,
+and no `src/` change. The `release-tag` job tags it once it merges. Nothing
+edits the version or changelog after a reviewed, green head. If that tag run
+is skipped, re-run the release commit's own workflow run: a later push
+reconciles the tag only while `src/` and `Cargo.lock` are unchanged since the
+release.
 
 ### Integration branches
 
@@ -483,8 +489,13 @@ binaries, as `slack` does with `.forgejo/workflows/slack-binaries.yml`.
 Slices record their changes under `## [Unreleased]` like any feature. A branch
 whose binaries peers run may still give itself a SemVer pre-release of the next
 `main` version that ends in the branch name and a counter, for example
-`0.87.4-teams.1`. Release hygiene then checks that the counter rises and that
-the changelog has the same heading.
+`0.87.4-teams.1`. For PRs into the integration branch, release hygiene then
+checks that the counter rises and that the changelog has the same heading.
+
+The PR that merges an integration branch into `main` is a feature PR. It
+resets `Cargo.toml` and `Cargo.lock` to `main`'s version and moves the
+branch's entries, including any under pre-release headings, under
+`## [Unreleased]`. The next release PR gives them a version.
 
 ---
 

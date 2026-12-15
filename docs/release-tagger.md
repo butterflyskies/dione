@@ -50,8 +50,11 @@ at the unchanged bootstrap version should pass with no new tag. On the next
 qualified version bump, verify the aggregate `Required checks` status passes and `release-tag` succeeds;
 inspect the resulting `v<version>` ref and confirm it is annotated and points
 to the exact main commit. A failed push may leave a local runner tag, but no
-remote release: rerun on a later main push with the same version to reconcile
-the missing tag. Never manually retarget an existing release tag.
+remote release. A later main push at the same version reconciles the missing
+tag only while `src/` and `Cargo.lock` match the commit that set the version;
+once a feature merge has changed them, the tagger refuses (#1035), and the
+operator re-runs the release commit's own workflow run instead. Never manually
+retarget an existing release tag.
 
 To stop automated tag writes, disable the release account's Authorized
 Integration or remove its allowed-user entry from the existing `v*` rule.
