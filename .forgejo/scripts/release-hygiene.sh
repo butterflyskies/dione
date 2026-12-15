@@ -38,8 +38,35 @@ if ! printf '%s\n' "$changed" | grep -q '^src/'; then
   exit 0
 fi
 
-old_version="$(git show "${VERSION_BASE}:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
-new_version="$(git show "${AFTER}:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)"
+package_version() {
+  git show "$1:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1
+}
+# The body of the `## [Unreleased]` section: every line after that heading up
+# to the next `## [` heading, with blank lines dropped.
+unreleased_entries() {
+  git show "$1:CHANGELOG.md" 2>/dev/null | awk '
+    /^## \[/ { inside = ($0 == "## [Unreleased]"); next }
+    inside && NF { print }
+  '
+}
+
+old_version="$(package_version "$VERSION_BASE")"
+new_version="$(package_version "$AFTER")"
+
+# A change that leaves the package version where its own base had it is a
+# feature change (#1035): it records itself under `## [Unreleased]`, and a
+# separate release PR later turns that section into a version. Only a change
+# that moves the version itself is a release and must out-rank main.
+if [ "$new_version" = "$(package_version "$CHANGE_BASE")" ]; then
+  after_entries="$(unreleased_entries "$AFTER")"
+  if [ -z "$after_entries" ] || [ "$after_entries" = "$(unreleased_entries "$CHANGE_BASE")" ]; then
+    echo "::error::src/ changed in ${CHANGE_BASE}..${AFTER} without a version change, so CHANGELOG.md needs an entry added under '## [Unreleased]'."
+    exit 1
+  fi
+  echo "src/ changed; version left at ${new_version}, with a new '## [Unreleased]' entry. ✅"
+  exit 0
+fi
+
 comparison_status=0
 sh scripts/semver-is-greater.sh "$new_version" "$old_version" || comparison_status="$?"
 if [ "$comparison_status" -ne 0 ]; then

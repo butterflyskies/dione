@@ -435,9 +435,9 @@ Use the [type review checklist](docs/pr-ready.md#review-type-contracts) for evid
 ## Compatibility and review
 
 The checked-in workflows do not run `cargo-semver-checks`. For `src/` changes,
-release hygiene checks version ordering and changelog entries; it does not prove
-Rust API compatibility. For changes outside `src/`, the script exits without
-those checks.
+release hygiene checks the changelog and, when the version moves, its ordering;
+it does not prove Rust API compatibility. For changes outside `src/`, the
+script exits without those checks.
 For public API changes, identify affected consumers and verify their builds and
 behavior. Keep the compile-fail tests that protect verified-action boundaries.
 
@@ -453,7 +453,23 @@ before claiming that the server enforces these requirements.
 For pre-PR review, consult the group's pinned design principles and review
 lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
 
-### Integration branches and versions
+### Versions and releases
+
+A feature PR does not set the version (#1035). If it changes `src/`, it adds
+an entry under `## [Unreleased]` in `CHANGELOG.md` and leaves `Cargo.toml` and
+`Cargo.lock` alone. Release hygiene requires that new entry. This keeps two
+PRs in flight from claiming the same version and forcing one of them to
+rebase, re-run CI and be reviewed again.
+
+A release is its own PR. On a branch cut from `main`, run
+`scripts/prepare-release.sh <version>`: it moves the Unreleased entries under
+`## [<version>]`, leaves an empty `## [Unreleased]` above it, and sets the
+version in `Cargo.toml` and `Cargo.lock`. Review and test it like any other
+PR. Release hygiene requires the version to exceed `main`'s and to have a
+matching heading, and the `release-tag` job tags it once it merges. Nothing
+edits the version or changelog after a reviewed, green head.
+
+### Integration branches
 
 A large feature lands through an integration branch named after it, such as
 `slack` or `teams`. Each slice opens a PR into that branch, and the branch
@@ -464,13 +480,11 @@ Run the task-completion checklist locally before merging a slice. A branch
 that peers need to run can add a push-only workflow that builds and uploads its
 binaries, as `slack` does with `.forgejo/workflows/slack-binaries.yml`.
 
-A version number is not stable until it lands on `main`, because another PR
-can take it first. Until then, use a SemVer pre-release of the next `main`
-version that ends in the branch name and a counter, for example
-`0.87.4-teams.1`. Release hygiene still applies inside the branch: each slice
-that changes `src/` raises the counter above its base branch's version, and
-its `CHANGELOG.md` heading uses the same pre-release version. The PR that
-merges the integration branch into `main` sets the next stable version.
+Slices record their changes under `## [Unreleased]` like any feature. A branch
+whose binaries peers run may still give itself a SemVer pre-release of the next
+`main` version that ends in the branch name and a counter, for example
+`0.87.4-teams.1`. Release hygiene then checks that the counter rises and that
+the changelog has the same heading.
 
 ---
 

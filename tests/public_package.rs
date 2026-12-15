@@ -819,8 +819,6 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
     assert!(release_hygiene_script.contains("sh scripts/semver-is-greater.sh"));
     assert!(semver_helper.contains("if (!valid_semver(left) || !valid_semver(right)) exit 2"));
     assert!(release_hygiene_script.contains("git diff --name-only \"$CHANGE_BASE\" \"$AFTER\""));
-    assert!(release_hygiene_script.contains("git show \"${VERSION_BASE}:Cargo.toml\""));
-    assert!(release_hygiene_script.contains("git show \"${AFTER}:Cargo.toml\""));
     assert!(release_hygiene_script.contains("git show \"${AFTER}:CHANGELOG.md\""));
     assert!(release_hygiene_script.contains("awk -v heading=\"## [${new_version}]\""));
     assert!(release_hygiene_script.contains("$0 == heading { found = 1 }"));
@@ -1234,10 +1232,9 @@ fn release_hygiene_checks_the_event_change_set_in_real_git_dags() {
         String::from_utf8_lossy(&behind_main.stdout),
         String::from_utf8_lossy(&behind_main.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&behind_main.stdout)
-            .contains("version 0.1.0 is not greater than current base version 0.2.0")
-    );
+    assert!(String::from_utf8_lossy(&behind_main.stdout).contains(
+        "without a version change, so CHANGELOG.md needs an entry added under '## [Unreleased]'"
+    ));
 
     assert!(
         git_output(
@@ -1514,6 +1511,63 @@ fn release_hygiene_checks_the_event_change_set_in_real_git_dags() {
     let metadata_pr = commit_fixture(root, "metadata-only PR");
     assert!(
         run_release_hygiene(root, "pull_request", &advanced_main, &metadata_pr, "", "")
+            .status
+            .success()
+    );
+
+    // #1035: a source change that leaves the version alone records itself
+    // under `## [Unreleased]`; a later release PR turns that into a version.
+    assert!(
+        git_output(
+            root,
+            &["checkout", "--quiet", "-b", "unreleased-pr", &common_base]
+        )
+        .status
+        .success()
+    );
+    fs::write(root.join("src/lib.rs"), "pub fn unreleased() {}\n")
+        .expect("unreleased source must be written");
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n- Feature entry.\n\n## [0.1.0]\n\nInitial.\n",
+    )
+    .expect("unreleased changelog must be written");
+    let unreleased_pr = commit_fixture(root, "unreleased source PR");
+    let behind_with_entry =
+        run_release_hygiene(root, "pull_request", &advanced_main, &unreleased_pr, "", "");
+    assert!(
+        behind_with_entry.status.success(),
+        "an unbumped PR behind main passes on its Unreleased entry: stdout={}",
+        String::from_utf8_lossy(&behind_with_entry.stdout)
+    );
+    assert!(
+        run_release_hygiene(root, "push", "", "", &common_base, &unreleased_pr)
+            .status
+            .success()
+    );
+
+    fs::write(root.join("src/lib.rs"), "pub fn unreleased_again() {}\n")
+        .expect("second unreleased source must be written");
+    let no_new_entry = commit_fixture(root, "source change reusing the old entry");
+    let reused = run_release_hygiene(root, "pull_request", &unreleased_pr, &no_new_entry, "", "");
+    assert_eq!(
+        reused.status.code(),
+        Some(1),
+        "an existing Unreleased entry does not cover a new source change"
+    );
+    assert!(
+        String::from_utf8_lossy(&reused.stdout)
+            .contains("needs an entry added under '## [Unreleased]'")
+    );
+
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n- Feature entry.\n- Second entry.\n\n## [0.1.0]\n\nInitial.\n",
+    )
+    .expect("second unreleased entry must be written");
+    let second_entry = commit_fixture(root, "second unreleased entry");
+    assert!(
+        run_release_hygiene(root, "pull_request", &unreleased_pr, &second_entry, "", "")
             .status
             .success()
     );
