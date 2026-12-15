@@ -48,23 +48,15 @@ const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(900);
 const MIN_ATTENTION_DEFER: Duration = Duration::from_millis(100);
 const MAX_ATTENTION_DEFER: Duration = Duration::from_secs(30);
 
-fn validate_ascii_id(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
 /// Exact Codex conversation receiving live inbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct CodexThreadId(String);
 
 impl CodexThreadId {
-    /// Parses an external Codex thread ID using the historical trim policy.
+    /// Validates an exact Codex thread ID without changing its spelling.
     pub fn parse(value: &str) -> Result<Self, CodexQueueError> {
-        let value = value.trim();
-        if !validate_ascii_id(value, 128) {
+        if !crate::core::ascii_id(value, Some(128)) {
             return Err(CodexQueueErrorKind::InvalidThreadId.into());
         }
         Ok(Self(value.to_owned()))
@@ -95,11 +87,7 @@ impl<'de> Deserialize<'de> for CodexThreadId {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        if value.trim() != value {
-            return Err(serde::de::Error::custom("invalid stored Codex thread id"));
-        }
-        Self::parse(&value).map_err(serde::de::Error::custom)
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 

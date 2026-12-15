@@ -1,17 +1,20 @@
-use crate::gaie::{
-    Attachment, CaptureRoot, CaptureTarget, Event, EventKind, Ingest, Lineage, OriginAdapter,
-    OriginEvidenceRef, Payload, Relations, Source,
-    archive::StoredOriginEvidence,
-    backfill::{
-        DiscoveryPage, DiscoveryRoute, RootKind, ThreadCandidate, ThreadKind,
-        discover_capture_targets,
+use crate::{
+    discord::ids::Snowflake,
+    gaie::{
+        Attachment, CaptureRoot, CaptureTarget, Event, EventKind, Ingest, Lineage, OriginAdapter,
+        OriginEvidenceRef, Payload, Relations, Source,
+        archive::StoredOriginEvidence,
+        backfill::{
+            DiscoveryPage, DiscoveryRoute, RootKind, ThreadCandidate, ThreadKind,
+            discover_capture_targets,
+        },
+        origin::{
+            DISCORD_COLLECTOR_VERSION, DISCORD_HTTP_ADAPTER_NAME, DISCORD_HTTP_ADAPTER_VERSION,
+            project_discord_message, project_discord_reaction,
+        },
     },
-    origin::{
-        DISCORD_COLLECTOR_VERSION, DISCORD_HTTP_ADAPTER_NAME, DISCORD_HTTP_ADAPTER_VERSION,
-        project_discord_message, project_discord_reaction,
-    },
+    http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429},
 };
-use crate::http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -668,10 +671,9 @@ fn archive_http_client() -> reqwest::Client {
 
 fn parse_nonzero_snowflake(value: &str) -> Result<u64, DiscordArchiveError> {
     value
-        .parse::<u64>()
-        .ok()
-        .filter(|value| *value != 0)
-        .ok_or(DiscordArchiveError::Shape)
+        .parse::<Snowflake>()
+        .map(Snowflake::get)
+        .map_err(|_| DiscordArchiveError::Shape)
 }
 
 fn parse_thread_candidates(

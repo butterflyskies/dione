@@ -2,6 +2,7 @@
 
 use crate::{
     config::{DEFAULT_ARCHIVE_MAX_ATTACHMENT_BYTES, DEFAULT_ARCHIVE_MAX_RUN_DOWNLOAD_BYTES},
+    discord::ids::Snowflake,
     gaie::{
         Archive, ArchiveError, ArchivePaths, Checkpoint, CorpusId, DiscordArchiveClient,
         DiscordArchiveError, MessageContext, StreamCheckpoint,
@@ -739,10 +740,9 @@ pub(crate) fn parse_or_migrate_checkpoint(
 
 fn parse_snowflake(value: &str) -> Result<u64, BackfillContractError> {
     value
-        .parse::<u64>()
-        .ok()
-        .filter(|value| *value != 0)
-        .ok_or(BackfillContractError::MalformedSnowflake)
+        .parse::<Snowflake>()
+        .map(Snowflake::get)
+        .map_err(|_| BackfillContractError::MalformedSnowflake)
 }
 
 fn string_field<'a>(

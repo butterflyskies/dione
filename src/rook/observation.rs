@@ -1,7 +1,7 @@
 //! Private durable projection of common source observations.
 
 use crate::core::{
-    ActorRef, ConversationRef, LocalIdentityRef, MessageRef, ModuleInstanceId, WorkspaceRef,
+    ActorRef, ConversationRef, MessageRef, WorkspaceRef,
     context::{
         Availability, ObservationOrigin, ReferenceConsistency, ReferenceRelation, UnavailableReason,
     },
@@ -9,7 +9,6 @@ use crate::core::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU64;
 use thiserror::Error;
 
 /// A rejected durable observation or supplemental metadata value.
@@ -30,12 +29,6 @@ impl ObservationError {
 /// Structural validation failures at the durable observation boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ObservationErrorKind {
-    /// The provider or configured module slot is empty.
-    #[error("empty source identity")]
-    EmptySource,
-    /// An opaque provider-local identifier is empty.
-    #[error("empty local identity")]
-    EmptyLocal,
     /// The native codec is empty or too long, or its version is zero.
     #[error("invalid native supplement codec")]
     InvalidCodec,
@@ -56,207 +49,6 @@ pub enum ObservationErrorKind {
     ResolvedSenderSourceMismatch,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(deny_unknown_fields)]
-struct SourceKey {
-    provider: String,
-    slot: String,
-}
-
-impl From<&ModuleInstanceId> for SourceKey {
-    fn from(value: &ModuleInstanceId) -> Self {
-        Self {
-            provider: value.provider().as_str().into(),
-            slot: value.slot().as_str().into(),
-        }
-    }
-}
-
-impl SourceKey {
-    fn validate(&self) -> Result<(), ObservationError> {
-        if self.provider.is_empty() || self.slot.is_empty() {
-            return Err(ObservationError::new(ObservationErrorKind::EmptySource));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum LocalKey {
-    Numeric(NonZeroU64),
-    Opaque(String),
-}
-
-impl From<LocalIdentityRef<'_>> for LocalKey {
-    fn from(value: LocalIdentityRef<'_>) -> Self {
-        match value {
-            LocalIdentityRef::Numeric(value) => Self::Numeric(value),
-            LocalIdentityRef::Opaque(value) => Self::Opaque(value.into()),
-        }
-    }
-}
-
-impl LocalKey {
-    fn validate(&self) -> Result<(), ObservationError> {
-        if matches!(self, Self::Opaque(value) if value.is_empty()) {
-            return Err(ObservationError::new(ObservationErrorKind::EmptyLocal));
-        }
-        Ok(())
-    }
-}
-
-/// A conversation identity qualified by its configured module.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConversationKey {
-    source: SourceKey,
-    local: LocalKey,
-}
-
-impl From<&ConversationRef> for ConversationKey {
-    fn from(value: &ConversationRef) -> Self {
-        Self {
-            source: value.module().into(),
-            local: value.local().identity().into(),
-        }
-    }
-}
-
-impl ConversationKey {
-    pub(crate) fn matches_source(&self, source: &ModuleInstanceId) -> bool {
-        self.source == SourceKey::from(source)
-    }
-
-    pub(crate) fn numeric(&self) -> Option<NonZeroU64> {
-        match self.local {
-            LocalKey::Numeric(value) => Some(value),
-            LocalKey::Opaque(_) => None,
-        }
-    }
-
-    /// Checks that the source and provider-local identity components are valid.
-    ///
-    /// # Errors
-    /// Rejects an empty provider, module slot, or opaque local identifier.
-    pub fn validate(&self) -> Result<(), ObservationError> {
-        self.source.validate()?;
-        self.local.validate()
-    }
-}
-
-/// An actor identity qualified by its configured module.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ActorKey {
-    source: SourceKey,
-    local: LocalKey,
-}
-
-impl From<&ActorRef> for ActorKey {
-    fn from(value: &ActorRef) -> Self {
-        Self {
-            source: value.module().into(),
-            local: value.local().identity().into(),
-        }
-    }
-}
-
-impl ActorKey {
-    pub(crate) fn same_source(&self, room: &ConversationKey) -> bool {
-        self.source == room.source
-    }
-
-    pub(crate) fn numeric(&self) -> Option<NonZeroU64> {
-        match self.local {
-            LocalKey::Numeric(value) => Some(value),
-            LocalKey::Opaque(_) => None,
-        }
-    }
-
-    /// Checks that the source and provider-local identity components are valid.
-    ///
-    /// # Errors
-    /// Rejects an empty provider, module slot, or opaque local identifier.
-    pub fn validate(&self) -> Result<(), ObservationError> {
-        self.source.validate()?;
-        self.local.validate()
-    }
-}
-
-/// A workspace identity qualified by its configured module.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkspaceKey {
-    source: SourceKey,
-    local: LocalKey,
-}
-
-impl From<&WorkspaceRef> for WorkspaceKey {
-    fn from(value: &WorkspaceRef) -> Self {
-        Self {
-            source: value.module().into(),
-            local: value.local().identity().into(),
-        }
-    }
-}
-
-impl WorkspaceKey {
-    /// Checks that the source and provider-local identity components are valid.
-    ///
-    /// # Errors
-    /// Rejects an empty provider, module slot, or opaque local identifier.
-    pub fn validate(&self) -> Result<(), ObservationError> {
-        self.source.validate()?;
-        self.local.validate()
-    }
-}
-
-/// An exact message identity qualified by its conversation and module.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MessageKey {
-    conversation: ConversationKey,
-    local: LocalKey,
-}
-
-impl From<&MessageRef> for MessageKey {
-    fn from(value: &MessageRef) -> Self {
-        Self {
-            conversation: value.conversation().into(),
-            local: value.local().identity().into(),
-        }
-    }
-}
-
-impl MessageKey {
-    /// Returns the source-qualified conversation containing this message.
-    pub fn conversation(&self) -> &ConversationKey {
-        &self.conversation
-    }
-
-    pub(crate) fn numeric(&self) -> Option<NonZeroU64> {
-        match self.local {
-            LocalKey::Numeric(value) => Some(value),
-            LocalKey::Opaque(_) => None,
-        }
-    }
-
-    /// Checks the conversation and provider-local message identity.
-    ///
-    /// # Errors
-    /// Rejects an empty source or opaque local identifier.
-    pub fn validate(&self) -> Result<(), ObservationError> {
-        self.conversation.validate()?;
-        self.local.validate()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Occurrence {
@@ -265,10 +57,10 @@ enum Occurrence {
 }
 
 /// An exact source message occurrence, independent of delivery order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventKey {
-    message: MessageKey,
+    message: MessageRef,
     occurrence: Occurrence,
 }
 
@@ -281,7 +73,7 @@ impl From<&SourceEventIdentity> for EventKey {
             },
         };
         Self {
-            message: value.message().into(),
+            message: value.message().clone(),
             occurrence,
         }
     }
@@ -289,16 +81,8 @@ impl From<&SourceEventIdentity> for EventKey {
 
 impl EventKey {
     /// Returns the exact message associated with this occurrence.
-    pub fn message(&self) -> &MessageKey {
+    pub fn message(&self) -> &MessageRef {
         &self.message
-    }
-
-    /// Checks that the source and provider-local identity components are valid.
-    ///
-    /// # Errors
-    /// Rejects an empty provider, module slot, or opaque local identifier.
-    pub fn validate(&self) -> Result<(), ObservationError> {
-        self.message.validate()
     }
 }
 
@@ -344,17 +128,17 @@ enum Missing {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sender {
-    reference: ActorKey,
+    reference: ActorRef,
     name: String,
     bot: Observed<bool>,
-    represented_identity: Observed<ActorKey>,
+    represented_identity: Observed<ActorRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Resolved {
-    reference: MessageKey,
-    sender: ActorKey,
+    reference: MessageRef,
+    sender: ActorRef,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,7 +163,7 @@ enum Consistency {
 #[serde(deny_unknown_fields)]
 struct Relation {
     kind: RelationKind,
-    target: Observed<MessageKey>,
+    target: Observed<MessageRef>,
     resolved: Observed<Resolved>,
     consistency: Consistency,
 }
@@ -474,7 +258,7 @@ pub(super) struct ContextFields {
     sender: Sender,
     content: String,
     created_at: DateTime<Utc>,
-    workspace: Observed<WorkspaceKey>,
+    workspace: Observed<WorkspaceRef>,
     edited_at: Observed<Option<DateTime<Utc>>>,
     relation: Observed<Relation>,
     attachments: Observed<Vec<Attachment>>,
@@ -486,16 +270,17 @@ impl ContextFields {
         let sender = context.sender();
         Self {
             sender: Sender {
-                reference: sender.reference().into(),
+                reference: sender.reference().clone(),
                 name: sender.name().into(),
                 bot: Observed::capture(sender.bot(), |value| *value),
-                represented_identity: Observed::capture(sender.represented_identity(), |value| {
-                    value.into()
-                }),
+                represented_identity: Observed::capture(
+                    sender.represented_identity(),
+                    Clone::clone,
+                ),
             },
             content: context.content().into(),
             created_at: *context.created_at(),
-            workspace: Observed::capture(context.workspace(), |value| value.into()),
+            workspace: Observed::capture(context.workspace(), Clone::clone),
             edited_at: Observed::capture(context.edited_at(), |value| *value),
             relation: Observed::capture(context.relation(), |relation| Relation {
                 kind: match relation.kind() {
@@ -503,10 +288,10 @@ impl ContextFields {
                     ReferenceRelation::Forward => RelationKind::Forward,
                     ReferenceRelation::Unknown => RelationKind::Unknown,
                 },
-                target: Observed::capture(relation.target(), |value| value.into()),
+                target: Observed::capture(relation.target(), Clone::clone),
                 resolved: Observed::capture(relation.resolved(), |resolved| Resolved {
-                    reference: resolved.reference().into(),
-                    sender: resolved.sender().into(),
+                    reference: resolved.reference().clone(),
+                    sender: resolved.sender().clone(),
                 }),
                 consistency: match relation.consistency() {
                     ReferenceConsistency::NoResolvedObservation => {
@@ -548,14 +333,13 @@ impl ContextFields {
         }
     }
 
-    pub(super) fn validate(&self, reference: &MessageKey) -> Result<(), ObservationError> {
-        reference.validate()?;
+    pub(super) fn validate(&self, reference: &MessageRef) -> Result<(), ObservationError> {
         validate_context(reference, &self.sender, &self.workspace, &self.relation)
     }
-    pub(super) fn sender(&self) -> &ActorKey {
+    pub(super) fn sender(&self) -> &ActorRef {
         &self.sender.reference
     }
-    pub(super) fn workspace(&self) -> Option<&WorkspaceKey> {
+    pub(super) fn workspace(&self) -> Option<&WorkspaceRef> {
         self.workspace.known()
     }
     pub(super) fn content(&self) -> &str {
@@ -567,42 +351,35 @@ impl ContextFields {
 }
 
 fn validate_context(
-    reference: &MessageKey,
+    reference: &MessageRef,
     sender: &Sender,
-    workspace: &Observed<WorkspaceKey>,
+    workspace: &Observed<WorkspaceRef>,
     relation: &Observed<Relation>,
 ) -> Result<(), ObservationError> {
-    sender.reference.validate()?;
-    let source = &reference.conversation.source;
-    if &sender.reference.source != source {
+    let source = reference.conversation().module();
+    if sender.reference.module() != source {
         return Err(ObservationError::new(
             ObservationErrorKind::SenderSourceMismatch,
         ));
     }
-    if let Some(sender) = sender.represented_identity.known() {
-        sender.validate()?;
+    if workspace
+        .known()
+        .is_some_and(|workspace| workspace.module() != source)
+    {
+        return Err(ObservationError::new(
+            ObservationErrorKind::WorkspaceSourceMismatch,
+        ));
     }
-    if let Some(workspace) = workspace.known() {
-        workspace.validate()?;
-        if &workspace.source != source {
-            return Err(ObservationError::new(
-                ObservationErrorKind::WorkspaceSourceMismatch,
-            ));
-        }
-    }
-    if let Some(relation) = relation.known() {
-        if let Some(target) = relation.target.known() {
-            target.validate()?;
-        }
-        if let Some(resolved) = relation.resolved.known() {
-            resolved.reference.validate()?;
-            resolved.sender.validate()?;
-            if resolved.sender.source != resolved.reference.conversation.source {
-                return Err(ObservationError::new(
-                    ObservationErrorKind::ResolvedSenderSourceMismatch,
-                ));
-            }
-        }
+    if relation
+        .known()
+        .and_then(|relation| relation.resolved.known())
+        .is_some_and(|resolved| {
+            resolved.sender.module() != resolved.reference.conversation().module()
+        })
+    {
+        return Err(ObservationError::new(
+            ObservationErrorKind::ResolvedSenderSourceMismatch,
+        ));
     }
     Ok(())
 }
@@ -615,7 +392,7 @@ pub struct RetainedObservation {
     sender: Sender,
     content: String,
     created_at: DateTime<Utc>,
-    workspace: Observed<WorkspaceKey>,
+    workspace: Observed<WorkspaceRef>,
     edited_at: Observed<Option<DateTime<Utc>>>,
     relation: Observed<Relation>,
     attachments: Observed<Vec<Attachment>>,
@@ -672,26 +449,26 @@ impl RetainedObservation {
         self.native.as_ref()
     }
     /// Returns the common conversation used by routing policy.
-    pub fn conversation(&self) -> &ConversationKey {
-        &self.key.message.conversation
+    pub fn conversation(&self) -> &ConversationRef {
+        self.key.message.conversation()
     }
     /// Returns the common sender used by routing policy.
-    pub fn sender(&self) -> &ActorKey {
+    pub fn sender(&self) -> &ActorRef {
         &self.sender.reference
     }
     /// Returns the observed workspace when supplied by the source.
-    pub fn workspace(&self) -> Option<&WorkspaceKey> {
+    pub fn workspace(&self) -> Option<&WorkspaceRef> {
         self.workspace.known()
     }
     /// Returns the represented actor when supplied by the source.
     ///
     /// A represented principal can belong to another provider or module; this
     /// descriptive identity does not replace the raw sender or grant authority.
-    pub fn represented_sender(&self) -> Option<&ActorKey> {
+    pub fn represented_sender(&self) -> Option<&ActorRef> {
         self.sender.represented_identity.known()
     }
 
-    /// Checks identities, source coherence, edit revision, and native payload bounds.
+    /// Checks source coherence, edit revision, and native payload bounds.
     ///
     /// Raw sender and workspace must belong to the event module. Represented
     /// principals and explicit references may identify other modules. A resolved
@@ -699,12 +476,11 @@ impl RetainedObservation {
     /// disagreements remain observable through the retained consistency field.
     ///
     /// # Errors
-    /// Returns the violated identity, source-coherence, revision, or payload bound.
+    /// Returns the violated source-coherence, revision, or payload bound.
     pub fn validate(&self) -> Result<(), ObservationError> {
         if let Some(native) = self.native() {
             native.validate()?;
         }
-        self.key.validate()?;
         validate_context(
             self.key.message(),
             &self.sender,
@@ -719,96 +495,6 @@ impl RetainedObservation {
             ));
         }
         Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "SourceKey", deny_unknown_fields)]
-struct SourceKeyWire {
-    provider: String,
-    slot: String,
-}
-
-impl<'de> Deserialize<'de> for SourceKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = SourceKeyWire::deserialize(deserializer)?;
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "ConversationKey", deny_unknown_fields)]
-struct ConversationKeyWire {
-    source: SourceKey,
-    local: LocalKey,
-}
-
-impl<'de> Deserialize<'de> for ConversationKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = ConversationKeyWire::deserialize(deserializer)?;
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "ActorKey", deny_unknown_fields)]
-struct ActorKeyWire {
-    source: SourceKey,
-    local: LocalKey,
-}
-
-impl<'de> Deserialize<'de> for ActorKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = ActorKeyWire::deserialize(deserializer)?;
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "WorkspaceKey", deny_unknown_fields)]
-struct WorkspaceKeyWire {
-    source: SourceKey,
-    local: LocalKey,
-}
-
-impl<'de> Deserialize<'de> for WorkspaceKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = WorkspaceKeyWire::deserialize(deserializer)?;
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "MessageKey", deny_unknown_fields)]
-struct MessageKeyWire {
-    conversation: ConversationKey,
-    local: LocalKey,
-}
-
-impl<'de> Deserialize<'de> for MessageKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = MessageKeyWire::deserialize(deserializer)?;
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "EventKey", deny_unknown_fields)]
-struct EventKeyWire {
-    message: MessageKey,
-    occurrence: Occurrence,
-}
-
-impl<'de> Deserialize<'de> for EventKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = EventKeyWire::deserialize(deserializer)?;
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
     }
 }
 
@@ -835,7 +521,7 @@ struct RetainedObservationWire {
     sender: Sender,
     content: String,
     created_at: DateTime<Utc>,
-    workspace: Observed<WorkspaceKey>,
+    workspace: Observed<WorkspaceRef>,
     edited_at: Observed<Option<DateTime<Utc>>>,
     relation: Observed<Relation>,
     attachments: Observed<Vec<Attachment>>,
@@ -851,37 +537,18 @@ impl<'de> Deserialize<'de> for RetainedObservation {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(
-    remote = "LocalKey",
-    tag = "kind",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-enum LocalKeyWire {
-    Numeric(NonZeroU64),
-    Opaque(String),
-}
-
-impl<'de> Deserialize<'de> for LocalKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = LocalKeyWire::deserialize(deserializer)?;
-        value.validate().map_err(serde::de::Error::custom)?;
-        Ok(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::{
-        ActorId, ConversationId, MessageId, ModuleSlotId, ProviderId, WorkspaceId,
+        ActorId, ConversationId, MessageId, ModuleInstanceId, ModuleSlotId, ProviderId,
+        WorkspaceId,
         context::{
             AttachmentSummary, ContextMetadata, ContextObservation, ObservationExtent,
             ReferenceObservation, ResolvedReference, SenderObservation,
         },
     };
+    use std::num::NonZeroU64;
 
     fn source(slot: &str) -> ModuleInstanceId {
         ModuleInstanceId::new(
@@ -969,10 +636,10 @@ mod tests {
             assert_ne!(restored.represented_sender(), Some(restored.sender()));
             assert_eq!(
                 restored.workspace(),
-                Some(&WorkspaceKey::from(match original.context().workspace() {
+                Some(match original.context().workspace() {
                     Availability::Known(value) => value,
                     _ => panic!("fixture workspace"),
-                }))
+                })
             );
             let attachment = &restored.attachments.known().unwrap()[0];
             assert_eq!(attachment.name, "file.bin");
@@ -989,6 +656,39 @@ mod tests {
                 relation.resolved.known().map(|value| &value.reference)
             );
         }
+    }
+
+    #[test]
+    fn retained_snapshot_bytes_are_pinned() {
+        let retained = RetainedObservation::capture(&observation(true));
+        let golden = concat!(
+            r#"{"key":{"message":{"conversation":{"source":{"provider":"test/provider","slot":"secondary"},"#,
+            r#""local":{"kind":"opaque","value":"room:42"}},"local":{"kind":"opaque","value":"42"}},"#,
+            r#""occurrence":{"kind":"edited","revision":"2026-10-13T11:35:13.200000002Z"}},"#,
+            r#""sender":{"reference":{"source":{"provider":"test/provider","slot":"secondary"},"#,
+            r#""local":{"kind":"numeric","value":42}},"name":"sender name","#,
+            r#""bot":{"availability":"known","value":true},"#,
+            r#""represented_identity":{"availability":"known","value":{"source":{"provider":"test/provider","slot":"secondary"},"#,
+            r#""local":{"kind":"opaque","value":"42"}}}},"#,
+            r#""content":"original content","created_at":"2026-10-13T11:34:13.200000001Z","#,
+            r#""workspace":{"availability":"known","value":{"source":{"provider":"test/provider","slot":"secondary"},"#,
+            r#""local":{"kind":"opaque","value":"workspace:42"}}},"#,
+            r#""edited_at":{"availability":"known","value":"2026-10-13T11:35:13.200000002Z"},"#,
+            r#""relation":{"availability":"known","value":{"kind":"reply","target":{"availability":"known","#,
+            r#""value":{"conversation":{"source":{"provider":"test/provider","slot":"secondary"},"#,
+            r#""local":{"kind":"opaque","value":"room:42"}},"local":{"kind":"numeric","value":42}}},"#,
+            r#""resolved":{"availability":"known","value":{"reference":{"conversation":{"source":{"provider":"test/provider","slot":"secondary"},"#,
+            r#""local":{"kind":"opaque","value":"room:42"}},"local":{"kind":"numeric","value":42}},"#,
+            r#""sender":{"source":{"provider":"test/provider","slot":"secondary"},"local":{"kind":"numeric","value":42}}}},"#,
+            r#""consistency":"matches"}},"#,
+            r#""attachments":{"availability":"known","value":[{"name":"file.bin","#,
+            r#""media_type":{"availability":"unavailable","value":"not_reported"},"size_bytes":18446744073709551615}]},"#,
+            r#""extent":{"origin":"gateway_edit","local_truncation":"none","provider_completeness":"unknown"},"#,
+            r#""native":null}"#,
+        );
+        assert_eq!(serde_json::to_string(&retained).unwrap(), golden);
+        let restored: RetainedObservation = serde_json::from_str(golden).unwrap();
+        assert_eq!(restored, retained);
     }
 
     #[test]
@@ -1020,18 +720,13 @@ mod tests {
     #[test]
     fn identity_keys_preserve_module_and_local_identity_kind() {
         let module = source("primary");
-        let numeric = ConversationKey::from(&ConversationRef::new(
+        let numeric = ConversationRef::new(
             module.clone(),
             ConversationId::numeric(NonZeroU64::new(42).unwrap()),
-        ));
-        let opaque = ConversationKey::from(&ConversationRef::new(
-            module,
-            ConversationId::opaque("42").unwrap(),
-        ));
-        let other_module = ConversationKey::from(&ConversationRef::new(
-            source("secondary"),
-            ConversationId::opaque("42").unwrap(),
-        ));
+        );
+        let opaque = ConversationRef::new(module, ConversationId::opaque("42").unwrap());
+        let other_module =
+            ConversationRef::new(source("secondary"), ConversationId::opaque("42").unwrap());
         assert_ne!(numeric, opaque);
         assert_ne!(opaque, other_module);
         assert_ne!(
@@ -1055,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_nested_identity_and_mismatched_revision_fail_validation() {
+    fn invalid_nested_identity_and_mismatched_revision_are_refused() {
         let mut retained = RetainedObservation::capture(&observation(true));
         retained.edited_at = Observed::Known(None);
         assert_eq!(
@@ -1064,22 +759,15 @@ mod tests {
                 ObservationErrorKind::RevisionMismatch
             ))
         );
-        let mut retained = RetainedObservation::capture(&observation(false));
-        retained.sender.reference.source.slot.clear();
-        assert_eq!(
-            retained.validate(),
-            Err(ObservationError::new(ObservationErrorKind::EmptySource))
-        );
-        let mut retained = RetainedObservation::capture(&observation(false));
-        if let Observed::Known(relation) = &mut retained.relation
-            && let Observed::Known(resolved) = &mut relation.resolved
-        {
-            resolved.reference.local = LocalKey::Opaque(String::new());
-        }
-        assert_eq!(
-            retained.validate(),
-            Err(ObservationError::new(ObservationErrorKind::EmptyLocal))
-        );
+        let valid =
+            serde_json::to_value(RetainedObservation::capture(&observation(false))).unwrap();
+        let mut empty_slot = valid.clone();
+        empty_slot["sender"]["reference"]["source"]["slot"] = "".into();
+        assert!(serde_json::from_value::<RetainedObservation>(empty_slot).is_err());
+        let mut empty_local = valid;
+        empty_local["relation"]["value"]["resolved"]["value"]["reference"]["local"] =
+            serde_json::json!({"kind": "opaque", "value": ""});
+        assert!(serde_json::from_value::<RetainedObservation>(empty_local).is_err());
     }
 
     #[test]
@@ -1151,9 +839,9 @@ mod tests {
             serde_json::json!({"source":{"provider":"discord","slot":"primary"},"local":{"kind":"opaque","value":""}}),
             serde_json::json!({"source":{"provider":"discord","slot":"primary"},"local":{"kind":"numeric","value":0}}),
         ] {
-            assert!(serde_json::from_value::<ConversationKey>(invalid.clone()).is_err());
-            assert!(serde_json::from_value::<ActorKey>(invalid.clone()).is_err());
-            assert!(serde_json::from_value::<WorkspaceKey>(invalid).is_err());
+            assert!(serde_json::from_value::<ConversationRef>(invalid.clone()).is_err());
+            assert!(serde_json::from_value::<ActorRef>(invalid.clone()).is_err());
+            assert!(serde_json::from_value::<WorkspaceRef>(invalid).is_err());
         }
         let mut event =
             serde_json::to_value(RetainedObservation::capture(&observation(false)).key()).unwrap();
@@ -1197,7 +885,10 @@ mod tests {
             );
         }
         let mut invalid = retained;
-        invalid.sender.reference.source.slot = "another-instance".into();
+        invalid.sender.reference = ActorRef::new(
+            source("another-instance"),
+            ActorId::numeric(NonZeroU64::new(42).unwrap()),
+        );
         assert_eq!(
             invalid.validate().unwrap_err().kind,
             ObservationErrorKind::SenderSourceMismatch

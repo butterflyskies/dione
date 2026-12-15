@@ -1,4 +1,7 @@
-use crate::gaie::{CorpusId, Event, backfill::parse_or_migrate_checkpoint};
+use crate::{
+    discord::ids::Snowflake,
+    gaie::{CorpusId, Event, backfill::parse_or_migrate_checkpoint},
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
@@ -400,11 +403,11 @@ impl Archive {
             ));
         }
         if checkpoint.streams.iter().any(|(stream_id, stream)| {
-            !is_nonzero_snowflake(stream_id)
+            stream_id.parse::<Snowflake>().is_err()
                 || stream
                     .after_message_id
                     .as_deref()
-                    .is_some_and(|cursor| !is_nonzero_snowflake(cursor))
+                    .is_some_and(|cursor| cursor.parse::<Snowflake>().is_err())
         }) {
             return Err(ArchiveError::Integrity(
                 "checkpoint stream identifiers must be nonzero Discord snowflakes".to_owned(),
@@ -475,10 +478,6 @@ impl Archive {
     pub fn read_committed(&self) -> Result<ReadResult, ArchiveError> {
         read_committed_unlocked(&self.paths)
     }
-}
-
-fn is_nonzero_snowflake(value: &str) -> bool {
-    value.parse::<u64>().is_ok_and(|value| value != 0)
 }
 
 fn read_committed_unlocked(paths: &ArchivePaths) -> Result<ReadResult, ArchiveError> {

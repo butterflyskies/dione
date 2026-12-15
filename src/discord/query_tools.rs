@@ -1,6 +1,6 @@
 //! Discord-owned history, attachment, and search tool boundary.
 use super::{
-    ids::Snowflake,
+    ids::{Snowflake, SnowflakeError},
     messaging::{
         queries,
         search::{self, SearchPreparationError, SearchRequest},
@@ -24,7 +24,7 @@ use crate::{
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use serenity::model::id::{ChannelId, MessageId};
-use std::{num::ParseIntError, sync::Arc};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Clone, Copy)]
@@ -169,52 +169,15 @@ impl QueryTool {
 struct CursorError {
     field: &'static str,
     #[source]
-    kind: CursorErrorKind,
-}
-#[derive(Debug, Error)]
-enum CursorErrorKind {
-    #[error("null is not a valid snowflake; omit the field instead")]
-    Null,
-    #[error("empty string is not a valid snowflake")]
-    Empty,
-    #[error("not a valid u64")]
-    Decimal(#[source] ParseIntError),
-    #[error("must be a nonzero Discord snowflake")]
-    Zero,
-    #[error("expected a Discord snowflake (string or integer), got unexpected type")]
-    Type,
+    kind: SnowflakeError,
 }
 fn parse_strict_optional_id(
     args: &Value,
     field: &'static str,
 ) -> Result<Option<Snowflake>, CursorError> {
-    let number = match args.get(field) {
-        None => return Ok(None),
-        Some(Value::Null) => {
-            return Err(CursorError {
-                field,
-                kind: CursorErrorKind::Null,
-            });
-        }
-        Some(Value::String(value)) if value.is_empty() => {
-            return Err(CursorError {
-                field,
-                kind: CursorErrorKind::Empty,
-            });
-        }
-        Some(Value::String(value)) => value.parse::<u64>().map_err(|source| CursorError {
-            field,
-            kind: CursorErrorKind::Decimal(source),
-        })?,
-        Some(value) => value.as_u64().ok_or(CursorError {
-            field,
-            kind: CursorErrorKind::Type,
-        })?,
-    };
-    Snowflake::new(number).map(Some).ok_or(CursorError {
-        field,
-        kind: CursorErrorKind::Zero,
-    })
+    args.get(field)
+        .map(|value| Snowflake::from_json(value).map_err(|kind| CursorError { field, kind }))
+        .transpose()
 }
 fn parse_limit(args: &Value, default: u8) -> u8 {
     args.get("limit")

@@ -6,6 +6,7 @@ use super::{
 use crate::{
     attention::delivery::{AttentionDirective, OwnedAttentionDescriptor},
     delivery::ProviderEventKey,
+    discord::ids::Snowflake,
     durable::{
         CodecError, CodecErrorKind, ConsumerId, DeliveryToken, EndpointId, EventId, QueueCodec,
         QueueSnapshot, ReplayClass, state,
@@ -14,7 +15,6 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serenity::model::id::MessageId;
 use std::collections::VecDeque;
 use thiserror::Error;
 
@@ -53,7 +53,7 @@ impl LegacyPayload {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum LegacyReplayIdentity {
-    DiscordCreate(DiscordMessageId),
+    DiscordCreate(Snowflake),
     Provider(ProviderEventKey),
 }
 impl LegacyReplayIdentity {
@@ -103,37 +103,10 @@ fn default_consumer_ttl_seconds() -> u64 {
     900
 }
 
-/// Discord snowflake cached for durable event deduplication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct DiscordMessageId(pub(crate) MessageId);
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProcessedProviderEvent {
     key: ProviderEventKey,
     acknowledged_at: DateTime<Utc>,
-}
-
-impl Serialize for DiscordMessageId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.collect_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for DiscordMessageId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        let raw = value.parse::<u64>().map_err(serde::de::Error::custom)?;
-        let id = crate::discord::ids::Snowflake::new(raw)
-            .map(crate::discord::ids::Snowflake::message)
-            .ok_or_else(|| serde::de::Error::custom("Discord message ID must be non-zero"))?;
-        Ok(Self(id))
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +148,7 @@ struct QueuedEvent {
     id: EventId,
     payload: Value,
     #[serde(default)]
-    discord_message_id: Option<DiscordMessageId>,
+    discord_message_id: Option<Snowflake>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider_event_key: Option<ProviderEventKey>,
     #[serde(default)]
@@ -207,13 +180,13 @@ struct InboxState {
     #[serde(default)]
     consumers: Vec<ConsumerRegistration>,
     #[serde(default)]
-    processed_message_ids: VecDeque<DiscordMessageId>,
+    processed_message_ids: VecDeque<Snowflake>,
     #[serde(default)]
     processed_provider_event_keys: VecDeque<ProcessedProviderEvent>,
     entries: VecDeque<QueuedEvent>,
 }
 
-fn discord_message_id(payload: &Value) -> Option<DiscordMessageId> {
+fn discord_message_id(payload: &Value) -> Option<Snowflake> {
     // A lifecycle event or reaction references a source; it is not another create.
     if payload
         .pointer("/params/meta/type")
@@ -225,10 +198,7 @@ fn discord_message_id(payload: &Value) -> Option<DiscordMessageId> {
     payload
         .pointer("/params/meta/message_id")
         .and_then(Value::as_str)
-        .and_then(|value| value.parse::<u64>().ok())
-        .and_then(crate::discord::ids::Snowflake::new)
-        .map(crate::discord::ids::Snowflake::message)
-        .map(DiscordMessageId)
+        .and_then(|value| value.parse::<Snowflake>().ok())
 }
 
 /// Renames the pre-v2 structured projection on queued notifications.

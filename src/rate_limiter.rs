@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,12 @@ impl ChannelRef {
     }
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl fmt::Display for ChannelRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -355,6 +362,14 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_ref_preserves_and_displays_the_channel_id() {
+        let channel = ChannelRef::new(serenity::model::id::ChannelId::new(42).to_string());
+
+        assert_eq!(channel.as_str(), "42");
+        assert_eq!(channel.to_string(), "42");
+    }
 
     fn default_scope(tokens: u32) -> ScopeConfig {
         ScopeConfig {

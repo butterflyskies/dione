@@ -305,9 +305,9 @@ pub enum TargetError {
         /// The requested message.
         message: MessageId,
         /// The channel recorded by ingress.
-        admitted: crate::ingress_ledger::ChannelRef,
+        admitted: crate::rate_limiter::ChannelRef,
         /// The channel claimed by the caller.
-        claimed: crate::ingress_ledger::ChannelRef,
+        claimed: crate::rate_limiter::ChannelRef,
         /// The blocked mutation.
         operation: TargetOperation,
     },

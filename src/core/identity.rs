@@ -1,7 +1,26 @@
 //! Identities for configured module instances and their conversations.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{fmt, num::NonZeroU64};
 use thiserror::Error;
+use uuid::Uuid;
+
+/// Whether `value` is a nonempty `[A-Za-z0-9_-]` identifier of at most `max` bytes.
+///
+/// `None` leaves the length unbounded.
+pub(crate) fn ascii_id(value: &str, max: Option<usize>) -> bool {
+    !value.is_empty()
+        && max.is_none_or(|max| value.len() <= max)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Whether `value` is a UUID in its one canonical spelling: lowercase hex,
+/// hyphenated 8-4-4-4-12.
+pub(crate) fn canonical_uuid(value: &str) -> bool {
+    Uuid::try_parse(value).is_ok_and(|parsed| parsed.hyphenated().to_string() == value)
+}
 
 /// The provider namespace used by configured module instances.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -22,6 +41,18 @@ impl ProviderId {
             });
         }
         Ok(Self(value))
+    }
+}
+
+impl Serialize for ProviderId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -47,10 +78,26 @@ impl ModuleSlotId {
     }
 }
 
+impl Serialize for ModuleSlotId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModuleSlotId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A configured module slot, independent of credentials and display names.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+///
+/// Persists as `{"provider", "slot"}`; field order fixes the derived ordering.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModuleInstanceId {
     provider: ProviderId,
+    #[serde(rename = "slot")]
     instance: ModuleSlotId,
 }
 
@@ -74,7 +121,14 @@ impl ModuleInstanceId {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ConversationId(LocalIdentity);
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+/// Persists as `{"kind": "numeric" | "opaque", "value": ...}`, numeric as a JSON integer.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 enum LocalIdentity {
     Numeric(NonZeroU64),
     Opaque(String),
@@ -120,8 +174,10 @@ impl ConversationId {
 }
 
 /// A conversation qualified by its configured module instance.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConversationRef {
+    #[serde(rename = "source")]
     module: ModuleInstanceId,
     local: ConversationId,
 }
@@ -283,8 +339,10 @@ impl MessageId {
 }
 
 /// An actor qualified by its module.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActorRef {
+    #[serde(rename = "source")]
     module: ModuleInstanceId,
     local: ActorId,
 }
@@ -304,7 +362,8 @@ impl ActorRef {
 }
 
 /// A message qualified by its conversation.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MessageRef {
     conversation: ConversationRef,
     local: MessageId,
@@ -398,8 +457,10 @@ impl WorkspaceId {
 }
 
 /// A workspace qualified by its configured module instance.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceRef {
+    #[serde(rename = "source")]
     module: ModuleInstanceId,
     local: WorkspaceId,
 }
@@ -419,6 +480,29 @@ impl WorkspaceRef {
         Self { module, local }
     }
 }
+
+/// Persists each local identity in the tagged [`LocalIdentity`] form and reads it
+/// back through its own constructors, so an empty opaque value is refused.
+macro_rules! local_identity_serde {
+    ($($name:ident),+) => {$(
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.serialize(serializer)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                match LocalIdentity::deserialize(deserializer)? {
+                    LocalIdentity::Numeric(value) => Ok(Self::numeric(value)),
+                    LocalIdentity::Opaque(value) => {
+                        Self::opaque(value).map_err(serde::de::Error::custom)
+                    }
+                }
+            }
+        }
+    )+};
+}
+local_identity_serde!(ConversationId, ActorId, MessageId, WorkspaceId);
 
 /// Borrowed provider-local identity preserving its numeric or opaque form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

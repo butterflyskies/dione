@@ -11,12 +11,7 @@ pub(crate) struct SavedSessionId(EndpointId);
 impl SavedSessionId {
     pub(crate) fn parse(value: impl Into<String>) -> Result<Self, OmpSessionError> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > 128
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
+        if !crate::core::ascii_id(&value, Some(128)) {
             return Err(OmpSessionErrorKind::InvalidSession.into());
         }
         EndpointId::new(value)
@@ -48,8 +43,7 @@ pub(crate) struct BindingId(String);
 impl BindingId {
     pub(crate) fn parse(value: impl Into<String>) -> Result<Self, OmpSessionError> {
         let value = value.into();
-        let parsed = Uuid::parse_str(&value).map_err(|_| OmpSessionErrorKind::InvalidBinding)?;
-        if parsed.to_string() != value {
+        if !crate::core::canonical_uuid(&value) {
             return Err(OmpSessionErrorKind::InvalidBinding.into());
         }
         Ok(Self(value))

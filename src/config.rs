@@ -983,22 +983,11 @@ fn deserialize_optional_user_id<'de, D>(deserializer: D) -> Result<Option<UserId
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum UserIdValue {
-        String(String),
-        Integer(u64),
-    }
-
-    Option::<UserIdValue>::deserialize(deserializer)?
+    Option::<serde_json::Value>::deserialize(deserializer)?
         .map(|value| {
-            let raw = match value {
-                UserIdValue::String(value) => value.parse::<u64>().map_err(D::Error::custom)?,
-                UserIdValue::Integer(value) => value,
-            };
-            crate::discord::ids::Snowflake::new(raw)
+            crate::discord::ids::Snowflake::from_json(&value)
                 .map(crate::discord::ids::Snowflake::user)
-                .ok_or_else(|| D::Error::custom("Discord user ID must be nonzero"))
+                .map_err(D::Error::custom)
         })
         .transpose()
 }

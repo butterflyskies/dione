@@ -6,8 +6,9 @@ use super::{
         ContextService, PageLimit,
     },
     model::AuthenticatedRecipient,
-    observation::{ConversationKey, EventKey, MessageKey},
+    observation::EventKey,
 };
+use crate::core::{ConversationRef, MessageRef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,13 +16,13 @@ use serde_json::{Value, json};
 #[serde(deny_unknown_fields)]
 struct ExactArguments {
     event: EventKey,
-    target: MessageKey,
+    target: MessageRef,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryArguments {
     event: EventKey,
-    room: ConversationKey,
+    room: ConversationRef,
     direction: ContextDirection,
     limit: PageLimit,
 }

@@ -349,7 +349,7 @@ fn malformed_search_retains_field_path_and_concrete_cause() {
     }
     let cursor = parse_strict_optional_id(&json!({"before":"bad"}), "before").unwrap_err();
     assert_eq!(cursor.to_string(), "invalid before: not a valid u64");
-    assert!(matches!(cursor.kind, CursorErrorKind::Decimal(_)));
+    assert!(matches!(cursor.kind, SnowflakeError::Decimal(_)));
 }
 
 #[tokio::test]

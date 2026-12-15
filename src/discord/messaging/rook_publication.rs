@@ -13,7 +13,7 @@ use crate::{
     },
     no_rly::judge::{OutboundJudge, Verdict},
     rook::{
-        CanonicalPublication, DispatchOutcome, MentionPolicy, MessageKey, PreparedPublication,
+        CanonicalPublication, DispatchOutcome, MentionPolicy, PreparedPublication,
         PublicationCapabilities, PublicationDispatch, PublicationProvider, PublicationReceipt,
         PublicationRejection, PublicationTarget, PublicationUncertainty,
     },
@@ -88,15 +88,19 @@ impl DiscordPublicationProvider {
         request: &CanonicalPublication,
     ) -> Result<(ChannelId, Option<MessageId>), PublicationRejection> {
         let room = request.target().room();
-        if !room.matches_source(&self.source) {
+        if room.module() != &self.source {
             return Err(PublicationRejection::Unsupported);
         }
-        let channel = room.numeric().ok_or(PublicationRejection::InvalidTarget)?;
+        let channel = room
+            .local()
+            .as_numeric()
+            .ok_or(PublicationRejection::InvalidTarget)?;
         let reply = match request.target() {
             PublicationTarget::Room(_) => None,
             PublicationTarget::Reply(message) => Some(MessageId::new(
                 message
-                    .numeric()
+                    .local()
+                    .as_numeric()
                     .ok_or(PublicationRejection::InvalidTarget)?
                     .get(),
             )),
@@ -347,10 +351,7 @@ impl DiscordPublicationProvider {
                     ConversationId::numeric(channel.into()),
                 );
                 let receipt = PublicationReceipt {
-                    message: MessageKey::from(&MessageRef::new(
-                        room,
-                        crate::core::MessageId::numeric(id),
-                    )),
+                    message: MessageRef::new(room, crate::core::MessageId::numeric(id)),
                 };
                 PublicationDispatch::with_after_commit(
                     DispatchOutcome::Published(receipt),
@@ -480,7 +481,8 @@ impl WireMessage {
                     .iter()
                     .map(|actor| {
                         actor
-                            .numeric()
+                            .local()
+                            .as_numeric()
                             .map(|id| id.get().to_string())
                             .ok_or(PublicationRejection::Unsupported)
                     })
@@ -751,13 +753,13 @@ mod tests {
             }
         }
         fn request(&self, text: &str) -> CanonicalPublication {
-            let message = MessageKey::from(&MessageRef::new(
+            let message = MessageRef::new(
                 ConversationRef::new(
                     self.provider.source.clone(),
                     ConversationId::numeric(NonZeroU64::new(10).unwrap()),
                 ),
                 crate::core::MessageId::numeric(NonZeroU64::new(30).unwrap()),
-            ));
+            );
             serde_json::from_value(json!({"version":1, "event":{"message":message,"occurrence":{"kind":"created"}},"target":{"kind":"reply","target":message}, "text":text, "mentions":{"kind":"suppress_all"}})).unwrap()
         }
         async fn send(&self) -> DispatchOutcome {
@@ -783,7 +785,7 @@ mod tests {
         let DispatchOutcome::Published(receipt) = fixture.send().await else {
             panic!("published receipt")
         };
-        assert_eq!(receipt.message.numeric().unwrap().get(), 31);
+        assert_eq!(receipt.message.local().as_numeric().unwrap().get(), 31);
         assert!(fixture.state.read().await.is_own_send(31));
         let requests = fixture.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -1191,7 +1193,7 @@ mod tests {
                 .unwrap();
             let (outcome, completion) = fixture.provider.dispatch(&prepared).await.into_parts();
             assert!(
-                matches!(&outcome, DispatchOutcome::Published(receipt) if receipt.message.numeric().unwrap().get() == 31)
+                matches!(&outcome, DispatchOutcome::Published(receipt) if receipt.message.local().as_numeric().unwrap().get() == 31)
             );
             assert_eq!(coordinator.count("done"), 0);
             assert!(!fixture.state.read().await.is_own_send(31));

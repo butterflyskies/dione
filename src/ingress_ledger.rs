@@ -15,6 +15,7 @@
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
     discord::verified_action::{LifecycleAdmissionFacts, LifecycleContext, LifecycleProvenance},
+    rate_limiter::ChannelRef,
 };
 use serenity::model::{
     Timestamp,
@@ -23,7 +24,6 @@ use serenity::model::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -32,28 +32,6 @@ const ACTIVE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const TOMBSTONE_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_MAX_ACTIVE: usize = 16_384;
 const DEFAULT_MAX_TOMBSTONES: usize = 16_384;
-
-/// Transport-agnostic channel/destination identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ChannelRef(u64);
-
-impl ChannelRef {
-    /// Creates a channel reference from its transport-independent identifier.
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Returns the transport-independent channel identifier.
-    pub fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for ChannelRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 /// SHA-256 hash of message content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,12 +587,12 @@ impl IngressLedger {
                         None => VerifyResult::Unknown,
                         Some(record) if record.channel_id == claimed_channel => {
                             VerifyResult::Admitted {
-                                channel: ChannelRef::new(record.channel_id.get()),
+                                channel: ChannelRef::new(record.channel_id.to_string()),
                             }
                         }
                         Some(record) => VerifyResult::ChannelMismatch {
-                            admitted_channel: ChannelRef::new(record.channel_id.get()),
-                            claimed_channel: ChannelRef::new(claimed_channel.get()),
+                            admitted_channel: ChannelRef::new(record.channel_id.to_string()),
+                            claimed_channel: ChannelRef::new(claimed_channel.to_string()),
                         },
                     }
                 }
@@ -831,14 +809,6 @@ mod tests {
     use proptest::prelude::*;
     use serenity::model::id::GuildId;
     use uuid::Uuid;
-
-    #[test]
-    fn channel_ref_preserves_and_displays_the_channel_id() {
-        let channel = ChannelRef::new(42);
-
-        assert_eq!(channel.get(), 42);
-        assert_eq!(channel.to_string(), "42");
-    }
 
     #[derive(Clone)]
     struct ManualClock(Arc<Mutex<Instant>>);

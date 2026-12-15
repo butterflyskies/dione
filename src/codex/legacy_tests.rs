@@ -1888,6 +1888,51 @@ async fn dispatch_public_ack_cannot_remove_resident_lease() {
 }
 
 #[tokio::test]
+async fn dispatch_trims_padded_codex_ids_at_the_tool_boundary() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = CodexEventQueue::load(
+        &path,
+        crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap();
+    let (server, binding_rx) = binding_server(&path, &queue).await;
+    let consumer = primary_consumer(&queue).await;
+    queue.enqueue(message("1", "hello")).await.unwrap();
+    let padded = format!(" {} ", consumer.as_str());
+
+    let leased = crate::mcp::dispatch::call_tool(
+        &server,
+        "next_event",
+        json!({ "consumer_id": padded, "wait_seconds": 0 }),
+    )
+    .await
+    .unwrap();
+    let token = tool_result(leased)["delivery_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::mcp::dispatch::call_tool(
+        &server,
+        "ack_event",
+        json!({ "consumer_id": padded, "delivery_token": format!("\t{token} ") }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queue.status().await.queued, 0);
+
+    dispatch_binding(&server, " thread-a\n").await.unwrap();
+    assert_eq!(
+        binding_rx.borrow().as_ref().unwrap().as_str(),
+        "thread-a",
+        "the binding stores the trimmed thread id"
+    );
+}
+
+#[tokio::test]
 async fn dispatch_public_handoff_cannot_move_live_primary_or_pending_activity() {
     let dir = TempDir::new().unwrap();
     let path = temp_path(&dir);

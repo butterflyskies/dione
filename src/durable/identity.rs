@@ -51,18 +51,9 @@ impl fmt::Display for EventId {
 #[serde(transparent)]
 pub struct ConsumerId(String);
 impl ConsumerId {
-    /// Parses an external consumer argument with historical trim semantics.
+    /// Validates exact bytes without changing their spelling.
     pub fn parse(value: &str) -> Result<Self, IdentityError> {
-        Self::from_stored(value.trim())
-    }
-    /// Validates stored bytes without changing their spelling.
-    pub fn from_stored(value: &str) -> Result<Self, IdentityError> {
-        if value.is_empty()
-            || value.len() > 128
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if !crate::core::ascii_id(value, Some(128)) {
             return Err(IdentityError {
                 kind: IdentityErrorKind::Consumer,
             });
@@ -81,7 +72,7 @@ impl fmt::Display for ConsumerId {
 }
 impl<'de> Deserialize<'de> for ConsumerId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_stored(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 impl FromStr for ConsumerId {
@@ -96,12 +87,8 @@ impl FromStr for ConsumerId {
 #[serde(transparent)]
 pub struct DeliveryToken(String);
 impl DeliveryToken {
-    /// Parses an external acknowledgement argument with historical trim semantics.
-    pub fn parse(value: &str) -> Result<Self, IdentityError> {
-        Self::from_stored(value.trim())
-    }
     /// Accepts exact bounded opaque tokens, including internal whitespace and Unicode.
-    pub fn from_stored(value: &str) -> Result<Self, IdentityError> {
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
         if value.is_empty() || value.len() > 128 || value.trim() != value {
             return Err(IdentityError {
                 kind: IdentityErrorKind::Token,
@@ -124,7 +111,7 @@ impl fmt::Display for DeliveryToken {
 }
 impl<'de> Deserialize<'de> for DeliveryToken {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_stored(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 

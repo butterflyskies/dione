@@ -3614,7 +3614,7 @@ mod tests {
         assert_eq!(
             ledger.verify(delivered.message_id, delivered.chat_id),
             crate::ingress_ledger::VerifyResult::Admitted {
-                channel: crate::ingress_ledger::ChannelRef::new(delivered.chat_id.get()),
+                channel: crate::rate_limiter::ChannelRef::new(delivered.chat_id.to_string()),
             }
         );
         assert_eq!(delivered.content, "gateway payload");

@@ -97,7 +97,7 @@ async fn opaque_and_unicode_stored_tokens_acknowledge_through_public_parser() {
         let queue = CodexEventQueue::open(&root, scope()).await.unwrap();
         queue
             .acknowledge(
-                &ConsumerId::parse(" codex-consumer-0 ").unwrap(),
+                &ConsumerId::parse("codex-consumer-0").unwrap(),
                 &DeliveryToken::parse(token).unwrap(),
             )
             .await

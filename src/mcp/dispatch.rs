@@ -1,7 +1,8 @@
 //! Tool dispatch: routes `tools/call` requests to the correct handler.
 use crate::{
-    config_store::{ConfigStore, DiscordId},
+    config_store::ConfigStore,
     discord::{
+        ids::Snowflake,
         messaging::{
             LinkPreviews, edit_message_with_embed_control, react as discord_react,
             release_held_through, rephrase_held_through, send_dm_with_evidence_and_hook_overrides,
@@ -37,6 +38,12 @@ fn parse_requester(args: &Value) -> Result<crate::queue::AccessRequester, String
         return Ok(crate::queue::AccessRequester::Slack(user));
     }
     Ok(parse_id(args, "user_id")?.user().into())
+}
+
+/// Refuses text that is not a nonzero decimal Discord snowflake.
+fn parse_snowflake(text: &str) -> Result<Snowflake, String> {
+    text.parse::<Snowflake>()
+        .map_err(|error| format!("invalid Discord ID: {error}"))
 }
 
 fn check_admin_gate(config: &crate::config::LoadedConfig) -> Result<(), String> {
@@ -275,11 +282,11 @@ pub(crate) async fn call_tool(
                 check_admin_gate(&config)?;
                 let id = parse_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
-                DiscordId::parse(&id)?;
+                parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
                 let allow_from = parse_string_array(&args, "allow_from").unwrap_or_default();
                 for af in &allow_from {
-                    DiscordId::parse(af)?;
+                    parse_snowflake(af)?;
                 }
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| {
@@ -295,7 +302,7 @@ pub(crate) async fn call_tool(
                 check_admin_gate(&config)?;
                 let id = parse_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
-                DiscordId::parse(&id)?;
+                parse_snowflake(&id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.remove_channel_entry(&id))
                     .await
@@ -308,7 +315,7 @@ pub(crate) async fn call_tool(
                 check_admin_gate(&config)?;
                 let id = parse_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
-                DiscordId::parse(&id)?;
+                parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
                 let allow_from = parse_string_array(&args, "allow_from");
                 if require_mention.is_none() && allow_from.is_none() {
@@ -316,7 +323,7 @@ pub(crate) async fn call_tool(
                 } else {
                     if let Some(ref af) = allow_from {
                         for entry in af {
-                            DiscordId::parse(entry)?;
+                            parse_snowflake(entry)?;
                         }
                     }
                     match crate::config::ConfigRuntime::new(server.state_dir().clone())
@@ -353,7 +360,7 @@ pub(crate) async fn call_tool(
                 check_admin_gate(&config)?;
                 let user_id = parse_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
-                DiscordId::parse(&user_id)?;
+                parse_snowflake(&user_id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.add_to_allow_from(&user_id))
                     .await
@@ -366,7 +373,7 @@ pub(crate) async fn call_tool(
                 check_admin_gate(&config)?;
                 let user_id = parse_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
-                DiscordId::parse(&user_id)?;
+                parse_snowflake(&user_id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.remove_from_allow_from(&user_id))
                     .await
@@ -407,10 +414,7 @@ pub(crate) async fn call_tool(
             "mute_server" => {
                 check_admin_gate(&config)?;
                 let guild_id_str = parse_str(&args, "guild_id")?;
-                DiscordId::parse(guild_id_str)?;
-                let guild_id: u64 = guild_id_str
-                    .parse()
-                    .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
+                let guild_id = parse_snowflake(guild_id_str)?.get();
                 let ttl_minutes = args
                     .get("ttl_minutes")
                     .and_then(Value::as_u64)
@@ -444,10 +448,7 @@ pub(crate) async fn call_tool(
             "unmute_server" => {
                 check_admin_gate(&config)?;
                 let guild_id_str = parse_str(&args, "guild_id")?;
-                DiscordId::parse(guild_id_str)?;
-                let guild_id: u64 = guild_id_str
-                    .parse()
-                    .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
+                let guild_id = parse_snowflake(guild_id_str)?.get();
                 let store = crate::mute_store::global()
                     .ok_or_else(|| "mute store not initialized".to_string())?;
                 match store.unmute_guild(guild_id).await {

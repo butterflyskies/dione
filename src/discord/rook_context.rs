@@ -5,10 +5,10 @@ use super::{
     rook_observation::native_supplement,
 };
 use crate::{
-    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
+    core::{ConversationRef, ModuleInstanceId, ModuleSlotId, ProviderId},
     rook::{
         ContextCapabilities, ContextDirection, ContextError, ContextErrorKind, ContextObservation,
-        ContextPage, ContextProvider, ContextQuery, ContextResponse, ConversationKey,
+        ContextPage, ContextProvider, ContextQuery, ContextResponse,
     },
 };
 use futures_util::future::BoxFuture;
@@ -47,11 +47,12 @@ impl DiscordContextProvider {
         })
     }
 
-    fn channel(&self, room: &ConversationKey) -> Result<ChannelId, ContextError> {
-        if !room.matches_source(&self.source) {
+    fn channel(&self, room: &ConversationRef) -> Result<ChannelId, ContextError> {
+        if room.module() != &self.source {
             return Err(ContextError::new(ContextErrorKind::Unsupported));
         }
-        room.numeric()
+        room.local()
+            .as_numeric()
             .map(|id| ChannelId::new(id.get()))
             .ok_or_else(|| ContextError::new(ContextErrorKind::InvalidReference))
     }
@@ -92,7 +93,8 @@ impl ContextProvider for DiscordContextProvider {
             let response = match request {
                 ContextQuery::Exact(target) => {
                     let id = target
-                        .numeric()
+                        .local()
+                        .as_numeric()
                         .ok_or_else(|| ContextError::new(ContextErrorKind::InvalidReference))?;
                     let result = queries::get_message(&ctx, channel, MessageId::new(id.get()))
                         .await
@@ -108,7 +110,8 @@ impl ContextProvider for DiscordContextProvider {
                         ContextDirection::Recent => None,
                         ContextDirection::Before(key) | ContextDirection::After(key) => {
                             Some(MessageId::new(
-                                key.numeric()
+                                key.local()
+                                    .as_numeric()
                                     .ok_or_else(|| {
                                         ContextError::new(ContextErrorKind::InvalidReference)
                                     })?
@@ -192,8 +195,8 @@ mod tests {
     use super::*;
     use crate::{
         config::{ChannelConfig, Config, LoadedConfig},
-        core::{ConversationId, ConversationRef, MessageRef},
-        rook::{MessageKey, PageLimit},
+        core::{ConversationId, MessageRef},
+        rook::PageLimit,
     };
     use serde_json::{Value, json};
     use std::sync::Mutex;
@@ -284,14 +287,14 @@ mod tests {
                 server,
             }
         }
-        fn message(&self, id: u64) -> MessageKey {
-            MessageKey::from(&MessageRef::new(
+        fn message(&self, id: u64) -> MessageRef {
+            MessageRef::new(
                 ConversationRef::new(
                     self.provider.source.clone(),
                     ConversationId::numeric(std::num::NonZeroU64::new(10).unwrap()),
                 ),
                 crate::core::MessageId::numeric(std::num::NonZeroU64::new(id).unwrap()),
-            ))
+            )
         }
     }
 
@@ -446,13 +449,13 @@ mod tests {
             ProviderId::new("discord").unwrap(),
             ModuleSlotId::new("other").unwrap(),
         );
-        let other = MessageKey::from(&MessageRef::new(
+        let other = MessageRef::new(
             ConversationRef::new(
                 other_source,
                 ConversationId::numeric(std::num::NonZeroU64::new(10).unwrap()),
             ),
             crate::core::MessageId::numeric(std::num::NonZeroU64::new(30).unwrap()),
-        ));
+        );
         assert!(matches!(
             fixture
                 .provider
@@ -462,13 +465,13 @@ mod tests {
                 .kind,
             ContextErrorKind::Unsupported
         ));
-        let opaque = MessageKey::from(&MessageRef::new(
+        let opaque = MessageRef::new(
             ConversationRef::new(
                 fixture.provider.source.clone(),
                 ConversationId::numeric(std::num::NonZeroU64::new(10).unwrap()),
             ),
             crate::core::MessageId::opaque("30").unwrap(),
-        ));
+        );
         assert!(matches!(
             fixture
                 .provider

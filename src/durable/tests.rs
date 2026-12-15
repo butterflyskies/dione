@@ -1045,11 +1045,11 @@ async fn previsibility_failure_restores_counter_and_visible_uncertainty_retains_
 #[tokio::test]
 async fn opaque_stored_token_acknowledges_exactly_and_invalid_nested_id_rejects_unchanged() {
     let dir = TempDir::new().unwrap();
-    let consumer = ConsumerId::from_stored("legacy-worker").unwrap();
+    let consumer = ConsumerId::parse("legacy-worker").unwrap();
     let mut job = entry(0, vec![WorkKey::Batch(5)]);
     job.consumer_id = Some(consumer.clone());
     job.lease = Some(Lease {
-        token: DeliveryToken::from_stored("historical token Δ").unwrap(),
+        token: DeliveryToken::parse("historical token Δ").unwrap(),
         consumer_id: Some(consumer.clone()),
         expires_at: now() + chrono::Duration::minutes(1),
     });
@@ -1195,8 +1195,8 @@ async fn subsecond_registration_and_lease_preserve_fractional_expiry() {
 #[tokio::test]
 async fn stored_ttl_renewal_is_bounded_and_handoff_only_touches_destination() {
     let dir = TempDir::new().unwrap();
-    let source = ConsumerId::from_stored("source").unwrap();
-    let destination = ConsumerId::from_stored("destination").unwrap();
+    let source = ConsumerId::parse("source").unwrap();
+    let destination = ConsumerId::parse("destination").unwrap();
     let original_expiry = now() + chrono::Duration::hours(1);
     seed(
         &dir,

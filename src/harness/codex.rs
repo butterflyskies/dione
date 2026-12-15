@@ -178,7 +178,7 @@ impl CodexAdapter {
         Ok(match name {
             "bind_codex_thread" => {
                 let binding = &self.binding;
-                let thread_id = CodexThreadId::parse(parse_str(args, "thread_id")?)
+                let thread_id = CodexThreadId::parse(parse_str(args, "thread_id")?.trim())
                     .map_err(HarnessError::source)?;
                 self.controller
                     .bind_live_thread_and_publish(Some(thread_id.clone()), binding)
@@ -193,7 +193,7 @@ impl CodexAdapter {
             }
             "next_event" => {
                 let queue = &self.queue;
-                let consumer_id = ConsumerId::parse(parse_str(args, "consumer_id")?)
+                let consumer_id = ConsumerId::parse(parse_str(args, "consumer_id")?.trim())
                     .map_err(HarnessError::source)?;
                 let wait = wait_duration(args.get("wait_seconds").and_then(Value::as_u64));
                 let lease = lease_duration(args.get("lease_seconds").and_then(Value::as_u64));
@@ -213,9 +213,9 @@ impl CodexAdapter {
             }
             "ack_event" => {
                 let queue = &self.queue;
-                let consumer_id = ConsumerId::parse(parse_str(args, "consumer_id")?)
+                let consumer_id = ConsumerId::parse(parse_str(args, "consumer_id")?.trim())
                     .map_err(HarnessError::source)?;
-                let raw_token = parse_str(args, "delivery_token")?;
+                let raw_token = parse_str(args, "delivery_token")?.trim();
                 let token = DeliveryToken::parse(raw_token).map_err(HarnessError::source)?;
                 queue
                     .acknowledge(&consumer_id, &token)
@@ -262,9 +262,9 @@ impl CodexAdapter {
             }
             "handoff_event_consumer" => {
                 let queue = &self.queue;
-                let from = ConsumerId::parse(parse_str(args, "from_consumer_id")?)
+                let from = ConsumerId::parse(parse_str(args, "from_consumer_id")?.trim())
                     .map_err(HarnessError::source)?;
-                let to = ConsumerId::parse(parse_str(args, "to_consumer_id")?)
+                let to = ConsumerId::parse(parse_str(args, "to_consumer_id")?.trim())
                     .map_err(HarnessError::source)?;
                 let move_pending = args
                     .get("move_pending")
@@ -283,7 +283,7 @@ impl CodexAdapter {
             }
             "claim_event_consumer" => {
                 let queue = &self.queue;
-                let consumer_id = ConsumerId::parse(parse_str(args, "consumer_id")?)
+                let consumer_id = ConsumerId::parse(parse_str(args, "consumer_id")?.trim())
                     .map_err(HarnessError::source)?;
                 let claim_orphaned = args
                     .get("claim_orphaned")

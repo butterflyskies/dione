@@ -1,6 +1,7 @@
 //! One durable text-publication slot per recipient and source occurrence.
 
-use super::{ActorKey, ConversationKey, EventKey, MessageKey};
+use super::EventKey;
+use crate::core::{ActorRef, ConversationRef, MessageRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, future::Future, pin::Pin};
@@ -46,13 +47,13 @@ impl From<IdempotencyKey> for String {
 )]
 pub enum PublicationTarget {
     /// Send a new message into the verified room.
-    Room(ConversationKey),
+    Room(ConversationRef),
     /// Reply to this exact message regardless of legacy reply-mode settings.
-    Reply(MessageKey),
+    Reply(MessageRef),
 }
 impl PublicationTarget {
     /// The source-qualified room containing the target.
-    pub fn room(&self) -> &ConversationKey {
+    pub fn room(&self) -> &ConversationRef {
         match self {
             Self::Room(room) => room,
             Self::Reply(message) => message.conversation(),
@@ -70,7 +71,7 @@ pub enum MentionPolicy {
     /// Permit only the named users and the separately selected reply-author ping.
     ExplicitUsers {
         /// At most 100 distinct actors from the destination module.
-        users: Vec<ActorKey>,
+        users: Vec<ActorRef>,
         /// Whether replying may notify the author of the exact target.
         reply_author: bool,
     },
@@ -158,11 +159,6 @@ impl CanonicalPublication {
     }
     pub(super) fn validate(&self) -> Result<(), PublicationError> {
         let invalid = || PublicationError::new(PublicationErrorKind::InvalidRequest);
-        self.event.validate().map_err(|_| invalid())?;
-        self.target.room().validate().map_err(|_| invalid())?;
-        if let PublicationTarget::Reply(message) = &self.target {
-            message.validate().map_err(|_| invalid())?;
-        }
         if self.version != 1
             || self.text.is_empty()
             || self.text.len() > 32_768
@@ -177,9 +173,9 @@ impl CanonicalPublication {
             && (users.len() > 100
                 || users.iter().collect::<BTreeSet<_>>().len() != users.len()
                 || (*reply_author && !matches!(self.target, PublicationTarget::Reply(_)))
-                || users.iter().any(|actor| {
-                    actor.validate().is_err() || !actor.same_source(self.target.room())
-                }))
+                || users
+                    .iter()
+                    .any(|actor| actor.module() != self.target.room().module()))
         {
             return Err(invalid());
         }
@@ -276,12 +272,11 @@ impl PreparedPublication {
 #[serde(deny_unknown_fields)]
 pub struct PublicationReceipt {
     /// Exact source-qualified message created by this operation.
-    pub message: MessageKey,
+    pub message: MessageRef,
 }
 impl PublicationReceipt {
     pub(super) fn valid_for(&self, request: &CanonicalPublication) -> bool {
-        self.message.validate().is_ok()
-            && self.message.conversation() == request.target.room()
+        self.message.conversation() == request.target.room()
             && serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= MAX_RECEIPT_BYTES)
     }
 }

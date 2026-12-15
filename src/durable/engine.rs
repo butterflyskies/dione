@@ -593,7 +593,7 @@ pub(super) fn register<P, K>(
         &mut state.next_consumer_generation,
         AllocationKind::Consumer,
     )?;
-    let id = ConsumerId::from_stored(&format!("{}{generation}", options.consumer_prefix))
+    let id = ConsumerId::parse(&format!("{}{generation}", options.consumer_prefix))
         .map_err(|cause| error(QueueErrorKind::Identity(cause)))?;
     if state.consumers.iter().any(|consumer| consumer.id == id)
         || state.entries.iter().any(|entry| {

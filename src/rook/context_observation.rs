@@ -1,8 +1,7 @@
 //! Authoritative context reads without a fabricated gateway occurrence.
 
-use super::observation::{
-    ActorKey, ContextFields, MessageKey, NativeSupplement, ObservationError, WorkspaceKey,
-};
+use super::observation::{ContextFields, NativeSupplement, ObservationError};
+use crate::core::{ActorRef, MessageRef, WorkspaceRef};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextObservation {
-    reference: MessageKey,
+    reference: MessageRef,
     context: ContextFields,
     native: Option<NativeSupplement>,
 }
@@ -21,7 +20,7 @@ pub struct ContextObservation {
 impl ContextObservation {
     pub(crate) fn capture(value: &crate::core::context::ContextObservation) -> Self {
         Self {
-            reference: value.reference().into(),
+            reference: value.reference().clone(),
             context: ContextFields::capture(value),
             native: None,
         }
@@ -41,17 +40,17 @@ impl ContextObservation {
     }
 
     /// Returns the exact source-qualified message reference.
-    pub fn reference(&self) -> &MessageKey {
+    pub fn reference(&self) -> &MessageRef {
         &self.reference
     }
 
     /// Returns the authoritative raw sender of the observed message.
-    pub fn sender(&self) -> &ActorKey {
+    pub fn sender(&self) -> &ActorRef {
         self.context.sender()
     }
 
     /// Returns the observed workspace when the provider supplies it.
-    pub fn workspace(&self) -> Option<&WorkspaceKey> {
+    pub fn workspace(&self) -> Option<&WorkspaceRef> {
         self.context.workspace()
     }
 
@@ -88,7 +87,7 @@ impl ContextObservation {
 #[derive(Deserialize)]
 #[serde(remote = "ContextObservation", deny_unknown_fields)]
 struct ContextObservationWire {
-    reference: MessageKey,
+    reference: MessageRef,
     context: ContextFields,
     native: Option<NativeSupplement>,
 }
@@ -164,10 +163,7 @@ mod tests {
         assert_eq!(restored, observation);
         assert_eq!(restored.content(), original.content());
         assert_eq!(restored.created_at(), *original.created_at());
-        assert_eq!(
-            restored.reference(),
-            &MessageKey::from(original.reference())
-        );
+        assert_eq!(restored.reference(), original.reference());
     }
 
     #[test]

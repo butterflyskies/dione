@@ -3,9 +3,10 @@
 use super::{
     context_observation::ContextObservation,
     model::{AccessDecision, AuthenticatedRecipient, AuthorizationRevision, OwnerError},
-    observation::{ConversationKey, EventKey, MessageKey, ObservationError, RetainedObservation},
+    observation::{EventKey, ObservationError, RetainedObservation},
     owner::RookHandle,
 };
+use crate::core::{ConversationRef, MessageRef};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{collections::BTreeSet, error::Error, sync::Arc, time::Duration};
@@ -102,9 +103,9 @@ pub enum ContextDirection {
     /// Most recent messages visible in the permitted conversation.
     Recent,
     /// Messages older than this exact source-qualified anchor.
-    Before(MessageKey),
+    Before(MessageRef),
     /// Messages newer than this exact source-qualified anchor.
-    After(MessageKey),
+    After(MessageRef),
 }
 /// Validated request size, bounded independently of the provider implementation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -138,11 +139,11 @@ impl<'de> Deserialize<'de> for PageLimit {
 )]
 pub enum ContextQuery {
     /// Fetch the current authoritative original by exact ID.
-    Exact(MessageKey),
+    Exact(MessageRef),
     /// Fetch a bounded page in one direction.
     History {
         /// Source-qualified authorized room or thread.
-        room: ConversationKey,
+        room: ConversationRef,
         /// Exclusive pagination direction and optional requested anchor.
         direction: ContextDirection,
         /// Maximum returned records.
@@ -151,28 +152,22 @@ pub enum ContextQuery {
 }
 impl ContextQuery {
     /// The single conversation whose current access this query requires.
-    pub fn room(&self) -> &ConversationKey {
+    pub fn room(&self) -> &ConversationRef {
         match self {
             Self::Exact(target) => target.conversation(),
             Self::History { room, .. } => room,
         }
     }
-    /// Validate coordinates and prevent cross-conversation cursor substitution.
+    /// Prevent cross-conversation cursor substitution.
     pub fn validate(&self) -> Result<(), ContextError> {
-        self.room().validate()?;
-        match self {
-            Self::Exact(target) => target.validate()?,
-            Self::History {
-                room, direction, ..
-            } => match direction {
-                ContextDirection::Recent => (),
-                ContextDirection::Before(anchor) | ContextDirection::After(anchor) => {
-                    anchor.validate()?;
-                    if anchor.conversation() != room {
-                        return Err(ContextError::new(ContextErrorKind::InvalidReference));
-                    }
-                }
-            },
+        if let Self::History {
+            room,
+            direction: ContextDirection::Before(anchor) | ContextDirection::After(anchor),
+            ..
+        } = self
+            && anchor.conversation() != room
+        {
+            return Err(ContextError::new(ContextErrorKind::InvalidReference));
         }
         Ok(())
     }
@@ -192,8 +187,8 @@ pub struct ContextPage {
     query: ContextQuery,
     messages: Vec<ContextObservation>,
     count: usize,
-    oldest: Option<MessageKey>,
-    newest: Option<MessageKey>,
+    oldest: Option<MessageRef>,
+    newest: Option<MessageRef>,
     has_more_hint: bool,
 }
 impl ContextPage {
@@ -240,11 +235,11 @@ impl ContextPage {
         self.count
     }
     /// First observed message, if the page is nonempty.
-    pub fn oldest(&self) -> Option<&MessageKey> {
+    pub fn oldest(&self) -> Option<&MessageRef> {
         self.oldest.as_ref()
     }
     /// Last observed message, if the page is nonempty.
-    pub fn newest(&self) -> Option<&MessageKey> {
+    pub fn newest(&self) -> Option<&MessageRef> {
         self.newest.as_ref()
     }
     /// Provider pagination hint, not a guarantee that another page exists.

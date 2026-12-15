@@ -308,8 +308,8 @@ fn verify_message_target_with_alert(
         } => {
             tracing::warn!(
                 message_id = message_id.get(),
-                admitted_channel = admitted_channel.get(),
-                claimed_channel = claimed_channel.get(),
+                admitted_channel = %admitted_channel,
+                claimed_channel = %claimed_channel,
                 operation = %operation,
                 "egress: message_id channel mismatch"
             );
@@ -4478,12 +4478,12 @@ mod tests {
             ledger.take_observed_verifications(),
             vec![
                 crate::ingress_ledger::VerifyResult::Admitted {
-                    channel: crate::ingress_ledger::ChannelRef::new(42),
+                    channel: crate::rate_limiter::ChannelRef::new("42"),
                 },
                 crate::ingress_ledger::VerifyResult::Unknown,
                 crate::ingress_ledger::VerifyResult::ChannelMismatch {
-                    admitted_channel: crate::ingress_ledger::ChannelRef::new(41),
-                    claimed_channel: crate::ingress_ledger::ChannelRef::new(42),
+                    admitted_channel: crate::rate_limiter::ChannelRef::new("41"),
+                    claimed_channel: crate::rate_limiter::ChannelRef::new("42"),
                 },
             ]
         );

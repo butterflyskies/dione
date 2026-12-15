@@ -13,4 +13,4 @@ pub use identity::{
 pub(crate) mod delivery;
 pub(crate) mod events;
 
-pub(crate) use identity::LocalIdentityRef;
+pub(crate) use identity::{LocalIdentityRef, ascii_id, canonical_uuid};

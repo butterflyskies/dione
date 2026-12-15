@@ -470,7 +470,7 @@ mod tests {
 
     #[test]
     fn target_operation_spellings_and_mismatch_fields_are_literal() {
-        use crate::{discord::messaging::TargetOperation, ingress_ledger::ChannelRef};
+        use crate::{discord::messaging::TargetOperation, rate_limiter::ChannelRef};
         for (operation, spelling) in [
             (TargetOperation::ReplyTo, "reply_to"),
             (TargetOperation::React, "react"),
@@ -482,8 +482,8 @@ mod tests {
         ] {
             let rendered = target_error(TargetError::ChannelMismatch {
                 message: MessageId::new(7),
-                admitted: ChannelRef::new(42),
-                claimed: ChannelRef::new(43),
+                admitted: ChannelRef::new("42"),
+                claimed: ChannelRef::new("43"),
                 operation,
             });
             assert_eq!(
