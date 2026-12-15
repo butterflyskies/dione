@@ -37,7 +37,9 @@ if ! python3 -c 'import sys; print(sys.version); sys.exit(0 if sys.version_info 
   exit 1
 fi
 
-EVENT_NAME=pull_request PR_BASE=$base_commit PR_BASE_REF=main PR_HEAD=$head_commit \
+# Release hygiene applies main's release rules only to PRs into main; strip a
+# remote prefix such as `origin/` to name the target branch.
+EVENT_NAME=pull_request PR_BASE=$base_commit PR_BASE_REF=${base_ref#*/} PR_HEAD=$head_commit \
   sh .forgejo/scripts/release-hygiene.sh
 
 cargo fmt --all -- --check
