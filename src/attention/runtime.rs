@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     attention::delivery::AttentionGuardFailure as Failure,
-    config::{attention_effect_guard, load_config, subscribe_generation},
+    config::{attention_effect_guard, load_config, subscribe_config},
     discord::{
         events::{MessageTargeting, NotificationEvent},
         messaging::{self, MessagingCtx},
@@ -516,7 +516,7 @@ impl AttentionRuntime {
     /// Evaluates authorized work, rejecting stale configuration and preserving ordinary fallback.
     pub async fn evaluate(self: Arc<Self>, work: JudgmentWork) -> DecisionRecord {
         let mut record = work.record;
-        let mut changes = subscribe_generation();
+        let mut changes = subscribe_config();
         if work.cancel.is_cancelled() || !self.export_current(&record) {
             record.actual = Admission::Ordinary;
             return record;

@@ -8,8 +8,5 @@ fn main() {
         binding: loop {},
         provider: loop {},
         provenance: loop {},
-        policy_generation: loop {},
-        policy_fingerprint: loop {},
-        admitted_at: loop {},
     };
 }

@@ -14,7 +14,6 @@ use crate::{
     teams::ConversationId,
     timestamp::Timestamp,
 };
-use arc_swap::ArcSwap;
 use camino::{Utf8Path, Utf8PathBuf};
 use regex::RegexSet;
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -29,6 +28,7 @@ use std::{
     },
 };
 use thiserror::Error;
+use tokio::sync::watch;
 
 /// Default maximum size of one GAIE attachment (25 MiB).
 pub const DEFAULT_ARCHIVE_MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
@@ -1911,40 +1911,41 @@ pub fn config_path(state_dir: &Utf8Path) -> Utf8PathBuf {
         .unwrap_or_else(|| state_dir.join("config.toml"))
 }
 
-static LAST_VALID_CONFIG: std::sync::LazyLock<ArcSwap<LoadedConfig>> =
+/// The last valid published config. Holds generation-0 defaults until the first publication, and
+/// wakes subscribers on every publication.
+static CONFIG: std::sync::LazyLock<watch::Sender<Arc<LoadedConfig>>> =
     std::sync::LazyLock::new(|| {
-        ArcSwap::from_pointee(LoadedConfig::from_raw_with_generation(Config::default(), 0))
+        watch::channel(Arc::new(LoadedConfig::from_raw_with_generation(
+            Config::default(),
+            0,
+        )))
+        .0
     });
 
-static CONFIG_GENERATION: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
-
-/// Observe actual published configuration changes without polling or a second reader.
-pub(crate) fn subscribe_generation() -> tokio::sync::watch::Receiver<u64> {
-    CONFIG_GENERATION.subscribe()
+/// Observe published configuration changes without polling or a second reader.
+pub(crate) fn subscribe_config() -> watch::Receiver<Arc<LoadedConfig>> {
+    CONFIG.subscribe()
 }
 
 #[cfg(test)]
 fn build_and_store_raw_config(
     raw: Config,
     counter: &AtomicU64,
-    cache: &ArcSwap<LoadedConfig>,
+    cache: &watch::Sender<Arc<LoadedConfig>>,
 ) -> Result<LoadedConfig, ConfigGenerationError> {
     let loaded = compose_candidate(raw, Vec::new(), counter)?;
-    cache.store(Arc::new(loaded.clone()));
+    cache.send_replace(Arc::new(loaded.clone()));
     Ok(loaded)
 }
 
-/// Returns the current config from the in-memory cache.
+/// Returns the current config from the published cell without cloning the
+/// inner config. Callers that need ownership can `Arc::clone()`.
 ///
-/// Returns an `Arc<LoadedConfig>` loaded from the ArcSwap without cloning
-/// the inner config. Callers that need ownership can `Arc::clone()`.
-///
-/// If the cache has not been populated by [`reload_config`] yet, returns
+/// If nothing has been published by [`reload_config`] yet, returns
 /// defaults. In practice, `reload_config` is called at startup before any
 /// reader.
 pub fn load_config(_state_dir: &Utf8Path) -> Arc<LoadedConfig> {
-    LAST_VALID_CONFIG.load_full()
+    CONFIG.borrow().clone()
 }
 
 // ── Durability: last-known-good and bounded quarantine ───────────────────────
@@ -2334,7 +2335,7 @@ fn persist_canonical(config_path: &Utf8Path, bytes: &[u8]) -> std::io::Result<Pe
 /// generations publish in the order they are allocated (monotonic).
 ///
 /// Runtime values are cheap handles: the published snapshot
-/// (`LAST_VALID_CONFIG`), the generation counter, and the mutation writer lock
+/// (`CONFIG`), the generation counter, and the mutation writer lock
 /// are all process-scoped, because the resource they guard — one config file
 /// feeding one process-wide snapshot — is process-scoped.
 pub struct ConfigRuntime {
@@ -2447,7 +2448,7 @@ impl ConfigRuntime {
             Ok(Ok(result)) => result,
             Ok(Err(e)) | Err(e) => {
                 tracing::error!(error = %e, "config reload task failed to run");
-                let cached = (**LAST_VALID_CONFIG.load()).clone();
+                let cached = (**CONFIG.borrow()).clone();
                 (
                     cached,
                     Some(format!("config reload task failed to run: {e}")),
@@ -2482,7 +2483,7 @@ impl ConfigRuntime {
                 Some(result) => result,
                 None => {
                     let error_msg = format!("config parse error: {e}");
-                    let cached = (**LAST_VALID_CONFIG.load()).clone();
+                    let cached = (**CONFIG.borrow()).clone();
                     tracing::warn!(
                         path = %config_path,
                         error = %e,
@@ -2627,7 +2628,7 @@ impl ConfigRuntime {
                 // installing that would silently disable the whole gate. Keep
                 // the last valid config instead, matching the fallback used for
                 // a corrupt `config.toml`.
-                let cached = (**LAST_VALID_CONFIG.load()).clone();
+                let cached = (**CONFIG.borrow()).clone();
                 return (cached, Some(config_error.unwrap_or(e)));
             }
         };
@@ -2635,13 +2636,12 @@ impl ConfigRuntime {
         let loaded = match compose_candidate(raw, sidecar_entries, &NEXT_CONFIG_GENERATION) {
             Ok(loaded) => loaded,
             Err(error) => {
-                let cached = (**LAST_VALID_CONFIG.load()).clone();
+                let cached = (**CONFIG.borrow()).clone();
                 tracing::error!(%error, "failed to allocate configuration generation");
                 return (cached, Some(error.to_string()));
             }
         };
-        LAST_VALID_CONFIG.store(Arc::new(loaded.clone()));
-        CONFIG_GENERATION.send_replace(loaded.generation());
+        CONFIG.send_replace(Arc::new(loaded.clone()));
         if let Some(snapshot) = promote {
             promote_lkg_or_warn(
                 config_path,
@@ -2753,8 +2753,7 @@ impl ConfigRuntime {
                 // Rename already applied. Publish the validated bytes even
                 // when parent fsync failed so disk and live policy agree.
                 let generation = loaded.generation();
-                LAST_VALID_CONFIG.store(Arc::new(loaded));
-                CONFIG_GENERATION.send_replace(generation);
+                CONFIG.send_replace(Arc::new(loaded));
                 let durability = match persisted.durability_error {
                     None => ConfigDurability::Durable,
                     Some(error) => {
@@ -3191,15 +3190,15 @@ mod tests {
     #[test]
     fn generation_exhaustion_preserves_the_exact_published_snapshot() {
         let prior = LoadedConfig::from_raw_with_generation(Config::default(), 77);
-        let cache = ArcSwap::from_pointee(prior);
-        let before = cache.load_full();
+        let (cache, _) = watch::channel(Arc::new(prior));
+        let before = cache.borrow().clone();
         let counter = AtomicU64::new(u64::MAX);
 
         assert!(matches!(
             build_and_store_raw_config(Config::default(), &counter, &cache),
             Err(ConfigGenerationError)
         ));
-        let after = cache.load_full();
+        let after = cache.borrow().clone();
         assert!(Arc::ptr_eq(&before, &after));
         assert_eq!(after.generation(), 77);
     }
@@ -3496,7 +3495,7 @@ mod tests {
     /// document alone — no sidecar merge — and published it directly, so the
     /// snapshot immediately after any tool mutation was missing every sidecar
     /// contradictionary entry until the file watcher re-merged it seconds
-    /// later. This test reads the published ArcSwap synchronously after
+    /// later. This test reads the published config synchronously after
     /// `mutate` returns, with NO watcher running; on the old code the
     /// `sidecar-only` gate entry below is absent from the published snapshot.
     #[test]

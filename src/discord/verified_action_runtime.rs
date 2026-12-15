@@ -13,12 +13,10 @@ use crate::{
     pluralkit::{PkResolveError, PkResolver, VerifiedPkFacts},
     state::{State, observe_webhook_creator},
 };
-use chrono::Utc;
 use serenity::{
     http::Http,
     model::{channel::Message, event::MessageUpdateEvent},
 };
-use sha2::{Digest as _, Sha256};
 use std::{collections::HashSet, num::NonZeroU64, time::Duration};
 use uuid::Uuid;
 
@@ -233,64 +231,13 @@ pub(crate) fn fresh_policy_snapshot(
     let restriction_intended = policy.has_identity_filter()
         || policy.allow_from.iter().any(|id| *id == 0)
         || policy.raw_had_identity_entries();
-    let fingerprint = policy_fingerprint(
-        gate_channel_id,
-        restriction_intended,
-        &allowed_discord_users,
-        &allowed_systems,
-        &allowed_members,
-    );
 
     Some(FreshPolicySnapshot::from_parts(
         restriction_intended,
         allowed_discord_users,
         allowed_systems,
         allowed_members,
-        config.generation(),
-        fingerprint,
-        Utc::now(),
     ))
-}
-
-fn policy_fingerprint(
-    gate_channel_id: u64,
-    restriction_intended: bool,
-    users: &HashSet<serenity::model::id::UserId>,
-    systems: &HashSet<Uuid>,
-    members: &HashSet<Uuid>,
-) -> [u8; 32] {
-    let mut users = users.iter().map(|id| id.get()).collect::<Vec<_>>();
-    users.sort_unstable();
-    let mut systems = systems
-        .iter()
-        .map(Uuid::as_bytes)
-        .copied()
-        .collect::<Vec<_>>();
-    systems.sort_unstable();
-    let mut members = members
-        .iter()
-        .map(Uuid::as_bytes)
-        .copied()
-        .collect::<Vec<_>>();
-    members.sort_unstable();
-
-    let mut digest = Sha256::new();
-    digest.update(b"dione-verified-action-policy-v1\0");
-    digest.update(gate_channel_id.to_be_bytes());
-    digest.update([u8::from(restriction_intended)]);
-    for user in users {
-        digest.update(b"u");
-        digest.update(user.to_be_bytes());
-    }
-    for system in systems {
-        digest.update(b"s");
-        digest.update(system);
-    }
-    for member in members {
-        digest.update(b"m");
-        digest.update(member);
-    }
-    digest.finalize().into()
 }
 
 /// Runtime owner of the fixed PluralKit fact source and typestate transition.
@@ -490,15 +437,7 @@ mod tests {
     }
 
     fn app_only_policy(restricted: bool) -> FreshPolicySnapshot {
-        FreshPolicySnapshot::from_parts(
-            restricted,
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            7,
-            [9; 32],
-            Utc::now(),
-        )
+        FreshPolicySnapshot::from_parts(restricted, HashSet::new(), HashSet::new(), HashSet::new())
     }
 
     #[tokio::test]
@@ -830,21 +769,5 @@ mod tests {
                 ));
             }
         }
-    }
-
-    #[test]
-    fn fingerprint_is_stable_across_selector_order_but_generation_advances() {
-        let channel = |users: &[&str]| crate::config::ChannelConfig {
-            id: "20".into(),
-            require_mention: false,
-            allow_from: users.iter().map(|id| (*id).to_owned()).collect(),
-            ..Default::default()
-        };
-        let first_config = config_with_channel(channel(&["8", "7"]));
-        let second_config = config_with_channel(channel(&["7", "8"]));
-        let first = fresh_policy_snapshot(&first_config, 20).expect("policy");
-        let second = fresh_policy_snapshot(&second_config, 20).expect("policy");
-        assert_eq!(first.fingerprint_bytes(), second.fingerprint_bytes());
-        assert!(second_config.generation() > first_config.generation());
     }
 }

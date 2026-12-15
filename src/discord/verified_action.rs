@@ -4,7 +4,6 @@
 //! verification and resolution live in the sibling adapter module; handlers
 //! consume these linear actions without reconstructing their proof fields.
 
-use chrono::{DateTime, Utc};
 use serenity::model::{
     channel::Message,
     id::{ChannelId, GuildId, MessageId, UserId, WebhookId},
@@ -404,30 +403,6 @@ impl PrincipalResolver {
     }
 }
 
-/// A monotonic policy generation attached to one fresh snapshot.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PolicyGeneration(u64);
-
-impl PolicyGeneration {
-    /// Returns the generation value.
-    #[cfg(test)]
-    pub(crate) fn get(&self) -> u64 {
-        self.0
-    }
-}
-
-/// A stable fingerprint of the policy inputs used for admission.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PolicyFingerprint([u8; 32]);
-
-impl PolicyFingerprint {
-    /// Returns the fingerprint bytes.
-    #[cfg(test)]
-    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
 /// The identity-relevant part of one freshly derived policy snapshot.
 #[derive(Debug)]
 pub(crate) struct FreshPolicySnapshot {
@@ -435,9 +410,6 @@ pub(crate) struct FreshPolicySnapshot {
     allowed_discord_users: HashSet<UserId>,
     allowed_systems: HashSet<Uuid>,
     allowed_members: HashSet<Uuid>,
-    generation: PolicyGeneration,
-    fingerprint: PolicyFingerprint,
-    evaluated_at: DateTime<Utc>,
 }
 
 impl FreshPolicySnapshot {
@@ -446,18 +418,12 @@ impl FreshPolicySnapshot {
         allowed_discord_users: HashSet<UserId>,
         allowed_systems: HashSet<Uuid>,
         allowed_members: HashSet<Uuid>,
-        generation: u64,
-        fingerprint: [u8; 32],
-        evaluated_at: DateTime<Utc>,
     ) -> Self {
         Self {
             restriction_intended,
             allowed_discord_users,
             allowed_systems,
             allowed_members,
-            generation: PolicyGeneration(generation),
-            fingerprint: PolicyFingerprint(fingerprint),
-            evaluated_at,
         }
     }
 
@@ -471,11 +437,6 @@ impl FreshPolicySnapshot {
     #[cfg(test)]
     pub(super) fn restriction_intended(&self) -> bool {
         self.restriction_intended
-    }
-
-    #[cfg(test)]
-    pub(super) fn fingerprint_bytes(&self) -> &[u8; 32] {
-        self.fingerprint.as_bytes()
     }
 
     fn admits(&self, principal: &RepresentedPrincipal) -> bool {
@@ -534,9 +495,6 @@ impl VerifiedActionGate {
             binding,
             provider: transport.provider,
             provenance,
-            policy_generation: fresh_policy.generation,
-            policy_fingerprint: fresh_policy.fingerprint,
-            admitted_at: fresh_policy.evaluated_at,
         })
     }
 }
@@ -599,9 +557,6 @@ pub(crate) struct AdmissionFacts {
     binding: EventBinding,
     provider: TransportProvider,
     provenance: AdmissionProvenance,
-    policy_generation: PolicyGeneration,
-    policy_fingerprint: PolicyFingerprint,
-    admitted_at: DateTime<Utc>,
 }
 
 impl AdmissionFacts {
@@ -622,18 +577,6 @@ impl AdmissionFacts {
         AdmissionProvenanceRef {
             provenance: &self.provenance,
         }
-    }
-
-    /// Returns the policy generation used by the allowing gate.
-    #[cfg(test)]
-    pub(crate) fn policy_generation(&self) -> &PolicyGeneration {
-        &self.policy_generation
-    }
-
-    /// Returns the policy fingerprint used by the allowing gate.
-    #[cfg(test)]
-    pub(crate) fn policy_fingerprint(&self) -> &PolicyFingerprint {
-        &self.policy_fingerprint
     }
 
     /// Consumes gate admission into durable lifecycle facts, not a reusable proof.
@@ -660,9 +603,6 @@ impl AdmissionFacts {
             webhook_id: self.binding.webhook_id,
             provider: self.provider,
             provenance,
-            policy_generation: self.policy_generation.0,
-            policy_fingerprint: self.policy_fingerprint.0,
-            admitted_at: self.admitted_at,
         }
     }
 }
@@ -695,21 +635,6 @@ pub(crate) struct LifecycleAdmissionFacts {
     webhook_id: WebhookId,
     provider: TransportProvider,
     provenance: LifecycleProvenance,
-    // Retained as durable admission audit metadata even though current lifecycle
-    // decisions do not branch on it. `allow` rather than `expect`: fulfillment is
-    // toolchain/context dependent (see `DiscordTransportVerifier::private`).
-    #[allow(dead_code)]
-    policy_generation: u64,
-    // Retained as durable admission audit metadata even though current lifecycle
-    // decisions do not branch on it. `allow` rather than `expect`: fulfillment is
-    // toolchain/context dependent (see `DiscordTransportVerifier::private`).
-    #[allow(dead_code)]
-    policy_fingerprint: [u8; 32],
-    // Retained as durable admission audit metadata even though current lifecycle
-    // decisions do not branch on it. `allow` rather than `expect`: fulfillment is
-    // toolchain/context dependent (see `DiscordTransportVerifier::private`).
-    #[allow(dead_code)]
-    admitted_at: DateTime<Utc>,
 }
 
 impl LifecycleAdmissionFacts {
@@ -771,9 +696,6 @@ pub(crate) fn test_lifecycle_facts(
         webhook_id,
         provider: TransportProvider::PluralKit,
         provenance,
-        policy_generation: 7,
-        policy_fingerprint: [7; 32],
-        admitted_at: Utc::now(),
     }
 }
 
@@ -793,9 +715,6 @@ pub(super) fn test_admission_facts(
         },
         provider: TransportProvider::PluralKit,
         provenance: AdmissionProvenance::AppOnly,
-        policy_generation: PolicyGeneration(1),
-        policy_fingerprint: PolicyFingerprint([1; 32]),
-        admitted_at: Utc::now(),
     }
 }
 
@@ -838,9 +757,6 @@ mod tests {
             allowed_discord_users: allowed_user.into_iter().collect(),
             allowed_systems: HashSet::new(),
             allowed_members: HashSet::new(),
-            generation: PolicyGeneration(7),
-            fingerprint: PolicyFingerprint([9; 32]),
-            evaluated_at: Utc::now(),
         }
     }
 
@@ -921,8 +837,6 @@ mod tests {
                 .map(RepresentedPrincipal::discord_user_id),
             Some(represented_user)
         );
-        assert_eq!(facts.policy_generation().get(), 7);
-        assert_eq!(facts.policy_fingerprint().as_bytes(), &[9; 32]);
     }
 
     #[test]
@@ -984,9 +898,6 @@ mod tests {
                 allowed_discord_users: HashSet::new(),
                 allowed_systems,
                 allowed_members,
-                generation: PolicyGeneration(8),
-                fingerprint: PolicyFingerprint([8; 32]),
-                evaluated_at: Utc::now(),
             };
             assert!(matches!(
                 VerifiedActionGate::evaluate(action, policy),
@@ -1008,9 +919,6 @@ mod tests {
             allowed_discord_users: HashSet::new(),
             allowed_systems: HashSet::from([Uuid::new_v4()]),
             allowed_members: HashSet::from([Uuid::new_v4()]),
-            generation: PolicyGeneration(9),
-            fingerprint: PolicyFingerprint([9; 32]),
-            evaluated_at: Utc::now(),
         };
         assert!(matches!(
             VerifiedActionGate::evaluate(action, policy),

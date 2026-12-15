@@ -380,7 +380,7 @@ async fn run_with_input(
         const PRUNE_INTERVAL: u64 = 100;
         let mut admissions = crate::attention::admission::AdmissionController::default();
         let mut evaluations = tokio::task::JoinSet::new();
-        let mut attention_config = crate::config::subscribe_generation();
+        let mut attention_config = crate::config::subscribe_config();
         let mut maintenance = tokio::task::JoinSet::new();
         let mut notices = tokio::task::JoinSet::new();
         let mut attention_tick = tokio::time::interval(Duration::from_secs(1));
