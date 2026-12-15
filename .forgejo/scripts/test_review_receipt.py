@@ -45,9 +45,23 @@ def pr() -> PullRequest:
         "state": "open",
         "head": {"sha": HEAD},
         "base": {"sha": BASE, "ref": "main"},
+        # Forgejo's API returns this beside `base`; the receipt pins it (#1038).
+        "merge_base": BASE,  # type: ignore[typeddict-unknown-key]
         "user": {"login": "author"},
         "html_url": "https://forgejo.example/pr/1",
     }
+
+
+MAIN_TIP = "d" * 40
+
+
+def api_pr() -> dict[str, object]:
+    """The PR as Forgejo's API returns it: `base.sha` is main's current tip and
+    `merge_base` is where the PR branched, which is what a receipt pins."""
+    value = review_receipt.object_fields(pr(), "fixture")
+    value["base"] = {"sha": MAIN_TIP, "ref": "main"}
+    value["merge_base"] = BASE
+    return value
 
 
 def receipt(head: str = HEAD, base: str = BASE) -> str:
@@ -809,7 +823,7 @@ class ReceiptTests(unittest.TestCase):
                     return [], 1
                 if path == "repos/lacuna/dione/pulls/1":
                     changed = pr()
-                    changed["base"]["sha"] = "c" * 40
+                    changed["merge_base"] = "c" * 40  # type: ignore[typeddict-unknown-key]
                     return changed
                 if path == f"repos/lacuna/dione/statuses/{HEAD}":
                     if payload is None:
@@ -874,19 +888,39 @@ class ReceiptTests(unittest.TestCase):
                 check.assert_not_called()
 
 
+    def test_receipt_survives_main_advancing_but_not_a_new_merge_base(self) -> None:
+        # #1038: main moving on does not touch what was reviewed. The receipt
+        # pins the PR's merge base, so it stays valid until the PR itself is
+        # rebased or gains a new head.
+        posted: list[StatusPayload] = []
+        self.assertEqual(0, check_with([api_pr()] * 3, [[review()]] * 3, posted))
+        self.assertEqual(["pending", "success"], [item["state"] for item in posted])
+
+        rebased = api_pr()
+        rebased["merge_base"] = MAIN_TIP
+        posted = []
+        self.assertEqual(0, check_with([rebased] * 2, [[review()]] * 2, posted))
+        self.assertEqual("failure", posted[-1]["state"])
+        self.assertIn("PR base", posted[-1]["description"])
+
+        tip_receipt = review_receipt.object_fields(review(body=receipt(base=MAIN_TIP)), "fixture")
+        posted = []
+        self.assertEqual(0, check_with([api_pr()] * 2, [[tip_receipt]] * 2, posted))
+        self.assertEqual("failure", posted[-1]["state"], "a receipt naming main's tip is not the reviewed base")
+
     def test_author_validation_happens_after_pending(self) -> None:
         posted: list[StatusPayload] = []
-        self.assertEqual(0, check_with([pr(), pr(), pr()], [[review()]] * 3, posted))
+        self.assertEqual(0, check_with([api_pr(), api_pr(), api_pr()], [[review()]] * 3, posted))
         self.assertEqual(["pending", "success"], [item["state"] for item in posted])
         users: tuple[object, ...] = (None, [], "private author", {}, {"login": 1}, {"login": ""})
         for user in users:
-            malformed = review_receipt.object_fields(pr(), "fixture")
+            malformed = api_pr()
             malformed["user"] = user
             posted = []
             with self.subTest(user=user), self.assertRaisesRegex(ValueError, "PR.user"):
                 check_with([malformed], [], posted)
             self.assertEqual(["pending"], [item["state"] for item in posted])
-        missing = review_receipt.object_fields(pr(), "fixture")
+        missing = api_pr()
         del missing["user"]
         posted = []
         with self.assertRaisesRegex(ValueError, "PR.user"):
@@ -900,9 +934,9 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual(0, check_with([value], [], posted))
             self.assertEqual([], posted)
         changes: tuple[dict[str, object], ...] = ({"head": {"sha": 1}}, {"head": {"sha": "invalid"}},
-                       {"base": {"ref": "main", "sha": None}}, {"html_url": []}, {"html_url": ""})
+                       {"merge_base": None}, {"merge_base": "invalid"}, {"html_url": []}, {"html_url": ""})
         for change in changes:
-            value = review_receipt.object_fields(pr(), "fixture")
+            value = api_pr()
             value.update(change)
             posted = []
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -914,7 +948,7 @@ class ReceiptTests(unittest.TestCase):
         del blocker["html_url"]
         del blocker["body"]
         posted: list[StatusPayload] = []
-        self.assertEqual(0, check_with([pr(), pr()], [[blocker], [blocker]], posted))
+        self.assertEqual(0, check_with([api_pr(), api_pr()], [[blocker], [blocker]], posted))
         self.assertEqual(["pending", "failure"], [item["state"] for item in posted])
         self.assertEqual("official reviewer requested changes", posted[-1]["description"])
         for state in ("APPROVED", "REQUEST_CHANGES"):
@@ -924,7 +958,7 @@ class ReceiptTests(unittest.TestCase):
                 malformed["user"] = user
                 posted = []
                 with self.subTest(state=state, user=user), self.assertRaisesRegex(ValueError, "review.user"):
-                    check_with([pr()], [[malformed]], posted)
+                    check_with([api_pr()], [[malformed]], posted)
                 self.assertEqual(["pending"], [item["state"] for item in posted])
         changes: tuple[dict[str, object], ...] = ({"body": []}, {"body": 1}, {"html_url": None}, {"html_url": ""})
         for change in changes:
@@ -932,13 +966,13 @@ class ReceiptTests(unittest.TestCase):
             malformed.update(change)
             posted = []
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "approval"):
-                check_with([pr()], [[malformed]], posted)
+                check_with([api_pr()], [[malformed]], posted)
             self.assertEqual(["pending"], [item["state"] for item in posted])
         for body in (None, ""):
             valid = review_receipt.object_fields(review(), "fixture")
             valid["body"] = body
             posted = []
-            self.assertEqual(0, check_with([pr(), pr()], [[valid], [valid]], posted))
+            self.assertEqual(0, check_with([api_pr(), api_pr()], [[valid], [valid]], posted))
             self.assertEqual("failure", posted[-1]["state"])
 
     def test_ineligible_reviews_need_no_user_and_flags_do_not_coerce(self) -> None:
@@ -949,7 +983,7 @@ class ReceiptTests(unittest.TestCase):
             ignored[field] = value
             del ignored["user"]
             posted: list[StatusPayload] = []
-            self.assertEqual(0, check_with([pr(), pr(), pr()], [[ignored, review(number=2)]] * 3, posted))
+            self.assertEqual(0, check_with([api_pr(), api_pr(), api_pr()], [[ignored, review(number=2)]] * 3, posted))
             self.assertEqual(["pending", "success"], [item["state"] for item in posted])
 
     def test_list_boundary_rejects_malformed_identity_and_final_page(self) -> None:
@@ -1025,12 +1059,12 @@ class ReceiptTests(unittest.TestCase):
         changed = dict(original, extra={"nested": [1]})
         posted: list[StatusPayload] = []
         with self.assertRaisesRegex(ValueError, "changed during check"):
-            check_with([pr(), pr(), pr()], [[original], [changed], [changed]], posted)
+            check_with([api_pr(), api_pr(), api_pr()], [[original], [changed], [changed]], posted)
         self.assertEqual(["pending"], [item["state"] for item in posted])
         blocked = review_receipt.object_fields(review(state="REQUEST_CHANGES"), "fixture")
         changed = dict(blocked, body=["unused"], html_url=None, extra={"nested": [1]})
         posted = []
-        self.assertEqual(0, check_with([pr(), pr()], [[blocked], [changed]], posted))
+        self.assertEqual(0, check_with([api_pr(), api_pr()], [[blocked], [changed]], posted))
         self.assertEqual(["pending", "failure"], [item["state"] for item in posted])
 
     def test_malformed_refresh_leaves_pending_and_post_success_revokes(self) -> None:
@@ -1038,7 +1072,7 @@ class ReceiptTests(unittest.TestCase):
             malformed_prs: tuple[object, ...] = (None, {"user": []})
             for malformed_pr in malformed_prs:
                 posted: list[StatusPayload] = []
-                prs: list[object] = [pr(), pr(), malformed_pr] if after_success else [pr(), malformed_pr]
+                prs: list[object] = [api_pr(), api_pr(), malformed_pr] if after_success else [api_pr(), malformed_pr]
                 with self.subTest(after_success=after_success), self.assertRaises(ValueError):
                     check_with(prs, [[review()]] * 3, posted)
                 self.assertEqual(["pending", "success", "pending"] if after_success else ["pending"], [item["state"] for item in posted])
@@ -1047,7 +1081,7 @@ class ReceiptTests(unittest.TestCase):
             posted = []
             batches: list[list[object]] = [[review()], [review()], [malformed_review]] if after_success else [[review()], [malformed_review]]
             with self.assertRaisesRegex(ValueError, "review.user"):
-                check_with([pr()] * 3, batches, posted)
+                check_with([api_pr()] * 3, batches, posted)
             self.assertEqual(["pending", "success", "pending"] if after_success else ["pending"], [item["state"] for item in posted])
 
     def test_all_three_revocation_attempts_are_made_on_failure(self) -> None:
