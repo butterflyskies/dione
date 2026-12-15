@@ -17,7 +17,7 @@ pub use crate::tracing_channel::TraceLevelController;
 use crate::{
     access::AccessCtx,
     attention::{
-        delivery::AttentionGuardFailure,
+        delivery::{AttentionDirective, AttentionGuardFailure},
         types::{Admission, DeliveryState},
     },
     bell_rings::{BellEvaluator, render_bells},
@@ -50,6 +50,7 @@ use crate::{
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 use std::{
+    ops::ControlFlow,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     sync::Arc,
     time::{Duration, Instant},
@@ -2050,45 +2051,31 @@ async fn forward_attention_results(
         let Some(source) = result.record.sources.first() else {
             continue;
         };
-        match attention.resolver.ledger.delivery_check(
-            source.key.message_id,
-            source.key.channel_id,
-            &source.content_hash,
-            &cfg,
-            result.event.targeting,
-        ) {
-            Ok(()) => {}
-            Err(crate::ingress_ledger::SourceDeliveryFailure::Unavailable) => {
-                attention.unknown("pending source authority is unavailable");
-                let mut deferred = Vec::with_capacity(results.len() + 1);
-                deferred.push(result);
-                deferred.extend(results);
-                admissions.defer(deferred);
+        // Ordinary release checks the trigger only; the final guard checks every source.
+        if let Err(failure) = attention.ledger_current(&cfg, std::slice::from_ref(source)) {
+            if settle_attention_failure(failure.into(), result, &mut results, admissions, attention)
+                .await
+                .is_break()
+            {
                 return Ok(());
             }
-            Err(crate::ingress_ledger::SourceDeliveryFailure::Invalidated) => {
-                if let Err(error) = attention
-                    .mark_delivery(result.record.id, DeliveryState::Invalidated)
-                    .await
-                {
-                    attention.unknown(error.to_string());
-                }
-                continue;
-            }
+            continue;
         }
-        match result.record.actual {
-            Admission::RetrievalOnly => {}
-            Admission::Prompt | Admission::NextTurn => {
+        match AttentionDirective::for_admission(result.record.actual) {
+            None if result.record.actual == Admission::RetrievalOnly => {}
+            Some(directive) => {
                 if !attention.enforcement_supported {
                     attention.unknown("consumer has no safe-turn capability");
                     continue;
                 }
                 // Retain the original source-bound event until the nonblocking final
                 // guard accepts it; temporary store contention returns it to the FIFO.
-                let mut message = result.event.clone();
-                message.reply_to_content_preview = None;
-                let event =
-                    prepare_bells(NotificationEvent::Message(message), &cfg, evaluator).await;
+                let event = prepare_bells(
+                    NotificationEvent::Message(result.event.clone()),
+                    &cfg,
+                    evaluator,
+                )
+                .await;
                 let NotificationEvent::Message(managed_message) = event else {
                     return Err(HarnessError::source(std::io::Error::other(
                         "managed attention delivery lost its source message",
@@ -2102,11 +2089,6 @@ async fn forward_attention_results(
                 // ordinary work. Direct sink delivery would overtake its buffer.
                 let preceding = buffer.take(managed_message.source().conversation());
                 deliver_preceding(sink, buffer, preceding, &cfg).await?;
-                let directive = if result.record.actual == Admission::Prompt {
-                    crate::attention::delivery::AttentionDirective::Prompt
-                } else {
-                    crate::attention::delivery::AttentionDirective::NextTurn
-                };
                 let notification = Delivery::managed(
                     managed_message,
                     directive,
@@ -2125,25 +2107,23 @@ async fn forward_attention_results(
                     &descriptor,
                 ) {
                     Ok(()) => sink.deliver(&notification).await?,
-                    Err(AttentionGuardFailure::Unavailable) => {
-                        attention.unknown("pending source authority is unavailable");
-                        let mut deferred = Vec::with_capacity(results.len() + 1);
-                        deferred.push(result);
-                        deferred.extend(results);
-                        admissions.defer(deferred);
-                        return Ok(());
-                    }
-                    Err(AttentionGuardFailure::Invalidated) => {
-                        if let Err(error) = attention
-                            .mark_delivery(result.record.id, DeliveryState::Invalidated)
-                            .await
+                    Err(failure) => {
+                        if settle_attention_failure(
+                            failure,
+                            result,
+                            &mut results,
+                            admissions,
+                            attention,
+                        )
+                        .await
+                        .is_break()
                         {
-                            attention.unknown(error.to_string());
+                            return Ok(());
                         }
                     }
                 }
             }
-            Admission::Ordinary | Admission::Unknown => {
+            None => {
                 forward_ordinary(
                     NotificationEvent::Message(result.event),
                     attention.authority_module(),
@@ -2167,13 +2147,43 @@ async fn forward_attention_results(
     Ok(())
 }
 
+/// Settles a result whose source authority failed. Unavailable authority returns it and every
+/// later result to the FIFO head and stops this release; an invalidated source marks it.
+async fn settle_attention_failure(
+    failure: AttentionGuardFailure,
+    result: crate::attention::admission::AdmissionResult,
+    rest: &mut std::vec::IntoIter<crate::attention::admission::AdmissionResult>,
+    admissions: &mut crate::attention::admission::AdmissionController,
+    attention: &Arc<crate::attention::runtime::AttentionRuntime>,
+) -> ControlFlow<()> {
+    match failure {
+        AttentionGuardFailure::Unavailable => {
+            attention.unknown("pending source authority is unavailable");
+            let mut deferred = Vec::with_capacity(rest.len() + 1);
+            deferred.push(result);
+            deferred.extend(rest);
+            admissions.defer(deferred);
+            ControlFlow::Break(())
+        }
+        AttentionGuardFailure::Invalidated => {
+            if let Err(error) = attention
+                .mark_delivery(result.record.id, DeliveryState::Invalidated)
+                .await
+            {
+                attention.unknown(error.to_string());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+}
+
 async fn attention_transition(
     admissions: &mut crate::attention::admission::AdmissionController,
     attention: &Arc<crate::attention::runtime::AttentionRuntime>,
 ) -> Vec<crate::attention::admission::AdmissionResult> {
     let _publication = crate::config::attention_effect_guard().await;
     admissions.cancel_work();
-    let incarnation = admissions.incarnation().to_owned();
+    let pending = admissions.pending_ids();
     let recipient = crate::config::load_config(&attention.resolver.state_dir)
         .raw
         .attention
@@ -2185,7 +2195,7 @@ async fn attention_transition(
                 .list_records(&recipient)
                 .into_iter()
                 .filter(|record| {
-                    record.incarnation == incarnation
+                    pending.contains(&record.id)
                         && record.judgment.is_some()
                         && matches!(
                             record.delivery,
@@ -2215,27 +2225,13 @@ fn begin_attention(
     config: &crate::config::LoadedConfig,
 ) -> crate::attention::admission::Submission {
     use crate::attention::admission::Submission;
-    let duplicate = match &event {
-        NotificationEvent::Message(message) => {
-            admissions.owns_source(&crate::attention::types::SourceKey {
-                channel_id: message.chat_id,
-                message_id: message.message_id,
-            })
-        }
-        _ => false,
-    };
-    let submission = if duplicate {
-        Submission::Duplicate
-    } else if attention.probe_due() {
-        admissions.submit(
-            event,
-            config,
-            crate::attention::source::now_ms(),
-            attention.enforcement_supported,
-        )
-    } else {
-        Submission::Ordinary(event)
-    };
+    let submission = admissions.submit(
+        event,
+        config,
+        crate::attention::source::now_ms(),
+        attention.enforcement_supported,
+        attention.probe_due(),
+    );
     match &submission {
         Submission::Unknown { reason, .. } => attention.unknown(*reason),
         Submission::Saturated { .. } => attention.unknown("attention evaluation capacity reached"),

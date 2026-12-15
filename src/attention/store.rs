@@ -6,10 +6,12 @@
 //! replacement has been written and synced.
 
 use super::{
+    config::AttentionConfig,
     learning::{ArtifactAvailability, EvaluationReceipt, LearnedArtifact, OpenedEvaluation},
+    source::SourceFailure,
     types::{
         Admission, ArtifactDigest, DecisionRecord, DeliveryState, EvaluationId, Feedback,
-        FeedbackLabel, RecipientId, RecordId, SourceKey, SourceVersion,
+        FeedbackLabel, Probability, RecipientId, RecordId, SourceKey, SourceVersion,
     },
 };
 use crate::private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind};
@@ -66,6 +68,18 @@ impl Default for StoreLimits {
     }
 }
 
+impl StoreLimits {
+    /// The seat's configured record count, retention and revalidation window over the defaults.
+    pub fn for_config(attention: &AttentionConfig) -> Self {
+        Self {
+            max_records: attention.max_records,
+            max_record_ttl_ms: attention.retention_ms,
+            revalidation_interval_ms: attention.revalidate_ms,
+            ..Self::default()
+        }
+    }
+}
+
 /// Current source evidence: unavailable lookup is unknown; confirmed denial or mismatch is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +87,16 @@ pub enum ValidationStatus {
     Known,
     Unknown,
     Invalid,
+}
+
+impl From<SourceFailure> for ValidationStatus {
+    /// Unavailable evidence stays unknown; a confirmed denial or change is invalid.
+    fn from(failure: SourceFailure) -> Self {
+        match failure {
+            SourceFailure::Unknown => Self::Unknown,
+            SourceFailure::Access | SourceFailure::Invalidated => Self::Invalid,
+        }
+    }
 }
 
 /// Resolver-observed validation of one exact source version at a recorded time.
@@ -175,8 +199,6 @@ pub enum StoreError {
     RecordExpired(RecordId),
     #[error("feedback source versions do not match attention record `{0}`")]
     FeedbackSourceMismatch(RecordId),
-    #[error("feedback annotator does not match authenticated actor")]
-    FeedbackActorMismatch,
     #[error("attention store capacity exceeded for {0}")]
     Capacity(&'static str),
     #[error("invalid attention metadata: {0}")]
@@ -478,13 +500,10 @@ impl AttentionStore {
         })
     }
 
-    /// Persist attributed feedback.  The actor is explicit so callers cannot smuggle a different
-    /// annotator into a trusted control request.
-    pub fn label(&mut self, actor: &RecipientId, feedback: Feedback) -> Result<(), StoreError> {
+    /// Persist attributed feedback.  The control surface derives the annotator from the seat's
+    /// own recipient, so no caller can name a different one.
+    pub fn label(&mut self, feedback: Feedback) -> Result<(), StoreError> {
         self.update(|state, limits| {
-            if actor != &feedback.annotator {
-                return Err(StoreError::FeedbackActorMismatch);
-            }
             if state.feedback.len() >= limits.max_feedback {
                 return Err(StoreError::Capacity("feedback"));
             }
@@ -769,7 +788,7 @@ impl AttentionStore {
             let expired_candidates: BTreeSet<ArtifactDigest> = state
                 .artifacts
                 .iter()
-                .filter(|(_, artifact)| !artifact.ever_promoted && artifact.expires_at_ms <= now_ms)
+                .filter(|(_, artifact)| artifact.candidate_expired(now_ms))
                 .map(|(digest, _)| digest.clone())
                 .collect();
             if !expired_candidates.is_empty() {
@@ -818,7 +837,7 @@ impl AttentionStore {
         let mut seen = BTreeSet::new();
         if facts
             .iter()
-            .any(|fact| !seen.insert((fact.source.key, fact.source.content_hash.clone())))
+            .any(|fact| !seen.insert(fact.source.version_key()))
         {
             return Err(StoreError::Invalid(
                 "revalidation batch contains duplicate sources",
@@ -972,26 +991,15 @@ fn apply_revalidation(
         .count();
     for artifact in state.artifacts.values_mut() {
         if artifact
-            .members
-            .iter()
-            .chain(&artifact.promotion_sources)
+            .evidence()
             .any(|source| same_source(source, &fact.source))
         {
             affected_artifacts.push(artifact.digest.clone());
-            artifact.availability = artifact_availability(
-                &artifact.members,
+            artifact.availability = artifact.evidence_availability(
                 &state.validations,
                 evaluated_at_ms,
                 limits.revalidation_interval_ms,
             );
-            if artifact.availability == ArtifactAvailability::Available {
-                artifact.availability = artifact_availability(
-                    &artifact.promotion_sources,
-                    &state.validations,
-                    evaluated_at_ms,
-                    limits.revalidation_interval_ms,
-                );
-            }
         }
     }
     let active_available_after = state
@@ -1161,8 +1169,7 @@ fn review_batch_is_valid(batch: &ReviewBatch, state: &StoreState, limits: StoreL
         !ids.insert(&item.record_id)
             || source_versions.is_empty()
             || source_versions.len() > limits.max_members_per_artifact
-            || !item.wanted_score.is_finite()
-            || !(0.0..=1.0).contains(&item.wanted_score)
+            || Probability::try_from(item.wanted_score).is_err()
             || !item.inclusion_probability.is_finite()
             || !(0.0 < item.inclusion_probability && item.inclusion_probability <= 1.0)
             || !state.records.get(&item.record_id).is_some_and(|record| {
@@ -1335,7 +1342,7 @@ fn upsert_validation(entries: &mut Vec<ValidationEntry>, fact: ValidationFact) {
 }
 
 pub(super) fn same_source(left: &SourceVersion, right: &SourceVersion) -> bool {
-    left.key == right.key && left.content_hash == right.content_hash
+    left.version_key() == right.version_key()
 }
 
 pub(super) fn artifact_availability(
@@ -1370,7 +1377,7 @@ pub(super) fn artifact_availability(
     }
 }
 
-fn latest_recipient_feedback<'a>(
+pub(super) fn latest_recipient_feedback<'a>(
     feedback: &'a [Feedback],
     record: &DecisionRecord,
 ) -> Option<&'a Feedback> {
@@ -1436,9 +1443,7 @@ fn remove_affected_artifacts(
     let affected: BTreeSet<ArtifactDigest> = state
         .artifacts
         .iter()
-        .filter(|(_, artifact)| {
-            artifact.members.iter().any(matches) || artifact.promotion_sources.iter().any(matches)
-        })
+        .filter(|(_, artifact)| artifact.evidence().any(matches))
         .map(|(digest, _)| digest.clone())
         .collect();
     for digest in &affected {
@@ -1771,16 +1776,13 @@ mod tests {
         let sources = item.sources.clone();
         store.insert_record(item).unwrap();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::WantedLater,
-                    assessed_at_ms: 101,
-                    source_versions: sources,
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::WantedLater,
+                assessed_at_ms: 101,
+                source_versions: sources,
+            })
             .unwrap();
         drop(store);
 
@@ -1841,28 +1843,22 @@ mod tests {
             .sources
             .clone();
         store
-            .label(
-                &"other".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "other".into(),
-                    label: FeedbackLabel::NotNeeded,
-                    assessed_at_ms: 101,
-                    source_versions: x_sources.clone(),
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "other".into(),
+                label: FeedbackLabel::NotNeeded,
+                assessed_at_ms: 101,
+                source_versions: x_sources.clone(),
+            })
             .unwrap();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::WantedLater,
-                    assessed_at_ms: 102,
-                    source_versions: x_sources.clone(),
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::WantedLater,
+                assessed_at_ms: 102,
+                source_versions: x_sources.clone(),
+            })
             .unwrap();
         assert_eq!(
             store.recipient_target(&RecordId::new("r1").unwrap()),
@@ -1888,16 +1884,13 @@ mod tests {
             .sources
             .clone();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r3").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::Unsure,
-                    assessed_at_ms: 103,
-                    source_versions: z_sources,
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r3").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::Unsure,
+                assessed_at_ms: 103,
+                source_versions: z_sources,
+            })
             .unwrap();
         assert_eq!(store.feedback(&RecordId::new("r3").unwrap()).len(), 1);
         assert_eq!(store.recipient_target(&RecordId::new("r3").unwrap()), None);
@@ -1940,16 +1933,13 @@ mod tests {
         let source = record.sources[0].clone();
         store.insert_record(record).unwrap();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::WantedPromptly,
-                    assessed_at_ms: 101,
-                    source_versions: vec![source.clone()],
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::WantedPromptly,
+                assessed_at_ms: 101,
+                source_versions: vec![source.clone()],
+            })
             .unwrap();
 
         let report = store

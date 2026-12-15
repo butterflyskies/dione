@@ -5,14 +5,17 @@ use super::{
     types::{DirectAuthorKind, SourceAuthorKind, SourceKey, SourceVersion, content_hash},
 };
 use crate::{
-    config::load_config,
+    config::{LoadedConfig, load_config},
     discord::{events::MessageTargeting, verified_action::EventContext},
     gate::{GateDecision, InboundGate, OutboundGate},
     ingress_ledger::IngressLedger,
     state::State,
 };
 use camino::Utf8PathBuf;
-use serenity::{http::Http, model::channel::Channel};
+use serenity::{
+    http::Http,
+    model::{channel::Channel, id::UserId},
+};
 use std::{sync::Arc, time::Duration};
 
 /// Failure to establish current source authority, exact content, or fresh evidence.
@@ -51,6 +54,16 @@ impl ResolvedSource {
             text: self.message.content,
         }
     }
+}
+
+/// Current sender authority: an ignored sender, or a direct bot off the allowlist, is denied.
+fn sender_denied(config: &LoadedConfig, author: UserId, kind: SourceAuthorKind) -> bool {
+    config.is_ignored(author.get())
+        || crate::gate::bot_author_dropped(
+            config,
+            kind == SourceAuthorKind::DirectBot,
+            author.get(),
+        )
 }
 
 /// Rehydrates Discord sources under current access, bot, transport and provider-export policy.
@@ -106,11 +119,9 @@ impl SourceResolver {
         let config = load_config(&self.state_dir);
         // A known local denial dominates unavailable remote evidence. Do not
         // retain labels as merely unknown while waiting for Discord to answer.
-        if expected.is_some_and(|source| {
-            config.is_ignored(source.author_id.get())
-                || (source.author_kind == SourceAuthorKind::DirectBot
-                    && !config.is_allowed(source.author_id.get()))
-        }) {
+        if expected
+            .is_some_and(|source| sender_denied(&config, source.author_id, source.author_kind))
+        {
             return Err(SourceFailure::Access);
         }
         let attention = &config.raw.attention;
@@ -207,8 +218,7 @@ impl SourceResolver {
         }) {
             return Err(SourceFailure::Invalidated);
         }
-        if current.is_ignored(author.get())
-            || (author_kind == SourceAuthorKind::DirectBot && !current.is_allowed(author.get()))
+        if sender_denied(&current, author, author_kind)
             || (for_provider && !current.raw.attention.provider_eligible(key.channel_id))
         {
             return Err(SourceFailure::Access);

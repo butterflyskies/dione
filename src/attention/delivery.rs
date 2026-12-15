@@ -1,7 +1,10 @@
 //! Final attention delivery fencing and receipts.
 pub use super::store_access::AttentionReceiptError;
-use super::types::RecordId;
-use crate::core::{ActorRef, MessageRef};
+use super::types::{Admission, RecordId};
+use crate::{
+    core::{ActorRef, MessageRef},
+    ingress_ledger::SourceDeliveryFailure,
+};
 use futures_util::future::BoxFuture;
 use std::{fmt::Debug, sync::Arc};
 
@@ -20,6 +23,15 @@ pub enum AttentionGuardFailure {
     Unavailable,
     #[error("attention evidence was invalidated")]
     Invalidated,
+}
+
+impl From<SourceDeliveryFailure> for AttentionGuardFailure {
+    fn from(failure: SourceDeliveryFailure) -> Self {
+        match failure {
+            SourceDeliveryFailure::Unavailable => Self::Unavailable,
+            SourceDeliveryFailure::Invalidated => Self::Invalidated,
+        }
+    }
 }
 
 /// Final lifecycle fence and durable outcome observer for managed work.
@@ -44,6 +56,17 @@ pub enum AttentionDirective {
     Prompt,
     /// Deliver at the recipient's next safe turn.
     NextTurn,
+}
+
+impl AttentionDirective {
+    /// The managed directive a recorded admission asks for; other admissions are not managed.
+    pub fn for_admission(admission: Admission) -> Option<Self> {
+        match admission {
+            Admission::Prompt => Some(Self::Prompt),
+            Admission::NextTurn => Some(Self::NextTurn),
+            Admission::Ordinary | Admission::RetrievalOnly | Admission::Unknown => None,
+        }
+    }
 }
 
 /// Observed source evidence for a final authority check, not an authorization token.

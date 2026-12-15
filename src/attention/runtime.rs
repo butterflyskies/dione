@@ -122,12 +122,7 @@ impl AttentionRuntime {
     ) -> Self {
         let config = load_config(&resolver.state_dir);
         let attention = &config.raw.attention;
-        let limits = StoreLimits {
-            max_records: attention.max_records,
-            max_record_ttl_ms: attention.retention_ms,
-            revalidation_interval_ms: attention.revalidate_ms,
-            ..StoreLimits::default()
-        };
+        let limits = StoreLimits::for_config(attention);
         let outage_retry_ms = attention.outage_retry_ms;
         let store_path = resolver.state_dir.join("attention").join("records.json");
         let health_path = resolver.state_dir.join("attention-status.json");
@@ -505,18 +500,26 @@ impl AttentionRuntime {
             && record.sources.iter().all(|source| {
                 attention.effective_mode(source.key.channel_id) != AttentionMode::Off
                     && attention.provider_eligible(source.key.channel_id)
-                    && self
-                        .resolver
-                        .ledger
-                        .delivery_check(
-                            source.key.message_id,
-                            source.key.channel_id,
-                            &source.content_hash,
-                            &config,
-                            MessageTargeting::Ambient,
-                        )
-                        .is_ok()
             })
+            && self.ledger_current(&config, &record.sources).is_ok()
+    }
+
+    /// Checks each exact source as ambient work against the ingress ledger under `config`,
+    /// returning the first failure.
+    pub(crate) fn ledger_current<'a>(
+        &self,
+        config: &crate::config::LoadedConfig,
+        sources: impl IntoIterator<Item = &'a SourceVersion>,
+    ) -> Result<(), SourceDeliveryFailure> {
+        sources.into_iter().try_for_each(|source| {
+            self.resolver.ledger.delivery_check(
+                source.key.message_id,
+                source.key.channel_id,
+                &source.content_hash,
+                config,
+                MessageTargeting::Ambient,
+            )
+        })
     }
 
     /// Evaluates authorized work, rejecting stale configuration and preserving ordinary fallback.
@@ -594,23 +597,9 @@ impl AttentionRuntime {
                                 let membership_current = store
                                     .active_artifact(&finalized.recipient)
                                     .is_some_and(|artifact| {
-                                        artifact
-                                            .members
-                                            .iter()
-                                            .chain(&artifact.promotion_sources)
-                                            .all(|source| {
-                                                runtime
-                                                    .resolver
-                                                    .ledger
-                                                    .delivery_check(
-                                                        source.key.message_id,
-                                                        source.key.channel_id,
-                                                        &source.content_hash,
-                                                        &current,
-                                                        MessageTargeting::Ambient,
-                                                    )
-                                                    .is_ok()
-                                            })
+                                        runtime
+                                            .ledger_current(&current, artifact.evidence())
+                                            .is_ok()
                                     });
                                 if !membership_current {
                                     policy_failure = Some(
@@ -683,7 +672,7 @@ impl AttentionRuntime {
             Err(EvaluationFailure::Source(error)) => {
                 self.unknown(error.to_string());
                 record.actual = Admission::Ordinary;
-                if error != SourceFailure::Unknown {
+                if ValidationStatus::from(error) == ValidationStatus::Invalid {
                     record.delivery = DeliveryState::Invalidated;
                     let fact = ValidationFact {
                         source: record.sources[0].clone(),
@@ -786,9 +775,7 @@ impl AttentionRuntime {
     ) -> Result<(), SourceFailure> {
         let mut unique = std::collections::BTreeMap::new();
         for source in sources {
-            unique
-                .entry((source.key, source.content_hash.as_str()))
-                .or_insert(source);
+            unique.entry(source.version_key()).or_insert(source);
         }
         if unique.len() > 8_192 {
             return Err(SourceFailure::Unknown);
@@ -804,8 +791,7 @@ impl AttentionRuntime {
                 .unwrap_or(Err(SourceFailure::Unknown));
             let status = match &result {
                 Ok(_) => ValidationStatus::Known,
-                Err(SourceFailure::Unknown) => ValidationStatus::Unknown,
-                Err(_) => ValidationStatus::Invalid,
+                Err(error) => ValidationStatus::from(*error),
             };
             if let Err(error) = result {
                 failure = Some(error);
@@ -831,12 +817,7 @@ impl AttentionRuntime {
     pub async fn maintain(self: Arc<Self>) {
         let config = load_config(&self.resolver.state_dir);
         let recipient = config.raw.attention.recipient.clone();
-        let limits = StoreLimits {
-            max_records: config.raw.attention.max_records,
-            max_record_ttl_ms: config.raw.attention.retention_ms,
-            revalidation_interval_ms: config.raw.attention.revalidate_ms,
-            ..StoreLimits::default()
-        };
+        let limits = StoreLimits::for_config(&config.raw.attention);
         let sources = self
             .with_store(move |store| {
                 store.prune(now_ms()).map_err(|error| error.to_string())?;
@@ -845,14 +826,7 @@ impl AttentionRuntime {
                     .map_err(|error| error.to_string())?;
                 Ok(store
                     .selected_artifact(&recipient)
-                    .map(|artifact| {
-                        artifact
-                            .members
-                            .iter()
-                            .chain(&artifact.promotion_sources)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|artifact| artifact.evidence().cloned().collect::<Vec<_>>())
                     .unwrap_or_default())
             })
             .await;
@@ -889,9 +863,7 @@ impl AttentionRuntime {
                     })
                     .cloned()
                     .collect();
-                rows.sort_by(|left, right| {
-                    (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
-                });
+                rows.sort_by(|left, right| creation_order(left).cmp(&creation_order(right)));
                 Ok(rows)
             })
             .await;
@@ -907,9 +879,7 @@ impl AttentionRuntime {
             % rows.len();
         rows.rotate_left(start);
         rows.truncate(64);
-        rows.sort_by(|left, right| {
-            (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
-        });
+        rows.sort_by(|left, right| creation_order(left).cmp(&creation_order(right)));
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(config.raw.attention.revalidate_ms);
         let mut recovered = Vec::new();
@@ -981,18 +951,7 @@ impl AttentionRuntime {
         }
         let current = load_config(&self.resolver.state_dir);
         if current.raw.attention.recipient != record.recipient
-            || !record.sources.iter().all(|source| {
-                self.resolver
-                    .ledger
-                    .delivery_check(
-                        source.key.message_id,
-                        source.key.channel_id,
-                        &source.content_hash,
-                        &current,
-                        MessageTargeting::Ambient,
-                    )
-                    .is_ok()
-            })
+            || self.ledger_current(&current, &record.sources).is_err()
         {
             return Err("attention source unavailable".to_owned());
         }
@@ -1048,11 +1007,8 @@ impl crate::attention::delivery::AttentionDeliveryGuard for AttentionRuntime {
         let store = guard.as_ref().map_err(|_| Failure::Unavailable)?;
         let record = store.state.records.get(id).ok_or(Failure::Invalidated)?;
         let config = load_config(&self.resolver.state_dir);
-        let expected = match descriptor.directive() {
-            crate::attention::delivery::AttentionDirective::Prompt => Admission::Prompt,
-            crate::attention::delivery::AttentionDirective::NextTurn => Admission::NextTurn,
-        };
-        if record.actual != expected
+        if crate::attention::delivery::AttentionDirective::for_admission(record.actual)
+            != Some(descriptor.directive())
             || record.recipient != config.raw.attention.recipient
             || record.expires_at_ms <= now_ms()
             || !matches!(
@@ -1062,21 +1018,8 @@ impl crate::attention::delivery::AttentionDeliveryGuard for AttentionRuntime {
         {
             return Err(Failure::Invalidated);
         }
-        for source in &record.sources {
-            self.resolver
-                .ledger
-                .delivery_check(
-                    source.key.message_id,
-                    source.key.channel_id,
-                    &source.content_hash,
-                    &config,
-                    MessageTargeting::Ambient,
-                )
-                .map_err(|error| match error {
-                    SourceDeliveryFailure::Unavailable => Failure::Unavailable,
-                    SourceDeliveryFailure::Invalidated => Failure::Invalidated,
-                })?;
-        }
+        self.ledger_current(&config, &record.sources)
+            .map_err(Failure::from)?;
         if !store.sources_current(
             &record.sources,
             now_ms(),
@@ -1114,6 +1057,11 @@ impl crate::attention::delivery::AttentionDeliveryGuard for AttentionRuntime {
             self.mark_delivery(id, state).await
         })
     }
+}
+
+/// Recovery's processing order: oldest first, the record id breaking ties.
+fn creation_order(record: &DecisionRecord) -> (u64, &RecordId) {
+    (record.created_at_ms, &record.id)
 }
 
 impl AttentionHealth {
@@ -1527,15 +1475,13 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            if !self.runtime.probe_due() {
-                return None;
-            }
             let config = load_config(&self.path);
             let Submission::Judge { work, .. } = self.admissions.submit(
                 NotificationEvent::Message(event),
                 &config,
                 now_ms(),
                 self.runtime.enforcement_supported,
+                self.runtime.probe_due(),
             ) else {
                 return None;
             };

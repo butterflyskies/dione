@@ -116,13 +116,15 @@ impl AdmissionController {
     }
 
     /// The caller supplies events only after the existing ingress and rate-limit gates.
-    /// Off/direct/ineligible work does not allocate a request or wait for a judgment.
+    /// Off/direct/ineligible work does not allocate a request or wait for a judgment, and
+    /// neither does any new source while the provider outage backoff (`probe_due` false) runs.
     pub fn submit(
         &mut self,
         event: NotificationEvent,
         config: &LoadedConfig,
         now: u64,
         enforcement_supported: bool,
+        probe_due: bool,
     ) -> Submission {
         let NotificationEvent::Message(message) = event else {
             return Submission::Ordinary(event);
@@ -133,6 +135,9 @@ impl AdmissionController {
         };
         if self.owns_source(&key) {
             return Submission::Duplicate;
+        }
+        if !probe_due {
+            return Submission::Ordinary(NotificationEvent::Message(message));
         }
         let attention = &config.raw.attention;
         let configured_mode = attention.effective_mode(message.chat_id);
@@ -275,6 +280,11 @@ impl AdmissionController {
         }
         pending.ready = true;
         self.drain_ready()
+    }
+
+    /// Committed-but-unreleased work this controller lifetime still holds.
+    pub fn pending_ids(&self) -> std::collections::BTreeSet<RecordId> {
+        self.pending.keys().cloned().collect()
     }
 
     /// Requests cancellation without releasing pending events; configuration reconciliation owns release.

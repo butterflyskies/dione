@@ -14,10 +14,10 @@ use tokio_util::sync::CancellationToken;
 
 const SYSTEM_ONE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 const MAX_API_KEY_BYTES: usize = 4_096;
-const MAX_MODEL_BYTES: usize = 128;
-const MAX_BRIEF_BYTES: usize = 16_384;
-const MAX_SEGMENT_BYTES: usize = 65_536;
-const MAX_ANTECEDENTS: usize = 32;
+pub(super) const MAX_MODEL_BYTES: usize = 128;
+pub(super) const MAX_BRIEF_BYTES: usize = 16_384;
+pub(super) const MAX_SEGMENT_BYTES: usize = 65_536;
+pub(super) const MAX_ANTECEDENTS: usize = 32;
 const MAX_REQUEST_BYTES: usize = 131_072;
 const MAX_CONVERSATION_BYTES: usize = 1_024;
 const MAX_RESPONSE_BYTES: usize = 65_536;
