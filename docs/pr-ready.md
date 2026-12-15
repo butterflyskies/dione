@@ -50,6 +50,44 @@ reviews and publish a status, and that `main` advancing revokes a stale
 receipt. Keep `block_on_outdated_branch` and stale-approval dismissal enabled.
 Repository files cannot prove the server rule is enabled.
 
+## Collect evidence without running the candidate
+
+From a trusted checkout, use the manual CLI with the seat's existing `tea`
+login. It makes bounded GET requests to Forgejo metadata endpoints; it does not
+check out a candidate, execute fetched scripts or tests, request an OIDC token,
+publish a status, or submit a review.
+
+```sh
+python3 -B .forgejo/scripts/review_packet.py --repo lacuna/dione --pull 123 > packet.json
+python3 -B .forgejo/scripts/review_packet.py --repo lacuna/dione --pull 123 --previous packet.json > next-packet.json
+```
+
+The versioned JSON binds the PR head and base, hashes the named base repository
+rules, lists changed rule files, and records changed-file statistics, outgoing
+commits, Forgejo signature observations, statuses and review metadata. Exact
+status contexts stay separate, including event job contexts and the stable
+receipt context. It hashes review bodies rather than exporting their prose or
+synthesizing lens evidence. These named repository files are not the caller's
+complete governing instructions. Signature metadata is Forgejo's observation,
+not local cryptographic verification or reviewer authorization.
+
+An observed empty list differs from missing, unavailable, malformed or partial
+evidence. Branch protection and live team authority remain explicitly unknown;
+this tool requires no admin access and does not collect those settings. Repeated
+pin, review and status reads can expose movement but cannot establish an atomic
+snapshot or reveal hidden drafts. Inspect section coverage and consistency,
+not just the command's zero exit status. A core identity/read failure or invalid
+previous packet exits nonzero without a packet. Each request has a deadline and
+byte cap, and a collection has a two-minute request budget. Identical evidence
+produces identical bytes; there is no collection-time freshness certificate.
+`--previous` accepts a bounded local v1 packet for evidence-digest comparisons
+only; its authenticity is unverified and no prior verdict is carried forward.
+
+**A packet is evidence, not review, approval or merge readiness.** Independently
+review the exact final artifact, verify outgoing signatures locally, and have
+the authorized human merger check live rules, reviewers, checks and the trusted
+receipt workflow. Packet generation does not refresh or repair any gate.
+
 ## Forgejo review status integration
 
 The receipt status applies to PRs targeting `main`. For PR events targeting
