@@ -86,6 +86,9 @@ fn commit_fixture(root: &Path, message: &str) -> String {
         .to_owned()
 }
 
+/// Runs release hygiene for a PR into an integration branch, or for a push.
+/// Integration branches keep the version-counter rules; see
+/// [`run_release_hygiene_into_main`] for the release rules on `main` (#1035).
 fn run_release_hygiene(
     root: &Path,
     event_name: &str,
@@ -94,19 +97,55 @@ fn run_release_hygiene(
     push_before: &str,
     push_after: &str,
 ) -> Output {
+    release_hygiene(
+        root,
+        &[
+            ("EVENT_NAME", event_name),
+            ("PR_BASE", pr_base),
+            ("PR_BASE_REF", "teams"),
+            ("PR_HEAD", pr_head),
+            ("PUSH_BEFORE", push_before),
+            ("PUSH_AFTER", push_after),
+        ],
+    )
+}
+
+fn run_release_hygiene_into_main(root: &Path, pr_base: &str, pr_head: &str) -> Output {
+    release_hygiene(
+        root,
+        &[
+            ("EVENT_NAME", "pull_request"),
+            ("PR_BASE", pr_base),
+            ("PR_BASE_REF", "main"),
+            ("PR_HEAD", pr_head),
+            ("PUSH_BEFORE", ""),
+            ("PUSH_AFTER", ""),
+        ],
+    )
+}
+
+fn release_hygiene(root: &Path, env: &[(&str, &str)]) -> Output {
     Command::new("sh")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/.forgejo/scripts/release-hygiene.sh"
         ))
-        .env("EVENT_NAME", event_name)
-        .env("PR_BASE", pr_base)
-        .env("PR_HEAD", pr_head)
-        .env("PUSH_BEFORE", push_before)
-        .env("PUSH_AFTER", push_after)
+        .envs(env.iter().copied())
         .current_dir(root)
         .output()
         .expect("release-hygiene script must execute")
+}
+
+fn run_prepare_release(root: &Path, version: &str) -> Output {
+    Command::new("sh")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/prepare-release.sh"
+        ))
+        .arg(version)
+        .current_dir(root)
+        .output()
+        .expect("prepare-release script must execute")
 }
 
 fn compile_patterns(source: &str) -> Vec<(String, Regex)> {
@@ -819,8 +858,6 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
     assert!(release_hygiene_script.contains("sh scripts/semver-is-greater.sh"));
     assert!(semver_helper.contains("if (!valid_semver(left) || !valid_semver(right)) exit 2"));
     assert!(release_hygiene_script.contains("git diff --name-only \"$CHANGE_BASE\" \"$AFTER\""));
-    assert!(release_hygiene_script.contains("git show \"${VERSION_BASE}:Cargo.toml\""));
-    assert!(release_hygiene_script.contains("git show \"${AFTER}:Cargo.toml\""));
     assert!(release_hygiene_script.contains("git show \"${AFTER}:CHANGELOG.md\""));
     assert!(release_hygiene_script.contains("awk -v heading=\"## [${new_version}]\""));
     assert!(release_hygiene_script.contains("$0 == heading { found = 1 }"));
@@ -1234,10 +1271,9 @@ fn release_hygiene_checks_the_event_change_set_in_real_git_dags() {
         String::from_utf8_lossy(&behind_main.stdout),
         String::from_utf8_lossy(&behind_main.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&behind_main.stdout)
-            .contains("version 0.1.0 is not greater than current base version 0.2.0")
-    );
+    assert!(String::from_utf8_lossy(&behind_main.stdout).contains(
+        "without a version change, so CHANGELOG.md needs an entry added under '## [Unreleased]'"
+    ));
 
     assert!(
         git_output(
@@ -1518,16 +1554,276 @@ fn release_hygiene_checks_the_event_change_set_in_real_git_dags() {
             .success()
     );
 
+    // #1035: a source change that leaves the version alone records itself
+    // under `## [Unreleased]`; a later release PR turns that into a version.
+    assert!(
+        git_output(
+            root,
+            &["checkout", "--quiet", "-b", "unreleased-pr", &common_base]
+        )
+        .status
+        .success()
+    );
+    fs::write(root.join("src/lib.rs"), "pub fn unreleased() {}\n")
+        .expect("unreleased source must be written");
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n- Feature entry.\n\n## [0.1.0]\n\nInitial.\n",
+    )
+    .expect("unreleased changelog must be written");
+    let unreleased_pr = commit_fixture(root, "unreleased source PR");
+    let behind_with_entry =
+        run_release_hygiene(root, "pull_request", &advanced_main, &unreleased_pr, "", "");
+    assert!(
+        behind_with_entry.status.success(),
+        "an unbumped PR behind main passes on its Unreleased entry: stdout={}",
+        String::from_utf8_lossy(&behind_with_entry.stdout)
+    );
+    assert!(
+        run_release_hygiene(root, "push", "", "", &common_base, &unreleased_pr)
+            .status
+            .success()
+    );
+
+    fs::write(root.join("src/lib.rs"), "pub fn unreleased_again() {}\n")
+        .expect("second unreleased source must be written");
+    let no_new_entry = commit_fixture(root, "source change reusing the old entry");
+    let reused = run_release_hygiene(root, "pull_request", &unreleased_pr, &no_new_entry, "", "");
+    assert_eq!(
+        reused.status.code(),
+        Some(1),
+        "an existing Unreleased entry does not cover a new source change"
+    );
+    assert!(
+        String::from_utf8_lossy(&reused.stdout)
+            .contains("needs an entry added under '## [Unreleased]'")
+    );
+
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "## [Unreleased]\n\n- Feature entry.\n- Second entry.\n\n## [0.1.0]\n\nInitial.\n",
+    )
+    .expect("second unreleased entry must be written");
+    let second_entry = commit_fixture(root, "second unreleased entry");
+    assert!(
+        run_release_hygiene(root, "pull_request", &unreleased_pr, &second_entry, "", "")
+            .status
+            .success()
+    );
+
     assert!(
         !run_release_hygiene(root, "push", "", "", &common_base, &unbumped_pr)
             .status
             .success()
     );
-    assert!(
-        run_release_hygiene(root, "push", "", "", &advanced_main, &valid_pr)
-            .status
-            .success()
+    let pushed_bump = run_release_hygiene(root, "push", "", "", &advanced_main, &valid_pr);
+    assert_eq!(
+        pushed_bump.status.code(),
+        Some(1),
+        "main takes no src/ change that also moves the version (#1035)"
     );
+    assert!(String::from_utf8_lossy(&pushed_bump.stdout).contains("leaves the version alone"));
+}
+
+#[test]
+fn release_prs_into_main_move_unreleased_and_feature_prs_leave_the_version() {
+    let temp = tempfile::tempdir().expect("temporary repository must be created");
+    let root = temp.path();
+    fs::create_dir(root.join("src")).expect("fixture source directory must be created");
+    fs::create_dir(root.join("scripts")).expect("fixture scripts directory must be created");
+    fs::write(
+        root.join("scripts/semver-is-greater.sh"),
+        include_str!("../scripts/semver-is-greater.sh"),
+    )
+    .expect("SemVer helper fixture must be written");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("fixture manifest must be written");
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("fixture lockfile must be written");
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\nInitial.\n",
+    )
+    .expect("fixture changelog must be written");
+    fs::write(root.join("src/lib.rs"), "pub fn initial() {}\n")
+        .expect("fixture source must be written");
+    assert!(git_output(root, &["init", "--quiet"]).status.success());
+    let main = commit_fixture(root, "base");
+    let stdout = |output: &Output| String::from_utf8_lossy(&output.stdout).into_owned();
+    let checkout = |name: &str, from: &str| {
+        assert!(
+            git_output(root, &["checkout", "--quiet", "-b", name, from])
+                .status
+                .success()
+        );
+    };
+    let changelog = |body: &str| {
+        fs::write(root.join("CHANGELOG.md"), body).expect("changelog must be written");
+    };
+
+    // Nothing to release from an empty Unreleased.
+    let empty = run_prepare_release(root, "0.2.0");
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("nothing to release"));
+
+    // A feature: src/ plus a new entry, version untouched.
+    checkout("feature", &main);
+    fs::write(root.join("src/lib.rs"), "pub fn feature() {}\n").expect("source must be written");
+    changelog("# Changelog\n\n## [Unreleased]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n");
+    let feature = commit_fixture(root, "feature");
+    let output = run_release_hygiene_into_main(root, &main, &feature);
+    assert!(output.status.success(), "feature PR: {}", stdout(&output));
+
+    // Deleting an entry or adding only a subheading is not an added entry.
+    checkout("subheading-only", &feature);
+    fs::write(root.join("src/lib.rs"), "pub fn subheading() {}\n").expect("source must be written");
+    changelog(
+        "# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n",
+    );
+    let subheading_only = commit_fixture(root, "subheading only");
+    let output = run_release_hygiene_into_main(root, &feature, &subheading_only);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    checkout("whitespace-only", &feature);
+    fs::write(root.join("src/lib.rs"), "pub fn whitespace() {}\n").expect("source must be written");
+    changelog("# Changelog\n\n## [Unreleased]\n\n- Feature. \t\n\n## [0.1.0]\n\nInitial.\n");
+    let whitespace_only = commit_fixture(root, "trailing whitespace only");
+    assert_eq!(
+        run_release_hygiene_into_main(root, &feature, &whitespace_only)
+            .status
+            .code(),
+        Some(1),
+        "trailing whitespace on an existing entry is not a new entry"
+    );
+    checkout("deletion-only", &feature);
+    fs::write(root.join("src/lib.rs"), "pub fn deletion() {}\n").expect("source must be written");
+    changelog("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\nInitial.\n");
+    let deletion_only = commit_fixture(root, "deletion only");
+    assert_eq!(
+        run_release_hygiene_into_main(root, &feature, &deletion_only)
+            .status
+            .code(),
+        Some(1)
+    );
+    checkout("second-unreleased", &feature);
+    fs::write(root.join("src/lib.rs"), "pub fn second() {}\n").expect("source must be written");
+    changelog(
+        "# Changelog\n\n## [Unreleased]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n\n## [Unreleased]\n\n- Hidden.\n",
+    );
+    let second_heading = commit_fixture(root, "second Unreleased heading");
+    let output = run_release_hygiene_into_main(root, &feature, &second_heading);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("exactly one '## [Unreleased]' heading"));
+
+    // A feature PR into main may not bump the old way.
+    checkout("bumping-feature", &main);
+    fs::write(root.join("src/lib.rs"), "pub fn bumped() {}\n").expect("source must be written");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.2.0\"\n",
+    )
+    .expect("manifest must be written");
+    changelog(
+        "# Changelog\n\n## [Unreleased]\n\n## [0.2.0]\n\n- Bumped.\n\n## [0.1.0]\n\nInitial.\n",
+    );
+    let bumping = commit_fixture(root, "feature that bumps");
+    let output = run_release_hygiene_into_main(root, &main, &bumping);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("leaves the version alone"));
+
+    // The release PR that prepare-release.sh makes passes the release rules.
+    checkout("release", &feature);
+    let prepared = run_prepare_release(root, "0.2.0");
+    assert!(
+        prepared.status.success(),
+        "prepare-release: {}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("CHANGELOG.md")).unwrap(),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.2.0]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n"
+    );
+    assert!(
+        fs::read_to_string(root.join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"0.2.0\"")
+    );
+    assert!(
+        fs::read_to_string(root.join("Cargo.lock"))
+            .unwrap()
+            .contains("name = \"fixture\"\nversion = \"0.2.0\"")
+    );
+    let release = commit_fixture(root, "release 0.2.0");
+    let output = run_release_hygiene_into_main(root, &feature, &release);
+    assert!(output.status.success(), "release PR: {}", stdout(&output));
+    assert!(
+        run_release_hygiene(root, "push", "", "", &feature, &release)
+            .status
+            .success(),
+        "the release push to main passes"
+    );
+    for refused in ["0.2.0", "0.1.5", "v0.3.0", "banana"] {
+        assert!(
+            !run_prepare_release(root, refused).status.success(),
+            "prepare-release must refuse {refused}"
+        );
+    }
+
+    // Hand-made releases without src/ changes still get the release checks.
+    let release_variant = |name: &str, version: &str, body: &str| {
+        checkout(name, &feature);
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname = \"fixture\"\nversion = \"{version}\"\n"),
+        )
+        .expect("manifest must be written");
+        changelog(body);
+        let head = commit_fixture(root, name);
+        run_release_hygiene_into_main(root, &feature, &head)
+    };
+    let downgrade = release_variant(
+        "downgrade",
+        "0.0.9",
+        "# Changelog\n\n## [Unreleased]\n\n## [0.0.9]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n",
+    );
+    assert_eq!(downgrade.status.code(), Some(1), "{}", stdout(&downgrade));
+    assert!(stdout(&downgrade).contains("not greater than current base version 0.1.0"));
+    let invalid = release_variant(
+        "invalid",
+        "banana",
+        "# Changelog\n\n## [Unreleased]\n\n## [banana]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n",
+    );
+    assert_eq!(invalid.status.code(), Some(2));
+    let no_heading = release_variant(
+        "no-heading",
+        "0.2.0",
+        "# Changelog\n\n## [Unreleased]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n",
+    );
+    assert_eq!(no_heading.status.code(), Some(1));
+    assert!(stdout(&no_heading).contains("no '## [0.2.0]' entry"));
+    let left_entries = release_variant(
+        "left-entries",
+        "0.2.0",
+        "# Changelog\n\n## [Unreleased]\n\n- Feature.\n\n## [0.2.0]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n",
+    );
+    assert_eq!(left_entries.status.code(), Some(1));
+    assert!(stdout(&left_entries).contains("Unreleased still has entries"));
+    checkout("empty-release", &main);
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.2.0\"\n",
+    )
+    .expect("manifest must be written");
+    changelog("# Changelog\n\n## [Unreleased]\n\n## [0.2.0]\n\n## [0.1.0]\n\nInitial.\n");
+    let empty_release = commit_fixture(root, "release from nothing");
+    let output = run_release_hygiene_into_main(root, &main, &empty_release);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("cut from an empty '## [Unreleased]' section"));
 }
 
 #[test]
