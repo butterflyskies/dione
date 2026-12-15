@@ -20,7 +20,7 @@ use dione::{
     timestamp::Timestamp,
     tracing_channel::TraceLevelController,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use serenity::{
     http::{Http, HttpBuilder},
     model::id::{ChannelId, MessageId, UserId},
@@ -2203,10 +2203,10 @@ async fn test_reply_suppress_ping_true_passes_gate_with_configured_channel() {
         "[[channels]]\nid = \"100100\"\nrequire_mention = false\n",
     )
     .await;
-    let server = make_server(&state_dir).await;
+    let (http, requests, mock_server) = missing_access_http().await;
+    let server = make_server_with_http(&state_dir, http).await;
 
-    // With suppress_ping=true, the reply should pass the gate but fail at the
-    // Discord HTTP layer (fake token). The error should NOT be a gate rejection.
+    // The local HTTP fixture distinguishes a passed gate from gate rejection.
     let req = json!({
         "jsonrpc": "2.0",
         "id": 53,
@@ -2227,6 +2227,24 @@ async fn test_reply_suppress_ping_true_passes_gate_with_configured_channel() {
         !text.contains("not a permitted outbound target"),
         "reply should have passed the outbound gate, got: {text}"
     );
+    mock_server.abort();
+    let requests = requests.lock().await.clone();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| {
+            let first_line = request.lines().next().unwrap();
+            first_line.starts_with("POST ") && first_line.contains("/channels/100100/messages")
+        })
+        .collect();
+    assert_eq!(
+        posts.len(),
+        1,
+        "exactly one allowed target POST is required"
+    );
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(text.contains("Missing Access"));
+    let body: Value = serde_json::from_str(posts[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["allowed_mentions"]["replied_user"], json!(false));
     insta::assert_json_snapshot!(resp["result"]);
 }
 
@@ -2240,10 +2258,10 @@ async fn test_reply_suppress_ping_false_passes_gate_with_configured_channel() {
         "[[channels]]\nid = \"100101\"\nrequire_mention = false\n",
     )
     .await;
-    let server = make_server(&state_dir).await;
+    let (http, requests, mock_server) = missing_access_http().await;
+    let server = make_server_with_http(&state_dir, http).await;
 
-    // With suppress_ping=false (default behavior), same path but without
-    // allowed_mentions being set.
+    // The local HTTP fixture also observes the unsuppressed payload.
     let req = json!({
         "jsonrpc": "2.0",
         "id": 54,
@@ -2264,6 +2282,24 @@ async fn test_reply_suppress_ping_false_passes_gate_with_configured_channel() {
         !text.contains("not a permitted outbound target"),
         "reply should have passed the outbound gate, got: {text}"
     );
+    mock_server.abort();
+    let requests = requests.lock().await.clone();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|request| {
+            let first_line = request.lines().next().unwrap();
+            first_line.starts_with("POST ") && first_line.contains("/channels/100101/messages")
+        })
+        .collect();
+    assert_eq!(
+        posts.len(),
+        1,
+        "exactly one allowed target POST is required"
+    );
+    assert_eq!(resp["result"]["isError"], json!(true));
+    assert!(text.contains("Missing Access"));
+    let body: Value = serde_json::from_str(posts[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body.get("allowed_mentions").is_none());
     insta::assert_json_snapshot!(resp["result"]);
 }
 
