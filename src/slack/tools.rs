@@ -6,7 +6,7 @@ use super::{
     runtime::SlackBridge,
 };
 use crate::{
-    discord::messaging_wire::{add_auto_rewrite_lines, bounce_json},
+    discord::messaging_wire::{add_auto_rewrite_lines, bounce_json, hook_halted_json},
     mcp::tool_registry::{
         McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
         ToolNameError, typed_arguments,
@@ -110,7 +110,7 @@ impl McpTool for SlackReplyTool {
             {
                 Ok(report) => report,
                 Err(SlackOutboundError::HookHalted { reason, feedback }) => {
-                    return Ok(json!({"error": reason, "pre_send_feedback": feedback}));
+                    return Ok(hook_halted_json(&reason, &feedback));
                 }
                 Err(error) => return Err(execution(error)),
             };

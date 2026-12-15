@@ -673,6 +673,25 @@ async fn a_long_reply_posts_in_chunks_and_reports_what_did_not_post() {
 }
 
 #[tokio::test]
+async fn a_resume_of_only_blank_chunks_is_refused_and_posts_nothing() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let (bridge, handle) = replying_bridge(&slack, state(&temp), "").await;
+    for chunks in [vec![" ".to_owned(), "\n\t".to_owned()], Vec::new()] {
+        let posted = PostedMessages::new("1700000099.000900".parse().unwrap(), Vec::new());
+        assert!(matches!(
+            bridge
+                .resume_reply(&handle, posted, chunks)
+                .await
+                .unwrap_err()
+                .kind,
+            SlackRuntimeErrorKind::EmptyReply
+        ));
+    }
+    assert!(slack.posts().is_empty());
+}
+
+#[tokio::test]
 async fn a_rate_limited_reply_waits_for_retry_after_and_posts_once() {
     let slack = FakeSlack::start().await;
     let temp = tempfile::TempDir::new().unwrap();
