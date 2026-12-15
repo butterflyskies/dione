@@ -202,40 +202,21 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     #[cfg(test)]
     /// Inserts a prevalidated test payload through the production preparation path.
     pub async fn enqueue(&self, admission: Admission<P, K>) -> Result<bool, QueueError> {
-        self.enqueue_with(move || Ok(admission)).await
+        self.enqueue_with(admission.replay_key, admission.deliver_after, move || {
+            Ok((admission.payload, admission.deferrable))
+        })
+        .await
     }
-    /// Validates an adapter payload under ownership after the prior durability barrier.
+    /// Admits public work; false is a known duplicate, while an error may retain a commit.
     pub(crate) async fn enqueue_with<E: From<QueueError> + Send + 'static>(
         &self,
-        prepare: impl FnOnce() -> Result<Admission<P, K>, E> + Send + 'static,
+        replay_key: Option<K>,
+        deliver_after: Option<DateTime<Utc>>,
+        prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
     ) -> Result<bool, E> {
-        let queue = self.clone();
-        let (result, _) = self
-            .run_owned(
-                move |store| {
-                    let mut wake = false;
-                    let result = (|| {
-                        store.sync_prior().map_err(E::from)?;
-                        let admission = prepare()?;
-                        let now = queue.now();
-                        if admission.replay_key.as_ref().is_some_and(|key| {
-                            engine::duplicate(&store.state, &store.options, key, now)
-                        }) {
-                            return Ok(false);
-                        }
-                        let result = store.transaction(move |state, options| {
-                            engine::enqueue(state, options, admission, AdmissionRoute::Public, now)
-                        });
-                        wake = enqueue_wakes(&result);
-                        result.map_err(E::from)
-                    })();
-                    (result, wake)
-                },
-                |(_, wake)| *wake,
-            )
-            .await
-            .map_err(|source| E::from(completion_error(source)))?;
-        result
+        self.admit(AdmissionRoute::Public, replay_key, deliver_after, prepare)
+            .await?
+            .map_err(E::from)
     }
     #[cfg(test)]
     /// Admits a prevalidated test payload through the production resident path.
@@ -248,67 +229,71 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
         })
         .await
     }
-    /// Suppresses a known replay before adapter validation, retaining legacy ordering.
-    /// The stored payload is not leased before `deliver_after`.
+    /// Admits work only a bound resident may lease, reporting each outcome as a fact.
     pub(crate) async fn enqueue_resident_with<E: From<QueueError> + Send + 'static>(
         &self,
         replay_key: Option<K>,
         deliver_after: Option<DateTime<Utc>>,
         prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
     ) -> Result<PlatformAdmission, E> {
+        Ok(
+            match self
+                .admit(AdmissionRoute::Resident, replay_key, deliver_after, prepare)
+                .await?
+            {
+                Ok(true) => PlatformAdmission::Committed,
+                Ok(false) => PlatformAdmission::Duplicate,
+                Err(QueueError {
+                    kind: QueueErrorKind::CompletionUnknown(lost),
+                    ..
+                }) => PlatformAdmission::CompletionUnknown(Box::new(lost)),
+                Err(uncertain) => {
+                    PlatformAdmission::CommittedDurabilityUncertain(Box::new(uncertain))
+                }
+            },
+        )
+    }
+    /// Runs the prior durability barrier, then suppresses a known replay before
+    /// adapter validation. The stored payload is not leased before `deliver_after`.
+    /// `Ok(Err)` holds a commit that may be visible: an uncertain sync or a lost answer.
+    async fn admit<E: From<QueueError> + Send + 'static>(
+        &self,
+        route: AdmissionRoute,
+        replay_key: Option<K>,
+        deliver_after: Option<DateTime<Utc>>,
+        prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
+    ) -> Result<Result<bool, QueueError>, E> {
         let queue = self.clone();
-        let result = self
-            .run_owned(
-                move |store| {
-                    let mut wake = false;
-                    let result = (|| {
-                        store.sync_prior().map_err(E::from)?;
-                        let now = queue.now();
-                        if replay_key.as_ref().is_some_and(|key| {
-                            engine::duplicate(&store.state, &store.options, key, now)
-                        }) {
-                            return Ok(PlatformAdmission::Duplicate);
-                        }
-                        let (payload, deferrable) = prepare()?;
-                        let admission = Admission {
-                            payload,
-                            replay_key,
-                            deferrable,
-                            deliver_after,
-                        };
-                        let result = store.transaction(move |state, options| {
-                            engine::enqueue(
-                                state,
-                                options,
-                                admission,
-                                AdmissionRoute::Resident,
-                                now,
-                            )
-                        });
-                        wake = enqueue_wakes(&result);
-                        match result {
-                            Ok(true) => Ok(PlatformAdmission::Committed),
-                            Ok(false) => Ok(PlatformAdmission::Duplicate),
-                            Err(
-                                cause @ QueueError {
-                                    kind: QueueErrorKind::DurabilityUncertain(_),
-                                    ..
-                                },
-                            ) => Ok(PlatformAdmission::CommittedDurabilityUncertain(Box::new(
-                                cause,
-                            ))),
-                            Err(cause) => Err(E::from(cause)),
-                        }
-                    })();
-                    (result, wake)
-                },
-                |(_, wake)| *wake,
-            )
-            .await;
-        match result {
-            Ok((result, _)) => result,
-            Err(cause) => Ok(PlatformAdmission::CompletionUnknown(Box::new(cause))),
-        }
+        self.run_owned(
+            move |store| {
+                store.sync_prior().map_err(E::from)?;
+                let now = queue.now();
+                if replay_key
+                    .as_ref()
+                    .is_some_and(|key| engine::duplicate(&store.state, &store.options, key, now))
+                {
+                    return Ok(Ok(false));
+                }
+                let (payload, deferrable) = prepare()?;
+                let admission = Admission {
+                    payload,
+                    replay_key,
+                    deferrable,
+                    deliver_after,
+                };
+                match store.transaction(move |state, options| {
+                    engine::enqueue(state, options, admission, route, now)
+                }) {
+                    Err(cause) if !matches!(cause.kind, QueueErrorKind::DurabilityUncertain(_)) => {
+                        Err(E::from(cause))
+                    }
+                    outcome => Ok(outcome),
+                }
+            },
+            |result| matches!(result, Ok(outcome) if enqueue_wakes(outcome)),
+        )
+        .await
+        .unwrap_or_else(|lost| Ok(Err(completion_error(lost))))
     }
     /// Leases one public event for an active pull consumer.
     pub async fn next_event(

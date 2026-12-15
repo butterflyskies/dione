@@ -405,6 +405,33 @@ pub(super) struct EventRecord {
     pub(super) access_due: Option<DateTime<Utc>>,
     pub(super) history: Vec<RecoveryHistory>,
 }
+impl EventRecord {
+    /// Why handling lapsed: a claim expired, or an accepted wake went unclaimed past its deadline.
+    pub(super) fn lapsed(&self, now: DateTime<Utc>) -> Option<ParkReason> {
+        match &self.handling {
+            Handling::Claimed { grant, .. } if grant.expires_at <= now => {
+                Some(ParkReason::ClaimExpired)
+            }
+            Handling::Unclaimed if self.accepted_deadline.is_some_and(|due| due <= now) => {
+                Some(ParkReason::ClaimNotStarted)
+            }
+            _ => None,
+        }
+    }
+    /// Records the current round and each link's spent attempts in the history.
+    pub(super) fn close_round(&mut self, reason: ParkReason) {
+        self.history.push(RecoveryHistory {
+            cycle: self.cycle,
+            round: self.round,
+            reason,
+            attempts: self
+                .links
+                .iter()
+                .map(|link| (link.subscription.clone(), link.attempts))
+                .collect(),
+        });
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClaimHistory {

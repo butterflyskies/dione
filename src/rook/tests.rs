@@ -1213,6 +1213,63 @@ async fn policy_revokes_claim_but_binding_renewal_does_not() {
 }
 
 #[tokio::test]
+async fn late_completion_after_binding_renewal_or_policy_change_changes_nothing() {
+    for policy_change in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.limits.attempts_per_binding = 2;
+        fixture.transport.block.store(true, Ordering::SeqCst);
+        let service = fixture.open().await;
+        let observation = event("in-flight", "body");
+        let mut binding = subscription(&observation, fixture.clock.now());
+        service
+            .handle
+            .configure(operator(), vec![binding.clone()])
+            .await
+            .unwrap();
+        service.handle.admit(observation.clone()).await.unwrap();
+        service.handle.tick().await.unwrap();
+        fixture.next().await;
+        // Access is unavailable from here on, so nothing dispatches again.
+        fixture.access.decision.store(2, Ordering::SeqCst);
+        let subscriptions = if policy_change {
+            vec![
+                binding.clone(),
+                subscription(&observation, fixture.clock.now()),
+            ]
+        } else {
+            binding.binding = BindingState::Verified {
+                generation: BindingGeneration::new(2),
+                refresh_before: fixture.clock.now() + chrono::Duration::hours(2),
+            };
+            vec![binding]
+        };
+        service
+            .handle
+            .configure(operator(), subscriptions)
+            .await
+            .unwrap();
+        let interrupted = retained(&fixture).await;
+        fixture.transport.release.notify_one();
+        service.handle.drain_callbacks_for_test().await.unwrap();
+        let after = retained(&fixture).await;
+        service.shutdown().await.unwrap();
+        assert!(matches!(
+            interrupted.events[0].links[0].wake,
+            WakeState::Retry {
+                failure: DeliveryFailure::Unavailable,
+                ..
+            }
+        ));
+        assert_eq!(
+            after.events[0].links[0].wake,
+            interrupted.events[0].links[0].wake
+        );
+        assert_eq!(after.events[0].links[0].attempts, 1);
+        assert_eq!(after.events[0].accepted_deadline, None);
+    }
+}
+
+#[tokio::test]
 async fn missing_binding_and_temporary_access_failure_remain_visible() {
     let fixture = Fixture::new();
     let service = fixture.open().await;

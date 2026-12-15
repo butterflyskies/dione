@@ -2,9 +2,8 @@
 use super::{
     AttentionInvalidation, AttentionInvalidationResult, CodexQueueError, CodexThreadId, ConsumerId,
     ConsumerRegistrationResult, DeliveryToken, HandoffResult, LeasedEvent, LegacyDiscordScope,
-    LiveQueueError, LiveQueueErrorKind, MAX_ATTENTION_DEFER, MAX_CONSUMER_TTL, MAX_LEASE, MAX_WAIT,
-    MIN_ATTENTION_DEFER, QueueStatus,
-    queue_codec::{LegacyPayload, LegacyQueueCodec, LegacyReplayIdentity},
+    LiveQueueError, LiveQueueErrorKind, QueueStatus,
+    queue_codec::{CONSUMER_PREFIX, LegacyPayload, LegacyQueueCodec, LegacyReplayIdentity},
 };
 use crate::{
     delivery::{
@@ -39,7 +38,7 @@ fn options() -> QueueOptions<LegacyReplayIdentity> {
     QueueOptions {
         file_name: "codex-inbox.json",
         lock_name: "codex-inbox.lock",
-        consumer_prefix: "codex-consumer-",
+        consumer_prefix: CONSUMER_PREFIX,
         resident_label: "dione-live-app-server",
         replay_class: LegacyReplayIdentity::class,
         rolling_limit: 10_000,
@@ -97,17 +96,12 @@ impl CodexEventQueue {
     /// Persists public work; false is a known duplicate, while an error may retain a commit.
     pub async fn enqueue(&self, value: Value) -> Result<bool, CodexQueueError> {
         let scope = self.scope.clone();
+        let replay_key = LegacyReplayIdentity::from_payload(&value);
         self.inner
-            .enqueue_with::<CodexQueueError>(move || {
-                let replay_key = LegacyReplayIdentity::from_payload(&value);
+            .enqueue_with::<CodexQueueError>(replay_key, None, move || {
                 let payload = LegacyPayload::new(value, &scope)?;
                 let deferrable = payload.attention().is_some();
-                Ok(durable::Admission {
-                    payload,
-                    replay_key,
-                    deferrable,
-                    deliver_after: None,
-                })
+                Ok((payload, deferrable))
             })
             .await
     }
@@ -148,7 +142,7 @@ impl CodexEventQueue {
         lease: Duration,
     ) -> Result<Option<LeasedEvent>, CodexQueueError> {
         self.inner
-            .next_event(consumer, wait.min(MAX_WAIT), lease.min(MAX_LEASE))
+            .next_event(consumer, wait, lease)
             .await
             .map(|event| event.map(leased))
             .map_err(Into::into)
@@ -174,7 +168,7 @@ impl CodexEventQueue {
         claim: bool,
     ) -> Result<ConsumerRegistrationResult, CodexQueueError> {
         self.inner
-            .register_consumer(label, ttl.min(MAX_CONSUMER_TTL), primary, claim)
+            .register_consumer(label, ttl, primary, claim)
             .await
             .map_err(Into::into)
     }
@@ -326,11 +320,7 @@ impl CodexResidentHandle {
         lease: Duration,
     ) -> Result<Option<LeasedEvent>, CodexQueueError> {
         self.inner
-            .next_event(
-                &endpoint(thread.clone())?,
-                wait.min(MAX_WAIT),
-                lease.min(MAX_LEASE),
-            )
+            .next_event(&endpoint(thread.clone())?, wait, lease)
             .await
             .map(|event| event.map(leased))
             .map_err(Into::into)
@@ -344,7 +334,7 @@ impl CodexResidentHandle {
         delay: Duration,
     ) -> Result<(), CodexQueueError> {
         self.inner
-            .defer(token, delay.clamp(MIN_ATTENTION_DEFER, MAX_ATTENTION_DEFER))
+            .defer(token, delay)
             .await
             .map(|_| ())
             .map_err(Into::into)

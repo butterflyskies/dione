@@ -965,20 +965,16 @@ impl Owner {
                 _ => ClaimOutcome::RecoveryRequired,
             });
         }
-        let unavailable = match &self.state.events[index].handling {
-            Handling::Claimed { grant, .. } => Some(if grant.expires_at > now {
-                ClaimOutcome::Busy {
-                    expires_at: grant.expires_at,
-                }
-            } else {
-                ClaimOutcome::RecoveryRequired
+        let event = &self.state.events[index];
+        let unavailable = match &event.handling {
+            Handling::Claimed { grant, .. } if grant.expires_at > now => Some(ClaimOutcome::Busy {
+                expires_at: grant.expires_at,
             }),
             Handling::Settled { kind, .. } => Some(ClaimOutcome::Settled(kind.clone())),
             Handling::Parked { .. } => Some(ClaimOutcome::RecoveryRequired),
-            Handling::Unclaimed => self.state.events[index]
-                .accepted_deadline
-                .is_some_and(|due| due <= now)
-                .then_some(ClaimOutcome::RecoveryRequired),
+            Handling::Claimed { .. } | Handling::Unclaimed => {
+                event.lapsed(now).map(|_| ClaimOutcome::RecoveryRequired)
+            }
         };
         if let Some(outcome) = unavailable {
             let mut next = self.state.clone();
@@ -1099,16 +1095,7 @@ impl Owner {
         let mut next = self.state.clone();
         next.high_water = now;
         let event = &mut next.events[index];
-        event.history.push(RecoveryHistory {
-            cycle: event.cycle,
-            round: event.round,
-            reason: ParkReason::DeliveryAttemptsExhausted,
-            attempts: event
-                .links
-                .iter()
-                .map(|l| (l.subscription.clone(), l.attempts))
-                .collect(),
-        });
+        event.close_round(ParkReason::DeliveryAttemptsExhausted);
         event.cycle = increment(event.cycle)?;
         event.recovery_generation = event.recovery_generation.checked_next()?;
         event.round = 0;
@@ -1197,13 +1184,13 @@ impl Owner {
         let mut next = self.state.clone();
         next.high_water = now;
         let event = &mut next.events[index];
-        if event.recovery_generation != completion.request.recovery_generation
-            || matches!(event.handling, Handling::Settled { .. })
-        {
+        // `settle` bumps the recovery generation, and `configure` moves every
+        // dispatch its policy or binding change affects out of `Dispatching`, so
+        // these two fences also refuse a settled event, a changed binding and an
+        // old authorization revision.
+        if event.recovery_generation != completion.request.recovery_generation {
             return Ok(());
         }
-        if !next.subscriptions.iter().any(|s| s.id == completion.request.subscription && s.admits(&event.observation)
-            && matches!(s.binding, BindingState::Verified { generation, .. } if generation == completion.request.binding_generation)) { return Ok(()); }
         let Some(link) = event
             .links
             .iter_mut()
@@ -1211,7 +1198,7 @@ impl Owner {
         else {
             return Ok(());
         };
-        if !matches!(&link.wake, WakeState::Dispatching { attempt, generation, authorization_revision } if attempt == &completion.request.attempt && *generation == completion.request.binding_generation && *authorization_revision == next.revision)
+        if !matches!(&link.wake, WakeState::Dispatching { attempt, generation, .. } if attempt == &completion.request.attempt && *generation == completion.request.binding_generation)
         {
             return Ok(());
         }
@@ -1222,17 +1209,11 @@ impl Owner {
                     event.accepted_deadline = Some(deadline(now, next.limits.claim_wait_seconds)?);
                 }
             }
-            CallbackOutcome::Failed(failure) => {
-                link.last_failure = Some(failure.clone());
-                link.wake = if link.attempts >= next.limits.attempts_per_binding {
-                    WakeState::Exhausted { failure }
-                } else {
-                    WakeState::Retry {
-                        due: deadline(now, next.limits.retry_seconds)?,
-                        failure,
-                    }
-                };
-            }
+            CallbackOutcome::Failed(failure) => link.retry_after_interruption(
+                failure,
+                deadline(now, next.limits.retry_seconds)?,
+                next.limits.attempts_per_binding,
+            ),
         }
         self.commit(next).await
     }
@@ -1315,33 +1296,11 @@ impl Owner {
                 continue;
             }
             self.active_event = Some(self.state.events[index].observation.key().clone());
-            let reason = match &self.state.events[index].handling {
-                Handling::Claimed { grant, .. } if grant.expires_at <= now => {
-                    Some(ParkReason::ClaimExpired)
-                }
-                Handling::Unclaimed
-                    if self.state.events[index]
-                        .accepted_deadline
-                        .is_some_and(|due| due <= now) =>
-                {
-                    Some(ParkReason::ClaimNotStarted)
-                }
-                _ => None,
-            };
-            if let Some(reason) = reason {
+            if let Some(reason) = self.state.events[index].lapsed(now) {
                 let mut next = self.state.clone();
                 next.high_water = now;
                 let event = &mut next.events[index];
-                event.history.push(RecoveryHistory {
-                    cycle: event.cycle,
-                    round: event.round,
-                    reason: reason.clone(),
-                    attempts: event
-                        .links
-                        .iter()
-                        .map(|l| (l.subscription.clone(), l.attempts))
-                        .collect(),
-                });
+                event.close_round(reason.clone());
                 event.recovery_generation = event.recovery_generation.checked_next()?;
                 event.accepted_deadline = None;
                 event.recovery_binding = None;

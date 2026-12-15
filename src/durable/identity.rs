@@ -26,6 +26,12 @@ pub enum IdentityErrorKind {
     Endpoint,
 }
 
+/// A decimal the owner wrote: no sign, no leading zero.
+fn canonical_number(text: &str) -> Option<u64> {
+    let value = text.parse::<u64>().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
 /// Monotonic event identity; zero is a valid historical value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -63,6 +69,10 @@ impl ConsumerId {
     /// Borrows the exact identifier spelling.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+    /// The generation of an identity generated as `{prefix}{generation}`.
+    pub(crate) fn generation(&self, prefix: &str) -> Option<u64> {
+        self.0.strip_prefix(prefix).and_then(canonical_number)
     }
 }
 impl fmt::Display for ConsumerId {
@@ -102,6 +112,12 @@ impl DeliveryToken {
     }
     pub(super) fn generated(event: EventId, generation: u64) -> Self {
         Self(format!("dione-{event}-{generation}"))
+    }
+    /// The lease generation of a token generated as `dione-{event}-{generation}`.
+    pub(crate) fn generation(&self) -> Option<u64> {
+        let (event, generation) = self.0.strip_prefix("dione-")?.split_once('-')?;
+        canonical_number(event)?;
+        canonical_number(generation)
     }
 }
 impl fmt::Display for DeliveryToken {

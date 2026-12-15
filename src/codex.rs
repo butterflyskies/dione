@@ -43,8 +43,6 @@ const MAX_LEASE: Duration = Duration::from_secs(3600);
 const DEFAULT_LEASE: Duration = Duration::from_secs(120);
 const MAX_CONSUMER_TTL: Duration = Duration::from_secs(86400);
 const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(900);
-const MIN_ATTENTION_DEFER: Duration = Duration::from_millis(100);
-const MAX_ATTENTION_DEFER: Duration = Duration::from_secs(30);
 
 /// Exact Codex conversation receiving live inbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
