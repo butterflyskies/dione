@@ -8,9 +8,8 @@ use serde_json::{Value, json};
 
 fn error(error: ManagementError) -> Value {
     match error.kind {
-        ManagementErrorKind::OutboundDenied => json!({"error":"channel not in allowlist"}),
         ManagementErrorKind::Target(cause) => messaging_wire::target_error(cause),
-        ManagementErrorKind::Discord(cause) => json!({"error":cause.to_string()}),
+        kind => json!({"error":kind.to_string()}),
     }
 }
 

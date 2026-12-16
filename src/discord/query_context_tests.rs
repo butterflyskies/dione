@@ -116,7 +116,7 @@ impl Fixture {
         );
         let registry = ToolRegistry::new(
             &HarnessConnection::claude(),
-            registrations(services, source).unwrap(),
+            registrations(services, source),
         )
         .unwrap();
         Self {
@@ -192,7 +192,10 @@ async fn context_versions_reject_before_provider_io() {
 
 #[test]
 fn context_discovery_versions_only_the_two_read_tools() {
-    let tools: Vec<Value> = definitions().collect();
+    let tools: Vec<Value> = QueryTool::ALL
+        .iter()
+        .map(|tool| json!(tool.definition()))
+        .collect();
     assert_eq!(tools.len(), 6);
     for definition in tools {
         let version = &definition["inputSchema"]["properties"]["response_version"];

@@ -15,7 +15,7 @@ use crate::{
             Released, Rephrased, Replacement, ReplyRequest, SlackReplyRequest,
         },
         delivery::DeliverError,
-        judge::{AlwaysClear, OutboundJudge, RejectReason},
+        judge::RejectReason,
         queue::HoldHandle,
     },
     slack::{outbound::SlackHeld, runtime::SlackReplyReceipt},
@@ -106,7 +106,11 @@ impl<'a> Consent<'a> {
             "contradictionary held outbound message"
         );
         // The gate firing is an evaluation, and every evaluation is recorded.
-        self.record(&[DiaryRecord::held_now(&ticket.reason.to_string(), &content)]);
+        self.record(vec![DiaryRecord::held_now(
+            &ticket.reason.to_string(),
+            &content,
+        )])
+        .await;
         ticket
     }
 
@@ -150,15 +154,11 @@ impl<'a> Consent<'a> {
         // A config reload can disable the contradictionary while a handle is
         // in flight; the replacement then goes out unjudged rather than
         // stranding.
-        let judge: &dyn OutboundJudge = match self.config.contradictionary {
-            Some(ref judge) => judge.as_ref(),
-            None => &AlwaysClear,
-        };
         let result = self
             .gate
             .rephrase(
                 deliver,
-                judge,
+                self.config.contradictionary.as_deref(),
                 handle,
                 replacement,
                 self.config.no_rly_hold_ttl(),
@@ -171,7 +171,11 @@ impl<'a> Consent<'a> {
             }
             Ok(Rephrased::ReBounced(ticket)) => {
                 tracing::info!(old_handle = %handle, new_handle = %ticket.handle, reason = %ticket.reason, "rephrase bounced again; chained new handle");
-                self.record(&[DiaryRecord::held_now(&ticket.reason.to_string(), written)]);
+                self.record(vec![DiaryRecord::held_now(
+                    &ticket.reason.to_string(),
+                    written,
+                )])
+                .await;
             }
             Err(_) => {}
         }
@@ -217,17 +221,28 @@ impl<'a> Consent<'a> {
         records
     }
 
-    /// Appends `records` to the diary. A failed write is logged, never
-    /// raised: the send it describes already happened.
-    pub(crate) fn record(&self, records: &[DiaryRecord]) {
-        for record in records {
-            if let Err(error) = append_diary_record(self.state_dir.as_std_path(), record) {
-                tracing::warn!(
-                    %error,
-                    action = ?record.action,
-                    "failed to append contradictionary record to diary"
-                );
+    /// Appends `records` to the diary on the blocking pool, in order. A
+    /// failed write is logged, never raised: the send it describes already
+    /// happened.
+    pub(crate) async fn record(&self, records: Vec<DiaryRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        let state_dir = self.state_dir.to_owned();
+        let written = tokio::task::spawn_blocking(move || {
+            for record in &records {
+                if let Err(error) = append_diary_record(state_dir.as_std_path(), record) {
+                    tracing::warn!(
+                        %error,
+                        action = ?record.action,
+                        "failed to append contradictionary record to diary"
+                    );
+                }
             }
+        })
+        .await;
+        if let Err(error) = written {
+            tracing::warn!(%error, "contradictionary diary writer failed");
         }
     }
 }

@@ -136,16 +136,15 @@ Webhook identity follows a separate path. The
 creator and resolves supported PluralKit identity before the
 [verified-action gate](src/discord/verified_action.rs) admits an action.
 Display names and webhook payload IDs alone are not user authority.
-[principal_policy.rs](src/principal_policy.rs) holds the typed principal policy.
 The [ingress ledger](src/ingress_ledger.rs) retains admitted lifecycle evidence
 for edits, deletes, reply context, and subsequent reads.
 
 Admitted events enter a Tokio channel with capacity 256. The notification task
 in [server.rs](src/mcp/server.rs) applies rate limits and optional attention
-evaluation, then buffers and coalesces ordinary delivery through
-[scheduling.rs](src/discord/scheduling.rs) and [delivery_buffer.rs](src/delivery_buffer.rs).
-[delivery.rs](src/discord/delivery.rs) constructs typed batches, and
-[presentation.rs](src/harness/presentation.rs) projects deliveries for each harness.
+evaluation, then converts each event once through [delivery.rs](src/discord/delivery.rs).
+Controls go to the harness at once. Ordinary events are buffered and coalesced per
+conversation in [delivery_buffer.rs](src/delivery_buffer.rs), and each flush becomes one
+typed batch. [presentation.rs](src/harness/presentation.rs) projects deliveries for each harness.
 The buffer is in memory;
 entering the gateway channel is not a durable inbox commit.
 
@@ -294,9 +293,12 @@ describe the repository's code-change checks.
 [startup.rs](src/startup.rs) retains handles for Discord, MCP, Teams ingress,
 Slack Socket Mode, resident control, and mute expiry. The running harness
 session owns the Claude inbox pump, the Codex delivery worker, or the OMP
-session actor. Config watching, trace forwarding, coordination
-forwarding, and access-request pruning also run as background tasks.
-The trace channel is bounded by [tracing_channel.rs](src/tracing_channel.rs).
+session actor. Config watching, coordination forwarding, and access-request
+pruning also run as background tasks. Trace events go straight onto the bounded
+notification event bus ([tracing_channel.rs](src/tracing_channel.rs)) and are
+dropped when it is full. A platform ingress that fails (a Teams or Periapsis
+listener, Slack Socket Mode, or the Discord client) logs its error and leaves
+the other platforms running. A resident control server failure stops the process.
 
 SIGINT, SIGTERM, or internal cancellation starts shutdown. Startup cancels the
 shared token, aborts Discord and mute expiry, joins Teams ingress, Slack
@@ -304,7 +306,7 @@ Socket Mode, resident control, and MCP, then drains accepted Teams and Slack
 replies. The harness session then cancels and joins delivery, including the
 Claude inbox pump, before releasing its retained connection.
 These outer joins have no deadline. MCP separately gives its notification and consent sweep tasks
-500 milliseconds each. The notification task attempts a final buffer flush;
+one shared 500 millisecond window. The notification task attempts a final buffer flush;
 the consent sweeper resolves pending holds as expired.
 
 OMP stdin EOF shuts down the child even when a resident control socket exists.

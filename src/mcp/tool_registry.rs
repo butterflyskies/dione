@@ -2,14 +2,14 @@
 
 use crate::{
     config::EvidenceMarkerVersion,
-    harness::{HarnessConnection, TOOL_NAMES},
-    mcp::{harness_wire::PRIVATE_CONTROL_TOOLS, protocol::tools_list},
+    harness::{CodexTool, HarnessConnection},
+    mcp::{harness_wire::PRIVATE_CONTROL_TOOLS, protocol::builtin_definitions},
 };
 use futures_util::future::BoxFuture;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
@@ -19,22 +19,40 @@ use thiserror::Error;
 
 /// A validated MCP tool name used to identify registration conflicts.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct ToolName(Box<str>);
+pub struct ToolName(Cow<'static, str>);
 
 impl ToolName {
     pub(crate) fn new(name: &str) -> Result<Self, ToolNameError> {
-        if name.is_empty()
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        {
+        if !valid_name(name) {
             return Err(ToolNameError {
                 name: name.to_owned(),
             });
         }
-        Ok(Self(name.into()))
+        Ok(Self(Cow::Owned(name.to_owned())))
     }
+    /// A name written in source. Call it inside `const { }` so an invalid name fails the build.
+    pub(crate) const fn fixed(name: &'static str) -> Self {
+        assert!(valid_name(name), "invalid MCP tool name");
+        Self(Cow::Borrowed(name))
+    }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+const fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')) {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 impl Borrow<str> for ToolName {
     fn borrow(&self) -> &str {
@@ -54,12 +72,15 @@ pub struct ToolNameError {
     name: String,
 }
 
+/// An advertised tool: the three keys hosts see, plus whether the resident socket may call it.
 #[derive(Clone, Serialize)]
 pub(crate) struct ToolDefinition {
     name: ToolName,
     description: String,
     #[serde(rename = "inputSchema")]
     input_schema: Value,
+    #[serde(skip)]
+    resident: bool,
 }
 impl ToolDefinition {
     pub(crate) fn new(name: ToolName, description: impl Into<String>, input_schema: Value) -> Self {
@@ -67,14 +88,40 @@ impl ToolDefinition {
             name,
             description: description.into(),
             input_schema,
+            resident: false,
         }
+    }
+    pub(crate) fn with_resident_access(mut self) -> Self {
+        self.resident = true;
+        self
+    }
+    pub(crate) fn name(&self) -> &ToolName {
+        &self.name
+    }
+    pub(crate) fn resident(&self) -> bool {
+        self.resident
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ToolExposure {
-    SeatOnly,
-    SeatAndResident,
+/// A closed set of tools one owner declares: each variant's name, description and schema.
+pub(crate) trait ToolSet: Copy + 'static {
+    const ALL: &'static [Self];
+    fn name(self) -> ToolName;
+    fn description(self) -> &'static str;
+    fn schema(self) -> Value;
+    fn definition(self) -> ToolDefinition {
+        ToolDefinition::new(self.name(), self.description(), self.schema())
+    }
+}
+
+/// Registers every tool in `T` for seat and resident callers, each with its own handler.
+pub(crate) fn resident_registrations<T: ToolSet>(
+    handler: impl Fn(T) -> Arc<dyn McpTool>,
+) -> Vec<RegisteredTool> {
+    T::ALL
+        .iter()
+        .map(|&tool| RegisteredTool::new(tool.definition().with_resident_access(), handler(tool)))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -100,20 +147,14 @@ pub(crate) trait McpTool: Send + Sync {
 #[derive(Clone)]
 pub struct RegisteredTool {
     definition: ToolDefinition,
-    exposure: ToolExposure,
     handler: Arc<dyn McpTool>,
 }
 impl RegisteredTool {
     pub(crate) fn new(definition: ToolDefinition, handler: Arc<dyn McpTool>) -> Self {
         Self {
             definition,
-            exposure: ToolExposure::SeatOnly,
             handler,
         }
-    }
-    pub(crate) fn with_resident_access(mut self) -> Self {
-        self.exposure = ToolExposure::SeatAndResident;
-        self
     }
     pub(crate) fn call<'a>(
         &'a self,
@@ -137,6 +178,46 @@ pub(crate) enum ToolCallErrorKind {
     Arguments(#[source] Box<dyn Error + Send + Sync>),
     #[error("tool call failed: execution failed: {0}")]
     Execution(#[source] Box<dyn Error + Send + Sync>),
+}
+
+#[derive(Debug, Error)]
+#[error("expected an object")]
+struct ExpectedObject;
+
+/// Decodes a module tool's arguments: an object first, then the typed fields by path.
+pub(crate) fn typed_arguments<'a, T: Deserialize<'a>>(
+    arguments: &'a Value,
+) -> Result<T, ToolCallError> {
+    if !arguments.is_object() {
+        return Err(ToolCallError {
+            kind: ToolCallErrorKind::Arguments(Box::new(ExpectedObject)),
+        });
+    }
+    serde_path_to_error::deserialize(arguments).map_err(|error| ToolCallError {
+        kind: ToolCallErrorKind::Arguments(Box::new(error)),
+    })
+}
+
+/// A required string argument is absent or not a string.
+#[derive(Debug, Error)]
+#[error("missing {key}")]
+pub(crate) struct MissingArgument {
+    pub(crate) key: &'static str,
+}
+
+impl From<MissingArgument> for String {
+    fn from(missing: MissingArgument) -> Self {
+        missing.to_string()
+    }
+}
+
+pub(crate) fn required_str<'a>(
+    args: &'a Value,
+    key: &'static str,
+) -> Result<&'a str, MissingArgument> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or(MissingArgument { key })
 }
 
 /// A module tool conflicts with another callable MCP tool.
@@ -169,16 +250,18 @@ impl ToolRegistry {
         harness: &HarnessConnection,
         registrations: Vec<RegisteredTool>,
     ) -> Result<Self, RegistrationError> {
-        let definitions = tools_list(harness, true, EvidenceMarkerVersion::default());
-        let mut reserved: BTreeSet<&str> = TOOL_NAMES.iter().copied().collect();
-        if let Some(tools) = definitions["tools"].as_array() {
-            reserved.extend(tools.iter().filter_map(|tool| tool["name"].as_str()));
-        }
-        reserved.extend(PRIVATE_CONTROL_TOOLS.iter().copied());
+        let reserved: BTreeSet<ToolName> =
+            builtin_definitions(true, EvidenceMarkerVersion::default())
+                .into_iter()
+                .chain(harness.protocol().tools())
+                .map(|definition| definition.name)
+                .chain(CodexTool::ALL.iter().map(|tool| tool.name()))
+                .collect();
         let mut tools = BTreeMap::new();
         for registration in registrations {
             let name = registration.definition.name.clone();
-            let kind = if reserved.contains(name.0.as_ref()) {
+            let kind = if reserved.contains(&name) || PRIVATE_CONTROL_TOOLS.contains(&name.as_str())
+            {
                 Some(RegistrationErrorKind::Reserved)
             } else if tools.contains_key(&name) {
                 Some(RegistrationErrorKind::Duplicate)
@@ -199,7 +282,7 @@ impl ToolRegistry {
     }
     pub(crate) fn resident_allowed(&self, name: &str) -> bool {
         self.find(name)
-            .is_some_and(|tool| tool.exposure == ToolExposure::SeatAndResident)
+            .is_some_and(|tool| tool.definition.resident())
     }
     pub(crate) fn append_definitions(&self, response: &mut Value, context: ToolDiscoveryContext) {
         if let Some(tools) = response["tools"].as_array_mut() {

@@ -131,6 +131,13 @@ pub enum QueueErrorKind {
     #[error("replay-identity capacity is full")]
     ReplayCapacity,
 }
+impl QueueErrorKind {
+    /// Whether storage may hold a commit that is not known durable: this
+    /// operation's own, or an earlier one the barrier still cannot sync.
+    pub fn durability_uncertain(&self) -> bool {
+        matches!(self, Self::DurabilityUncertain(_) | Self::PriorSync(_))
+    }
+}
 impl QueueError {
     /// Constructs a non-filesystem queue failure without losing its typed cause.
     pub fn new(operation: &'static str, kind: QueueErrorKind) -> Self {

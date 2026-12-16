@@ -34,21 +34,9 @@ impl TraceLevelController {
         S1: Subscriber + 'static,
         S2: Subscriber + 'static,
     {
-        let reload_stderr: ReloadFn = Arc::new(move |filter: &str| {
-            let f = EnvFilter::try_new(filter).map_err(|e| format!("invalid filter: {e}"))?;
-            stderr_handle
-                .reload(f)
-                .map_err(|e| format!("reload failed: {e}"))
-        });
-        let reload_channel: ReloadFn = Arc::new(move |filter: &str| {
-            let f = EnvFilter::try_new(filter).map_err(|e| format!("invalid filter: {e}"))?;
-            channel_handle
-                .reload(f)
-                .map_err(|e| format!("reload failed: {e}"))
-        });
         Self {
-            reload_stderr,
-            reload_channel,
+            reload_stderr: reloader(stderr_handle),
+            reload_channel: reloader(channel_handle),
         }
     }
 
@@ -79,19 +67,24 @@ impl TraceLevelController {
     }
 }
 
-/// A tracing layer that sends events to an mpsc channel as [`NotificationEvent::Trace`].
+fn reloader<S: Subscriber + 'static>(handle: reload::Handle<EnvFilter, S>) -> ReloadFn {
+    Arc::new(move |filter: &str| {
+        let f = EnvFilter::try_new(filter).map_err(|e| format!("invalid filter: {e}"))?;
+        handle.reload(f).map_err(|e| format!("reload failed: {e}"))
+    })
+}
+
+/// A tracing layer that sends events onto the notification event bus as
+/// [`NotificationEvent::Trace`].
 pub struct TracingChannelLayer {
     tx: mpsc::Sender<NotificationEvent>,
 }
 
 impl TracingChannelLayer {
-    /// Create the layer and its receiving end.
-    ///
-    /// The receiver yields `NotificationEvent::Trace` values that should be
-    /// forwarded to the MCP notification stream alongside Discord events.
-    pub fn new() -> (Self, mpsc::Receiver<NotificationEvent>) {
-        let (tx, rx) = mpsc::channel(256);
-        (Self { tx }, rx)
+    /// Create the layer over the bus that feeds the MCP notification stream,
+    /// where trace events travel alongside Discord events.
+    pub fn new(tx: mpsc::Sender<NotificationEvent>) -> Self {
+        Self { tx }
     }
 }
 
@@ -119,7 +112,7 @@ where
             fields: visitor.fields,
         };
 
-        // Best-effort send — don't block the tracing pipeline.
+        // Best-effort send: a full bus drops the event rather than block logging.
         let _ = self.tx.try_send(trace_event);
     }
 }

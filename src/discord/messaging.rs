@@ -6,9 +6,9 @@ mod rook_publication;
 pub(crate) mod search;
 mod types;
 use crate::{
-    config::{ChunkMode, DmPolicy, LoadedConfig},
+    config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig},
     contradictionary::{Action, AutoRewrite, AutoRewritten},
-    coordination::{ClaimOutcome, Coordinator},
+    coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     discord::{chunk, chunk_preserving_fences_with_context, events::NotificationEvent},
     evidence::{
         SentexHandles, SentexRole, append_markers, has_terminal_sentex_syntax, locator_metadata,
@@ -21,13 +21,13 @@ use crate::{
             ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
             Released, Rephrased, ReplyRequest,
         },
-        judge::{OutboundJudge, Verdict},
+        judge::Verdict,
         outbound::{Consent, Landed, due},
         queue::HoldHandle,
     },
     pre_send::{
-        ChannelType as HookChannelType, ConstructId, HookContext, HookDecision, HookName,
-        OutboundDestination, PreSendPipeline,
+        self, ChannelType as HookChannelType, ConstructId, Decided, HookContext, HookName,
+        OutboundDestination, PipelineError, PreSendPipeline,
     },
     state::State,
 };
@@ -77,6 +77,13 @@ pub(crate) fn phantom_canary_alert(
             tracing::warn!(error = %e, "failed to send phantom canary alert");
         }
     });
+}
+
+/// Sends `text` through `alert` when a phantom canary channel is configured.
+fn canary_alert(config: &LoadedConfig, alert: impl FnOnce(ChannelId, String), text: String) {
+    if let Some(channel) = config.phantom_canary_channel {
+        alert(channel, text);
+    }
 }
 
 /// Canonical existence is sufficient for conversational targets, not for
@@ -164,17 +171,15 @@ async fn verify_message_target_with_mute_store(
                 operation = %operation,
                 "egress: unledgered management target blocked"
             );
-            if let Some(alert_ch) = config.phantom_canary_channel {
-                phantom_canary_alert(
-                    http,
-                    alert_ch,
-                    &format!(
-                        "⚠️ PHANTOM CANARY: {operation} target message {} in channel {} absent from ingress ledger; management blocked",
-                        message_id.get(),
-                        channel_id.get()
-                    ),
-                );
-            }
+            canary_alert(
+                config,
+                |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
+                format!(
+                    "⚠️ PHANTOM CANARY: {operation} target message {} in channel {} absent from ingress ledger; management blocked",
+                    message_id.get(),
+                    channel_id.get()
+                ),
+            );
             return Err(TargetError::IngressRequired);
         }
         let unrestricted = config
@@ -185,7 +190,11 @@ async fn verify_message_target_with_mute_store(
                 if !unrestricted
                     || config.is_ignored(message.author.id.get())
                     || message.webhook_id.is_some()
-                    || (message.author.bot && !config.is_allowed(message.author.id.get()))
+                    || crate::gate::bot_author_dropped(
+                        config,
+                        message.author.bot,
+                        message.author.id.get(),
+                    )
                 {
                     return Err(TargetError::CanonicalRequiresIngress);
                 }
@@ -262,7 +271,7 @@ fn verify_message_target_with_alert(
     channel_id: ChannelId,
     operation: TargetOperation,
     own_send: bool,
-    mut alert: impl FnMut(ChannelId, String),
+    alert: impl FnOnce(ChannelId, String),
 ) -> Result<(), TargetError> {
     match verdict {
         crate::ingress_ledger::VerifyResult::Admitted { .. } => Ok(()),
@@ -286,16 +295,15 @@ fn verify_message_target_with_alert(
                 operation = %operation,
                 "egress: Discord confirmed Unknown Message after ingress miss"
             );
-            if let Some(alert_ch) = config.phantom_canary_channel {
-                alert(
-                    alert_ch,
-                    format!(
-                        "⚠️ PHANTOM CANARY: {operation} target message {msg} in channel {ch} returned Discord Unknown Message (10008)",
-                        msg = message_id.get(),
-                        ch = channel_id.get(),
-                    ),
-                );
-            }
+            canary_alert(
+                config,
+                alert,
+                format!(
+                    "⚠️ PHANTOM CANARY: {operation} target message {msg} in channel {ch} returned Discord Unknown Message (10008)",
+                    msg = message_id.get(),
+                    ch = channel_id.get(),
+                ),
+            );
             Err(TargetError::NotFound {
                 message: message_id,
                 channel: channel_id,
@@ -308,8 +316,8 @@ fn verify_message_target_with_alert(
         } => {
             tracing::warn!(
                 message_id = message_id.get(),
-                admitted_channel = admitted_channel.get(),
-                claimed_channel = claimed_channel.get(),
+                admitted_channel = %admitted_channel,
+                claimed_channel = %claimed_channel,
                 operation = %operation,
                 "egress: message_id channel mismatch"
             );
@@ -384,11 +392,7 @@ impl MessagingCtx {
         no_rly: Arc<ConsentGate>,
         ingress_ledger: Arc<IngressLedger>,
     ) -> Self {
-        let pre_send_pipeline = config
-            .pre_send
-            .enabled
-            .then(crate::pre_send::installed_pipeline)
-            .flatten();
+        let pre_send_pipeline = pre_send::pipeline_for(&config);
         Self {
             author_id: config.pre_send_author_id,
             construct_id: config.pre_send_construct_id.clone(),
@@ -424,13 +428,7 @@ impl MessagingCtx {
 
 /// Check current outbound policy before delivery.
 async fn ensure_outbound(ctx: &MessagingCtx, channel_id: ChannelId) -> Result<(), DeliveryCause> {
-    let state = ctx.state.read().await;
-    if OutboundGate::check_channel_with_threads(
-        &ctx.config,
-        channel_id.get(),
-        &state.dm_channel_ids,
-        &state.thread_parents,
-    ) {
+    if OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel_id.get()) {
         Ok(())
     } else {
         Err(DeliveryCause::OutboundDenied(channel_id))
@@ -580,18 +578,13 @@ async fn prepare_outbound(
     } else {
         &disabled_handles
     };
-    let prepared_pipeline = match ctx.pre_send_pipeline.clone() {
-        Some(pipeline) => {
-            let no_rly = pipeline
-                .no_rly(draft.pre_send.bypasses)
-                .map_err(MessagingErrorKind::Pipeline)?;
-            Some((pipeline, no_rly))
-        }
-        None if !draft.pre_send.bypasses.is_empty() => {
-            return Err(MessagingErrorKind::HooksNotRegistered.into());
-        }
-        None => None,
-    };
+    let prepared_pipeline =
+        pre_send::bypass(ctx.pre_send_pipeline.clone(), draft.pre_send.bypasses).map_err(
+            |error| match error {
+                PipelineError::HooksNotRegistered => MessagingErrorKind::HooksNotRegistered,
+                error => MessagingErrorKind::Pipeline(error),
+            },
+        )?;
     if let OutboundDestination::Channel(channel_id) = draft.destination {
         check_outbound(ctx, channel_id).await?;
     }
@@ -613,7 +606,7 @@ async fn prepare_outbound(
     };
     let text = rewritten_text.as_deref().unwrap_or(draft.text);
     reject_raw_sentex_locators(text)?;
-    let Some((pipeline, no_rly)) = prepared_pipeline else {
+    let Some(pipeline) = prepared_pipeline else {
         return Ok(PreparedOutbound {
             destination: draft.destination,
             text: append_markers(text, sentex_handles, version),
@@ -661,58 +654,41 @@ async fn prepare_outbound(
         }
         hook_context = hook_context.with_metadata("sentex_transport", version.transport());
     }
-    let outcome =
-        match tokio::task::spawn_blocking(move || pipeline.run(&hook_context, &no_rly)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => return Err(MessagingErrorKind::Pipeline(error).into()),
-            Err(error) => {
-                return Err(MessagingErrorKind::PipelineTask(error).into());
-            }
-        };
-
-    for failure in outcome.sink_failures() {
-        tracing::warn!(
-            sink = failure.sink().as_str(),
-            error = failure.detail(),
-            "pre-send assessment sink degraded"
-        );
-    }
+    let decided = match tokio::task::spawn_blocking(move || pipeline.decide(&hook_context)).await {
+        Ok(Ok(decided)) => decided,
+        Ok(Err(error)) => return Err(MessagingErrorKind::Pipeline(error).into()),
+        Err(error) => {
+            return Err(MessagingErrorKind::PipelineTask(error).into());
+        }
+    };
 
     let mut destination = draft.destination;
     let mut reply_to = draft.reply_to;
-    match outcome.decision() {
-        HookDecision::Halt { reason } => {
-            let feedback: Vec<String> = outcome
-                .to_construct()
-                .as_slice()
-                .iter()
-                .map(|assessment| assessment.detail().to_owned())
-                .collect();
-            return Err(MessagingErrorKind::HookHalted {
-                reason: reason.clone(),
-                feedback,
-            }
-            .into());
+    let final_text = match decided {
+        Decided::Halted { reason, feedback } => {
+            return Err(MessagingErrorKind::HookHalted { reason, feedback }.into());
         }
-        HookDecision::Redirect { channel_id: target } => {
-            if let Some(error) = SurfacePolicy::for_surface(draft.pre_send.surface).redirect_error {
-                return Err(MessagingErrorKind::RedirectUnsupported(error).into());
+        Decided::Send { text, redirect } => {
+            if let Some(target) = redirect {
+                if let Some(error) =
+                    SurfacePolicy::for_surface(draft.pre_send.surface).redirect_error
+                {
+                    return Err(MessagingErrorKind::RedirectUnsupported(error).into());
+                }
+                check_outbound(ctx, target).await?;
+                if destination != OutboundDestination::Channel(target) {
+                    reply_to = None;
+                }
+                destination = OutboundDestination::Channel(target);
             }
-            let target = *target;
-            check_outbound(ctx, target).await?;
-            if destination != OutboundDestination::Channel(target) {
-                reply_to = None;
-            }
-            destination = OutboundDestination::Channel(target);
+            text
         }
-        HookDecision::Continue | HookDecision::Rewrite { .. } => {}
-    }
+    };
 
-    let final_text = outcome.final_text().unwrap_or(text);
-    reject_raw_sentex_locators(final_text)?;
+    reject_raw_sentex_locators(&final_text)?;
     Ok(PreparedOutbound {
         destination,
-        text: append_markers(final_text, sentex_handles, version),
+        text: append_markers(&final_text, sentex_handles, version),
         reply_to,
         surface: draft.pre_send.surface,
         auto,
@@ -873,21 +849,16 @@ async fn channel_coordinator(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
 ) -> Option<(&str, &Coordinator)> {
-    let policy = match ctx.config.channel_policy(channel_id.get()) {
-        Some(policy) => policy,
-        None => {
-            let parent = ctx
-                .state
-                .read()
-                .await
-                .thread_parents
-                .get(&channel_id.get())
-                .copied()
-                .flatten()?;
-            ctx.config.channel_policy(parent)?
-        }
-    };
-    let name = policy.coordinate.as_deref()?;
+    let parent = ctx
+        .state
+        .read()
+        .await
+        .thread_parents
+        .get(&channel_id.get())
+        .copied()
+        .flatten();
+    let gate = crate::gate::gate_channel(&ctx.config, channel_id.get(), parent);
+    let name = ctx.config.channel_policy(gate)?.coordinate.as_deref()?;
     ctx.config
         .coordinators
         .get(name)
@@ -932,21 +903,21 @@ async fn coordinate_reply(
     let mid = message_id.get().to_string();
     match coordinator.claim(&channel_id.get().to_string(), &mid).await {
         ClaimOutcome::Proceed { .. } => Ok(true),
-        ClaimOutcome::Unavailable { reason, claim_sent } if coordinator.config().fail_open => {
+        ClaimOutcome::Unavailable { reason, progress } if coordinator.config().fail_open => {
             tracing::warn!(
                 channel = %channel_id,
                 coordinator = %name,
                 %reason,
-                claim_sent,
+                ?progress,
                 "claim-once unavailable; failing open and replying"
             );
-            Ok(claim_sent)
+            Ok(progress == ClaimProgress::Written)
         }
-        ClaimOutcome::Unavailable { reason, claim_sent } => {
+        ClaimOutcome::Unavailable { reason, progress } => {
             // The refused reply will not go out; do not leave a claim the
             // server may have recorded to run out its lease.
-            if claim_sent {
-                release_reply_claim(ctx, channel_id, message_id).await;
+            if progress == ClaimProgress::Written {
+                report_claim(ctx, channel_id, message_id, ClaimReport::Release).await;
             }
             Err(MessagingErrorKind::CoordinationUnavailable(reason).into())
         }
@@ -964,37 +935,38 @@ async fn coordinate_reply(
     }
 }
 
-/// Report a successful reply back to the coordinator so waiters are released.
-/// Fire-and-forget: the report runs in a background task, so a slow or
-/// blackholed server never delays the reply; failures only log inside the
-/// client.
-async fn report_reply_done(
+/// How a claimed reply ended, as reported to the coordinator.
+enum ClaimReport {
+    /// The reply posted, first as this message: waiters are released.
+    Done(MessageId),
+    /// The reply did not go out: the next seat in line is promoted now
+    /// rather than at lease expiry.
+    Release,
+}
+
+/// Report how a claimed reply ended. Fire-and-forget: the report runs in a
+/// background task, so a slow or blackholed server never delays the reply;
+/// failures only log inside the client.
+async fn report_claim(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
     message_id: MessageId,
-    reply_id: MessageId,
+    report: ClaimReport,
 ) {
     let Some((_name, coordinator)) = channel_coordinator(ctx, channel_id).await else {
         return;
     };
     let coordinator = coordinator.clone();
+    let message_id = message_id.get().to_string();
     tokio::spawn(async move {
-        coordinator
-            .done(&message_id.get().to_string(), &reply_id.get().to_string())
-            .await;
-    });
-}
-
-/// Step aside on a claimed `message_id` whose reply did not go out, so the
-/// next seat in line is promoted now rather than at lease expiry.
-/// Fire-and-forget, like [`report_reply_done`].
-async fn release_reply_claim(ctx: &MessagingCtx, channel_id: ChannelId, message_id: MessageId) {
-    let Some((_name, coordinator)) = channel_coordinator(ctx, channel_id).await else {
-        return;
-    };
-    let coordinator = coordinator.clone();
-    tokio::spawn(async move {
-        coordinator.release(&message_id.get().to_string()).await;
+        match report {
+            ClaimReport::Done(reply_id) => {
+                coordinator
+                    .done(&message_id, &reply_id.get().to_string())
+                    .await
+            }
+            ClaimReport::Release => coordinator.release(&message_id).await,
+        }
     });
 }
 
@@ -1062,7 +1034,7 @@ async fn deliver_prepared_text(
         suppress_ping: options.suppress_ping.suppressed(),
         suppress_embeds: options.suppress_embeds.suppressed(),
         pending_diary_records,
-        fence_context: Default::default(),
+        fence_context: None,
     };
 
     if let Some(ref judge) = ctx.config.contradictionary
@@ -1091,10 +1063,11 @@ async fn deliver_prepared_text(
     match deliver_reply(ctx, &request).await {
         Ok(sent_ids) => {
             if let Some(ref_id) = claimed {
-                match sent_ids.first() {
-                    Some(reply_id) => report_reply_done(ctx, channel_id, ref_id, *reply_id).await,
-                    None => release_reply_claim(ctx, channel_id, ref_id).await,
-                }
+                let report = match sent_ids.first() {
+                    Some(reply_id) => ClaimReport::Done(*reply_id),
+                    None => ClaimReport::Release,
+                };
+                report_claim(ctx, channel_id, ref_id, report).await;
             }
             let locators = if ctx.config.delivery.evidence_markers_enabled {
                 parse_sentex_locators(&content)
@@ -1108,16 +1081,18 @@ async fn deliver_prepared_text(
         }
         Err(DeliverError::Total(failure)) => {
             if let Some(ref_id) = claimed {
-                release_reply_claim(ctx, channel_id, ref_id).await;
+                report_claim(ctx, channel_id, ref_id, ClaimReport::Release).await;
             }
             Err(MessagingErrorKind::Delivery(failure.cause).into())
         }
         Err(DeliverError::Partial(failure)) => {
             if let Some(ref_id) = claimed {
-                report_reply_done(ctx, channel_id, ref_id, failure.sent.first()).await;
+                let report = ClaimReport::Done(failure.sent.first());
+                report_claim(ctx, channel_id, ref_id, report).await;
             }
             ctx.consent()
-                .record(&due(failure.diary, Landed::PartAbandoned));
+                .record(due(failure.diary, Landed::PartAbandoned))
+                .await;
             Ok(ReplyOutcome::PartiallyDelivered(PartialReceipt {
                 sent: failure.sent,
                 cause: failure.cause,
@@ -1133,18 +1108,20 @@ fn validate_evidence_chunking(config: &LoadedConfig, content: &str) -> Result<()
     if parse_sentex_locators(content).is_empty() {
         return Ok(());
     }
-    let limit = config.delivery.text_chunk_limit;
-    let mode = config.delivery.chunk_mode;
-    let effective_mode = if limit == 0 {
-        ChunkMode::Paragraph
-    } else {
-        mode
-    };
-    let effective_limit = if limit == 0 { 2000 } else { limit };
-    if chunk(content, effective_limit, effective_mode).len() > 1 {
+    let (limit, mode) = effective_chunking(&config.delivery);
+    if chunk(content, limit, mode).len() > 1 {
         return Err(MessagingErrorKind::SentexRequiresSingleMessage.into());
     }
     Ok(())
+}
+
+/// The chunk limit and mode a send uses: a `text_chunk_limit` of 0 means
+/// 2000 bytes in paragraph mode.
+pub(crate) fn effective_chunking(delivery: &DeliveryConfig) -> (usize, ChunkMode) {
+    match delivery.text_chunk_limit {
+        0 => (2000, ChunkMode::Paragraph),
+        limit => (limit, delivery.chunk_mode),
+    }
 }
 
 /// Apply the contradictionary's `auto` rewrites to outbound `content`.
@@ -1212,25 +1189,12 @@ async fn deliver_reply(
     // Fire typing indicator now that we've committed to sending a reply.
     let _ = ctx.http.broadcast_typing(ch).await;
 
-    let limit = ctx.config.delivery.text_chunk_limit;
-    let mode = ctx.config.delivery.chunk_mode;
+    let (limit, mode) = effective_chunking(&ctx.config.delivery);
     let reply_mode = ctx.config.delivery.reply_to_mode;
 
-    // Determine chunk mode default.
-    let effective_mode = if limit == 0 {
-        ChunkMode::Paragraph
-    } else {
-        mode
-    };
-    let effective_limit = if limit == 0 { 2000 } else { limit };
-
-    let chunks = chunk_preserving_fences_with_context(
-        content,
-        effective_limit,
-        effective_mode,
-        request.fence_context(),
-    )
-    .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
+    let chunks =
+        chunk_preserving_fences_with_context(content, limit, mode, request.fence_context.clone())
+            .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
     let mut sent_ids: Vec<MessageId> = Vec::new();
     let mut first_msg_id: Option<MessageId> = None;
     let mut bot_author: Option<(UserId, BotDisplayName)> = None;
@@ -1290,15 +1254,13 @@ async fn deliver_reply(
                 };
                 let mut ids = sent_ids.into_iter();
                 return Err(match ids.next() {
-                    Some(first) => {
-                        request.set_fence_context(chunks[i].incoming.clone());
-                        DeliverError::partial(
-                            cause,
-                            PostedMessages::new(first, ids.collect()),
-                            content[chunks[i].source.start..].to_owned(),
-                            pending_diary_records,
-                        )
-                    }
+                    Some(first) => DeliverError::partial(
+                        cause,
+                        PostedMessages::new(first, ids.collect()),
+                        content[chunks[i].source.start..].to_owned(),
+                        pending_diary_records,
+                        chunks[i].incoming.clone(),
+                    ),
                     None => DeliverError::total_with_diary(
                         cause,
                         if request.pending_diary_records.is_empty() {
@@ -1324,7 +1286,8 @@ async fn deliver_reply(
             );
         }
         ctx.consent()
-            .record(&due(pending_diary_records, Landed::All));
+            .record(due(pending_diary_records, Landed::All))
+            .await;
     }
 
     // ── Contradictionary post-send: self-react on celebrate hits ───
@@ -1812,7 +1775,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
 
     {
         let mut state = ctx.state.write().await;
-        state.record_dm_channel(user_id.get(), channel_id.get());
+        state.record_dm_channel(channel_id.get());
     }
 
     let result = deliver_prepared_reply(
@@ -1875,9 +1838,8 @@ mod tests {
         contradictionary::{Action, Entry, MatchMode},
         mute_store::{GuildMute, MuteState, MuteStore},
         pre_send::{
-            Assessment, AuditSink, AuditTrail, ConstructFeedback, FeedbackSink, HookContext,
-            HookDecision, HookOutput, PipelineMode, PreSendHook, PreSendPipeline, SinkError,
-            SinkFailurePolicy,
+            Assessment, AuditTrail, ConstructFeedback, HookContext, HookDecision, HookOutput,
+            PipelineMode, PreSendHook, PreSendPipeline,
         },
         state::new_state,
     };
@@ -1909,10 +1871,6 @@ mod tests {
     struct MetadataRewriteHook(Arc<std::sync::Mutex<Option<HookContext>>>);
 
     struct RawSentexRewriteHook(&'static str);
-
-    struct ContextAuditSink(Arc<std::sync::Mutex<Option<HookContext>>>);
-
-    struct QuietFeedbackSink;
 
     struct CountingDecisionHook {
         decision: HookDecision,
@@ -1981,23 +1939,6 @@ mod tests {
                 ConstructFeedback::default(),
                 AuditTrail::default(),
             )
-        }
-    }
-
-    impl FeedbackSink for QuietFeedbackSink {
-        fn record(
-            &self,
-            _feedback: &ConstructFeedback,
-            _context: &HookContext,
-        ) -> Result<(), SinkError> {
-            Ok(())
-        }
-    }
-
-    impl AuditSink for ContextAuditSink {
-        fn record(&self, _trail: &AuditTrail, context: &HookContext) -> Result<(), SinkError> {
-            *self.0.lock().expect("audit context lock") = Some(context.clone());
-            Ok(())
         }
     }
 
@@ -2975,11 +2916,9 @@ mod tests {
             (EvidenceMarkerVersion::V2, "text [🔍=v2:claim:AAAAAAAAAAw]"),
             (EvidenceMarkerVersion::V3, "text [🔍=v3:claim:DA]"),
         ] {
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({"claim_handles":["12"]}),
-                version,
-            )
-            .unwrap();
+            let handles =
+                crate::evidence::parse_tool_sentex_handles(&json!({"claim_handles":["12"]}))
+                    .unwrap();
             for enabled in [false, true] {
                 let mut raw = Config::default();
                 raw.delivery.evidence_markers_enabled = enabled;
@@ -3042,17 +2981,11 @@ mod tests {
             ),
         ] {
             let hook_context = Arc::new(std::sync::Mutex::new(None));
-            let audit_context = Arc::new(std::sync::Mutex::new(None));
             let pipeline = PreSendPipeline::new(vec![Box::new(MetadataRewriteHook(Arc::clone(
                 &hook_context,
             )))])
             .unwrap()
-            .with_mode(PipelineMode::Enforce)
-            .with_sinks(
-                Box::new(QuietFeedbackSink),
-                Box::new(ContextAuditSink(Arc::clone(&audit_context))),
-                SinkFailurePolicy::FailClosed,
-            );
+            .with_mode(PipelineMode::Enforce);
             let mut raw = Config::default();
             raw.delivery.evidence_markers_enabled = true;
             raw.delivery.evidence_marker_version = version;
@@ -3062,13 +2995,10 @@ mod tests {
             });
             let ctx = messaging_ctx(LoadedConfig::from_raw(raw))
                 .with_pre_send_pipeline(Arc::new(pipeline));
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({
-                    "claim_handles": ["34"],
-                    "citation_handles": ["12"]
-                }),
-                version,
-            )
+            let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+                "claim_handles": ["34"],
+                "citation_handles": ["12"]
+            }))
             .unwrap();
 
             let prepared = prepare_outbound(
@@ -3094,11 +3024,6 @@ mod tests {
             assert_eq!(hook_context.metadata("citation_locators"), Some(citation));
             assert_eq!(hook_context.metadata("sentex_transport"), Some(transport));
 
-            let audit_context = audit_context.lock().unwrap().clone().unwrap();
-            assert_eq!(audit_context.text(), "rewritten");
-            assert_eq!(audit_context.metadata("claim_locators"), Some(claim));
-            assert_eq!(audit_context.metadata("citation_locators"), Some(citation));
-            assert_eq!(audit_context.metadata("sentex_transport"), Some(transport));
             assert_eq!(prepared.text, suffix);
         }
     }
@@ -3274,11 +3199,9 @@ mod tests {
         });
         raw.delivery.text_chunk_limit = 8;
         let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({ "claim_handles": ["12"] }),
-            EvidenceMarkerVersion::V3,
-        )
-        .expect("valid sentex handle");
+        let handles =
+            crate::evidence::parse_tool_sentex_handles(&json!({ "claim_handles": ["12"] }))
+                .expect("valid sentex handle");
 
         let response = crate::discord::messaging_wire::reply(
             reply_with_evidence_and_hook_overrides(
@@ -3310,11 +3233,9 @@ mod tests {
             ..Default::default()
         });
         let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({ "claim_handles": ["12"] }),
-            EvidenceMarkerVersion::V3,
-        )
-        .unwrap();
+        let handles =
+            crate::evidence::parse_tool_sentex_handles(&json!({ "claim_handles": ["12"] }))
+                .unwrap();
 
         let prepared = prepare_outbound(
             &ctx,
@@ -3339,12 +3260,9 @@ mod tests {
     #[tokio::test]
     async fn sentex_bearing_reply_cannot_enter_held_lifecycle() {
         let ctx = messaging_ctx(blocking_test_config());
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({
-                "citation_handles": ["12"]
-            }),
-            EvidenceMarkerVersion::V3,
-        )
+        let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+            "citation_handles": ["12"]
+        }))
         .expect("valid sentex handle");
 
         let response = crate::discord::messaging_wire::reply(
@@ -3715,12 +3633,9 @@ mod tests {
             raw.delivery.evidence_markers_enabled = true;
             raw.delivery.evidence_marker_version = version;
             let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({
-                    "claim_handles": ["34"], "citation_handles": ["12"]
-                }),
-                version,
-            )
+            let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+                "claim_handles": ["34"], "citation_handles": ["12"]
+            }))
             .unwrap();
 
             let response = crate::discord::messaging_wire::reply(
@@ -3766,12 +3681,9 @@ mod tests {
             reason: None,
         });
         let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({
-                "citation_handles": ["12"]
-            }),
-            EvidenceMarkerVersion::V3,
-        )
+        let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+            "citation_handles": ["12"]
+        }))
         .unwrap();
 
         let response = crate::discord::messaging_wire::reply(
@@ -3878,11 +3790,8 @@ mod tests {
         raw.delivery.evidence_markers_enabled = true;
         raw.delivery.text_chunk_limit = 24;
         let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
-        let handles = crate::evidence::parse_tool_sentex_handles(
-            &json!({"claim_handles": ["12"]}),
-            EvidenceMarkerVersion::V3,
-        )
-        .unwrap();
+        let handles =
+            crate::evidence::parse_tool_sentex_handles(&json!({"claim_handles": ["12"]})).unwrap();
         let preflight = crate::discord::messaging_wire::dm(
             send_dm_with_evidence_and_hook_overrides(
                 &ctx,
@@ -4197,13 +4106,10 @@ mod tests {
                 Arc::new(ConsentGate::new(state_dir)),
                 Arc::new(crate::ingress_ledger::IngressLedger::new()),
             );
-            let handles = crate::evidence::parse_tool_sentex_handles(
-                &json!({
-                    "claim_handles": ["34"],
-                    "citation_handles": ["12"]
-                }),
-                version,
-            )
+            let handles = crate::evidence::parse_tool_sentex_handles(&json!({
+                "claim_handles": ["34"],
+                "citation_handles": ["12"]
+            }))
             .expect("valid sentex handles");
 
             let result = crate::discord::messaging_wire::dm(
@@ -4478,12 +4384,12 @@ mod tests {
             ledger.take_observed_verifications(),
             vec![
                 crate::ingress_ledger::VerifyResult::Admitted {
-                    channel: crate::ingress_ledger::ChannelRef::new(42),
+                    channel: crate::rate_limiter::ChannelRef::new("42"),
                 },
                 crate::ingress_ledger::VerifyResult::Unknown,
                 crate::ingress_ledger::VerifyResult::ChannelMismatch {
-                    admitted_channel: crate::ingress_ledger::ChannelRef::new(41),
-                    claimed_channel: crate::ingress_ledger::ChannelRef::new(42),
+                    admitted_channel: crate::rate_limiter::ChannelRef::new("41"),
+                    claimed_channel: crate::rate_limiter::ChannelRef::new("42"),
                 },
             ]
         );
@@ -4603,7 +4509,6 @@ mod tests {
             .with_pre_send_pipeline(Arc::new(pipeline));
         let handles = crate::evidence::parse_tool_sentex_handles(
             &json!({"claim_handles":["34"],"citation_handles":["12"]}),
-            EvidenceMarkerVersion::V3,
         )
         .unwrap();
         let result = send_dm_with_evidence_and_hook_overrides(
@@ -4899,16 +4804,15 @@ mod tests {
     // ── check_outbound ───────────────────────────────────────────────────────
 
     /// Mirrors the state write that `send_dm` performs on success:
-    ///   `state.record_dm_channel(user_id.get(), channel_id.get())`
+    ///   `state.record_dm_channel(channel_id.get())`
     /// After that write, outbound traffic to the DM channel must be permitted.
     #[tokio::test]
     async fn dm_channel_allowed_via_record_dm_channel() {
-        let user_id = 1000u64;
         let dm_channel = 2000u64;
         let ctx = messaging_ctx(test_config());
         {
             let mut state = ctx.state.write().await;
-            state.record_dm_channel(user_id, dm_channel);
+            state.record_dm_channel(dm_channel);
         }
         assert!(
             check_outbound(&ctx, ChannelId::new(dm_channel))
@@ -5418,14 +5322,20 @@ mod tests {
         });
         let ctx = messaging_ctx(coordinated_config(&addr, 111));
         let started = std::time::Instant::now();
-        report_reply_done(
+        report_claim(
             &ctx,
             ChannelId::new(42),
             MessageId::new(7),
-            MessageId::new(99),
+            ClaimReport::Done(MessageId::new(99)),
         )
         .await;
-        release_reply_claim(&ctx, ChannelId::new(42), MessageId::new(8)).await;
+        report_claim(
+            &ctx,
+            ChannelId::new(42),
+            MessageId::new(8),
+            ClaimReport::Release,
+        )
+        .await;
         assert!(
             started.elapsed() < std::time::Duration::from_millis(500),
             "done/release must not wait on the server: took {:?}",
@@ -5709,11 +5619,11 @@ mod tests {
             "wait must name who is ahead: {err}"
         );
 
-        report_reply_done(
+        report_claim(
             &ctx_a,
             ChannelId::new(42),
             MessageId::new(7),
-            MessageId::new(99),
+            ClaimReport::Done(MessageId::new(99)),
         )
         .await;
         assert!(
@@ -5747,7 +5657,6 @@ mod tests {
         .unwrap();
         assert!(crate::config::reload_config(&path).await.1.is_none());
         let (http, requests, peer) = fake_discord_http().await;
-        let (notifications, _rx) = tokio::sync::mpsc::channel(4);
         let server = crate::mcp::server::DioneServer::new(
             new_state(),
             Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -5755,7 +5664,6 @@ mod tests {
             ))),
             http,
             path.clone(),
-            notifications,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             Arc::new(ConsentGate::new(&path)),

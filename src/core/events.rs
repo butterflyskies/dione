@@ -1,23 +1,14 @@
 //! Observed provider events before host presentation.
 
-use super::{ActorRef, ConversationRef, MessageRef};
+use super::{
+    ActorRef, ConversationRef, MessageRef,
+    context::{AttachmentSummary, SenderObservation},
+};
 use crate::{
     evidence::locators::{SentexLocator, parse_sentex_locators},
     timestamp::Timestamp,
 };
 use thiserror::Error;
-
-/// Exact attachment size, including empty files.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ByteSize(u64);
-impl ByteSize {
-    pub(crate) fn new(bytes: u64) -> Self {
-        Self(bytes)
-    }
-    pub(crate) fn get(self) -> u64 {
-        self.0
-    }
-}
 
 /// Original text and the terminal locators parsed from that same observation.
 #[derive(Clone, Debug)]
@@ -40,23 +31,9 @@ impl ObservedText {
     }
 }
 
+/// Retrieval status for one bell evaluation, independent of whether any bell rang.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AuthorOrigin {
-    Unknown,
-    DirectHuman,
-    DirectBot,
-    VerifiedWebhook,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Targeting {
-    DirectMessage,
-    DirectMention,
-    ReplyToConstruct,
-    ConfiguredPattern,
-    Ambient,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BellStatus {
+pub enum BellStatus {
     Ok,
     PartialTimeout,
     PartialError,
@@ -75,68 +52,6 @@ impl BellStatus {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ObservedAuthor {
-    actor: ActorRef,
-    name: String,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained source observation; legacy host projections omit this field"
-        )
-    )]
-    origin: AuthorOrigin,
-}
-impl ObservedAuthor {
-    pub(crate) fn new(actor: ActorRef, name: String, origin: AuthorOrigin) -> Self {
-        Self {
-            actor,
-            name,
-            origin,
-        }
-    }
-    pub(crate) fn actor(&self) -> &ActorRef {
-        &self.actor
-    }
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained source observation; legacy host projections omit this field"
-        )
-    )]
-    pub(crate) fn origin(&self) -> AuthorOrigin {
-        self.origin
-    }
-}
-#[derive(Clone, Debug)]
-pub(crate) struct ObservedAttachment {
-    name: String,
-    media_type: Option<String>,
-    size: ByteSize,
-}
-impl ObservedAttachment {
-    pub(crate) fn new(name: String, media_type: Option<String>, size: ByteSize) -> Self {
-        Self {
-            name,
-            media_type,
-            size,
-        }
-    }
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-    pub(crate) fn media_type(&self) -> Option<&str> {
-        self.media_type.as_deref()
-    }
-    pub(crate) fn size(&self) -> ByteSize {
-        self.size
-    }
-}
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReplyObservation {
     target: Option<MessageRef>,
@@ -191,18 +106,10 @@ impl BellObservation {
 #[derive(Clone, Debug)]
 pub(crate) struct MessageCreated {
     source: MessageRef,
-    author: ObservedAuthor,
+    author: SenderObservation,
     content: ObservedText,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained source observation; legacy host projections omit this field"
-        )
-    )]
-    targeting: Targeting,
     occurred_at: Timestamp,
-    attachments: Vec<ObservedAttachment>,
+    attachments: Vec<AttachmentSummary>,
     voice: bool,
     thread_parent: Option<ConversationRef>,
     reply: ReplyObservation,
@@ -211,16 +118,14 @@ pub(crate) struct MessageCreated {
 impl MessageCreated {
     pub(crate) fn new(
         source: MessageRef,
-        author: ObservedAuthor,
+        author: SenderObservation,
         text: String,
-        targeting: Targeting,
         occurred_at: Timestamp,
     ) -> Self {
         Self {
             source,
             author,
             content: ObservedText::new(text),
-            targeting,
             occurred_at,
             attachments: Vec::new(),
             voice: false,
@@ -231,7 +136,7 @@ impl MessageCreated {
     }
     pub(crate) fn with_attachments(
         mut self,
-        attachments: Vec<ObservedAttachment>,
+        attachments: Vec<AttachmentSummary>,
         voice: bool,
     ) -> Self {
         self.attachments = attachments;
@@ -254,26 +159,16 @@ impl MessageCreated {
     pub(crate) fn source(&self) -> &MessageRef {
         &self.source
     }
-    pub(crate) fn author(&self) -> &ObservedAuthor {
+    pub(crate) fn author(&self) -> &SenderObservation {
         &self.author
     }
     pub(crate) fn content(&self) -> &ObservedText {
         &self.content
     }
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained source observation; legacy host projections omit this field"
-        )
-    )]
-    pub(crate) fn targeting(&self) -> Targeting {
-        self.targeting
-    }
     pub(crate) fn occurred_at(&self) -> &Timestamp {
         &self.occurred_at
     }
-    pub(crate) fn attachments(&self) -> &[ObservedAttachment] {
+    pub(crate) fn attachments(&self) -> &[AttachmentSummary] {
         &self.attachments
     }
     pub(crate) fn is_voice(&self) -> bool {
@@ -380,6 +275,15 @@ impl OrdinaryEvent {
             Self::MessageEdited(edit) => edit.thread_parent(),
             Self::MessageDeleted { thread_parent, .. } => thread_parent.as_ref(),
             Self::ReactionAdded { .. } => None,
+        }
+    }
+    /// Whether the author offered evidence: the text ends in an exact
+    /// terminal locator marker.
+    pub(crate) fn offers_evidence(&self) -> bool {
+        match self {
+            Self::Message(message) => !message.content().locators().is_empty(),
+            Self::MessageEdited(edit) => !edit.content().locators().is_empty(),
+            Self::MessageDeleted { .. } | Self::ReactionAdded { .. } => false,
         }
     }
 }

@@ -354,7 +354,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             team_id: "T1".parse().unwrap(),
             bot_user_id: "UBOT".parse().unwrap(),
         },
-        names: std::sync::Mutex::default(),
+        names: name_cache(),
         windows: std::sync::Mutex::default(),
         access: crate::slack::test_support::access_queue(state(&temp)),
         threads: Arc::new(
@@ -670,6 +670,25 @@ async fn a_long_reply_posts_in_chunks_and_reports_what_did_not_post() {
         posts[posts.len() - 2].1["text"].as_str().unwrap().len(),
         40_000
     );
+}
+
+#[tokio::test]
+async fn a_resume_of_only_blank_chunks_is_refused_and_posts_nothing() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let (bridge, handle) = replying_bridge(&slack, state(&temp), "").await;
+    for chunks in [vec![" ".to_owned(), "\n\t".to_owned()], Vec::new()] {
+        let posted = PostedMessages::new("1700000099.000900".parse().unwrap(), Vec::new());
+        assert!(matches!(
+            bridge
+                .resume_reply(&handle, posted, chunks)
+                .await
+                .unwrap_err()
+                .kind,
+            SlackRuntimeErrorKind::EmptyReply
+        ));
+    }
+    assert!(slack.posts().is_empty());
 }
 
 #[tokio::test]
@@ -1043,4 +1062,34 @@ async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
             .is_empty()
     );
     assert_eq!(slack.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_non_ascii_slack_dm_is_stored_and_announced_at_100_characters() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut queueing = policy();
+    queueing.admins = ["UADMIN".parse().unwrap()].into();
+    let (bridge, _events) = bridge(&slack, state(&temp), queueing, committed).await;
+    let text = "ж".repeat(150);
+    let dm = json!({"type":"event_callback","team_id":"T1","event":{
+        "type":"message","channel_type":"im","user":"USTRANGER","text":text,
+        "ts":"1700000001.000200","channel":"D1"}});
+    assert!(bridge.admit(dm, false).await);
+    bridge.drain_replies().await;
+
+    let cut = "ж".repeat(100);
+    let stored: Vec<_> = crate::queue::AccessQueue::load(state(&temp))
+        .list()
+        .iter()
+        .map(|request| request.message_preview.clone())
+        .collect();
+    assert_eq!(stored, std::slice::from_ref(&cut));
+    assert_eq!(
+        slack.posts(),
+        [(
+            "Bearer xoxb-test".to_owned(),
+            json!({"channel": "UADMIN", "text": format!("*Access request* from `USTRANGER` (<@USTRANGER>)\nPreview: {cut}\nUse the `list_access_requests` MCP tool to review and approve/deny.")})
+        )]
+    );
 }

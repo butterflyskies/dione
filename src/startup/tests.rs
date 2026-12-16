@@ -1,8 +1,6 @@
-#[cfg(unix)]
-use super::SecretEnvironmentError;
 use super::{
-    StartupErrorKind, drain_shutdown, prepare_periapsis, prepare_slack, prepare_teams,
-    validate_teams_control,
+    EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, StartupErrorKind, drain_shutdown,
+    prepare_periapsis, prepare_slack, prepare_teams, validate_teams_control,
 };
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
@@ -10,13 +8,86 @@ use crate::harness::{
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
-use std::{collections::BTreeMap, env::VarError, ffi::OsString, net::SocketAddr, time::Duration};
+use secrecy::SecretString;
+use std::{
+    collections::BTreeMap, env::VarError, ffi::OsString, io, net::SocketAddr, time::Duration,
+};
 #[cfg(unix)]
 use std::{error::Error, os::unix::ffi::OsStringExt};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
+
+async fn failed_ingress() -> Result<(), io::Error> {
+    Err(io::Error::from(io::ErrorKind::AddrInUse))
+}
+
+async fn panicking_ingress() -> Result<(), io::Error> {
+    panic!("ingress panic sentinel")
+}
+
+#[tokio::test]
+async fn the_last_live_platform_ingress_failing_stops_the_process() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(1, process.clone());
+    ingresses
+        .spawn("Discord", failed_ingress())
+        .await
+        .expect("a failed ingress joins cleanly, so the drain reports no failure");
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
+async fn an_ingress_that_already_ended_does_not_count_as_live() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(2, process.clone());
+    ingresses
+        .spawn("Slack", async { Ok::<(), io::Error>(()) })
+        .await
+        .unwrap();
+    assert!(!process.is_cancelled());
+    ingresses.spawn("Teams", failed_ingress()).await.unwrap();
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
+async fn an_ingress_that_panicked_does_not_count_as_live() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(2, process.clone());
+    let panicked = ingresses
+        .spawn("Periapsis", panicking_ingress())
+        .await
+        .unwrap_err();
+    assert!(panicked.is_panic());
+    assert!(!process.is_cancelled());
+    ingresses.spawn("Teams", failed_ingress()).await.unwrap();
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
+async fn a_platform_ingress_failure_leaves_the_other_platforms_running() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(2, process.clone());
+    let running_until = process.clone();
+    let running = ingresses.spawn("Slack", async move {
+        running_until.cancelled().await;
+        Ok::<(), io::Error>(())
+    });
+    ingresses
+        .spawn("Teams", failed_ingress())
+        .await
+        .expect("a failed ingress joins cleanly, so the drain reports no failure");
+    tokio::task::yield_now().await;
+    assert!(!process.is_cancelled());
+    assert!(!running.is_finished());
+    process.cancel();
+    timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap();
+}
 
 #[tokio::test]
 async fn shutdown_join_failure_waits_for_all_later_owned_drains() {
@@ -114,6 +185,15 @@ fn teams_config() -> crate::config::TeamsConfig {
     }
 }
 
+fn app_id() -> Option<String> {
+    Some("app".to_owned())
+}
+
+/// An environment the code under test must not read.
+fn unread(key: &str) -> Result<String, VarError> {
+    panic!("{key} must not be read")
+}
+
 fn environment(values: &BTreeMap<&str, &str>, key: &str) -> Result<String, VarError> {
     values
         .get(key)
@@ -130,14 +210,13 @@ async fn startup_teams_absent_and_non_unicode_app_id_skip_configuration() {
         VarError::NotPresent,
         VarError::NotUnicode(OsString::from("opaque")),
     ] {
+        let app_id = EnabledPlatforms::read(|_| Err(error.clone())).teams_app_id;
         let prepared = prepare_teams(
             &session,
             &state,
             &crate::config::TeamsConfig::default(),
-            |key| {
-                assert_eq!(key, "TEAMS_APP_ID");
-                Err(error.clone())
-            },
+            app_id,
+            unread,
         )
         .await
         .unwrap();
@@ -153,13 +232,10 @@ async fn startup_teams_requires_explicit_nonempty_conversation_scope() {
     let session = HarnessSession::claude();
     for raw in ["", "[teams]\nallowed_conversations = []"] {
         let config: crate::config::Config = toml::from_str(raw).unwrap();
-        let error = prepare_teams(&session, &state, &config.teams, |key| {
-            assert_eq!(key, "TEAMS_APP_ID");
-            Ok("app".to_owned())
-        })
-        .await
-        .err()
-        .unwrap();
+        let error = prepare_teams(&session, &state, &config.teams, app_id(), unread)
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(
             error.kind,
             StartupErrorKind::TeamsConversationsRequired
@@ -196,13 +272,10 @@ async fn startup_teams_capability_precedes_required_environment() {
     let dir = tempfile::tempdir().unwrap();
     let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
     let session = HarnessSession::claude();
-    let error = prepare_teams(&session, &state, &teams_config(), |key| {
-        assert_eq!(key, "TEAMS_APP_ID");
-        Ok("app".to_owned())
-    })
-    .await
-    .err()
-    .unwrap();
+    let error = prepare_teams(&session, &state, &teams_config(), app_id(), unread)
+        .await
+        .err()
+        .unwrap();
     assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
     assert_eq!(
         error.to_string(),
@@ -245,7 +318,7 @@ async fn startup_teams_required_environment_and_listen_precedence() {
             "TEAMS_ALLOWED_SERVICE_HOST is required when TEAMS_APP_ID is set",
         ),
     ] {
-        let error = prepare_teams(&session, &state, &teams_config(), |key| {
+        let error = prepare_teams(&session, &state, &teams_config(), app_id(), |key| {
             environment(&values, key)
         })
         .await
@@ -255,7 +328,7 @@ async fn startup_teams_required_environment_and_listen_precedence() {
         values.insert(key, value);
     }
     values.insert("TEAMS_LISTEN_ADDR", "invalid");
-    let error = prepare_teams(&session, &state, &teams_config(), |key| {
+    let error = prepare_teams(&session, &state, &teams_config(), app_id(), |key| {
         environment(&values, key)
     })
     .await
@@ -264,7 +337,7 @@ async fn startup_teams_required_environment_and_listen_precedence() {
     assert!(matches!(error.kind, StartupErrorKind::TeamsListen(_)));
     assert_eq!(error.to_string(), "TEAMS_LISTEN_ADDR is invalid");
     values.remove("TEAMS_LISTEN_ADDR");
-    let prepared = prepare_teams(&session, &state, &teams_config(), |key| {
+    let prepared = prepare_teams(&session, &state, &teams_config(), app_id(), |key| {
         environment(&values, key)
     })
     .await
@@ -276,7 +349,7 @@ async fn startup_teams_required_environment_and_listen_precedence() {
     );
     prepared.bridge.drain_replies().await;
     drop(prepared);
-    let prepared = prepare_teams(&session, &state, &teams_config(), |key| {
+    let prepared = prepare_teams(&session, &state, &teams_config(), app_id(), |key| {
         if key == "TEAMS_LISTEN_ADDR" {
             Err(VarError::NotUnicode(OsString::from("opaque")))
         } else {
@@ -292,7 +365,7 @@ async fn startup_teams_required_environment_and_listen_precedence() {
     );
     drop(prepared);
     std::fs::write(state.join("teams-reply-authorities.json"), b"invalid").unwrap();
-    let error = prepare_teams(&session, &state, &teams_config(), |key| {
+    let error = prepare_teams(&session, &state, &teams_config(), app_id(), |key| {
         environment(&values, key)
     })
     .await
@@ -359,12 +432,18 @@ async fn startup_teams_secret_errors_never_retain_secret_values() {
         ),
         (VarError::NotPresent, SecretEnvironmentError::Missing),
     ] {
-        let error = prepare_teams(&session, &state, &teams_config(), |key| match key {
-            "TEAMS_APP_ID" => Ok("app".to_owned()),
-            "TEAMS_TENANT_ID" => Ok("tenant".to_owned()),
-            "TEAMS_CLIENT_SECRET" => Err(cause.clone()),
-            _ => panic!("secret failure must precede later environment reads"),
-        })
+        let error = prepare_teams(
+            &session,
+            &state,
+            &teams_config(),
+            app_id(),
+            |key| match key {
+                "TEAMS_APP_ID" => Ok("app".to_owned()),
+                "TEAMS_TENANT_ID" => Ok("tenant".to_owned()),
+                "TEAMS_CLIENT_SECRET" => Err(cause.clone()),
+                _ => panic!("secret failure must precede later environment reads"),
+            },
+        )
         .await
         .err()
         .unwrap();
@@ -456,10 +535,8 @@ async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident
         &state,
         &config,
         crate::slack::test_support::access_queue(&state),
-        |key| {
-            assert_eq!(key, "SLACK_APP_TOKEN");
-            Err(VarError::NotPresent)
-        },
+        EnabledPlatforms::read(|_| Err(VarError::NotPresent)).slack_app_token,
+        unread,
     )
     .await
     .unwrap();
@@ -470,6 +547,7 @@ async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident
         &state,
         &config,
         crate::slack::test_support::access_queue(&state),
+        Some(SecretString::from("xapp-test".to_owned())),
         |key| environment(&values, key),
     )
     .await
@@ -485,6 +563,7 @@ async fn startup_slack_is_off_without_app_token_and_needs_bot_token_and_resident
         &state,
         &config,
         crate::slack::test_support::access_queue(&state),
+        Some(SecretString::from("xapp-test".to_owned())),
         |key| environment(&values, key),
     )
     .await
@@ -533,6 +612,7 @@ direct_message_users = ['U1', 'U2']",
             &state,
             &config,
             crate::slack::test_support::access_queue(&state),
+            Some(SecretString::from("xapp-test".to_owned())),
             |key| environment(&values, key),
         )
         .await
@@ -703,21 +783,27 @@ fn periapsis_config() -> crate::config::PeriapsisConfig {
 #[tokio::test]
 async fn startup_periapsis_is_off_without_its_token_and_refuses_an_unusable_one() {
     let session = HarnessSession::claude();
-    assert!(
-        prepare_periapsis(&session, &periapsis_config(), |_| Err(VarError::NotPresent))
-            .unwrap()
-            .is_none()
-    );
-    let error = prepare_periapsis(&session, &periapsis_config(), |_| {
-        Err(VarError::NotUnicode(OsString::from("opaque")))
-    })
-    .err()
-    .unwrap();
-    assert!(matches!(error.kind, StartupErrorKind::PeriapsisToken(_)));
-    let error = prepare_periapsis(&session, &periapsis_config(), |key| {
-        assert_eq!(key, "PERIAPSIS_BODY_TOKEN");
-        Ok(String::new())
-    })
+    for (read, enabled) in [
+        (VarError::NotPresent, false),
+        (VarError::NotUnicode(OsString::from("opaque")), true),
+    ] {
+        let token = EnabledPlatforms::read(|_| Err(read.clone())).periapsis_token;
+        assert_eq!(token.is_some(), enabled);
+        let prepared = prepare_periapsis(&session, &periapsis_config(), token, unread);
+        match prepared {
+            Ok(prepared) => assert!(!enabled && prepared.is_none()),
+            Err(error) => assert!(
+                enabled && matches!(error.kind, StartupErrorKind::PeriapsisToken(_)),
+                "{error}"
+            ),
+        }
+    }
+    let error = prepare_periapsis(
+        &session,
+        &periapsis_config(),
+        Some(Ok(SecretString::from(String::new()))),
+        unread,
+    )
     .err()
     .unwrap();
     assert_eq!(error.to_string(), "PERIAPSIS_BODY_TOKEN is empty");
@@ -727,13 +813,10 @@ async fn startup_periapsis_is_off_without_its_token_and_refuses_an_unusable_one(
 async fn startup_periapsis_requires_body_construct_and_a_resident_inbox() {
     let dir = tempfile::tempdir().unwrap();
     let state = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
-    let token = |key: &str| {
-        if key == "PERIAPSIS_BODY_TOKEN" {
-            Ok("token".to_owned())
-        } else {
-            Err(VarError::NotPresent)
-        }
+    let token = || -> Option<Result<SecretString, SecretEnvironmentError>> {
+        Some(Ok(SecretString::from("token".to_owned())))
     };
+    let unset = |_: &str| Err(VarError::NotPresent);
     let claude = HarnessSession::claude();
     for (config, message) in [
         (
@@ -751,10 +834,12 @@ async fn startup_periapsis_requires_body_construct_and_a_resident_inbox() {
             "periapsis.construct is required when PERIAPSIS_BODY_TOKEN is set",
         ),
     ] {
-        let error = prepare_periapsis(&claude, &config, token).err().unwrap();
+        let error = prepare_periapsis(&claude, &config, token(), unset)
+            .err()
+            .unwrap();
         assert_eq!(error.to_string(), message);
     }
-    let error = prepare_periapsis(&claude, &periapsis_config(), token)
+    let error = prepare_periapsis(&claude, &periapsis_config(), token(), unset)
         .err()
         .unwrap();
     assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
@@ -772,29 +857,23 @@ async fn startup_periapsis_requires_body_construct_and_a_resident_inbox() {
     )
     .await
     .unwrap();
-    let prepared = prepare_periapsis(&codex, &periapsis_config(), token)
+    let prepared = prepare_periapsis(&codex, &periapsis_config(), token(), unset)
         .unwrap()
         .unwrap();
     assert_eq!(
         prepared.listen,
         "127.0.0.1:3979".parse::<SocketAddr>().unwrap()
     );
-    let error = prepare_periapsis(&codex, &periapsis_config(), |key| {
-        if key == "PERIAPSIS_LISTEN_ADDR" {
-            Ok("invalid".to_owned())
-        } else {
-            token(key)
-        }
+    let error = prepare_periapsis(&codex, &periapsis_config(), token(), |key| {
+        assert_eq!(key, "PERIAPSIS_LISTEN_ADDR");
+        Ok("invalid".to_owned())
     })
     .err()
     .unwrap();
     assert_eq!(error.to_string(), "PERIAPSIS_LISTEN_ADDR is invalid");
-    let prepared = prepare_periapsis(&codex, &periapsis_config(), |key| {
-        if key == "PERIAPSIS_LISTEN_ADDR" {
-            Ok("127.0.0.1:0".to_owned())
-        } else {
-            token(key)
-        }
+    let prepared = prepare_periapsis(&codex, &periapsis_config(), token(), |key| {
+        assert_eq!(key, "PERIAPSIS_LISTEN_ADDR");
+        Ok("127.0.0.1:0".to_owned())
     })
     .unwrap()
     .unwrap();

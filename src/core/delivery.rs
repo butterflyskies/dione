@@ -97,7 +97,7 @@ impl Delivery {
                 record,
                 *directive,
                 message.source(),
-                message.author().actor(),
+                message.author().reference(),
                 message.content().text(),
             )),
             DeliveryKind::Ordinary { .. } | DeliveryKind::Control(_) => None,

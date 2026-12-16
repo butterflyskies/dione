@@ -4,7 +4,7 @@
 use crate::{
     config::{Config, ConfigDurability, ConfigRuntime, LoadedConfig, SlackConfig},
     config_store::BoxError,
-    queue::{AccessQueue, AccessRequester},
+    queue::{AccessQueue, AccessRequest, AccessRequester},
     slack::SlackUserId,
     timestamp::Timestamp,
 };
@@ -17,37 +17,6 @@ use tokio::sync::Mutex;
 impl From<UserId> for AccessRequester {
     fn from(user_id: UserId) -> Self {
         Self::Discord(user_id.get())
-    }
-}
-
-/// A pending request localized to the caller's configuration snapshot.
-pub(crate) struct PendingAccessRequest {
-    user_id: AccessRequester,
-    username: String,
-    message_preview: String,
-    timestamp: Timestamp,
-}
-
-impl PendingAccessRequest {
-    /// The user ID observed in the persisted request, including historical
-    /// zero values.
-    pub(crate) fn user_id(&self) -> &AccessRequester {
-        &self.user_id
-    }
-
-    /// The requesting user's recorded name.
-    pub(crate) fn username(&self) -> &str {
-        &self.username
-    }
-
-    /// The recorded message preview.
-    pub(crate) fn message_preview(&self) -> &str {
-        &self.message_preview
-    }
-
-    /// The localized request timestamp.
-    pub(crate) fn timestamp(&self) -> &Timestamp {
-        &self.timestamp
     }
 }
 
@@ -149,17 +118,17 @@ impl AccessCtx {
         }
     }
 
-    /// List pending requests in the queue's existing chronological order.
-    pub(crate) async fn list(&self) -> Vec<PendingAccessRequest> {
+    /// List pending requests in the queue's existing chronological order,
+    /// each with its timestamp localized to the caller's configuration
+    /// snapshot.
+    pub(crate) async fn list(&self) -> Vec<(AccessRequest, Timestamp)> {
         let queue = self.queue.lock().await;
         queue
             .list()
-            .iter()
-            .map(|request| PendingAccessRequest {
-                user_id: request.user_id.clone(),
-                username: request.username.clone(),
-                message_preview: request.message_preview.clone(),
-                timestamp: self.config.localize_utc(&request.timestamp),
+            .into_iter()
+            .map(|request| {
+                let timestamp = self.config.localize_utc(&request.timestamp);
+                (request.clone(), timestamp)
             })
             .collect()
     }
@@ -227,7 +196,7 @@ impl AccessCtx {
             }
             ConfigDurability::Durable => {
                 let mut queue = self.queue.lock().await;
-                queue.approve(user_id.clone());
+                queue.remove(user_id.clone());
             }
         }
         Ok(AccessApproval {
@@ -246,7 +215,7 @@ impl AccessCtx {
         let user_id = user_id.into();
         let removed = {
             let mut queue = self.queue.lock().await;
-            queue.deny(user_id.clone())
+            queue.remove(user_id.clone())
         };
         let Some(request) = removed else {
             return Err(AccessError {

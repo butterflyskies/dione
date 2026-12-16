@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use serenity::http::Http;
 use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 static CONFIG_DISPATCH_LOCK: Mutex<()> = Mutex::const_new(());
 
@@ -39,13 +39,11 @@ fn load_config_from_disk(state_dir: &Utf8PathBuf) -> LoadedConfig {
 }
 
 async fn make_server(state_dir: &Utf8PathBuf) -> DioneServer {
-    let (notification_tx, _notification_rx) = mpsc::channel(1);
     DioneServer::new(
         new_state(),
         Arc::new(Mutex::new(AccessQueue::load(state_dir))),
         Arc::new(Http::new("fake-token-for-tests")),
         state_dir.clone(),
-        notification_tx,
         TraceLevelController::noop(),
         HarnessConnection::claude(),
         Arc::new(ConsentGate::new(state_dir)),

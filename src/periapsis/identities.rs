@@ -8,14 +8,10 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 use thiserror::Error;
-use uuid::Uuid;
 
 const MAX_BODY_NAME_BYTES: usize = 64;
 const HANDLE_PREFIX: &str = "periapsis-";
 const HANDLE_RANDOM_BYTES: usize = 32;
-/// Where the hyphens fall in the canonical 8-4-4-4-12 UUID spelling.
-const UUID_HYPHENS: [usize; 4] = [8, 13, 18, 23];
-const UUID_BYTES: usize = 36;
 
 /// The Periapsis coordinate whose syntax was invalid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,15 +138,7 @@ impl ConversationId {
     /// 8-4-4-4-12.
     pub fn parse(value: impl Into<String>) -> Result<Self, IdentityError> {
         let value = value.into();
-        let canonical = value.len() == UUID_BYTES
-            && value.bytes().enumerate().all(|(index, byte)| {
-                if UUID_HYPHENS.contains(&index) {
-                    byte == b'-'
-                } else {
-                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-                }
-            });
-        if !canonical || Uuid::try_parse(&value).is_err() {
+        if !crate::core::canonical_uuid(&value) {
             return Err(invalid(
                 IdentityKind::Conversation,
                 IdentityErrorKind::NotUuid,

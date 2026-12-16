@@ -1,14 +1,17 @@
 //! Publication commands share the recipient owner's snapshot commit boundary.
 
 use super::{Command, Owner, Response, RookHandle};
-use crate::rook::{
-    AuthenticatedRecipient, ClaimGrant, EventKey, OwnerError, OwnerErrorKind,
-    model::Handling,
-    publication::{
-        CanonicalPublication, DispatchOutcome, IdempotencyKey, MAX_ALIASES, PreparedPublication,
-        PublicationBlock, PublicationCapabilities, PublicationDispatch, PublicationError,
-        PublicationErrorKind, PublicationRecord, PublicationRejection, PublicationState,
-        PublicationStatus, PublicationUncertainty, RejectionPhase, TextPublication,
+use crate::{
+    core::SourceEventIdentity,
+    rook::{
+        AuthenticatedRecipient, ClaimGrant, OwnerError, OwnerErrorKind,
+        publication::{
+            CanonicalPublication, DispatchOutcome, IdempotencyKey, MAX_ALIASES,
+            PreparedPublication, PublicationBlock, PublicationCapabilities, PublicationDispatch,
+            PublicationError, PublicationErrorKind, PublicationRecord, PublicationRejection,
+            PublicationState, PublicationStatus, PublicationUncertainty, RejectionPhase,
+            TextPublication,
+        },
     },
 };
 use std::{collections::BTreeSet, future::Future, pin::Pin, time::Duration};
@@ -21,7 +24,7 @@ pub(super) struct PublicationTaskResult {
 
 pub(super) enum PublicationCommand {
     Publish(AuthenticatedRecipient, Box<PublishRequest>),
-    Status(AuthenticatedRecipient, EventKey),
+    Status(AuthenticatedRecipient, SourceEventIdentity),
 }
 
 pub(super) struct PublishRequest {
@@ -62,12 +65,12 @@ impl PendingPublicationCompletion {
 #[derive(Clone)]
 pub(super) enum PublicationCompletion {
     Prepared {
-        event: EventKey,
+        event: SourceEventIdentity,
         grant: ClaimGrant,
         result: Result<Box<PreparedPublication>, PublicationRejection>,
     },
     Dispatched {
-        event: EventKey,
+        event: SourceEventIdentity,
         outcome: DispatchOutcome,
     },
 }
@@ -104,7 +107,7 @@ impl RookHandle {
     pub async fn publication_status(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
     ) -> Result<Option<PublicationStatus>, OwnerError> {
         match self
             .request(Command::Publication(Box::new(PublicationCommand::Status(
@@ -143,14 +146,14 @@ impl Owner {
         }
     }
 
-    fn publication_index(&self, event: &EventKey) -> Option<usize> {
+    fn publication_index(&self, event: &SourceEventIdentity) -> Option<usize> {
         self.state
             .publications
             .iter()
             .position(|record| record.request.event() == event)
     }
 
-    fn publication_status(&self, event: &EventKey) -> Option<PublicationStatus> {
+    fn publication_status(&self, event: &SourceEventIdentity) -> Option<PublicationStatus> {
         let record = &self.state.publications[self.publication_index(event)?];
         let mut outcome = record.state.clone();
         let mut pending = self.pending;
@@ -187,10 +190,7 @@ impl Owner {
         grant: &ClaimGrant,
     ) -> Result<(), OwnerError> {
         let event = &self.state.events[self.event_index(request.event())?];
-        if grant.authorization_revision != self.state.revision
-            || grant.expires_at <= self.now()
-            || !matches!(&event.handling, Handling::Claimed { grant: current, .. } if current == grant)
-        {
+        if event.live_grant(self.state.revision, self.now()) != Some(grant) {
             return Err(OwnerError::new(OwnerErrorKind::Denied));
         }
         self.require_access(&event.observation).await?;
@@ -250,7 +250,7 @@ impl Owner {
         {
             return Err(publication_error(PublicationErrorKind::Unsupported));
         }
-        if self.publication_active.len() + self.publication_bookkeeping.len() >= 4 {
+        if self.publication_slots_full() {
             return Err(OwnerError::new(OwnerErrorKind::Capacity));
         }
         self.publication_authority(&request, &grant).await?;
@@ -269,12 +269,17 @@ impl Owner {
             .ok_or_else(OwnerError::invalid)
     }
 
+    /// Whether four publications are already preparing, dispatching or finishing bookkeeping.
+    fn publication_slots_full(&self) -> bool {
+        self.publication_active.len() + self.publication_bookkeeping.len() >= 4
+    }
+
     fn start_preparation(
         &mut self,
         request: CanonicalPublication,
         grant: ClaimGrant,
     ) -> Result<(), OwnerError> {
-        if self.publication_active.len() + self.publication_bookkeeping.len() >= 4 {
+        if self.publication_slots_full() {
             return Err(OwnerError::new(OwnerErrorKind::Capacity));
         }
         let provider = self
@@ -302,13 +307,9 @@ impl Owner {
         if let PublicationCompletion::Dispatched { event, outcome } = &result.completion
             && let Some(index) = self.publication_index(event)
         {
-            let definite = match outcome {
-                DispatchOutcome::Published(receipt) => {
-                    receipt.valid_for(&self.state.publications[index].request)
-                }
-                DispatchOutcome::NotSent(_) | DispatchOutcome::Refused(_) => true,
-                DispatchOutcome::Unknown(_) => false,
-            };
+            let definite =
+                completion_state(&self.state.publications[index].request, outcome.clone())
+                    .is_definite();
             if definite && let Some(followup) = result.after_commit {
                 let (release, committed) = tokio::sync::oneshot::channel();
                 self.publication_followups.insert(event.clone(), release);
@@ -326,7 +327,7 @@ impl Owner {
         self.retain_publication_completion(result.completion).await;
     }
 
-    fn start_publication_followup(&mut self, event: &EventKey) {
+    fn start_publication_followup(&mut self, event: &SourceEventIdentity) {
         if let Some(release) = self.publication_followups.remove(event) {
             let _ = release.send(());
         }
@@ -462,10 +463,7 @@ impl Owner {
                     PublicationState::Dispatching
                 ) {
                     self.sync().await?;
-                    if matches!(
-                        self.state.publications[index].state,
-                        PublicationState::Published { .. } | PublicationState::Rejected { .. }
-                    ) {
+                    if self.state.publications[index].state.is_definite() {
                         self.start_publication_followup(&event);
                     }
                     self.publication_active.remove(&event);
@@ -476,10 +474,7 @@ impl Owner {
                     completion_state(&next.publications[index].request, outcome);
                 next.high_water = self.now();
                 self.commit(next).await?;
-                if matches!(
-                    self.state.publications[index].state,
-                    PublicationState::Published { .. } | PublicationState::Rejected { .. }
-                ) {
+                if self.state.publications[index].state.is_definite() {
                     self.start_publication_followup(&event);
                 }
                 self.publication_active.remove(&event);
