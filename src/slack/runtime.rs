@@ -139,11 +139,22 @@ pub struct SlackBridge {
     names: std::sync::Mutex<HashMap<SlackUserId, (Instant, Option<String>)>>,
     /// Each conversation's open coalescing window: when its held events
     /// reach the host.
-    windows: std::sync::Mutex<HashMap<(super::SlackChannelId, SlackTs), DateTime<Utc>>>,
+    windows: std::sync::Mutex<HashMap<WindowKey, DateTime<Utc>>>,
     threads: Arc<SlackThreads>,
     /// The access-request queue Discord shares.
     access: Arc<tokio::sync::Mutex<AccessQueue>>,
     sends: TaskTracker,
+}
+
+/// A delivery-delay window's conversation: a channel, and a thread root in it
+/// unless the channel is a DM.
+type WindowKey = (super::SlackChannelId, Option<SlackTs>);
+
+/// The conversation whose delivery-delay window holds `message`: a whole DM, else one thread.
+fn window_key(message: &SlackMessage) -> WindowKey {
+    let thread =
+        (message.surface != super::SlackSurface::DirectMessage).then(|| message.thread_ts.clone());
+    (message.channel_id.clone(), thread)
 }
 
 impl SlackBridge {
@@ -409,7 +420,7 @@ impl SlackBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         windows.retain(|_, closes| *closes > now);
-        let conversation = (message.channel_id.clone(), message.thread_ts.clone());
+        let conversation = window_key(message);
         if let Some(closes) = windows.get(&conversation) {
             return Some(*closes);
         }
