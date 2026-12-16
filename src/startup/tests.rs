@@ -1,6 +1,6 @@
 use super::{
-    EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, SignalStop, StartupErrorKind,
-    StopTrigger, drain_shutdown, prepare_periapsis, prepare_slack, prepare_teams, stop_outcome,
+    EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, StartupErrorKind, StopTrigger,
+    await_stop, drain_shutdown, prepare_periapsis, prepare_slack, prepare_teams, stop_outcome,
     validate_teams_control,
 };
 use crate::harness::{
@@ -205,48 +205,31 @@ fn only_a_failure_stop_exits_non_zero() {
 #[tokio::test]
 async fn a_failure_before_a_signal_keeps_its_cause_even_when_both_are_ready() {
     let process = CancellationToken::new();
-    let stop = SignalStop::default();
-    let (signal_tx, signal_rx) = oneshot::channel::<()>();
-    let watcher = stop.clone().watch(
-        async move {
-            signal_rx.await.unwrap();
-            "SIGTERM"
-        },
-        process.clone(),
-    );
-    // Both requests happen before the watcher is first polled.
+    // Both requests happen before the wait is first polled.
     process.cancel();
-    signal_tx.send(()).unwrap();
-    watcher.await;
-    assert_eq!(stop.trigger(), StopTrigger::Cancellation);
+    let trigger = await_stop(async { "SIGTERM" }, &process).await;
+    assert_eq!(trigger, StopTrigger::Cancellation);
 }
 
 #[tokio::test]
-async fn a_signal_before_a_failure_stays_an_orderly_stop() {
+async fn a_signal_before_any_failure_is_an_orderly_stop() {
     let process = CancellationToken::new();
-    let stop = SignalStop::default();
-    stop.clone()
-        .watch(async { "SIGTERM" }, process.clone())
-        .await;
+    let trigger = await_stop(async { "SIGTERM" }, &process).await;
+    assert_eq!(trigger, StopTrigger::Signal);
     assert!(process.is_cancelled(), "a signal stops the process");
-    // A failure during teardown cancels again; the first request stands.
-    process.cancel();
-    assert_eq!(stop.trigger(), StopTrigger::Signal);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settling_waits_for_a_handled_signal_and_aborts_an_idle_watcher() {
+#[tokio::test]
+async fn a_failure_inside_the_signal_poll_keeps_its_cause() {
+    // The cancel lands in the same poll that delivers the signal, past the
+    // biased arm order, so only the post-poll check can catch it.
     let process = CancellationToken::new();
-    let watch = SignalStop::spawn(async { "SIGTERM" }, process.clone());
-    process.cancelled().await;
-    assert_eq!(watch.settle().await, StopTrigger::Signal);
-
-    let process = CancellationToken::new();
-    let watch = SignalStop::spawn(std::future::pending(), process.clone());
-    process.cancel();
-    let trigger = timeout(Duration::from_secs(5), watch.settle())
-        .await
-        .expect("an idle watcher must not hold settle");
+    let failing = process.clone();
+    let signal = std::future::poll_fn(move |_| {
+        failing.cancel();
+        std::task::Poll::Ready("SIGTERM")
+    });
+    let trigger = await_stop(signal, &process).await;
     assert_eq!(trigger, StopTrigger::Cancellation);
 }
 
