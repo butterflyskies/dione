@@ -13,36 +13,100 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 - Concept-golf refactor (epic #971). Each repeated rule now has one
   implementation, across 31 areas of the code. Wire formats, `dione-send`
-  output, the Periapsis voice contract, and every memory and time limit are
-  unchanged. Operators may notice these changes:
-  - gaie refuses an existing data directory unless its mode is exactly 0700.
-  - Stored access-request previews are cut at 100 characters, as documented,
-    not 100 bytes (#1008).
-  - When one platform's ingress fails, the other platforms keep running. A
-    failure in shared state, or a failed response write, still stops the
-    process.
-  - Discord presence updates are no longer queued. The `ack_reaction` config
-    key is ignored, and old configs that set it still load.
+  output and the Periapsis voice contract are unchanged. Memory and time
+  limits keep their values, except the GAIE request bound and the shutdown
+  drain window listed below. Operators may notice these changes:
+  - **Upgrade note: storage admission is stricter.** The attention, GAIE and
+    Teams stores refuse to open under an ancestor directory that is group- or
+    world-writable without the sticky bit, or that is owned by someone other
+    than root or Dione's user. They refuse a store file whose mode is not
+    0600, or that has more than one hard link. Attention and GAIE still
+    tighten a legacy 0644 file inside a 0700 directory. They used to `chmod`
+    any other file to 0600 and carry on, so a seat the old binary repaired
+    can now refuse to start. Teams had no ancestor check before. GAIE also
+    refuses an existing data directory unless its mode is exactly 0700.
+  - A GAIE request, with its retries, can take about 270 s (5 attempts of
+    up to 30 s, plus Retry-After waits clamped to 30 s). An outer 90 s
+    timeout used to cut it off.
+  - GAIE no longer follows HTTP redirects, attachment CDN downloads
+    included.
+  - On shutdown, the notification flush and the `no_rly` sweeper share one
+    500 ms window. Each used to get its own 500 ms, one after the other.
+  - When one platform's ingress fails, the other platforms keep running.
+    When it was the last live ingress, the process stops so its supervisor
+    restarts it, as before. A failure in shared state, or a failed response
+    write, still stops the process.
+  - A panic in the Claude pump or the Codex worker now stops the process
+    (#1018).
+  - The Codex worker's retry backoff resets on every rebind.
+  - Codex `enqueue` of a malformed payload whose id is already retained
+    returns `false` (a duplicate) instead of a validation error.
+  - An attention store write is skipped when its caller goes away before the
+    write takes the store lane. This covers evaluation, finalize, revalidate
+    and every attention control write.
   - A guild mute reads its clock when it takes the writer, and a mute that
     has started finishes even if its caller goes away. A config change that
     was still waiting when its caller went away is no longer applied.
-  - Message search returns hits whose `channel_id` is numeric, and logs and
-    skips malformed hits.
   - A guild mute with a TTL of 0 is refused.
-  - An access-request notice to an admin whose id is 0 is skipped with a
-    warning.
+  - Discord presence updates are no longer queued. The `ack_reaction` config
+    key is ignored, and old configs that set it still load.
+  - When a nameplate refetch fails after its TTL, the plain name is shown
+    instead of the stale nameplate file.
+  - Message search returns hits whose `channel_id` is numeric. A malformed
+    hit is logged with its channel id and parse error, and skipped, even
+    when its channel is gated out.
+  - Stored access-request previews are cut at 100 characters, as documented,
+    not 100 bytes (#1008).
+  - A permission prompt to an admin whose id is 0 is skipped with a warning.
+    It used to attempt the DM and log the failure.
+  - Deadline and shutdown flushes read `tz` and the evidence flag from the
+    current config, so a flush after a reload uses the reloaded values.
+  - Bell evaluation logs one line with `status=` and `bell_count`, where it
+    used `outcome=`. Partial results log at warn.
+  - The `claim_handles` and `citation_handles` tool descriptions drop "and
+    124 aggregate marker bytes". The 4-handle limit already keeps markers
+    within 124 bytes.
+  - Traces share the notification event bus and are dropped when it is full.
+    They used to have their own 256-event channel.
+  - GAIE refuses an empty committed batch, and a corrupt checkpoint fails as
+    `Integrity` instead of `Json`.
   - Prepared Rook payloads use codec v2.
   - Ignore-parent tier 2 no longer trusts a webhook parent whose PluralKit
     lookup failed (half of #1010).
   - The Teams edge uses one HTTP client that never follows redirects, so a
     307 or 308 from the token endpoint can't resend the client secret
     (#1028). The resident Teams handler now logs a clock before the Unix
-    epoch before it answers 500.
-  - Public API: `ServerConstructionErrorKind::Definition`,
-    `teams::BotTokenProvider`, the public `teams::ClientSecretTokenProvider`
-    and the type parameter on `TeamsEdge` are removed.
-    `teams::messages_router`, `read_request`, `reject` and
-    `AdmissionPolicy::msteams` are added.
+    epoch before it answers 500, and `teams_edge_probe` now logs each
+    rejected request as `Teams ingress rejected`.
+
+### Removed
+
+- `gaie_archive reconcile`. The subcommand now fails at argument parsing.
+- GAIE's outer 90 s request timeout and `DiscordArchiveError::RequestTimeout`.
+- The `.pre-repair-*.bak` copy GAIE kept when it repaired a torn events
+  file.
+- Public Rust API. Dione's library surface has no external consumers and is
+  not a compatibility promise. No `Cargo.toml` outside Dione's own checkouts
+  depends on the crate. Removed or narrowed:
+  - modules `principal_policy`, `discord::scheduling`, and `delivery_buffer`
+    (now crate-private);
+  - `pre_send::{NoRly, FeedbackSink, AuditSink, SinkError,
+    SinkFailurePolicy, with_sinks}` and
+    `no_rly::{OutboundJudge, AlwaysClear, JOURNAL_MAX_MESSAGE_LEN}`;
+  - `gate::OutboundGate::check_channel*`,
+    `contradictionary::{evaluate_block, BlockOutcome}` and
+    `bell_rings::{evaluate_message, BellOutcome, BellStatus}`;
+    `BellProvider` gains a required `connect`;
+  - `rook::{ActorKey, ConversationKey, MessageKey, WorkspaceKey, EventKey}`;
+  - `gaie::BackfillReport`, and `Archive::open` and `run_backfill` no longer
+    take a `CorpusId`;
+  - `StartupErrorKind::TeamsHttp`, `ReplyStoreErrorKind::OffloadClosed`,
+    `PronounCache` and `ServerConstructionErrorKind::Definition`;
+  - the Teams error kinds are crate-private, and `ProbeError.kind` and
+    `ReplyStoreError.kind` are no longer public;
+  - `teams::BotTokenProvider`, the public `teams::ClientSecretTokenProvider`
+    and the type parameter on `TeamsEdge`. `teams::messages_router`,
+    `read_request`, `reject` and `AdmissionPolicy::msteams` are added.
 
 ## [0.92.2]
 
