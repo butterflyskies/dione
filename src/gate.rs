@@ -1122,4 +1122,59 @@ mod tests {
         assert_eq!(sanitize_filename(""), "attachment");
         assert_eq!(sanitize_filename("/"), "attachment");
     }
+
+    // ── Channel identity rule ─────────────────────────────────────────────────
+
+    const PK_SYSTEM: &str = "11111111-1111-4111-8111-111111111111";
+    const PK_MEMBER: &str = "22222222-2222-4222-8222-222222222222";
+    const OTHER_PK: &str = "33333333-3333-4333-8333-333333333333";
+
+    fn channel_policy(identity_filter: bool) -> ChannelPolicy {
+        let mut raw = base_config();
+        if identity_filter {
+            raw.channels[0].allow_from = vec!["100".to_string()];
+            raw.channels[0].allow_pk_systems = vec![PK_SYSTEM.to_string()];
+            raw.channels[0].allow_pk_members = vec![PK_MEMBER.to_string()];
+        }
+        loaded(raw).channel_policy(500).unwrap().clone()
+    }
+
+    fn represented(user: u64, system: Option<&str>, member: Option<&str>) -> LifecycleProvenance {
+        LifecycleProvenance::Represented {
+            discord_user_id: serenity::model::id::UserId::new(user),
+            system_id: system.map(|id| id.parse().unwrap()),
+            member_id: member.map(|id| id.parse().unwrap()),
+        }
+    }
+
+    #[test_case::test_case(100, None, true; "listed direct author")]
+    #[test_case::test_case(200, None, false; "unlisted direct author")]
+    #[test_case::test_case(200, Some(represented(100, None, None)), true; "represented listed user")]
+    #[test_case::test_case(200, Some(represented(300, Some(PK_SYSTEM), None)), true; "listed pk system")]
+    #[test_case::test_case(200, Some(represented(300, None, Some(PK_MEMBER))), true; "listed pk member")]
+    #[test_case::test_case(200, Some(represented(300, Some(OTHER_PK), Some(OTHER_PK))), false; "unlisted represented sender")]
+    #[test_case::test_case(100, Some(represented(300, None, None)), false; "represented sender is judged without the webhook author")]
+    #[test_case::test_case(100, Some(LifecycleProvenance::AppOnly), false; "app only")]
+    #[test_case::test_case(100, Some(LifecycleProvenance::Unavailable), false; "unavailable")]
+    fn filtered_channel_admits_by_identity(
+        actor: u64,
+        provenance: Option<LifecycleProvenance>,
+        admitted: bool,
+    ) {
+        assert_eq!(
+            channel_admits(&channel_policy(true), actor, provenance.as_ref()),
+            admitted
+        );
+    }
+
+    #[test_case::test_case(None; "direct")]
+    #[test_case::test_case(Some(LifecycleProvenance::AppOnly); "app only")]
+    #[test_case::test_case(Some(LifecycleProvenance::Unavailable); "unavailable")]
+    fn unfiltered_channel_admits_everyone(provenance: Option<LifecycleProvenance>) {
+        assert!(channel_admits(
+            &channel_policy(false),
+            200,
+            provenance.as_ref()
+        ));
+    }
 }
