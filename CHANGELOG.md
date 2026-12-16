@@ -115,6 +115,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   keyed by the DM channel. Before, each top-level DM message opened a window
   of its own, so two quick DMs reached the host apart. Channel threads are
   unchanged (#1029).
+- Dione exits non-zero when an internal failure stopped it: a failed owned
+  worker or notification loop, the last live platform ingress, a resident
+  control server that can't run, or a stdin read error. A service unit with
+  `Restart=on-failure` now restarts it. SIGINT, SIGTERM and the MCP client
+  closing stdin still exit 0. Before, every stop exited 0 and the failure
+  showed only in the log (#1023).
 
 ## [0.92.2]
 

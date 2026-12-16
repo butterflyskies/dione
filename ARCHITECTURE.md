@@ -314,6 +314,14 @@ Only Codex with resident control detaches stdio on EOF. Shutdown attempts all
 owned drains before returning the first join error. The main runtime then uses
 `shutdown_background` so an uncancellable stdin read does not hold process exit.
 MCP ignores its task timeout results.
+
+The exit status tells a supervisor why Dione stopped. A signal, or a clean
+stdin EOF that stops the process, exits 0. Any other cancellation came from a
+fail-stop path, so `run` returns `StoppedAfterFailure` after the drain and the
+process exits non-zero. A stdin read error counts as a failure. A failure
+during an orderly shutdown (for example a failed final flush) does not change
+the status: the first cause decides it.
+
 Several spawned task handles are not retained by startup. The final
 `dione stopped` log is therefore
 not proof that every task drained, every buffered event reached a consumer,

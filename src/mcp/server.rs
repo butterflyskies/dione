@@ -277,6 +277,17 @@ pub enum StdioExitPolicy {
     DetachUntilCancellation,
 }
 
+/// How the MCP server's stdio session ended, for the process exit status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StdioEnd {
+    /// The client closed stdin and the policy stops the process: an orderly
+    /// shutdown request, like a signal.
+    ClientClosed,
+    /// Anything else: another task cancelled the process, the output failed,
+    /// stdin failed to read, or stdin ended while the policy detaches.
+    Stopped,
+}
+
 /// Runs the MCP server: reads JSON-RPC from stdin, writes to stdout.
 ///
 /// Also spawns a task that converts [`NotificationEvent`]s from Discord into
@@ -286,7 +297,7 @@ pub async fn run(
     event_rx: mpsc::Receiver<NotificationEvent>,
     cancel: CancellationToken,
     stdio_exit_policy: StdioExitPolicy,
-) {
+) -> StdioEnd {
     run_with_input(
         server,
         event_rx,
@@ -303,7 +314,7 @@ async fn run_with_input(
     cancel: CancellationToken,
     stdio_exit_policy: StdioExitPolicy,
     stdin: impl tokio::io::AsyncBufRead + Unpin,
-) {
+) -> StdioEnd {
     let stdout = server.harness.output().clone();
 
     // Both rate limiter and delivery buffer configs are live-reloadable
@@ -624,6 +635,7 @@ async fn run_with_input(
     });
 
     // Main request loop.
+    let mut end = StdioEnd::Stopped;
     let mut lines = stdin.lines();
     loop {
         tokio::select! {
@@ -674,10 +686,14 @@ async fn run_with_input(
                     // policy detaches, this triggers the same graceful shutdown
                     // as Ctrl-C, so the sweeper drains pending no_rly handles
                     // into the journal instead of parking until the timeout.
+                    // Only a clean EOF counts as the client's request.
                     ended => {
                         let error = ended.err();
                         if stdio_exit_policy == StdioExitPolicy::ShutdownProcess {
                             tracing::info!(?error, "stdin ended, MCP server shutting down");
+                            if error.is_none() {
+                                end = StdioEnd::ClientClosed;
+                            }
                             cancel.cancel();
                         } else {
                             tracing::info!(?error, "stdin ended, stdio transport detached");
@@ -691,6 +707,7 @@ async fn run_with_input(
 
     if let Err(error) = server.harness.protocol().stdio_disconnected().await {
         tracing::error!(%error, "failed to revoke stdio readiness");
+        end = StdioEnd::Stopped;
         cancel.cancel();
     }
 
@@ -703,6 +720,7 @@ async fn run_with_input(
         futures_util::future::join(notif_task, sweep_task),
     )
     .await;
+    end
 }
 
 const RESIDENT_MAX_FRAME_BYTES: usize = 1024 * 1024;

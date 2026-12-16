@@ -577,7 +577,7 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
     let (_dir, server) = server(harness).await;
     let (_events, receiver) = mpsc::channel(1);
     let cancel = CancellationToken::new();
-    tokio::time::timeout(
+    let end = tokio::time::timeout(
         Duration::from_secs(2),
         run_with_input(
             Arc::new(server),
@@ -591,6 +591,36 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
     .expect("stdio EOF must finish");
     assert!(cancel.is_cancelled());
     assert!(!initialized.load(Ordering::SeqCst));
+    assert_eq!(end, StdioEnd::ClientClosed);
+}
+
+#[tokio::test]
+async fn a_stdin_read_error_stops_the_process_without_claiming_a_client_close() {
+    let harness = HarnessConnection::from_adapter(
+        PrivateControlFixture {
+            initialized: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        },
+        ProtocolOutput::new(tokio::io::sink()),
+    );
+    let (_dir, server) = server(harness).await;
+    let (_events, receiver) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    // Invalid UTF-8 makes the line reader fail rather than reach EOF.
+    let end = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel.clone(),
+            StdioExitPolicy::ShutdownProcess,
+            std::io::Cursor::new(vec![0xff, b'\n']),
+        ),
+    )
+    .await
+    .expect("a stdin read error must finish");
+    assert!(cancel.is_cancelled());
+    assert_eq!(end, StdioEnd::Stopped);
 }
 
 #[tokio::test]
@@ -615,7 +645,7 @@ async fn a_failed_response_write_ends_the_server_and_stops_the_process() {
     host.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
         .await
         .unwrap();
-    tokio::time::timeout(
+    let end = tokio::time::timeout(
         Duration::from_secs(2),
         run_with_input(
             Arc::new(server),
@@ -628,6 +658,7 @@ async fn a_failed_response_write_ends_the_server_and_stops_the_process() {
     .await
     .expect("a failed response write must end the server");
     assert!(cancel.is_cancelled());
+    assert_eq!(end, StdioEnd::Stopped);
     drop(host);
 }
 
