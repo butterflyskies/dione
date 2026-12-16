@@ -166,6 +166,10 @@ pub enum StartupErrorKind {
     /// The MCP task failed to join.
     #[error("MCP server task panicked during drain")]
     McpDrain(#[source] JoinError),
+    /// A fail-stop path cancelled the process; the drain completed and the
+    /// cause is in the log. Returned so the process exits non-zero.
+    #[error("dione stopped after an internal failure")]
+    StoppedAfterFailure,
     /// The attention command file could not be opened.
     #[error("failed to open attention command")]
     AttentionOpen(#[source] io::Error),
