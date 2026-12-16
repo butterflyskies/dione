@@ -431,9 +431,12 @@ impl Session {
 }
 
 impl Ready {
-    /// Moves the open turn, if any, into `last_closed`.
+    /// Moves the open turn, if any, into `last_closed`. The task answers an
+    /// admission before its next input, so a turn never closes while
+    /// `Admitting`.
     fn close_open(&mut self) {
         if let Some(open) = self.open.take() {
+            debug_assert_ne!(open.reply, Reply::Admitting, "a turn closed mid-admission");
             self.last_closed = Some(ClosedTurn {
                 handle: open.handle,
                 reply: open.reply,
@@ -827,6 +830,31 @@ mod tests {
             assert!(closes(&out));
             assert!(!machine.session.is_ready());
         }
+    }
+
+    #[test]
+    fn an_internal_failure_is_answered_with_internal_and_counts_as_traffic() {
+        let mut machine = Machine::ready(None);
+        machine.advance(CLOSE_AFTER - Duration::from_secs(1));
+        let out = machine.step(Input::Internal("inbox unavailable".into()));
+        assert_eq!(
+            frames(&out),
+            [json!({"type": "error", "code": "internal", "message": "inbox unavailable"})]
+        );
+        assert!(!closes(&out));
+        machine.advance(Duration::from_secs(2));
+        assert!(!closes(&machine.step(Input::Tick)));
+        assert!(machine.session.is_ready());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "a turn closed mid-admission")]
+    fn a_turn_never_closes_before_its_admission_is_answered() {
+        let mut machine = Machine::ready(None);
+        let (out, _) = machine.heard_in(CONVERSATION, 1);
+        assert!(matches!(out.as_slice(), [Output::AdmitHeard(_)]));
+        machine.close("played", 1, "");
     }
 
     #[test]
