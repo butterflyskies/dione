@@ -7,7 +7,7 @@ use crate::{
         AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession,
         HarnessSessionError, supervise,
     },
-    mcp::server::DioneServer,
+    mcp::server::{DioneServer, StdioEnd},
     periapsis::{PeriapsisSettings, PeriapsisVoice},
     slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
@@ -455,30 +455,27 @@ pub async fn run() -> Result<(), StartupError> {
         stdio_exit_policy,
     ));
 
-    // Wait for a shutdown signal. SIGTERM (service managers, container stop)
-    // must trigger the same graceful path as SIGINT so the no_rly sweeper
-    // drains pending handles into the journal before exit.
+    // SIGTERM (service managers, container stop) must take the same graceful
+    // path as SIGINT so the no_rly sweeper drains pending handles into the
+    // journal before exit.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(StartupErrorKind::Signal)?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("SIGINT received, shutting down");
-        }
-        _ = sigterm.recv() => {
-            tracing::info!("SIGTERM received, shutting down");
-        }
-        _ = cancel.cancelled() => {
-            tracing::info!("shutdown requested by internal cancellation");
-        }
-    }
-
-    cancel.cancel();
+    let trigger = await_stop(
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = sigterm.recv() => "SIGTERM",
+            }
+        },
+        &cancel,
+    )
+    .await;
 
     expiry_handle.abort();
     if let Some(handle) = discord_handle {
         handle.abort();
     }
-    drain_shutdown(
+    let stdio = drain_shutdown(
         teams_handle,
         slack_handle,
         periapsis_handle,
@@ -496,8 +493,59 @@ pub async fn run() -> Result<(), StartupError> {
     )
     .await?;
 
+    stop_outcome(trigger, stdio)?;
     tracing::info!("dione stopped");
     Ok(())
+}
+
+/// The first stop request recorded. This is not which event the OS saw first:
+/// a signal can be pending before its handler runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopTrigger {
+    /// SIGINT or SIGTERM, handled while the shutdown token was still clear.
+    Signal,
+    /// A task cancelled the shared process shutdown token.
+    Cancellation,
+}
+
+/// Waits for the first stop request and stops the process. A signal counts
+/// only if the handler sees the shutdown token still clear. The check
+/// and the result are in this task, so nothing can read a decision before it
+/// is made. When both are ready the cancellation wins, so an ambiguous order
+/// exits non-zero.
+async fn await_stop(
+    signal: impl Future<Output = &'static str>,
+    process_shutdown: &CancellationToken,
+) -> StopTrigger {
+    let trigger = tokio::select! {
+        biased;
+        () = process_shutdown.cancelled() => StopTrigger::Cancellation,
+        name = signal => if process_shutdown.is_cancelled() {
+            tracing::info!(signal = name, "signal received while already stopping");
+            StopTrigger::Cancellation
+        } else {
+            tracing::info!(signal = name, "signal received, shutting down");
+            StopTrigger::Signal
+        },
+    };
+    if trigger == StopTrigger::Cancellation {
+        tracing::info!("shutdown requested by internal cancellation");
+    }
+    process_shutdown.cancel();
+    trigger
+}
+
+/// Whether the process stopped by request. A signal, or the MCP client closing
+/// stdin, is a request. Every other cancellation comes from a fail-stop path
+/// (a failed worker, the last live ingress, the notification loop), so `run`
+/// reports it and the process exits non-zero for a restarting supervisor.
+fn stop_outcome(trigger: StopTrigger, stdio: StdioEnd) -> Result<(), StartupErrorKind> {
+    match (trigger, stdio) {
+        (StopTrigger::Signal, _) | (StopTrigger::Cancellation, StdioEnd::ClientClosed) => Ok(()),
+        (StopTrigger::Cancellation, StdioEnd::Stopped) => {
+            Err(StartupErrorKind::StoppedAfterFailure)
+        }
+    }
 }
 
 async fn drain_shutdown(
@@ -505,15 +553,18 @@ async fn drain_shutdown(
     slack: Option<JoinHandle<()>>,
     periapsis: Option<JoinHandle<()>>,
     resident_control: Option<JoinHandle<()>>,
-    mcp: JoinHandle<()>,
+    mcp: JoinHandle<StdioEnd>,
     replies: impl Future<Output = ()>,
     session: impl Future<Output = Result<(), HarnessSessionError>>,
-) -> Result<(), StartupError> {
+) -> Result<StdioEnd, StartupError> {
     let teams_result = join_owned(teams, StartupErrorKind::TeamsDrain).await;
     let slack_result = join_owned(slack, StartupErrorKind::SlackDrain).await;
     let periapsis_result = join_owned(periapsis, StartupErrorKind::PeriapsisDrain).await;
     let resident_result = join_owned(resident_control, StartupErrorKind::ResidentDrain).await;
-    let mcp_result = join_owned(Some(mcp), StartupErrorKind::McpDrain).await;
+    let (stdio, mcp_result) = match mcp.await {
+        Ok(end) => (end, Ok(())),
+        Err(error) => (StdioEnd::Stopped, Err(StartupErrorKind::McpDrain(error))),
+    };
     replies.await;
     let session_result = session.await.map_err(StartupErrorKind::Harness);
 
@@ -534,7 +585,7 @@ async fn drain_shutdown(
             }
         }
     }
-    outcome
+    outcome.map(|()| stdio)
 }
 
 async fn join_owned(
