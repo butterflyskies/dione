@@ -318,9 +318,12 @@ MCP ignores its task timeout results.
 The exit status tells a supervisor why Dione stopped. A signal, or a clean
 stdin EOF that stops the process, exits 0. Any other cancellation came from a
 fail-stop path, so `run` returns `StoppedAfterFailure` after the drain and the
-process exits non-zero. A stdin read error counts as a failure, and so does a
-clean EOF whose stdio readiness revoke fails. The guarantee is "first request
-recorded": a signal counts only if its handler records it before anything has
+process exits non-zero. Where stdin ending stops the process, a stdin read
+error counts as a failure. Codex with resident control detaches instead, so a
+read error there keeps the process running and its later stop decides the
+status. A clean EOF whose stdio readiness revoke fails is a failure in every
+mode, because the failed revoke cancels the process. The guarantee is "first
+request recorded": a signal counts only if `run` handles it before anything has
 cancelled the process, so a SIGTERM still pending when a worker fails counts as
 the failure's.
 
