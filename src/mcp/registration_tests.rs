@@ -372,7 +372,7 @@ impl TeamsReplyAuthority for CausalReplyAuthority {
     ) -> BoxFuture<'a, Result<LiveReplyReceipt, TeamsRuntimeError>> {
         Box::pin(async move {
             if text == "fail" {
-                return Err(crate::teams::ReplyStoreError { kind: crate::teams::ReplyStoreErrorKind::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-token message tenant actor https://service.example/private teams-00000000-0000-4000-8000-000000000099")) }.into());
+                return Err(crate::teams::ReplyStoreError { kind: crate::teams::reply_store::ReplyStoreErrorKind::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-token message tenant actor https://service.example/private teams-00000000-0000-4000-8000-000000000099")) }.into());
             }
             Ok(LiveReplyReceipt {
                 incoming_activity_id: "in".parse().unwrap(),

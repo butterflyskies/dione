@@ -6,8 +6,8 @@ use crate::{
         ProviderEventKey,
     },
     teams::{
-        ActorId, AuthenticatedTeamsEnvelope, ReplyHandle,
-        edge::{BotTokenProvider, LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
+        ActorId, AuthenticatedTeamsEnvelope, ProbeError, ProbeErrorKind, ReplyHandle,
+        edge::{LiveReplyReceipt, TeamsEdge, TeamsEdgeError},
         reply_store::{
             AsyncTeamsReplyStore, ReplyStoreError, ReplyStoreErrorKind, SealedReplyAuthority,
             StoreReceipt, TeamsEventKey,
@@ -19,8 +19,8 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    handler::Handler,
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     routing::post,
 };
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -31,18 +31,18 @@ const REPLY_HANDLE_TTL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 #[derive(Clone)]
 /// Owns authenticated Teams ingress, resident notification, and single-use reply authority.
-pub struct TeamsResidentBridge<P> {
-    edge: Arc<TeamsEdge<P>>,
+pub struct TeamsResidentBridge {
+    edge: Arc<TeamsEdge>,
     inbox: Inbox,
     store: AsyncTeamsReplyStore,
     admission: Arc<tokio::sync::Mutex<()>>,
     reply_tasks: TaskTracker,
 }
 
-impl<P: BotTokenProvider + 'static> TeamsResidentBridge<P> {
+impl TeamsResidentBridge {
     /// Restore reply authority before accepting new resident notifications.
     pub(crate) async fn new_durable(
-        edge: TeamsEdge<P>,
+        edge: TeamsEdge,
         inbox: Inbox,
         state_dir: &camino::Utf8Path,
     ) -> Result<Self, TeamsRuntimeError> {
@@ -207,15 +207,12 @@ async fn settle_reply(
 }
 
 /// Serve authenticated Teams Activities until cancellation closes the listener.
-pub async fn run_listener<P: BotTokenProvider + Clone + 'static>(
-    bridge: Arc<TeamsResidentBridge<P>>,
+pub async fn run_listener(
+    bridge: Arc<TeamsResidentBridge>,
     listen: std::net::SocketAddr,
     cancel: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let app = Router::new()
-        .route("/api/messages", post(messages::<P>))
-        .layer(DefaultBodyLimit::max(256 * 1024))
-        .with_state(bridge);
+    let app = messages_router(messages).with_state(bridge);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let bound = listener.local_addr()?;
     tracing::info!(listen = %bound, "Teams resident listener bound");
@@ -233,47 +230,72 @@ pub async fn run_listener<P: BotTokenProvider + Clone + 'static>(
     result
 }
 
-pub(crate) async fn messages<P: BotTokenProvider + 'static>(
-    State(bridge): State<Arc<TeamsResidentBridge<P>>>,
+/// The Bot Connector messages route, with its 256 KiB body cap.
+pub fn messages_router<H, T, S>(handler: H) -> Router<S>
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new()
+        .route("/api/messages", post(handler))
+        .layer(DefaultBodyLimit::max(256 * 1024))
+}
+
+/// Reads the Authorization header, then the clock as Unix seconds. A header
+/// refusal is logged through [`reject`] and answers 401; a clock before the
+/// Unix epoch answers 500.
+pub fn read_request(headers: &HeaderMap) -> Result<(&str, u64), StatusCode> {
+    let authorization = match headers.get(AUTHORIZATION) {
+        None => Err(ProbeErrorKind::MissingAuthorizationHeader),
+        Some(value) => value
+            .to_str()
+            .map_err(|_| ProbeErrorKind::InvalidAuthorizationHeader),
+    }
+    .map_err(|kind| reject(headers, &kind.into()))?;
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        tracing::error!("system clock is before the Unix epoch");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    Ok((authorization, now.as_secs()))
+}
+
+/// Logs one `Teams ingress rejected` line and answers 401. The line carries
+/// `x-arr-log-id` only when it is a UUID, and never a credential, the body or
+/// the error's payload.
+pub fn reject(headers: &HeaderMap, error: &ProbeError) -> StatusCode {
+    let arr_request_id = headers
+        .get("x-arr-log-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| uuid::Uuid::parse_str(value).ok());
+    tracing::warn!(
+        component = "teams_ingress",
+        ?arr_request_id,
+        reason = error.rejection_code(),
+        stage = error.rejection_stage(),
+        remediation = error.rejection_guidance(),
+        "Teams ingress rejected"
+    );
+    StatusCode::UNAUTHORIZED
+}
+
+pub(crate) async fn messages(
+    State(bridge): State<Arc<TeamsResidentBridge>>,
     headers: HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
-    let Some(authorization) = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-    else {
-        let reason = if headers.contains_key("authorization") {
-            "invalid_authorization_header"
-        } else {
-            "missing_authorization_header"
-        };
-        log_ingress_rejection(
-            &headers,
-            reason,
-            "authorization_header",
-            "check that IIS and intermediate proxies forward a valid Authorization header unchanged",
-        );
-        return StatusCode::UNAUTHORIZED;
+) -> StatusCode {
+    let (authorization, now) = match read_request(&headers) {
+        Ok(request) => request,
+        Err(status) => return status,
     };
-    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-        return StatusCode::INTERNAL_SERVER_ERROR;
-    };
-    match bridge.admit(authorization, &body, now.as_secs()).await {
+    match bridge.admit(authorization, &body, now).await {
         Ok(()) => StatusCode::ACCEPTED,
         Err(TeamsRuntimeError {
             kind:
                 TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
                     kind: crate::teams::TeamsEdgeErrorKind::Probe(error),
                 }),
-        }) => {
-            log_ingress_rejection(
-                &headers,
-                error.rejection_code(),
-                error.rejection_stage(),
-                error.rejection_guidance(),
-            );
-            StatusCode::UNAUTHORIZED
-        }
+        }) => reject(&headers, &error),
         Err(error) => {
             tracing::error!(%error, "Teams resident ingress failed");
             StatusCode::SERVICE_UNAVAILABLE
@@ -295,26 +317,6 @@ fn admission_inserted(admission: Admission) -> Result<bool, TeamsRuntimeError> {
             kind: TeamsRuntimeErrorKind::ResidentCompletionUnknown(error),
         }),
     }
-}
-
-fn log_ingress_rejection(
-    headers: &HeaderMap,
-    reason: &'static str,
-    stage: &'static str,
-    remediation: &'static str,
-) {
-    let arr_request_id = headers
-        .get("x-arr-log-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| uuid::Uuid::parse_str(value).ok());
-    tracing::warn!(
-        component = "teams_ingress",
-        ?arr_request_id,
-        reason,
-        stage,
-        remediation,
-        "Teams ingress rejected"
-    );
 }
 
 /// Builds the host-neutral event for one authenticated Activity.
@@ -380,7 +382,7 @@ pub trait TeamsReplyAuthority: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<LiveReplyReceipt, TeamsRuntimeError>> + Send + 'a>>;
 }
 
-impl<P: BotTokenProvider + 'static> TeamsReplyAuthority for TeamsResidentBridge<P> {
+impl TeamsReplyAuthority for TeamsResidentBridge {
     fn reply<'a>(
         &'a self,
         handle: &'a ReplyHandle,
@@ -541,21 +543,19 @@ mod tests {
     use crate::{
         codex::CodexEventQueue,
         teams::{
-            AdmissionPolicy, AuthenticatedConversationReference, ProbeError, ProbeErrorKind,
-            edge::{BotAccessToken, TeamsEdgeError},
+            AdmissionPolicy, AuthenticatedConversationReference,
+            edge::tests::{ConnectorFixture, TokenRoute},
         },
     };
     use axum::{
         extract::Request,
         middleware::{Next, from_fn},
     };
+    use secrecy::SecretString;
     use std::{
         collections::BTreeSet,
         io::{self, Write},
-        sync::{
-            Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::Mutex,
         time::Duration,
     };
     use tempfile::TempDir;
@@ -584,12 +584,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            log_ingress_rejection(
-                headers,
-                error.rejection_code(),
-                error.rejection_stage(),
-                error.rejection_guidance(),
-            );
+            assert_eq!(reject(headers, &error), StatusCode::UNAUTHORIZED);
         });
         let captured = bytes.lock().unwrap().clone();
         String::from_utf8(captured).unwrap()
@@ -672,9 +667,7 @@ mod tests {
     }
 
     /// Retains reply authority for the conversation the retry tests' policy admits.
-    async fn insert_test_authority<P: BotTokenProvider + 'static>(
-        bridge: &TeamsResidentBridge<P>,
-    ) -> ReplyHandle {
+    async fn insert_test_authority(bridge: &TeamsResidentBridge) -> ReplyHandle {
         let handle = ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap();
         let envelope = AuthenticatedTeamsEnvelope {
             reference: AuthenticatedConversationReference {
@@ -726,7 +719,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_ingress_logs_rejections_without_changing_scoped_admission() {
-        let fixture = crate::teams::edge::tests::ConnectorFixture::start().await;
+        let fixture = ConnectorFixture::start().await;
         let state = TempDir::new().expect("create state directory");
         let deliveries = Arc::new(Mutex::new(Vec::new()));
         let bridge = Arc::new(
@@ -748,8 +741,7 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let dispatch = tracing::Dispatch::new(subscriber);
-        let app = Router::new()
-            .route("/api/messages", post(messages))
+        let app = messages_router(messages)
             .layer(from_fn(move |request: Request, next: Next| {
                 let dispatch = dispatch.clone();
                 async move { next.run(request).with_subscriber(dispatch).await }
@@ -849,14 +841,14 @@ mod tests {
     fn teams_error_display_fragments_start_lowercase() {
         assert_eq!(
             TeamsRuntimeError::from(ReplyStoreError {
-                kind: crate::teams::ReplyStoreErrorKind::Full
+                kind: crate::teams::reply_store::ReplyStoreErrorKind::Full
             })
             .to_string(),
             "teams reply registry is full"
         );
         assert_eq!(
             ReplyStoreError {
-                kind: crate::teams::ReplyStoreErrorKind::Full
+                kind: crate::teams::reply_store::ReplyStoreErrorKind::Full
             }
             .to_string(),
             "teams reply registry is full"
@@ -929,45 +921,6 @@ mod tests {
         ));
     }
 
-    #[derive(Clone)]
-    struct UnusedTokenProvider;
-
-    impl BotTokenProvider for UnusedTokenProvider {
-        async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
-            panic!("listener bind test must not acquire a token")
-        }
-    }
-
-    #[derive(Clone)]
-    struct FailingTokenProvider(Arc<AtomicUsize>);
-
-    impl BotTokenProvider for FailingTokenProvider {
-        async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err(TeamsEdgeError {
-                kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint,
-            })
-        }
-    }
-
-    #[derive(Clone)]
-    struct GatedTokenProvider {
-        attempts: Arc<AtomicUsize>,
-        started: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    }
-
-    impl BotTokenProvider for GatedTokenProvider {
-        async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            self.started.notify_one();
-            self.release.notified().await;
-            Err(TeamsEdgeError {
-                kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint,
-            })
-        }
-    }
-
     #[tokio::test]
     async fn cancellation_during_token_acquisition_keeps_reply_handle_retryable() {
         let queue_dir = TempDir::new().expect("create queue directory");
@@ -981,23 +934,24 @@ mod tests {
             )),
         )
         .expect("load queue");
-        let attempts = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let edge = TeamsEdge::new(
-            reqwest::Client::new(),
-            GatedTokenProvider {
-                attempts: attempts.clone(),
-                started: started.clone(),
-                release: release.clone(),
-            },
+        let (release, gate) = tokio::sync::watch::channel(false);
+        let fixture = ConnectorFixture::start_with(
             retry_test_policy(),
+            TokenRoute::Gated {
+                started: started.clone(),
+                release: gate,
+            },
         )
-        .expect("construct edge");
+        .await;
         let bridge = Arc::new(
-            TeamsResidentBridge::new_durable(edge, crate::delivery::Inbox::new(queue), &queue_path)
-                .await
-                .expect("load durable bridge"),
+            TeamsResidentBridge::new_durable(
+                fixture.edge.clone(),
+                crate::delivery::Inbox::new(queue),
+                &queue_path,
+            )
+            .await
+            .expect("load durable bridge"),
         );
         insert_test_authority(&bridge).await;
 
@@ -1018,7 +972,7 @@ mod tests {
         in_flight.abort();
         assert!(in_flight.await.expect_err("task aborted").is_cancelled());
 
-        release.notify_one();
+        release.send(true).expect("token gate is open");
         assert!(matches!(
             bridge
                 .reply(
@@ -1028,11 +982,12 @@ mod tests {
                 .await,
             Err(TeamsRuntimeError {
                 kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
-                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                    kind: crate::teams::TeamsEdgeErrorKind::Http(_)
                 })
             })
         ));
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.token_requests(), 2);
+        assert!(fixture.replies().is_empty());
     }
 
     #[tokio::test]
@@ -1048,17 +1003,14 @@ mod tests {
             )),
         )
         .expect("load queue");
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let edge = TeamsEdge::new(
-            reqwest::Client::new(),
-            FailingTokenProvider(attempts.clone()),
-            retry_test_policy(),
+        let fixture = ConnectorFixture::start_with(retry_test_policy(), TokenRoute::Fail).await;
+        let bridge = TeamsResidentBridge::new_durable(
+            fixture.edge.clone(),
+            crate::delivery::Inbox::new(queue),
+            &queue_path,
         )
-        .expect("construct edge");
-        let bridge =
-            TeamsResidentBridge::new_durable(edge, crate::delivery::Inbox::new(queue), &queue_path)
-                .await
-                .expect("load durable bridge");
+        .await
+        .expect("load durable bridge");
         insert_test_authority(&bridge).await;
 
         assert!(matches!(
@@ -1070,11 +1022,11 @@ mod tests {
                 .await,
             Err(TeamsRuntimeError {
                 kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
-                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                    kind: crate::teams::TeamsEdgeErrorKind::Http(_)
                 })
             })
         ));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.token_requests(), 1);
         let retry = bridge
             .reply(
                 &ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
@@ -1087,13 +1039,14 @@ mod tests {
                 &retry,
                 TeamsRuntimeError {
                     kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
-                        kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                        kind: crate::teams::TeamsEdgeErrorKind::Http(_)
                     })
                 }
             ),
             "pre-send failure must retain handle, got {retry:?}"
         );
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.token_requests(), 2);
+        assert!(fixture.replies().is_empty());
     }
 
     #[tokio::test]
@@ -1109,26 +1062,8 @@ mod tests {
             )),
         )
         .expect("load queue");
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let mut policy = AdmissionPolicy {
-            app_id: "app".parse().unwrap(),
-            tenant_id: "tenant".parse().unwrap(),
-            allowed_conversations: BTreeSet::from(["conversation".parse().unwrap()]),
-            allowed_service_hosts: BTreeSet::from(["connector.test".to_owned()]),
-            channels: Default::default(),
-        };
-        policy.channels.insert(
-            "msteams".to_owned(),
-            crate::teams::ChannelPolicy {
-                requires_key_endorsement: true,
-            },
-        );
-        let edge = TeamsEdge::new(
-            reqwest::Client::new(),
-            FailingTokenProvider(attempts.clone()),
-            policy,
-        )
-        .expect("construct edge");
+        let fixture = ConnectorFixture::start_with(retry_test_policy(), TokenRoute::Fail).await;
+        let edge = fixture.edge.clone();
         let envelope = AuthenticatedTeamsEnvelope {
             reference: AuthenticatedConversationReference {
                 service_url: "https://connector.test/".parse().unwrap(),
@@ -1168,7 +1103,7 @@ mod tests {
             bridge.reply(&handle, "reply").await,
             Err(TeamsRuntimeError {
                 kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
-                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                    kind: crate::teams::TeamsEdgeErrorKind::Http(_)
                 })
             })
         ));
@@ -1181,11 +1116,12 @@ mod tests {
             restored.reply(&handle, "reply").await,
             Err(TeamsRuntimeError {
                 kind: TeamsRuntimeErrorKind::Edge(TeamsEdgeError {
-                    kind: crate::teams::TeamsEdgeErrorKind::InvalidTokenEndpoint
+                    kind: crate::teams::TeamsEdgeErrorKind::Http(_)
                 })
             })
         ));
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.token_requests(), 2);
+        assert!(fixture.replies().is_empty());
     }
 
     #[tokio::test]
@@ -1206,8 +1142,7 @@ mod tests {
         )
         .expect("load queue");
         let edge = TeamsEdge::new(
-            reqwest::Client::new(),
-            UnusedTokenProvider,
+            SecretString::from("unused-secret".to_owned()),
             AdmissionPolicy {
                 app_id: "app".parse().unwrap(),
                 tenant_id: "tenant".parse().unwrap(),
@@ -1256,8 +1191,7 @@ mod tests {
         )
         .expect("load queue");
         let edge = TeamsEdge::new(
-            reqwest::Client::new(),
-            UnusedTokenProvider,
+            SecretString::from("unused-secret".to_owned()),
             AdmissionPolicy {
                 app_id: "app".parse().unwrap(),
                 tenant_id: "tenant".parse().unwrap(),

@@ -17,11 +17,13 @@ pub trait QueueCodec: Send + Sync {
 }
 
 /// Why one JSON document did not parse. Each codec names these in its own errors.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum ParseError {
     /// The document does not match the expected shape; the path says where.
+    #[error(transparent)]
     Decode(serde_path_to_error::Error<serde_json::Error>),
     /// Bytes follow the one document.
+    #[error(transparent)]
     Trailing(serde_json::Error),
 }
 

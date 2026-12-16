@@ -12,8 +12,8 @@ use crate::{
     slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
     teams::{
-        AdmissionPolicy, ChannelPolicy,
-        edge::{ClientSecretTokenProvider, TeamsEdge},
+        AdmissionPolicy,
+        edge::TeamsEdge,
         runtime::{TeamsReplyAuthority, TeamsResidentBridge},
     },
     tracing_channel::{TraceLevelController, TracingChannelLayer},
@@ -23,7 +23,6 @@ use clap::Parser;
 pub use error::{SecretEnvironmentError, StartupError, StartupErrorKind};
 use secrecy::SecretString;
 use std::{
-    collections::{BTreeMap, BTreeSet},
     env,
     fmt::Display,
     future::Future,
@@ -84,7 +83,7 @@ struct PreparedPeriapsis {
 }
 
 struct PreparedTeams {
-    bridge: Arc<TeamsResidentBridge<ClientSecretTokenProvider>>,
+    bridge: Arc<TeamsResidentBridge>,
     listen: SocketAddr,
 }
 
@@ -699,31 +698,14 @@ async fn prepare_teams(
         "127.0.0.1:3978",
         StartupErrorKind::TeamsListen,
     )?;
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(StartupErrorKind::TeamsHttp)?;
-    let provider =
-        ClientSecretTokenProvider::new(client.clone(), &tenant_id, app_id.clone(), client_secret)
-            .map_err(StartupErrorKind::TeamsEdge)?;
     let edge = TeamsEdge::new(
-        client,
-        provider,
-        AdmissionPolicy {
+        client_secret,
+        AdmissionPolicy::msteams(
             app_id,
             tenant_id,
-            allowed_conversations: teams_config.allowed_conversations.clone(),
-            allowed_service_hosts: BTreeSet::from([allowed_host]),
-            channels: BTreeMap::from([(
-                "msteams".to_owned(),
-                ChannelPolicy {
-                    requires_key_endorsement: true,
-                },
-            )]),
-        },
+            allowed_host,
+            teams_config.allowed_conversations.clone(),
+        ),
     )
     .map_err(StartupErrorKind::TeamsEdge)?;
     let bridge = Arc::new(

@@ -4,6 +4,7 @@ use super::{ActivityId, ActorId, ApplicationId, BotId, ConversationId, TenantId}
 #[cfg(test)]
 pub(super) use crate::private_dir::PersistFailure;
 use crate::{
+    durable::{ParseError, parse_document},
     owned_lane::OwnedLane,
     private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind},
     teams::{
@@ -151,7 +152,7 @@ pub(crate) enum StoreReceipt<T> {
 pub struct ReplyStoreError {
     /// The semantic classification and retained original cause.
     #[source]
-    pub kind: ReplyStoreErrorKind,
+    pub(crate) kind: ReplyStoreErrorKind,
 }
 
 impl From<ReplyStoreErrorKind> for ReplyStoreError {
@@ -176,7 +177,7 @@ impl From<serde_json::Error> for ReplyStoreError {
 
 /// Exhaustive failures from sealed reply-authority operations.
 #[derive(Debug, Error)]
-pub enum ReplyStoreErrorKind {
+pub(crate) enum ReplyStoreErrorKind {
     /// A persisted service URL could not be parsed.
     #[error("invalid stored Teams service URL")]
     ServiceUrl(#[source] url::ParseError),
@@ -194,7 +195,7 @@ pub enum ReplyStoreErrorKind {
     Io(#[from] io::Error),
     /// Teams reply authority JSON failed.
     #[error("teams reply authority JSON failed")]
-    Json(#[source] serde_path_to_error::Error<serde_json::Error>),
+    Json(#[source] ParseError),
     /// Teams reply authority encoding failed.
     #[error("teams reply authority encoding failed")]
     Encode(#[from] serde_json::Error),
@@ -214,7 +215,7 @@ pub enum ReplyStoreErrorKind {
 
 /// Semantic failures while reopening or mutating sealed authority.
 #[derive(Debug, Error)]
-pub enum InvalidRecordKind {
+pub(crate) enum InvalidRecordKind {
     /// The source is not an owned bounded mode-0600 regular file.
     #[error("reply authority source is not a safe owned file")]
     UnsafeSource,
@@ -373,7 +374,7 @@ impl TeamsReplyStore {
         {
             Some(bytes) => {
                 directory.mark_sync_pending();
-                super::json::decode_json(&bytes).map_err(|source| ReplyStoreError {
+                parse_document(&bytes).map_err(|source| ReplyStoreError {
                     kind: ReplyStoreErrorKind::Json(source),
                 })?
             }
@@ -733,7 +734,7 @@ mod tests {
         let error = TeamsReplyStore::load(&path, policy()).err().unwrap();
         assert_eq!(error.to_string(), "teams reply authority JSON failed");
         assert!(
-            matches!(error.kind, ReplyStoreErrorKind::Json(source) if source.path().to_string().ends_with(".sender_id"))
+            matches!(error.kind, ReplyStoreErrorKind::Json(ParseError::Decode(source)) if source.path().to_string().ends_with(".sender_id"))
         );
         let mut sealed = authority(Utc::now());
         sealed.service_url = "private-url-sentinel".into();

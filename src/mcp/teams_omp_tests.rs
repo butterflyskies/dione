@@ -18,7 +18,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 async fn ingress(
-    bridge: &Arc<TeamsResidentBridge<crate::teams::edge::ClientSecretTokenProvider>>,
+    bridge: &Arc<TeamsResidentBridge>,
     authorization: &str,
     body: &[u8],
 ) -> axum::http::StatusCode {

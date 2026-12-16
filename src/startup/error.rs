@@ -109,9 +109,6 @@ pub enum StartupErrorKind {
     /// The Teams listener address was invalid.
     #[error("TEAMS_LISTEN_ADDR is invalid")]
     TeamsListen(#[source] AddrParseError),
-    /// The restricted Teams HTTP client could not be built.
-    #[error("failed to build Teams HTTP client")]
-    TeamsHttp(#[source] reqwest::Error),
     /// Teams authentication or admission configuration was invalid.
     #[error(transparent)]
     TeamsEdge(TeamsEdgeError),

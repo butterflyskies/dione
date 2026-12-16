@@ -3,10 +3,8 @@
 //! The types in this module enforce the documented Bot Connector JWT/JWKS
 //! boundary and preserve the correlated state needed to construct a reply.
 
-use super::{
-    ActivityId, ActorId, ApplicationId, BotId, ConversationId, IdentityError, TenantId,
-    json::decode_json,
-};
+use super::{ActivityId, ActorId, ApplicationId, BotId, ConversationId, IdentityError, TenantId};
+use crate::durable::{ParseError, parse_document};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::Jwk};
 #[cfg(test)]
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -120,6 +118,28 @@ pub(crate) enum ServiceOriginRefusal {
 }
 
 impl AdmissionPolicy {
+    /// The production policy: the `msteams` channel with key endorsement, one
+    /// service host, and the given conversations.
+    pub fn msteams(
+        app_id: ApplicationId,
+        tenant_id: TenantId,
+        service_host: String,
+        conversations: BTreeSet<ConversationId>,
+    ) -> Self {
+        Self {
+            app_id,
+            tenant_id,
+            allowed_service_hosts: BTreeSet::from([service_host]),
+            allowed_conversations: conversations,
+            channels: BTreeMap::from([(
+                "msteams".to_owned(),
+                ChannelPolicy {
+                    requires_key_endorsement: true,
+                },
+            )]),
+        }
+    }
+
     /// The one service-origin rule for ingress and for stored reply authority.
     pub(crate) fn check_service_origin(&self, url: &Url) -> Result<(), ServiceOriginRefusal> {
         if url.scheme() != "https"
@@ -236,7 +256,7 @@ pub(crate) struct CorrelatedReplyRequest {
 pub struct ProbeError {
     /// The semantic classification and retained original cause.
     #[source]
-    pub kind: ProbeErrorKind,
+    pub(crate) kind: ProbeErrorKind,
 }
 
 impl From<ProbeErrorKind> for ProbeError {
@@ -248,6 +268,8 @@ impl From<ProbeErrorKind> for ProbeError {
 impl ProbeError {
     pub(crate) fn rejection_stage(&self) -> &'static str {
         match &self.kind {
+            ProbeErrorKind::MissingAuthorizationHeader
+            | ProbeErrorKind::InvalidAuthorizationHeader => "authorization_header",
             ProbeErrorKind::InvalidMetadata(_) | ProbeErrorKind::InvalidKey(_) => {
                 "connector_metadata"
             }
@@ -290,6 +312,10 @@ impl ProbeError {
                     "check required Bot Connector claims and token format against the trusted connector metadata"
                 }
             },
+            ProbeErrorKind::MissingAuthorizationHeader
+            | ProbeErrorKind::InvalidAuthorizationHeader => {
+                "check that IIS and intermediate proxies forward a valid Authorization header unchanged"
+            }
             ProbeErrorKind::MissingBearer | ProbeErrorKind::InvalidHeader(_) => {
                 "check that IIS and intermediate proxies forward a valid Authorization Bearer header unchanged"
             }
@@ -336,6 +362,8 @@ impl ProbeError {
 
     pub(crate) fn rejection_code(&self) -> &'static str {
         match &self.kind {
+            ProbeErrorKind::MissingAuthorizationHeader => "missing_authorization_header",
+            ProbeErrorKind::InvalidAuthorizationHeader => "invalid_authorization_header",
             ProbeErrorKind::Identity(_) => "invalid_activity_identity",
             ProbeErrorKind::InvalidMetadata(_) => "invalid_connector_metadata",
             ProbeErrorKind::MissingBearer => "missing_bearer",
@@ -372,13 +400,19 @@ impl ProbeError {
 
 #[derive(Debug, Error)]
 /// A failed connector metadata, token, Activity, or reply-correlation check.
-pub enum ProbeErrorKind {
+pub(crate) enum ProbeErrorKind {
+    /// The request has no Authorization header.
+    #[error("authorization header is missing")]
+    MissingAuthorizationHeader,
+    /// The Authorization header is not visible ASCII.
+    #[error("authorization header is not visible ASCII")]
+    InvalidAuthorizationHeader,
     /// An authenticated activity contains an invalid coordinate.
     #[error("invalid activity identity")]
     Identity(#[source] IdentityError),
     /// Connector metadata JSON is invalid.
     #[error("connector metadata JSON is invalid")]
-    InvalidMetadata(#[source] serde_path_to_error::Error<serde_json::Error>),
+    InvalidMetadata(#[source] ParseError),
     /// Authorization header is not a bearer token.
     #[error("authorization header is not a bearer token")]
     MissingBearer,
@@ -414,7 +448,7 @@ pub enum ProbeErrorKind {
     NotYetValid,
     /// Activity JSON is invalid.
     #[error("activity JSON is invalid")]
-    InvalidActivity(#[source] serde_path_to_error::Error<serde_json::Error>),
+    InvalidActivity(#[source] ParseError),
     /// Token and activity service URLs differ.
     #[error("token and activity service URLs differ")]
     ServiceUrlMismatch,
@@ -448,10 +482,11 @@ pub(crate) fn parse_connector_metadata(
     openid_document: &[u8],
     jwks_document: &[u8],
 ) -> Result<FrozenOpenId, ProbeError> {
-    let mut metadata: FrozenOpenId = decode_json(openid_document).map_err(|source| ProbeError {
-        kind: ProbeErrorKind::InvalidMetadata(source),
-    })?;
-    metadata.keys = decode_json::<ConnectorJwks>(jwks_document)
+    let mut metadata: FrozenOpenId =
+        parse_document(openid_document).map_err(|source| ProbeError {
+            kind: ProbeErrorKind::InvalidMetadata(source),
+        })?;
+    metadata.keys = parse_document::<ConnectorJwks>(jwks_document)
         .map_err(|source| ProbeError {
             kind: ProbeErrorKind::InvalidMetadata(source),
         })?
@@ -521,7 +556,7 @@ pub(crate) fn authenticate_activity(
         });
     }
 
-    let activity: Activity = decode_json(raw_activity).map_err(|source| ProbeError {
+    let activity: Activity = parse_document(raw_activity).map_err(|source| ProbeError {
         kind: ProbeErrorKind::InvalidActivity(source),
     })?;
     if claims.service_url != activity.service_url {
@@ -1112,7 +1147,7 @@ fn authentication_preserves_json_paths_and_url_causes_without_displaying_input()
     let error = authenticate_fixture(&fixture_claims(), &activity).unwrap_err();
     assert_eq!(error.to_string(), "activity JSON is invalid");
     assert!(
-        matches!(error.kind, ProbeErrorKind::InvalidActivity(source) if source.path().to_string() == "conversation.id" && source.inner().is_data())
+        matches!(error.kind, ProbeErrorKind::InvalidActivity(ParseError::Decode(source)) if source.path().to_string() == "conversation.id" && source.inner().is_data())
     );
     let mut claims = fixture_claims();
     claims.service_url = "private-url-sentinel".into();
