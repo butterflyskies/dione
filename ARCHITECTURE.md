@@ -318,11 +318,17 @@ MCP ignores its task timeout results.
 The exit status tells a supervisor why Dione stopped. A signal, or a clean
 stdin EOF that stops the process, exits 0. Any other cancellation came from a
 fail-stop path, so `run` returns `StoppedAfterFailure` after the drain and the
-process exits non-zero. A stdin read error counts as a failure. The guarantee
-is "first request recorded": a signal counts only if its handler records it
-before anything has cancelled the process, so a SIGTERM still pending when a
-worker fails counts as the failure's. A failure during an orderly shutdown
-(for example a failed final flush) does not change the status.
+process exits non-zero. A stdin read error counts as a failure, and so does a
+clean EOF whose stdio readiness revoke fails. The guarantee is "first request
+recorded": a signal counts only if its handler records it before anything has
+cancelled the process, so a SIGTERM still pending when a worker fails counts as
+the failure's.
+
+During the drain itself, two kinds of failure differ. A join or harness
+session error (a panicked ingress, resident control or MCP task, or a session
+that fails to shut down) propagates out of `run` and exits non-zero whatever
+the stop request was. A failure the drained tasks only log, such as MCP's final
+notification flush, leaves the status as the first request decided it.
 
 Several spawned task handles are not retained by startup. The final
 `dione stopped` log is therefore

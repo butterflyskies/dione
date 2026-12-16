@@ -412,6 +412,8 @@ async fn teams_public_mcp_error_does_not_render_retained_internal_causes() {
 struct PrivateControlFixture {
     initialized: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
+    /// Makes `stdio_disconnected` fail, as a readiness revoke that can't run.
+    revoke_fails: bool,
 }
 
 impl HarnessProtocol for PrivateControlFixture {
@@ -451,6 +453,11 @@ impl HarnessProtocol for PrivateControlFixture {
     }
     fn stdio_disconnected(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async {
+            if self.revoke_fails {
+                return Err(HarnessError::source(std::io::Error::other(
+                    "injected revoke failure",
+                )));
+            }
             self.initialized.store(false, Ordering::SeqCst);
             Ok(())
         })
@@ -477,6 +484,7 @@ async fn private_controls_require_transport_assigned_origin_and_remain_undiscove
         PrivateControlFixture {
             initialized: initialized.clone(),
             calls: calls.clone(),
+            revoke_fails: false,
         },
         ProtocolOutput::new(tokio::io::sink()),
     );
@@ -571,6 +579,7 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
         PrivateControlFixture {
             initialized: initialized.clone(),
             calls: Arc::new(AtomicUsize::new(0)),
+            revoke_fails: false,
         },
         ProtocolOutput::new(tokio::io::sink()),
     );
@@ -595,11 +604,41 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
 }
 
 #[tokio::test]
+async fn a_clean_eof_whose_readiness_revoke_fails_is_not_a_client_close() {
+    let harness = HarnessConnection::from_adapter(
+        PrivateControlFixture {
+            initialized: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            revoke_fails: true,
+        },
+        ProtocolOutput::new(tokio::io::sink()),
+    );
+    let (_dir, server) = server(harness).await;
+    let (_events, receiver) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let end = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel.clone(),
+            StdioExitPolicy::ShutdownProcess,
+            std::io::Cursor::new(Vec::<u8>::new()),
+        ),
+    )
+    .await
+    .expect("stdio EOF must finish");
+    assert!(cancel.is_cancelled());
+    assert_eq!(end, StdioEnd::Stopped);
+}
+
+#[tokio::test]
 async fn a_stdin_read_error_stops_the_process_without_claiming_a_client_close() {
     let harness = HarnessConnection::from_adapter(
         PrivateControlFixture {
             initialized: Arc::new(AtomicBool::new(true)),
             calls: Arc::new(AtomicUsize::new(0)),
+            revoke_fails: false,
         },
         ProtocolOutput::new(tokio::io::sink()),
     );
@@ -633,6 +672,7 @@ async fn a_failed_response_write_ends_the_server_and_stops_the_process() {
         PrivateControlFixture {
             initialized: Arc::new(AtomicBool::new(true)),
             calls: Arc::new(AtomicUsize::new(0)),
+            revoke_fails: false,
         },
         ProtocolOutput::new(stdout),
     );
