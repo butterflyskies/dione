@@ -66,5 +66,5 @@ jobs:
           # token, must not leave a failed nudge check on the PR. The nudge
           # carries no authority, and the six-lens status stays as it was. (An
           # integration rule that rejects the Actions user accepts the dispatch;
-          # the receipt run then reports the error on the PR head.)
+          # the dispatched run then logs the error and posts no status.)
           echo "::warning::Could not dispatch main's review-receipt.yml for PR #$PR_NUMBER ($reason), so the six-lens gate was not re-run. Post a PR comment to refresh the Dione review / Six lenses status."
