@@ -686,12 +686,13 @@ async fn run_with_input(
                     // policy detaches, this triggers the same graceful shutdown
                     // as Ctrl-C, so the sweeper drains pending no_rly handles
                     // into the journal instead of parking until the timeout.
-                    // Only a clean EOF counts as the client's request.
+                    // Only a clean EOF that arrives before any other stop
+                    // counts as the client's request.
                     ended => {
                         let error = ended.err();
                         if stdio_exit_policy == StdioExitPolicy::ShutdownProcess {
                             tracing::info!(?error, "stdin ended, MCP server shutting down");
-                            if error.is_none() {
+                            if error.is_none() && !cancel.is_cancelled() {
                                 end = StdioEnd::ClientClosed;
                             }
                             cancel.cancel();

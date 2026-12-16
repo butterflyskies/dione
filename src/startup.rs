@@ -29,7 +29,7 @@ use std::{
     net::{AddrParseError, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -455,27 +455,27 @@ pub async fn run() -> Result<(), StartupError> {
         stdio_exit_policy,
     ));
 
-    // Wait for a shutdown signal. SIGTERM (service managers, container stop)
-    // must trigger the same graceful path as SIGINT so the no_rly sweeper
-    // drains pending handles into the journal before exit.
+    // SIGTERM (service managers, container stop) must take the same graceful
+    // path as SIGINT so the no_rly sweeper drains pending handles into the
+    // journal before exit. The signal is recorded where it is handled, so a
+    // failure that cancelled first keeps its cause.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(StartupErrorKind::Signal)?;
-    let trigger = tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("SIGINT received, shutting down");
-            StopTrigger::Signal
-        }
-        _ = sigterm.recv() => {
-            tracing::info!("SIGTERM received, shutting down");
-            StopTrigger::Signal
-        }
-        _ = cancel.cancelled() => {
-            tracing::info!("shutdown requested by internal cancellation");
-            StopTrigger::Cancellation
-        }
-    };
-
-    cancel.cancel();
+    let signal_stop = SignalStop::default();
+    tokio::spawn(signal_stop.clone().watch(
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = sigterm.recv() => "SIGTERM",
+            }
+        },
+        cancel.clone(),
+    ));
+    cancel.cancelled().await;
+    let trigger = signal_stop.trigger();
+    if trigger == StopTrigger::Cancellation {
+        tracing::info!("shutdown requested by internal cancellation");
+    }
 
     expiry_handle.abort();
     if let Some(handle) = discord_handle {
@@ -504,13 +504,50 @@ pub async fn run() -> Result<(), StartupError> {
     Ok(())
 }
 
-/// What ended the wait for shutdown in [`run`].
+/// What first asked the process to stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StopTrigger {
-    /// SIGINT or SIGTERM.
+    /// SIGINT or SIGTERM, before anything else cancelled the process.
     Signal,
     /// A task cancelled the shared process shutdown token.
     Cancellation,
+}
+
+/// Whether a signal was the first request to stop, recorded where the signal
+/// is handled rather than when `run` next wakes.
+#[derive(Clone, Default)]
+struct SignalStop(Arc<AtomicBool>);
+
+impl SignalStop {
+    /// Waits for `signal`, then stops the process. The stop counts as the
+    /// signal's only if nothing had cancelled the process yet; when both are
+    /// ready the cancellation wins, so an ambiguous order exits non-zero.
+    async fn watch(
+        self,
+        signal: impl Future<Output = &'static str>,
+        process_shutdown: CancellationToken,
+    ) {
+        let name = tokio::select! {
+            biased;
+            () = process_shutdown.cancelled() => return,
+            name = signal => name,
+        };
+        if process_shutdown.is_cancelled() {
+            tracing::info!(signal = name, "signal received while already stopping");
+        } else {
+            self.0.store(true, Ordering::Release);
+            tracing::info!(signal = name, "signal received, shutting down");
+        }
+        process_shutdown.cancel();
+    }
+
+    fn trigger(&self) -> StopTrigger {
+        if self.0.load(Ordering::Acquire) {
+            StopTrigger::Signal
+        } else {
+            StopTrigger::Cancellation
+        }
+    }
 }
 
 /// Whether the process stopped by request. A signal, or the MCP client closing

@@ -1,6 +1,6 @@
 use super::{
-    EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, StartupErrorKind, StopTrigger,
-    drain_shutdown, prepare_periapsis, prepare_slack, prepare_teams, stop_outcome,
+    EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, SignalStop, StartupErrorKind,
+    StopTrigger, drain_shutdown, prepare_periapsis, prepare_slack, prepare_teams, stop_outcome,
     validate_teams_control,
 };
 use crate::harness::{
@@ -200,6 +200,38 @@ fn only_a_failure_stop_exits_non_zero() {
             Err(other) => panic!("unexpected stop error: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_failure_before_a_signal_keeps_its_cause_even_when_both_are_ready() {
+    let process = CancellationToken::new();
+    let stop = SignalStop::default();
+    let (signal_tx, signal_rx) = oneshot::channel::<()>();
+    let watcher = stop.clone().watch(
+        async move {
+            signal_rx.await.unwrap();
+            "SIGTERM"
+        },
+        process.clone(),
+    );
+    // Both requests happen before the watcher is first polled.
+    process.cancel();
+    signal_tx.send(()).unwrap();
+    watcher.await;
+    assert_eq!(stop.trigger(), StopTrigger::Cancellation);
+}
+
+#[tokio::test]
+async fn a_signal_before_a_failure_stays_an_orderly_stop() {
+    let process = CancellationToken::new();
+    let stop = SignalStop::default();
+    stop.clone()
+        .watch(async { "SIGTERM" }, process.clone())
+        .await;
+    assert!(process.is_cancelled(), "a signal stops the process");
+    // A failure during teardown cancels again; the first request stands.
+    process.cancel();
+    assert_eq!(stop.trigger(), StopTrigger::Signal);
 }
 
 #[tokio::test]
