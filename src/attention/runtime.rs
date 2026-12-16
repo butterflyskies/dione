@@ -1665,6 +1665,48 @@ mod tests {
     }
 
     #[test]
+    fn a_store_write_dropped_before_it_takes_the_lane_has_no_effect() {
+        scenario(|| async {
+            let fixture = NoticeFixture::new(AttentionMode::Log, NoticeMode::Off, 200).await;
+            let before = fixture
+                .runtime
+                .with_store(|store| Ok(store.limits()))
+                .await
+                .unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let held = fixture.runtime.store_lane.lock().await;
+            let writer = tokio::spawn({
+                let runtime = fixture.runtime.clone();
+                let ran = ran.clone();
+                async move {
+                    runtime
+                        .with_store(move |store| {
+                            ran.store(true, Ordering::SeqCst);
+                            store
+                                .update_limits(StoreLimits {
+                                    max_records: before.max_records - 1,
+                                    ..before
+                                })
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            writer.abort();
+            assert!(writer.await.unwrap_err().is_cancelled());
+            drop(held);
+            let after = fixture
+                .runtime
+                .with_store(|store| Ok(store.limits()))
+                .await
+                .unwrap();
+            assert!(!ran.load(Ordering::SeqCst));
+            assert_eq!(after, before);
+        });
+    }
+
+    #[test]
     fn notice_modes_coalesce_flapping_and_expose_recovery_with_fake_time() {
         scenario(|| async {
             for notices in [
