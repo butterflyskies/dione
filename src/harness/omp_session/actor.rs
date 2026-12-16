@@ -126,6 +126,14 @@ fn admission(result: Result<AdmissionOutcome, OmpSessionError>) -> Result<Admiss
     match result {
         Ok(outcome) => Ok(outcome.into()),
         Err(error) => {
+            if let OmpSessionErrorKind::Queue(queue) = &error.kind {
+                if matches!(&queue.kind, QueueErrorKind::DurabilityUncertain(_)) {
+                    return Ok(Admission::CommittedDurabilityUncertain(Box::new(error)));
+                }
+                if matches!(&queue.kind, QueueErrorKind::CompletionUnknown(_)) {
+                    return Ok(Admission::CompletionUnknown(Box::new(error)));
+                }
+            }
             let kind = match &error.kind {
                 OmpSessionErrorKind::CompletionUnknown(_) => {
                     return Ok(Admission::CompletionUnknown(Box::new(error)));

@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 struct CliFixture {
     root: TempDir,
@@ -278,4 +279,97 @@ fn startup_cli_ci_only_prepares_a_resident_inbox_before_secret_validation() {
         "failed to prepare CI endpoint",
     );
     assert!(!fixture.state.join("ci-selected-waits.lock").exists());
+}
+
+#[tokio::test]
+async fn startup_cli_ci_registers_tools_and_serves_its_actual_listener() {
+    let fixture = CliFixture::new();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    fs::write(fixture.state.join("config.toml"), format!(
+        "[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'\nlisten_addr='{address}'\n"
+    )).unwrap();
+    drop(reserved);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dione"))
+        .env_clear()
+        .env("HOME", fixture.root.path().join("home"))
+        .env("DIONE_STATE_DIR", &fixture.state)
+        .env("DIONE_CI_READ_TOKEN", "synthetic-read-token")
+        .env(
+            "DIONE_CI_WEBHOOK_SECRET",
+            "synthetic-webhook-secret-32-characters",
+        )
+        .arg("--config")
+        .arg(fixture.state.join("config.toml"))
+        .args(["--mode", "claude-code"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(
+            File::create(fixture.root.path().join("live-stderr")).unwrap(),
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap_or_else(|| {
+                panic!(
+                    "process response EOF: {}",
+                    fs::read_to_string(fixture.root.path().join("live-stderr")).unwrap()
+                )
+            });
+            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                && value["id"] == 1
+            {
+                break value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let names: Vec<_> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"ci_wait_selected_job"));
+    assert!(names.contains(&"ci_withdraw_wait"));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client
+                .post(format!("http://{address}/forgejo/ci"))
+                .body("{}")
+                .send()
+                .await
+            {
+                Ok(response) => {
+                    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+                    break;
+                }
+                Err(_) => {
+                    assert!(child.try_wait().unwrap().is_none());
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(7), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
 }

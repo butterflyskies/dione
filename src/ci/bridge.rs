@@ -1,12 +1,12 @@
-//! One serialized, owned operation preserves pending cancellation and admission ordering.
+//! Owned operations serialize each observation/admission. A hint batch may interleave
+//! after an error releases the registry; every continuation rechecks pending state.
 use super::{
     api::{JobSource, SourceError, SourceErrorKind},
     model::{CiScope, Decision, RunId, Selection, SourceLabel, WaitId, decide},
     store::{Store, StoreError, WaitState},
 };
 use crate::delivery::{
-    Admission, Inbox, InboxError, InboxErrorKind, InboxEvent, InboxEventError, InboxMeta,
-    ProviderEventKey,
+    Admission, Inbox, InboxError, InboxEvent, InboxEventError, InboxMeta, ProviderEventKey,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex as AdmissionMutex};
@@ -22,6 +22,11 @@ pub(super) enum Command {
     Withdraw(WaitId),
     Hint(RunId),
 }
+#[cfg(test)]
+struct ErrorPause {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Semaphore,
+}
 pub(super) struct Bridge {
     pub(super) source: Arc<dyn JobSource>,
     label: SourceLabel,
@@ -31,6 +36,8 @@ pub(super) struct Bridge {
     pub(super) store: Arc<Mutex<Store>>,
     tasks: TaskTracker,
     pub(super) slots: Arc<Semaphore>,
+    #[cfg(test)]
+    error_pause: AdmissionMutex<Option<Arc<ErrorPause>>>,
 }
 impl Bridge {
     pub(super) fn new(
@@ -49,6 +56,8 @@ impl Bridge {
             tasks: TaskTracker::new(),
             slots: Arc::new(Semaphore::new(8)),
             accepting: AdmissionMutex::new(true),
+            #[cfg(test)]
+            error_pause: AdmissionMutex::new(None),
         }
     }
     pub(super) fn stop_admission(&self) {
@@ -100,6 +109,7 @@ impl Bridge {
                         "registered_status": wait.registered_status,
                     }));
                 }
+                store.ensure_capacity()?;
                 let observed = timeout_at(deadline, self.source.observe(&selection))
                     .await
                     .map_err(|_| CiErrorKind::ObservationTimeout)??;
@@ -157,10 +167,20 @@ impl Bridge {
                     match self.check(store, &request, deadline).await {
                         Ok(next) => store = next,
                         Err(error) => {
+                            #[cfg(test)]
+                            {
+                                let pause = self.error_pause.lock().unwrap().take();
+                                if let Some(pause) = pause {
+                                    pause.entered.notify_one();
+                                    pause.resume.acquire().await.unwrap().forget();
+                                }
+                            }
                             store = self.store.clone().lock_owned().await;
                             store.healthy()?;
                             if first_error.is_none() {
                                 first_error = Some(error);
+                            } else {
+                                tracing::warn!(%error, "additional CI wait failed during hint");
                             }
                         }
                     }
@@ -230,14 +250,13 @@ impl Bridge {
                 let key = id.clone();
                 store = persist(store, move |s| s.set(&key, WaitState::AdmissionUnknown)).await?;
                 match self.inbox.admit(event).await {
-                    Err(error) if error.kind == InboxErrorKind::Unavailable => {
-                        // InboxError is a precommit refusal; an unavailable resident did not
-                        // admit this event. Preserve the explicit wait for a later hint.
+                    Err(error) => {
+                        // All InboxError variants refuse before commit. Ambiguous admissions
+                        // are Ok variants below, never this retryable state.
                         let key = id.clone();
                         persist(store, move |s| s.set(&key, WaitState::Pending)).await?;
                         Err(error.into())
                     }
-                    Err(error) => Err(error.into()),
                     Ok(Admission::Committed | Admission::Duplicate) => {
                         let key = id.clone();
                         persist(store, move |s| s.set(&key, WaitState::Committed)).await
@@ -318,7 +337,7 @@ pub(crate) enum CiErrorKind {
     Source(#[from] SourceError),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("CI inbox admission failed; completion may be unknown")]
+    #[error("CI inbox refused admission before commit; wait remains pending")]
     Inbox(#[from] InboxError),
     #[error("CI notification shape is invalid")]
     Event(#[from] InboxEventError),
@@ -507,6 +526,180 @@ pub(in crate::ci) mod tests {
         assert_eq!(store.find(&id(1)).unwrap().state, WaitState::Pending);
         assert_eq!(store.find(&id(2)).unwrap().state, WaitState::Committed);
         assert_eq!(f.queue.status().await.queued, 1);
+    }
+    #[tokio::test]
+    async fn error_reacquisition_respects_real_withdraw_and_intervening_hint() {
+        let mut f = fixture(true).await;
+        register(&f, 1).await;
+        register(&f, 2).await;
+        let mut fresh = f.source.fresh.lock().unwrap().clone();
+        fresh.status = JobStatus::Success;
+        Arc::get_mut(&mut f.bridge).unwrap().source = Arc::new(FailFirstObservation {
+            fresh,
+            calls: AtomicUsize::new(0),
+        });
+        let pause = Arc::new(ErrorPause {
+            entered: tokio::sync::Notify::new(),
+            resume: Semaphore::new(0),
+        });
+        *f.bridge.error_pause.lock().unwrap() = Some(pause.clone());
+        let bridge = f.bridge.clone();
+        let run = selection(&f).run;
+        let original = tokio::spawn(async move { bridge.execute(Command::Hint(run)).await });
+        pause.entered.notified().await;
+        assert_eq!(
+            f.bridge.execute(Command::Withdraw(id(2))).await.unwrap()["state"],
+            "withdrawn"
+        );
+        hint(&f).await;
+        pause.resume.add_permits(1);
+        assert!(original.await.unwrap().is_err());
+        assert_eq!(f.queue.status().await.queued, 1);
+        let store = f.bridge.store.lock().await;
+        assert_eq!(store.find(&id(1)).unwrap().state, WaitState::Committed);
+        assert_eq!(store.find(&id(2)).unwrap().state, WaitState::Withdrawn);
+    }
+    #[tokio::test]
+    async fn full_retention_refuses_new_id_before_reads_but_keeps_existing_idempotency() {
+        let f = fixture(true).await;
+        let observed = f.source.fresh.lock().unwrap().clone();
+        {
+            let mut store = f.bridge.store.lock().await;
+            for number in 0..128 {
+                store
+                    .add(
+                        WaitId::try_from(format!("a68e0022-3afe-414b-9e02-{number:012}")).unwrap(),
+                        observed.pins.clone(),
+                        observed.status,
+                    )
+                    .unwrap();
+            }
+        }
+        let before = f.source.calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            f.bridge
+                .execute(Command::Register(id(1), selection(&f)))
+                .await,
+            Err(CiError {
+                kind: CiErrorKind::Store(StoreError {
+                    kind: super::super::store::StoreErrorKind::Full
+                })
+            })
+        ));
+        let existing = WaitId::try_from("a68e0022-3afe-414b-9e02-000000000000".to_owned()).unwrap();
+        assert_eq!(
+            f.bridge
+                .execute(Command::Register(existing.clone(), selection(&f)))
+                .await
+                .unwrap()["state"],
+            "pending"
+        );
+        let mut different = selection(&f);
+        different.job = serde_json::from_value(json!(9)).unwrap();
+        assert!(matches!(
+            f.bridge
+                .execute(Command::Register(existing, different))
+                .await,
+            Err(CiError {
+                kind: CiErrorKind::RequestConflict
+            })
+        ));
+        assert_eq!(f.source.calls.load(Ordering::SeqCst), before);
+    }
+    struct AdmissionFixture {
+        mode: u8,
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::delivery::ResidentInbox for AdmissionFixture {
+        fn admit(
+            &self,
+            _: InboxEvent,
+            _: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> BoxFuture<'_, Result<Admission, InboxError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let cause = || std::io::Error::other("synthetic admission fault");
+                match self.mode {
+                    0 => Err(InboxError::new(
+                        crate::delivery::InboxErrorKind::ReplayCapacity,
+                        cause(),
+                    )),
+                    1 => Err(InboxError::new(
+                        crate::delivery::InboxErrorKind::Storage,
+                        cause(),
+                    )),
+                    2 => Ok(Admission::CommittedDurabilityUncertain(Box::new(cause()))),
+                    3 => Ok(Admission::CompletionUnknown(Box::new(cause()))),
+                    _ => unreachable!(),
+                }
+            })
+        }
+    }
+    #[tokio::test]
+    async fn all_precommit_refusals_preserve_every_sibling_pending_and_withdrawable() {
+        for mode in [0, 1] {
+            let mut f = fixture(true).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            Arc::get_mut(&mut f.bridge).unwrap().inbox = Inbox::new(AdmissionFixture {
+                mode,
+                calls: calls.clone(),
+            });
+            for number in 1..=3 {
+                register(&f, number).await;
+            }
+            f.source.fresh.lock().unwrap().status = JobStatus::Success;
+            let error = f
+                .bridge
+                .execute(Command::Hint(selection(&f).run))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("wait remains pending"));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            for number in 1..=3 {
+                assert_eq!(
+                    f.bridge.store.lock().await.find(&id(number)).unwrap().state,
+                    WaitState::Pending
+                );
+                assert_eq!(
+                    f.bridge
+                        .execute(Command::Withdraw(id(number)))
+                        .await
+                        .unwrap()["state"],
+                    "withdrawn"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn ambiguous_admission_and_persisted_crash_state_stay_unknown_without_retries() {
+        for mode in [2, 3, 4] {
+            let mut f = fixture(true).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            Arc::get_mut(&mut f.bridge).unwrap().inbox = Inbox::new(AdmissionFixture {
+                mode,
+                calls: calls.clone(),
+            });
+            register(&f, 1).await;
+            if mode == 4 {
+                // The durable state visible after a crash between premark and answer.
+                f.bridge
+                    .store
+                    .lock()
+                    .await
+                    .set(&id(1), WaitState::AdmissionUnknown)
+                    .unwrap();
+            }
+            f.source.fresh.lock().unwrap().status = JobStatus::Success;
+            hint(&f).await;
+            assert_eq!(
+                f.bridge.execute(Command::Withdraw(id(1))).await.unwrap()["state"],
+                "admission_unknown"
+            );
+            let admitted = calls.load(Ordering::SeqCst);
+            hint(&f).await;
+            assert_eq!(calls.load(Ordering::SeqCst), admitted);
+            assert_eq!(admitted, usize::from(mode != 4));
+        }
     }
     #[tokio::test]
     async fn changed_head_base_task_and_withdrawal_never_admit() {

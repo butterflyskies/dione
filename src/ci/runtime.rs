@@ -30,6 +30,8 @@ pub(crate) struct PreparedCi {
     bridge: Arc<Bridge>,
     secret: SecretString,
     listen: SocketAddr,
+    #[cfg(test)]
+    requests: std::sync::atomic::AtomicUsize,
 }
 impl PreparedCi {
     pub(crate) async fn prepare(
@@ -62,6 +64,8 @@ impl PreparedCi {
             bridge: Arc::new(Bridge::new(Arc::new(source), inbox, scope, label, store)),
             secret,
             listen,
+            #[cfg(test)]
+            requests: std::sync::atomic::AtomicUsize::new(0),
         })
     }
     pub(crate) fn tools(&self) -> Result<Vec<RegisteredTool>, ToolNameError> {
@@ -127,6 +131,10 @@ async fn hint(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
+    #[cfg(test)]
+    runtime
+        .requests
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let run = match authenticate_hint(&headers, &body, &runtime.secret) {
         Ok(run) => run,
         Err(status) => return status,
@@ -248,17 +256,22 @@ mod tests {
             bridge: f.bridge.clone(),
             secret: SecretString::from("a".repeat(32)),
             listen: "127.0.0.1:0".parse().unwrap(),
+            requests: std::sync::atomic::AtomicUsize::new(0),
         });
         let listener = tokio::net::TcpListener::bind(runtime.listen).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(axum::serve(listener, runtime.router()).into_future());
-        let response = reqwest::Client::new()
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("http://{address}/forgejo/ci"))
             .body(vec![b' '; 65537])
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(runtime.requests.load(Ordering::SeqCst), 0);
         assert_eq!(f.source.calls.load(Ordering::SeqCst), 0);
         server.abort();
         let _ = server.await;
@@ -271,6 +284,7 @@ mod tests {
             bridge: f.bridge.clone(),
             secret: SecretString::from("a".repeat(32)),
             listen: "127.0.0.1:0".parse().unwrap(),
+            requests: std::sync::atomic::AtomicUsize::new(0),
         });
         let listener = tokio::net::TcpListener::bind(runtime.listen).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -363,6 +377,7 @@ mod tests {
             bridge: f.bridge.clone(),
             secret,
             listen: "127.0.0.1:3981".parse().unwrap(),
+            requests: std::sync::atomic::AtomicUsize::new(0),
         });
         let body = br#"{"run":{"id":2},"recipient":"another-principal","outcome":"success"}"#;
         let before = f.source.calls.load(Ordering::SeqCst);
@@ -431,6 +446,7 @@ mod tests {
             bridge: f.bridge.clone(),
             secret: SecretString::from("a".repeat(32)),
             listen: occupied.local_addr().unwrap(),
+            requests: std::sync::atomic::AtomicUsize::new(0),
         });
         let cancel = CancellationToken::new();
         let running_cancel = cancel.clone();

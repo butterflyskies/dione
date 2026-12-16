@@ -467,3 +467,29 @@ async fn a_storage_failure_stops_the_process_and_the_next_one_replays() {
     assert_eq!(next.message_id().await, "kept");
     next.stop().await;
 }
+
+#[tokio::test]
+async fn raw_ambiguous_queue_errors_never_flatten_into_precommit_refusals() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let lost = task.await.unwrap_err();
+    for kind in [
+        crate::durable::QueueErrorKind::DurabilityUncertain(std::io::Error::other(
+            "synthetic sync fault",
+        )),
+        crate::durable::QueueErrorKind::CompletionUnknown(lost),
+    ] {
+        let visible = matches!(
+            &kind,
+            crate::durable::QueueErrorKind::DurabilityUncertain(_)
+        );
+        let error = crate::durable::QueueError::new("synthetic admission boundary", kind);
+        let result = admission(Err(error));
+        let cause = match result {
+            Ok(Admission::CommittedDurabilityUncertain(cause)) if visible => cause,
+            Ok(Admission::CompletionUnknown(cause)) if !visible => cause,
+            other => panic!("ambiguous admission flattened: {other:?}"),
+        };
+        assert!(cause.downcast_ref::<QueueError>().is_some());
+    }
+}

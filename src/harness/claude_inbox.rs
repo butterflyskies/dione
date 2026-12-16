@@ -9,8 +9,8 @@ use crate::{
         ResidentInbox,
     },
     durable::{
-        BindingController, DurableQueue, EndpointId, IdentityError, LeasedEvent, QueueError,
-        QueueOptions, ReplayClass, ResidentHandle,
+        AdmissionOutcome, BindingController, DurableQueue, EndpointId, IdentityError, LeasedEvent,
+        QueueError, QueueErrorKind, QueueOptions, ReplayClass, ResidentHandle,
     },
 };
 use camino::Utf8Path;
@@ -189,17 +189,27 @@ impl ResidentInbox for ClaudeAdmission {
                 ));
             }
             let key = event.key().clone();
-            match self
-                .queue
-                .enqueue_resident_with(Some(key), deliver_after, move || {
-                    Ok::<_, QueueError>((event, false))
-                })
-                .await
-            {
-                Ok(outcome) => Ok(outcome.into()),
-                Err(error) => Err(InboxError::new(InboxErrorKind::from(&error.kind), error)),
-            }
+            admission(
+                self.queue
+                    .enqueue_resident_with(Some(key), deliver_after, move || {
+                        Ok::<_, QueueError>((event, false))
+                    })
+                    .await,
+            )
         })
+    }
+}
+
+fn admission(result: Result<AdmissionOutcome, QueueError>) -> Result<Admission, InboxError> {
+    match result {
+        Ok(outcome) => Ok(outcome.into()),
+        Err(error) if matches!(&error.kind, QueueErrorKind::DurabilityUncertain(_)) => {
+            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
+        }
+        Err(error) if matches!(&error.kind, QueueErrorKind::CompletionUnknown(_)) => {
+            Ok(Admission::CompletionUnknown(Box::new(error)))
+        }
+        Err(error) => Err(InboxError::new(InboxErrorKind::from(&error.kind), error)),
     }
 }
 

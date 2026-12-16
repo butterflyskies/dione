@@ -443,6 +443,17 @@ pub(super) fn admission(
             Ok(Admission::CompletionUnknown(Box::new(error)))
         }
         Err(error) => {
+            if let LiveQueueErrorKind::Queue(CodexQueueError {
+                kind: super::CodexQueueErrorKind::Durable(queue),
+            }) = &error.kind
+            {
+                if matches!(&queue.kind, QueueErrorKind::DurabilityUncertain(_)) {
+                    return Ok(Admission::CommittedDurabilityUncertain(Box::new(error)));
+                }
+                if matches!(&queue.kind, QueueErrorKind::CompletionUnknown(_)) {
+                    return Ok(Admission::CompletionUnknown(Box::new(error)));
+                }
+            }
             let kind = match &error.kind {
                 LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
                 LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,

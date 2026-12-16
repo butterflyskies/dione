@@ -62,7 +62,10 @@ request has a ten-second timeout and no redirects. One observation uses four GET
 Registration uses two observations. Each owned operation has a shared thirty-second
 HTTP-observation budget across its batch; expiry refuses remaining observations.
 This is not an exact wall-clock guarantee for filesystem/inbox completion. At most eight accepted operations wait/run;
-operations serialize, and one hint examines at most 128 retained wait records.
+Each observation/admission is serialized, but a hint batch releases the registry
+on error and reacquires it before the next wait. Withdrawals or other hints may
+interleave there; continuation rechecks the retained state before acting. One hint
+examines at most 128 retained wait records.
 Each external GET emits debug-level closed operation/outcome/elapsed metadata,
 including failures and cancelled observations; raw token/URL/body/title data are
 not log fields and typed failures remain available to callers.
@@ -84,8 +87,8 @@ native positive numeric IDs validate on construction and restore.
 Before admission the wait is durably marked `admission_unknown`. Existing Inbox
 admission then owns durable delivery and replay suppression with a typed
 `forgejo_ci` key (fixed-source scope plus explicit request ID). Only committed or
-known duplicate admission advances to `committed`. A definite `Unavailable` precommit
-refusal restores `pending` (without an automatic retry). Other error, crash, or lost completion
+known duplicate admission advances to `committed`. Any definite `InboxError` precommit
+refusal restores `pending` (without an automatic retry). An ambiguous admission outcome, crash, or lost completion
 leaves unknown, which never automatically retries; a new explicit wait is a new
 user decision and could duplicate an earlier uncertain notification. Storage
 uncertainty freezes mutations; a retained temporary file blocks startup of the entire Dione process, including

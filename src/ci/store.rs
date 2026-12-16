@@ -134,6 +134,14 @@ impl Store {
             .iter()
             .find(|wait| &wait.request == request)
     }
+    pub(super) fn ensure_capacity(&self) -> Result<(), StoreError> {
+        if self.snapshot.waits.len() >= MAX_RECORDS {
+            return Err(StoreError {
+                kind: StoreErrorKind::Full,
+            });
+        }
+        Ok(())
+    }
     pub(super) fn add(
         &mut self,
         request: WaitId,
@@ -287,6 +295,7 @@ pub enum StoreErrorKind {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
     fn scope() -> CiScope {
         CiScope::from_source("https://forgejo.test/", &["owner".into(), "repo".into()])
     }
@@ -320,6 +329,34 @@ mod tests {
         drop(store);
         let store = Store::load(&root, scope()).unwrap();
         assert_eq!(store.waits().len(), 128);
+    }
+    #[test]
+    fn untrusted_snapshot_with_129_unique_records_is_rejected_on_load() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = root(&dir);
+        let waits = (0..129)
+            .map(|number| Wait {
+                request: WaitId::try_from(format!("a68e0022-3afe-414b-9e02-{number:012}")).unwrap(),
+                pins: pins(),
+                registered_status: JobStatus::Running,
+                state: WaitState::Pending,
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&Snapshot {
+            version: 1,
+            scope: scope(),
+            waits,
+        })
+        .unwrap();
+        let file = root.join(FILE_NAME);
+        std::fs::write(&file, bytes).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            Store::load(&root, scope()),
+            Err(StoreError {
+                kind: StoreErrorKind::Invalid
+            })
+        ));
     }
     #[test]
     fn a_private_snapshot_roundtrips_pending_and_committed_and_rejects_wrong_source_scope() {
