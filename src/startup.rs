@@ -502,14 +502,14 @@ pub async fn run() -> Result<(), StartupError> {
 /// a signal can be pending before its handler runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StopTrigger {
-    /// SIGINT or SIGTERM, before anything else cancelled the process.
+    /// SIGINT or SIGTERM, handled while the shutdown token was still clear.
     Signal,
     /// A task cancelled the shared process shutdown token.
     Cancellation,
 }
 
 /// Waits for the first stop request and stops the process. A signal counts
-/// only if nothing had cancelled the process when it was handled. The check
+/// only if the handler sees the shutdown token still clear. The check
 /// and the result are in this task, so nothing can read a decision before it
 /// is made. When both are ready the cancellation wins, so an ambiguous order
 /// exits non-zero.

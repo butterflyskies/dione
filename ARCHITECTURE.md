@@ -323,9 +323,9 @@ error counts as a failure. Codex with resident control detaches instead, so a
 read error there keeps the process running and its later stop decides the
 status. A clean EOF whose stdio readiness revoke fails is a failure in every
 mode, because the failed revoke cancels the process. The guarantee is "first
-request recorded": a signal counts only if `run` handles it before anything has
-cancelled the process, so a SIGTERM still pending when a worker fails counts as
-the failure's.
+request recorded": a signal counts only if `run`, handling it, sees the
+shutdown token still clear, so a SIGTERM still pending when a worker fails
+counts as the failure's.
 
 During the drain itself, two kinds of failure differ. A join or harness
 session error (a panicked ingress, resident control or MCP task, or a session
