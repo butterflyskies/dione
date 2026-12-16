@@ -4,105 +4,91 @@
 //! the proof API itself without replacing production dependencies with stubs.
 
 use super::verified_action::{
-    DiscordTransportVerifier, EventBinding, EventContext, FreshPolicySnapshot, PrincipalResolver,
-    RepresentedPrincipal, ResolutionFailure, ResolutionFailureClass, TransportProvider, Unresolved,
-    VerifiedAppAction,
+    EventBinding, EventContext, RepresentedPrincipal, TransportProvider, VerifiedAppAction,
 };
 use crate::{
     config::TrustedWebhookCreators,
     pluralkit::{PkResolveError, PkResolver, VerifiedPkFacts},
     state::{State, observe_webhook_creator},
 };
-use chrono::Utc;
 use serenity::{
     http::Http,
     model::{channel::Message, event::MessageUpdateEvent},
 };
-use sha2::{Digest as _, Sha256};
-use std::{collections::HashSet, num::NonZeroU64, time::Duration};
-use uuid::Uuid;
+use std::time::Duration;
 
 const DISCORD_VERIFICATION_DEADLINE: Duration = Duration::from_secs(5);
 
-/// One complete, internally cross-checked gateway update binding.
-pub(crate) struct VerifiedUpdateCandidate {
-    binding: EventBinding,
-}
-
-impl VerifiedUpdateCandidate {
-    /// Derives a candidate only when every supplied gateway representation agrees.
-    pub(crate) fn from_gateway(
-        event: &MessageUpdateEvent,
-        old: Option<&Message>,
-        new: Option<&Message>,
-    ) -> Result<Option<Self>, &'static str> {
-        for message in [old, new].into_iter().flatten() {
-            if message.id != event.id || message.channel_id != event.channel_id {
-                return Err("message coordinates disagree");
-            }
-            if message.guild_id != event.guild_id {
-                return Err("message context disagrees");
-            }
-            if let Some(event_author) = event.author.as_ref()
-                && event_author.id != message.author.id
-            {
-                return Err("message author disagrees");
-            }
+/// Binds a gateway update only when every supplied representation agrees.
+/// `Ok(None)` is an update with no webhook; `Err` names the disagreement.
+pub(crate) fn update_binding(
+    event: &MessageUpdateEvent,
+    old: Option<&Message>,
+    new: Option<&Message>,
+) -> Result<Option<EventBinding>, &'static str> {
+    for message in [old, new].into_iter().flatten() {
+        if message.id != event.id || message.channel_id != event.channel_id {
+            return Err("message coordinates disagree");
         }
-
-        if let (Some(event_content), Some(new_message)) = (event.content.as_ref(), new)
-            && event_content != &new_message.content
-        {
-            return Err("message content disagrees");
+        if message.guild_id != event.guild_id {
+            return Err("message context disagrees");
         }
-        if let (Some(old_message), Some(new_message)) = (old, new)
-            && old_message.author.id != new_message.author.id
+        if let Some(event_author) = event.author.as_ref()
+            && event_author.id != message.author.id
         {
             return Err("message author disagrees");
         }
-        if let (Some(old_message), Some(new_message)) = (old, new)
-            && old_message.webhook_id != new_message.webhook_id
-        {
-            return Err("webhook presence disagrees");
-        }
-        if let Some(event_webhook) = event.webhook_id {
-            for message in [old, new].into_iter().flatten() {
-                if message.webhook_id != event_webhook {
-                    return Err("webhook presence disagrees");
-                }
-            }
-        }
-
-        let event_webhook = event.webhook_id.flatten();
-        let mut webhook_id = event_webhook;
-        for supplied in [
-            old.and_then(|m| m.webhook_id),
-            new.and_then(|m| m.webhook_id),
-        ] {
-            if let (Some(left), Some(right)) = (webhook_id, supplied)
-                && left != right
-            {
-                return Err("webhook binding disagrees");
-            }
-            webhook_id = webhook_id.or(supplied);
-        }
-        if event.webhook_id == Some(None) && webhook_id.is_some() {
-            return Err("webhook presence disagrees");
-        }
-        let Some(webhook_id) = webhook_id else {
-            return Ok(None);
-        };
-
-        let context = event
-            .guild_id
-            .map_or(EventContext::DirectMessage, EventContext::Guild);
-        let Some(binding) =
-            EventBinding::from_verified_update(event.id, event.channel_id, context, webhook_id)
-        else {
-            return Err("zero update binding coordinate");
-        };
-        Ok(Some(Self { binding }))
     }
+
+    if let (Some(event_content), Some(new_message)) = (event.content.as_ref(), new)
+        && event_content != &new_message.content
+    {
+        return Err("message content disagrees");
+    }
+    if let (Some(old_message), Some(new_message)) = (old, new)
+        && old_message.author.id != new_message.author.id
+    {
+        return Err("message author disagrees");
+    }
+    if let (Some(old_message), Some(new_message)) = (old, new)
+        && old_message.webhook_id != new_message.webhook_id
+    {
+        return Err("webhook presence disagrees");
+    }
+    if let Some(event_webhook) = event.webhook_id {
+        for message in [old, new].into_iter().flatten() {
+            if message.webhook_id != event_webhook {
+                return Err("webhook presence disagrees");
+            }
+        }
+    }
+
+    let event_webhook = event.webhook_id.flatten();
+    let mut webhook_id = event_webhook;
+    for supplied in [
+        old.and_then(|m| m.webhook_id),
+        new.and_then(|m| m.webhook_id),
+    ] {
+        if let (Some(left), Some(right)) = (webhook_id, supplied)
+            && left != right
+        {
+            return Err("webhook binding disagrees");
+        }
+        webhook_id = webhook_id.or(supplied);
+    }
+    if event.webhook_id == Some(None) && webhook_id.is_some() {
+        return Err("webhook presence disagrees");
+    }
+    let Some(webhook_id) = webhook_id else {
+        return Ok(None);
+    };
+
+    Ok(Some(EventBinding::from_update(
+        event.id,
+        event.channel_id,
+        EventContext::of(event.guild_id),
+        webhook_id,
+    )))
 }
 
 /// Selects the provider for an observed creator under the current trust list.
@@ -113,339 +99,106 @@ impl VerifiedUpdateCandidate {
 /// creator gets represented-principal resolution. Every other observed
 /// creator — untrusted, or trusted but unknown to any resolver — is a
 /// [`TransportProvider::GenericWebhook`] and resolves app-only (#363).
-/// An unobserved creator is never verified.
-fn trusted_provider(
-    trusted: &TrustedWebhookCreators,
-    creator_user_id: Option<u64>,
-) -> Option<TransportProvider> {
-    let creator_user_id = creator_user_id?;
+fn trusted_provider(trusted: &TrustedWebhookCreators, creator_user_id: u64) -> TransportProvider {
     if trusted.contains(creator_user_id) {
-        TransportProvider::from_creator_user_id(Some(creator_user_id))
+        TransportProvider::from_creator_user_id(creator_user_id)
     } else {
-        Some(TransportProvider::GenericWebhook)
+        TransportProvider::GenericWebhook
     }
 }
 
-impl DiscordTransportVerifier {
-    fn verify_observed_create(
-        &self,
-        trusted: &TrustedWebhookCreators,
-        event: Message,
-        creator_user_id: Option<u64>,
-    ) -> Option<VerifiedAppAction<Unresolved>> {
-        let provider = trusted_provider(trusted, creator_user_id)?;
-        self.mint_verified(event, provider)
-    }
-
-    fn verify_observed_update(
-        &self,
-        trusted: &TrustedWebhookCreators,
-        candidate: VerifiedUpdateCandidate,
-        creator_user_id: Option<u64>,
-    ) -> Option<VerifiedAppAction<Unresolved>> {
-        let provider = trusted_provider(trusted, creator_user_id)?;
-        Some(self.mint_verified_update(candidate.binding, provider))
-    }
-
-    /// Verifies one Discord webhook event and binds proof to its exact coordinates.
-    ///
-    /// The creator cache stores only positive Discord facts. Trust and provider
-    /// classification are repeated for each event under the supplied config
-    /// snapshot so cached observations cannot become durable authorization
-    /// verdicts and a reload of `trusted_webhook_creators` applies at once.
-    pub(crate) async fn verify(
-        &self,
-        http: &Http,
-        state: &State,
-        trusted: &TrustedWebhookCreators,
-        event: Message,
-    ) -> Option<VerifiedAppAction<Unresolved>> {
-        tokio::time::timeout(
-            DISCORD_VERIFICATION_DEADLINE,
-            self.verify_within_deadline(http, state, trusted, event),
-        )
-        .await
-        .ok()
-        .flatten()
-    }
-
-    async fn verify_within_deadline(
-        &self,
-        http: &Http,
-        state: &State,
-        trusted: &TrustedWebhookCreators,
-        event: Message,
-    ) -> Option<VerifiedAppAction<Unresolved>> {
-        let webhook_id = event.webhook_id?;
-        if event.id.get() == 0
-            || event.channel_id.get() == 0
-            || webhook_id.get() == 0
-            || event.guild_id.is_some_and(|guild_id| guild_id.get() == 0)
-        {
-            return None;
-        }
-
-        let creator_user_id = observe_webhook_creator(http, state, webhook_id).await?;
-
-        self.verify_observed_create(trusted, event, Some(creator_user_id))
-    }
-
-    /// Verifies a complete cross-checked gateway update candidate.
-    pub(crate) async fn verify_update(
-        &self,
-        http: &Http,
-        state: &State,
-        trusted: &TrustedWebhookCreators,
-        candidate: VerifiedUpdateCandidate,
-    ) -> Option<VerifiedAppAction<Unresolved>> {
-        tokio::time::timeout(DISCORD_VERIFICATION_DEADLINE, async {
-            let creator_user_id =
-                observe_webhook_creator(http, state, candidate.binding.webhook_id()).await?;
-            self.verify_observed_update(trusted, candidate, Some(creator_user_id))
-        })
-        .await
-        .ok()
-        .flatten()
-    }
-}
-
-/// Builds the gate input from one already-selected policy in one loaded snapshot.
-pub(crate) fn fresh_policy_snapshot(
-    config: &crate::config::LoadedConfig,
-    gate_channel_id: u64,
-) -> Option<FreshPolicySnapshot> {
-    let policy = config.channel_policy(gate_channel_id)?;
-    let allowed_discord_users = policy
-        .allow_from
-        .iter()
-        .filter_map(|id| NonZeroU64::new(*id).map(serenity::model::id::UserId::from))
-        .collect::<HashSet<_>>();
-    let allowed_systems = policy
-        .allow_pk_systems
-        .iter()
-        .filter_map(|id| Uuid::parse_str(id).ok())
-        .collect::<HashSet<_>>();
-    let allowed_members = policy
-        .allow_pk_members
-        .iter()
-        .filter_map(|id| Uuid::parse_str(id).ok())
-        .collect::<HashSet<_>>();
-    let restriction_intended = policy.has_identity_filter()
-        || policy.allow_from.iter().any(|id| *id == 0)
-        || policy.raw_had_identity_entries();
-    let fingerprint = policy_fingerprint(
-        gate_channel_id,
-        restriction_intended,
-        &allowed_discord_users,
-        &allowed_systems,
-        &allowed_members,
-    );
-
-    Some(FreshPolicySnapshot::from_parts(
-        restriction_intended,
-        allowed_discord_users,
-        allowed_systems,
-        allowed_members,
-        config.generation(),
-        fingerprint,
-        Utc::now(),
-    ))
-}
-
-fn policy_fingerprint(
-    gate_channel_id: u64,
-    restriction_intended: bool,
-    users: &HashSet<serenity::model::id::UserId>,
-    systems: &HashSet<Uuid>,
-    members: &HashSet<Uuid>,
-) -> [u8; 32] {
-    let mut users = users.iter().map(|id| id.get()).collect::<Vec<_>>();
-    users.sort_unstable();
-    let mut systems = systems
-        .iter()
-        .map(Uuid::as_bytes)
-        .copied()
-        .collect::<Vec<_>>();
-    systems.sort_unstable();
-    let mut members = members
-        .iter()
-        .map(Uuid::as_bytes)
-        .copied()
-        .collect::<Vec<_>>();
-    members.sort_unstable();
-
-    let mut digest = Sha256::new();
-    digest.update(b"dione-verified-action-policy-v1\0");
-    digest.update(gate_channel_id.to_be_bytes());
-    digest.update([u8::from(restriction_intended)]);
-    for user in users {
-        digest.update(b"u");
-        digest.update(user.to_be_bytes());
-    }
-    for system in systems {
-        digest.update(b"s");
-        digest.update(system);
-    }
-    for member in members {
-        digest.update(b"m");
-        digest.update(member);
-    }
-    digest.finalize().into()
-}
-
-/// Runtime owner of the fixed PluralKit fact source and typestate transition.
-pub(crate) struct BoundPrincipalResolver<'a> {
-    transition: PrincipalResolver,
-    pluralkit: &'a PkResolver,
-}
-
-impl<'a> BoundPrincipalResolver<'a> {
-    /// Binds the transition authority to one configured fact source.
-    pub(crate) fn new(pluralkit: &'a PkResolver) -> Self {
-        Self {
-            transition: PrincipalResolver::new(),
-            pluralkit,
-        }
-    }
-
-    /// Consumes one verified action and returns exactly one sealed outcome.
-    async fn resolve(
-        &self,
-        action: VerifiedAppAction<Unresolved>,
-    ) -> super::verified_action::VerifiedAppAction<super::verified_action::Resolved> {
-        let session = self.transition.begin(action);
-        debug_assert_eq!(session.provider(), TransportProvider::PluralKit);
-        let facts = self
-            .pluralkit
-            .resolve_verified_facts(session.binding())
-            .await;
-
-        resolve_from_facts(&self.transition, session, facts)
-    }
-}
-
-fn resolve_generic_action(
-    action: VerifiedAppAction<Unresolved>,
-) -> super::verified_action::VerifiedAppAction<super::verified_action::Resolved> {
-    let transition = PrincipalResolver::new();
-    let session = transition.begin(action);
-    transition.finish_app_only(session)
-}
-
-/// Resolves one verified webhook action against an optionally configured
-/// PluralKit fact source.
+/// Verifies one Discord webhook event and resolves its represented principal.
 ///
-/// Generic webhooks resolve app-only without a resolver; PluralKit messages
-/// still require one and stay dropped (`None`) when it is absent, so a
-/// missing resolver can never widen what a proxy message is allowed to do.
-pub(crate) async fn resolve_webhook_action(
-    pluralkit: Option<&PkResolver>,
-    action: VerifiedAppAction<Unresolved>,
-) -> Option<super::verified_action::VerifiedAppAction<super::verified_action::Resolved>> {
-    match (action.provider(), pluralkit) {
-        (TransportProvider::GenericWebhook, _) => Some(resolve_generic_action(action)),
-        (TransportProvider::PluralKit, Some(pluralkit)) => {
-            Some(BoundPrincipalResolver::new(pluralkit).resolve(action).await)
-        }
-        (TransportProvider::PluralKit, None) => None,
-    }
+/// The creator cache stores only positive Discord facts. Trust and provider
+/// classification are repeated for each event under the supplied config
+/// snapshot, so cached observations never become durable authorization
+/// verdicts and a reload of `trusted_webhook_creators` applies at once.
+pub(crate) async fn resolve(
+    http: &Http,
+    state: &State,
+    trusted: &TrustedWebhookCreators,
+    pluralkit: &PkResolver,
+    binding: EventBinding,
+) -> Option<VerifiedAppAction> {
+    let webhook_id = binding.webhook_id();
+    resolve_with(
+        trusted,
+        binding,
+        observe_webhook_creator(http, state, webhook_id),
+        async |binding| pluralkit.resolve_verified_facts(binding).await,
+    )
+    .await
 }
 
-fn resolve_from_facts(
-    transition: &PrincipalResolver,
-    session: super::verified_action::ResolutionSession,
-    facts: Result<VerifiedPkFacts, PkResolveError>,
-) -> super::verified_action::VerifiedAppAction<super::verified_action::Resolved> {
-    match facts {
-        Ok(VerifiedPkFacts::AppOnly) => transition.finish_app_only(session),
-        Ok(VerifiedPkFacts::Represented {
-            discord_user_id,
-            system_id,
-            member_id,
-        }) => transition.finish_represented(
-            session,
-            RepresentedPrincipal::from_verified_facts(discord_user_id, system_id, member_id),
-        ),
-        Err(error) => transition.finish_unavailable(
-            session,
-            ResolutionFailure::from_class(classify_pk_error(error)),
-        ),
-    }
+/// The verify-and-resolve path over injected sources. An unobserved creator,
+/// or one not observed within the deadline, is never verified (`None`).
+/// Generic webhooks resolve app-only without consulting `facts`; every
+/// PluralKit failure is unavailable, never app-only.
+async fn resolve_with(
+    trusted: &TrustedWebhookCreators,
+    binding: EventBinding,
+    creator: impl Future<Output = Option<u64>>,
+    facts: impl AsyncFnOnce(&EventBinding) -> Result<VerifiedPkFacts, PkResolveError>,
+) -> Option<VerifiedAppAction> {
+    let creator_user_id = tokio::time::timeout(DISCORD_VERIFICATION_DEADLINE, creator)
+        .await
+        .ok()
+        .flatten()?;
+    let provider = trusted_provider(trusted, creator_user_id);
+    Some(match provider {
+        TransportProvider::GenericWebhook => VerifiedAppAction::app_only(binding, provider),
+        TransportProvider::PluralKit => match facts(&binding).await {
+            Ok(VerifiedPkFacts {
+                discord_user_id,
+                system_id,
+                member_id,
+            }) => VerifiedAppAction::represented(
+                binding,
+                provider,
+                RepresentedPrincipal::from_verified_facts(discord_user_id, system_id, member_id),
+            ),
+            Err(_) => VerifiedAppAction::unavailable(binding, provider),
+        },
+    })
 }
 
 #[cfg(test)]
-pub(super) async fn resolve_test_create_with_sources<CF, FF>(
+pub(super) async fn resolve_test_create_with_sources(
     event: Message,
-    creator: CF,
-    facts: FF,
-) -> Option<super::verified_action::VerifiedAppAction<super::verified_action::Resolved>>
-where
-    CF: std::future::Future<Output = Option<u64>>,
-    FF: std::future::Future<Output = Result<VerifiedPkFacts, PkResolveError>>,
-{
-    let verifier = DiscordTransportVerifier::new();
-    let action = verifier.verify_observed_create(
-        &TrustedWebhookCreators::default(),
-        event,
-        creator.await,
-    )?;
-    resolve_test_action_with_sources(action, facts).await
+    creator: impl Future<Output = Option<u64>>,
+    facts: impl Future<Output = Result<VerifiedPkFacts, PkResolveError>>,
+) -> Option<VerifiedAppAction> {
+    let binding = EventBinding::from_message(&event)?;
+    resolve_test_update_with_sources(binding, creator, facts).await
 }
 
 #[cfg(test)]
-async fn resolve_test_action_with_sources<FF>(
-    action: VerifiedAppAction<Unresolved>,
-    facts: FF,
-) -> Option<super::verified_action::VerifiedAppAction<super::verified_action::Resolved>>
-where
-    FF: std::future::Future<Output = Result<VerifiedPkFacts, PkResolveError>>,
-{
-    match action.provider() {
-        TransportProvider::GenericWebhook => Some(resolve_generic_action(action)),
-        TransportProvider::PluralKit => {
-            let transition = PrincipalResolver::new();
-            let session = transition.begin(action);
-            Some(resolve_from_facts(&transition, session, facts.await))
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) async fn resolve_test_update_with_sources<CF, FF>(
-    candidate: VerifiedUpdateCandidate,
-    creator: CF,
-    facts: FF,
-) -> Option<super::verified_action::VerifiedAppAction<super::verified_action::Resolved>>
-where
-    CF: std::future::Future<Output = Option<u64>>,
-    FF: std::future::Future<Output = Result<VerifiedPkFacts, PkResolveError>>,
-{
-    let verifier = DiscordTransportVerifier::new();
-    let action = verifier.verify_observed_update(
+pub(super) async fn resolve_test_update_with_sources(
+    binding: EventBinding,
+    creator: impl Future<Output = Option<u64>>,
+    facts: impl Future<Output = Result<VerifiedPkFacts, PkResolveError>>,
+) -> Option<VerifiedAppAction> {
+    resolve_with(
         &TrustedWebhookCreators::default(),
-        candidate,
-        creator.await,
-    )?;
-    resolve_test_action_with_sources(action, facts).await
-}
-
-fn classify_pk_error(error: PkResolveError) -> ResolutionFailureClass {
-    match error {
-        PkResolveError::Timeout => ResolutionFailureClass::Deadline,
-        PkResolveError::HttpError(_) => ResolutionFailureClass::Network,
-        PkResolveError::InvalidResponse(_) | PkResolveError::BindingMismatch { .. } => {
-            ResolutionFailureClass::InvalidResponse
-        }
-        PkResolveError::NotFound
-        | PkResolveError::RateLimited
-        | PkResolveError::SemaphoreClosed => ResolutionFailureClass::Provider,
-    }
+        binding,
+        creator,
+        async move |_| facts.await,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        config::{ChannelConfig, Config, LoadedConfig},
+        discord::verified_action::{
+            LifecycleProvenance, PLURALKIT_APPLICATION_ID, VerifiedActionGate, VerifiedGateVerdict,
+        },
+    };
     use proptest::prelude::*;
+    use serenity::model::id::UserId;
+    use std::future::ready;
 
     fn message(
         id: u64,
@@ -489,48 +242,85 @@ mod tests {
         serde_json::from_value(value).expect("valid update")
     }
 
-    fn app_only_policy(restricted: bool) -> FreshPolicySnapshot {
-        FreshPolicySnapshot::from_parts(
-            restricted,
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            7,
-            [9; 32],
-            Utc::now(),
+    fn binding(id: u64) -> EventBinding {
+        EventBinding::from_message(&message(id, 20, Some(30), Some(40))).expect("webhook binding")
+    }
+
+    fn represented(user: u64) -> Result<VerifiedPkFacts, PkResolveError> {
+        Ok(VerifiedPkFacts {
+            discord_user_id: UserId::new(user),
+            system_id: None,
+            member_id: None,
+        })
+    }
+
+    async fn resolve_as(
+        trusted: &TrustedWebhookCreators,
+        id: u64,
+        creator: u64,
+        facts: Result<VerifiedPkFacts, PkResolveError>,
+    ) -> VerifiedAppAction {
+        resolve_with(
+            trusted,
+            binding(id),
+            ready(Some(creator)),
+            async move |_| facts,
         )
+        .await
+        .expect("observed creator verifies")
+    }
+
+    fn config_with_channel(channel: ChannelConfig) -> LoadedConfig {
+        let mut raw = Config::default();
+        raw.channels.push(channel);
+        LoadedConfig::from_raw(raw)
+    }
+
+    /// The live channel-20 identity rule, as delivery and observation apply it.
+    fn gate(action: VerifiedAppAction, config: &LoadedConfig) -> VerifiedGateVerdict {
+        let policy = config.channel_policy(20).expect("configured channel");
+        VerifiedActionGate::evaluate(action, |provenance| {
+            crate::gate::channel_admits(policy, 7, Some(provenance))
+        })
+    }
+
+    fn restricted(restricted: bool) -> LoadedConfig {
+        config_with_channel(ChannelConfig {
+            id: "20".into(),
+            allow_from: if restricted {
+                vec!["1".into()]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        })
     }
 
     #[tokio::test]
     async fn generic_webhook_resolves_app_only_without_consulting_pk() {
-        use super::super::verified_action::{VerifiedActionGate, VerifiedGateVerdict};
-
-        let mint = |id: u64| {
-            DiscordTransportVerifier::new()
-                .verify_observed_create(
-                    &TrustedWebhookCreators::default(),
-                    message(id, 20, Some(30), Some(40)),
-                    Some(999),
-                )
-                .expect("non-PK creator mints a generic webhook action")
+        let pluralkit = PkResolver::with_defaults();
+        let resolve_generic = async |id: u64| {
+            resolve_with(
+                &TrustedWebhookCreators::default(),
+                binding(id),
+                ready(Some(999)),
+                async |binding| pluralkit.resolve_verified_facts(binding).await,
+            )
+            .await
         };
 
-        let pluralkit = PkResolver::with_defaults();
-        let unrestricted = mint(10);
+        let unrestricted = resolve_generic(10).await.expect("generic webhook verifies");
         assert_eq!(unrestricted.provider(), TransportProvider::GenericWebhook);
-        let resolved = resolve_webhook_action(Some(&pluralkit), unrestricted)
-            .await
-            .expect("generic webhooks resolve with a configured PluralKit resolver");
         assert!(matches!(
-            VerifiedActionGate::evaluate(resolved, app_only_policy(false)),
-            VerifiedGateVerdict::Allow(_)
+            gate(unrestricted, &restricted(false)),
+            VerifiedGateVerdict::Allow(facts) if facts.provenance() == &LifecycleProvenance::AppOnly
         ));
 
-        let restricted = resolve_webhook_action(Some(&pluralkit), mint(11))
+        let denied = resolve_generic(11)
             .await
-            .expect("resolution is independent of channel policy");
+            .expect("resolution ignores channel policy");
         assert!(matches!(
-            VerifiedActionGate::evaluate(restricted, app_only_policy(true)),
+            gate(denied, &restricted(true)),
             VerifiedGateVerdict::Deny
         ));
         assert_eq!(
@@ -541,37 +331,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pluralkit_without_resolver_stays_dropped() {
-        let action = DiscordTransportVerifier::new()
-            .mint_verified(
-                message(12, 20, Some(30), Some(40)),
-                TransportProvider::PluralKit,
+    async fn provider_failures_never_become_app_only() {
+        for error in [
+            PkResolveError::NotFound,
+            PkResolveError::Timeout,
+            PkResolveError::InvalidResponse("bad".to_string()),
+        ] {
+            let action = resolve_as(
+                &TrustedWebhookCreators::default(),
+                10,
+                PLURALKIT_APPLICATION_ID,
+                Err(error),
             )
-            .expect("webhook binding mints");
-        assert!(resolve_webhook_action(None, action).await.is_none());
+            .await;
+            assert!(matches!(
+                gate(action, &restricted(false)),
+                VerifiedGateVerdict::Allow(facts)
+                    if facts.provenance() == &LifecycleProvenance::Unavailable
+            ));
+        }
     }
 
-    #[test]
-    fn provider_failures_never_become_app_only() {
-        assert_eq!(
-            classify_pk_error(PkResolveError::NotFound),
-            ResolutionFailureClass::Provider
-        );
-        assert_eq!(
-            classify_pk_error(PkResolveError::Timeout),
-            ResolutionFailureClass::Deadline
-        );
-        assert_eq!(
-            classify_pk_error(PkResolveError::InvalidResponse("bad".to_string())),
-            ResolutionFailureClass::InvalidResponse
-        );
+    #[tokio::test]
+    async fn unobserved_creator_is_never_verified() {
+        let action = resolve_with(
+            &TrustedWebhookCreators::default(),
+            binding(10),
+            ready(None),
+            async |_| represented(42),
+        )
+        .await;
+        assert!(action.is_none());
     }
 
     #[test]
     fn raw_update_can_form_complete_candidate_without_new_message() {
         let event = update(None, Some(serde_json::json!("40")));
         assert!(
-            VerifiedUpdateCandidate::from_gateway(&event, None, None)
+            update_binding(&event, None, None)
                 .expect("consistent")
                 .is_some()
         );
@@ -581,55 +378,49 @@ mod tests {
     // hardcoded list. Trust selects the provider; it never drops a creator
     // outright, because #363 gives every observed creator the app-only
     // generic provider.
-    #[test]
-    fn trusted_creator_gate_consults_config_list() {
-        use super::super::verified_action::PLURALKIT_APPLICATION_ID;
-
+    #[tokio::test]
+    async fn trusted_creator_gate_consults_config_list() {
         let shipped = TrustedWebhookCreators::default();
         assert_eq!(
-            trusted_provider(&shipped, Some(PLURALKIT_APPLICATION_ID)),
-            Some(TransportProvider::PluralKit),
+            trusted_provider(&shipped, PLURALKIT_APPLICATION_ID),
+            TransportProvider::PluralKit,
             "the shipped list trusts PluralKit"
         );
         assert_eq!(
-            trusted_provider(&shipped, Some(1)),
-            Some(TransportProvider::GenericWebhook),
+            trusted_provider(&shipped, 1),
+            TransportProvider::GenericWebhook,
             "an untrusted creator is generic (app-only), not dropped"
         );
-        assert_eq!(trusted_provider(&shipped, None), None);
 
         let distrusts_pk = TrustedWebhookCreators::from_ids([1]);
         assert_eq!(
-            trusted_provider(&distrusts_pk, Some(PLURALKIT_APPLICATION_ID)),
-            Some(TransportProvider::GenericWebhook),
+            trusted_provider(&distrusts_pk, PLURALKIT_APPLICATION_ID),
+            TransportProvider::GenericWebhook,
             "a list without PluralKit demotes PluralKit webhooks to app-only"
         );
         assert_eq!(
-            trusted_provider(&distrusts_pk, Some(1)),
-            Some(TransportProvider::GenericWebhook),
+            trusted_provider(&distrusts_pk, 1),
+            TransportProvider::GenericWebhook,
             "a trusted creator with no resolver stays generic (app-only)"
         );
 
-        let verifier = DiscordTransportVerifier::new();
+        let both = TrustedWebhookCreators::from_ids([PLURALKIT_APPLICATION_ID, 1]);
         assert_eq!(
-            verifier
-                .verify_observed_create(
-                    &TrustedWebhookCreators::from_ids([PLURALKIT_APPLICATION_ID, 1]),
-                    message(10, 20, Some(30), Some(40)),
-                    Some(PLURALKIT_APPLICATION_ID),
-                )
-                .map(|action| action.provider()),
-            Some(TransportProvider::PluralKit)
+            resolve_as(&both, 10, PLURALKIT_APPLICATION_ID, represented(42))
+                .await
+                .provider(),
+            TransportProvider::PluralKit
         );
         assert_eq!(
-            verifier
-                .verify_observed_create(
-                    &TrustedWebhookCreators::from_ids([]),
-                    message(10, 20, Some(30), Some(40)),
-                    Some(PLURALKIT_APPLICATION_ID),
-                )
-                .map(|action| action.provider()),
-            Some(TransportProvider::GenericWebhook),
+            resolve_as(
+                &TrustedWebhookCreators::from_ids([]),
+                10,
+                PLURALKIT_APPLICATION_ID,
+                represented(42),
+            )
+            .await
+            .provider(),
+            TransportProvider::GenericWebhook,
             "an empty trust list leaves PluralKit with no resolver: app-only"
         );
     }
@@ -637,61 +428,41 @@ mod tests {
     // #323 boundary: trust admits a creator to provider resolution only. The
     // represented principal still passes the ordinary verified-action gate, so
     // a trusted creator's webhook whose human is not in `allow_from` is denied.
-    #[test]
-    fn trusted_creator_does_not_bypass_represented_principal_gate() {
-        use super::super::verified_action::{
-            PLURALKIT_APPLICATION_ID, VerifiedActionGate, VerifiedGateVerdict,
-        };
-
-        let mut raw = crate::config::Config::default();
+    #[tokio::test]
+    async fn trusted_creator_does_not_bypass_represented_principal_gate() {
+        let mut raw = Config::default();
         raw.access.trusted_webhook_creators =
             vec![PLURALKIT_APPLICATION_ID.to_string(), "1".to_string()];
-        raw.channels.push(crate::config::ChannelConfig {
+        raw.channels.push(ChannelConfig {
             id: "20".into(),
             require_mention: false,
             allow_from: vec!["42".into()],
             ..Default::default()
         });
-        let config = crate::config::LoadedConfig::from_raw(raw);
+        let config = LoadedConfig::from_raw(raw);
         assert!(config.is_trusted_webhook_creator(1));
 
-        let verifier = DiscordTransportVerifier::new();
-        let resolver = PrincipalResolver::new();
-        let verify_and_resolve = |message_id: u64, represented_user: u64| {
-            let action = verifier
-                .verify_observed_create(
-                    &config.trusted_webhook_creators,
-                    message(message_id, 20, Some(30), Some(40)),
-                    Some(PLURALKIT_APPLICATION_ID),
-                )
-                .expect("trusted creator verifies");
-            resolver.finish_represented(
-                resolver.begin(action),
-                RepresentedPrincipal::from_verified_facts(
-                    serenity::model::id::UserId::new(represented_user),
-                    None,
-                    None,
-                ),
-            )
-        };
-
-        let denied = verify_and_resolve(10, 43);
-        let policy = fresh_policy_snapshot(&config, 20).expect("configured channel");
+        let denied = resolve_as(
+            &config.trusted_webhook_creators,
+            10,
+            PLURALKIT_APPLICATION_ID,
+            represented(43),
+        )
+        .await;
         assert!(
-            matches!(
-                VerifiedActionGate::evaluate(denied, policy),
-                VerifiedGateVerdict::Deny
-            ),
+            matches!(gate(denied, &config), VerifiedGateVerdict::Deny),
             "a trusted creator's webhook whose human is not in allow_from is denied"
         );
 
-        let allowed = verify_and_resolve(11, 42);
-        let policy = fresh_policy_snapshot(&config, 20).expect("configured channel");
+        let allowed = resolve_as(
+            &config.trusted_webhook_creators,
+            11,
+            PLURALKIT_APPLICATION_ID,
+            represented(42),
+        )
+        .await;
         assert!(
-            matches!(
-                VerifiedActionGate::evaluate(allowed, policy),
-                VerifiedGateVerdict::Allow(_)
-            ),
+            matches!(gate(allowed, &config), VerifiedGateVerdict::Allow(_)),
             "the same webhook is admitted when its human is in allow_from"
         );
     }
@@ -700,22 +471,21 @@ mod tests {
     fn webhook_transport_candidate_does_not_trust_author_bot_flag() {
         let event = message(10, 20, Some(30), Some(40));
         assert!(!event.author.bot);
-        let action = DiscordTransportVerifier::new()
-            .mint_verified(event, TransportProvider::PluralKit)
-            .expect("webhook binding mints independently of author.bot");
-        assert_eq!(action.binding().webhook_id().get(), 40);
+        let binding = EventBinding::from_message(&event)
+            .expect("webhook binding forms independently of author.bot");
+        assert_eq!(binding.webhook_id().get(), 40);
     }
 
     #[test]
     fn missing_webhook_stays_passive_and_context_conflicts_fail_closed() {
         let event = update(None, None);
         assert!(
-            VerifiedUpdateCandidate::from_gateway(&event, None, None)
+            update_binding(&event, None, None)
                 .expect("consistent")
                 .is_none()
         );
         let guild_message = message(10, 20, Some(30), Some(40));
-        assert!(VerifiedUpdateCandidate::from_gateway(&event, None, Some(&guild_message)).is_err());
+        assert!(update_binding(&event, None, Some(&guild_message)).is_err());
     }
 
     #[test]
@@ -723,10 +493,10 @@ mod tests {
         let event = update(Some(30), None);
         let old = message(10, 20, Some(30), Some(40));
         let new = message(10, 20, Some(30), None);
-        assert!(VerifiedUpdateCandidate::from_gateway(&event, Some(&old), Some(&new)).is_err());
+        assert!(update_binding(&event, Some(&old), Some(&new)).is_err());
 
         let event = update(Some(30), Some(serde_json::json!("40")));
-        assert!(VerifiedUpdateCandidate::from_gateway(&event, None, Some(&new)).is_err());
+        assert!(update_binding(&event, None, Some(&new)).is_err());
     }
 
     #[test]
@@ -736,26 +506,27 @@ mod tests {
         let old = message(10, 20, Some(30), Some(40));
         let mut new = message(10, 20, Some(30), Some(40));
         new.author.id = serenity::model::id::UserId::new(8);
-        assert!(VerifiedUpdateCandidate::from_gateway(&event, Some(&old), Some(&new)).is_err());
+        assert!(update_binding(&event, Some(&old), Some(&new)).is_err());
     }
 
-    fn config_with_channel(channel: crate::config::ChannelConfig) -> crate::config::LoadedConfig {
-        let mut raw = crate::config::Config::default();
-        raw.channels.push(channel);
-        crate::config::LoadedConfig::from_raw(raw)
-    }
-
-    #[test]
-    fn malformed_and_zero_user_selectors_preserve_fail_closed_intent() {
+    #[tokio::test]
+    async fn malformed_and_zero_user_selectors_preserve_fail_closed_intent() {
         for selector in ["not-a-snowflake", "0"] {
-            let config = config_with_channel(crate::config::ChannelConfig {
+            let config = config_with_channel(ChannelConfig {
                 id: "20".into(),
                 require_mention: false,
                 allow_from: vec![selector.into()],
                 ..Default::default()
             });
-            let snapshot = fresh_policy_snapshot(&config, 20).expect("configured channel");
-            assert!(snapshot.restriction_intended());
+            assert!(
+                config
+                    .channel_policy(20)
+                    .expect("configured channel")
+                    .has_identity_filter()
+            );
+            let app_only =
+                resolve_as(&TrustedWebhookCreators::default(), 10, 999, represented(42)).await;
+            assert!(matches!(gate(app_only, &config), VerifiedGateVerdict::Deny));
         }
     }
 
@@ -769,7 +540,7 @@ mod tests {
             invalid_members in proptest::collection::vec(".{0,24}", 1..6),
         ) {
             let channels = [
-                crate::config::ChannelConfig {
+                ChannelConfig {
                     id: "20".into(),
                     allow_from: invalid_users
                         .into_iter()
@@ -777,7 +548,7 @@ mod tests {
                         .collect(),
                     ..Default::default()
                 },
-                crate::config::ChannelConfig {
+                ChannelConfig {
                     id: "20".into(),
                     allow_pk_systems: invalid_systems
                         .into_iter()
@@ -785,7 +556,7 @@ mod tests {
                         .collect(),
                     ..Default::default()
                 },
-                crate::config::ChannelConfig {
+                ChannelConfig {
                     id: "20".into(),
                     allow_pk_members: invalid_members
                         .into_iter()
@@ -794,57 +565,27 @@ mod tests {
                     ..Default::default()
                 },
             ];
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("test runtime");
             for channel in channels {
                 let config = config_with_channel(channel);
-                let app_policy = fresh_policy_snapshot(&config, 20).expect("configured channel");
-                prop_assert!(app_policy.restriction_intended());
-                let verifier = DiscordTransportVerifier::new();
-                let resolver = PrincipalResolver::new();
-                let app_action = verifier
-                    .mint_verified(message(10, 20, Some(30), Some(40)), TransportProvider::PluralKit)
-                    .expect("verified webhook action");
-                let app_action = resolver.finish_app_only(resolver.begin(app_action));
-                prop_assert!(matches!(
-                    super::super::verified_action::VerifiedActionGate::evaluate(
-                        app_action,
-                        app_policy,
-                    ),
-                    super::super::verified_action::VerifiedGateVerdict::Deny
-                ));
-
-                let unavailable_policy =
-                    fresh_policy_snapshot(&config, 20).expect("configured channel");
-                let unavailable_action = verifier
-                    .mint_verified(message(11, 20, Some(30), Some(40)), TransportProvider::PluralKit)
-                    .expect("verified webhook action");
-                let unavailable_action = resolver.finish_unavailable(
-                    resolver.begin(unavailable_action),
-                    ResolutionFailure::from_class(ResolutionFailureClass::Network),
-                );
-                prop_assert!(matches!(
-                    super::super::verified_action::VerifiedActionGate::evaluate(
-                        unavailable_action,
-                        unavailable_policy,
-                    ),
-                    super::super::verified_action::VerifiedGateVerdict::Deny
-                ));
+                prop_assert!(config.channel_policy(20).expect("configured channel").has_identity_filter());
+                for creator_and_facts in [
+                    (999, represented(42)),
+                    (PLURALKIT_APPLICATION_ID, Err(PkResolveError::NotFound)),
+                ] {
+                    let (creator, facts) = creator_and_facts;
+                    let action = runtime.block_on(resolve_as(
+                        &TrustedWebhookCreators::default(),
+                        10,
+                        creator,
+                        facts,
+                    ));
+                    prop_assert!(matches!(gate(action, &config), VerifiedGateVerdict::Deny));
+                }
             }
         }
-    }
-
-    #[test]
-    fn fingerprint_is_stable_across_selector_order_but_generation_advances() {
-        let channel = |users: &[&str]| crate::config::ChannelConfig {
-            id: "20".into(),
-            require_mention: false,
-            allow_from: users.iter().map(|id| (*id).to_owned()).collect(),
-            ..Default::default()
-        };
-        let first_config = config_with_channel(channel(&["8", "7"]));
-        let second_config = config_with_channel(channel(&["7", "8"]));
-        let first = fresh_policy_snapshot(&first_config, 20).expect("policy");
-        let second = fresh_policy_snapshot(&second_config, 20).expect("policy");
-        assert_eq!(first.fingerprint_bytes(), second.fingerprint_bytes());
-        assert!(second_config.generation() > first_config.generation());
     }
 }

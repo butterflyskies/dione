@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, io};
 
-/// Maximum preview length stored per access request.
+/// Maximum preview length, in characters, stored per access request.
 const PREVIEW_MAX: usize = 100;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -56,6 +56,17 @@ pub struct AccessRequest {
     pub timestamp: DateTime<Utc>,
 }
 
+impl AccessRequest {
+    /// The text that tells an admin about this request, with `bold` as the
+    /// platform's bold marker.
+    pub fn admin_notice(&self, bold: &str) -> String {
+        format!(
+            "{bold}Access request{bold} from `{}` (<@{}>)\nPreview: {}\nUse the `list_access_requests` MCP tool to review and approve/deny.",
+            self.username, self.user_id, self.message_preview
+        )
+    }
+}
+
 /// In-memory access request queue backed by `queue.json`, shared by every
 /// platform that queues unknown senders.
 pub struct AccessQueue {
@@ -86,7 +97,7 @@ impl AccessQueue {
     ///
     /// - Deduplicates by `user_id`.
     /// - Enforces `max_pending` cap (silently drops excess).
-    /// - Truncates `message_preview` to 100 chars.
+    /// - Truncates `message_preview` to 100 characters.
     /// - Persists on change.
     ///
     /// Returns `true` if the request was actually added (new entry).
@@ -105,9 +116,7 @@ impl AccessQueue {
             return false;
         }
 
-        // Truncate preview.
-        if request.message_preview.len() > PREVIEW_MAX {
-            let boundary = request.message_preview.floor_char_boundary(PREVIEW_MAX);
+        if let Some((boundary, _)) = request.message_preview.char_indices().nth(PREVIEW_MAX) {
             request.message_preview.truncate(boundary);
         }
 
@@ -118,6 +127,24 @@ impl AccessQueue {
         }
 
         true
+    }
+
+    /// Enqueues `request` and decides whether to announce it.
+    ///
+    /// Returns the stored request when it was added and the admin-notice
+    /// `cooldown` has passed, and marks the notice as sent.
+    pub fn request(
+        &mut self,
+        request: AccessRequest,
+        max_pending: usize,
+        cooldown: std::time::Duration,
+    ) -> Option<&AccessRequest> {
+        let user_id = request.user_id.clone();
+        if !self.enqueue(request, max_pending) || !self.should_notify_admin(cooldown) {
+            return None;
+        }
+        self.mark_notified();
+        self.entries.get(&user_id)
     }
 
     /// Removes entries older than `expiry`.
@@ -139,28 +166,15 @@ impl AccessQueue {
         }
     }
 
-    /// Approves an access request, removing it from the queue.
+    /// Removes an access request after an approval or a denial.
     ///
     /// Returns the removed request if it existed.
-    pub fn approve(&mut self, user_id: impl Into<AccessRequester>) -> Option<AccessRequest> {
+    pub fn remove(&mut self, user_id: impl Into<AccessRequester>) -> Option<AccessRequest> {
         let entry = self.entries.remove(&user_id.into());
         if entry.is_some()
             && let Err(e) = self.persist()
         {
-            tracing::warn!(error = %e, "failed to persist queue after approve");
-        }
-        entry
-    }
-
-    /// Denies an access request, removing it from the queue.
-    ///
-    /// Returns the removed request if it existed.
-    pub fn deny(&mut self, user_id: impl Into<AccessRequester>) -> Option<AccessRequest> {
-        let entry = self.entries.remove(&user_id.into());
-        if entry.is_some()
-            && let Err(e) = self.persist()
-        {
-            tracing::warn!(error = %e, "failed to persist queue after deny");
+            tracing::warn!(error = %e, "failed to persist queue after remove");
         }
         entry
     }
@@ -180,7 +194,7 @@ impl AccessQueue {
     /// Returns `true` if an admin notification should be sent now.
     ///
     /// Rate-limited by `cooldown`.
-    pub fn should_notify_admin(&self, cooldown: std::time::Duration) -> bool {
+    fn should_notify_admin(&self, cooldown: std::time::Duration) -> bool {
         if self.entries.is_empty() {
             return false;
         }
@@ -196,7 +210,7 @@ impl AccessQueue {
     }
 
     /// Records that an admin notification was sent now.
-    pub fn mark_notified(&mut self) {
+    fn mark_notified(&mut self) {
         self.last_admin_notify = Some(Utc::now());
     }
 
@@ -323,6 +337,41 @@ mod tests {
     }
 
     #[test]
+    fn a_non_ascii_preview_is_stored_and_announced_at_100_characters() {
+        let (_dir, state_dir) = temp_state();
+        let mut q = AccessQueue::load(&state_dir);
+        let cut = "ж".repeat(100);
+
+        let notice = q
+            .request(
+                make_request(1, &"ж".repeat(150)),
+                50,
+                std::time::Duration::from_secs(60),
+            )
+            .map(|request| request.admin_notice("**"));
+
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                format!(
+                    "**Access request** from `user_1` (<@1>)\nPreview: {cut}\nUse the `list_access_requests` MCP tool to review and approve/deny."
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(AccessQueue::load(&state_dir).list()[0].message_preview, cut);
+    }
+
+    #[test]
+    fn the_discord_admin_notice_text_is_unchanged() {
+        let request = make_request(42, "please let me in");
+        assert_eq!(
+            request.admin_notice("**"),
+            "**Access request** from `user_42` (<@42>)\nPreview: please let me in\nUse the `list_access_requests` MCP tool to review and approve/deny."
+        );
+    }
+
+    #[test]
     fn test_prune_expired() {
         let (_dir, state_dir) = temp_state();
         let mut q = AccessQueue::load(&state_dir);
@@ -350,16 +399,16 @@ mod tests {
     fn test_should_notify_admin_cooldown() {
         let (_dir, state_dir) = temp_state();
         let mut q = AccessQueue::load(&state_dir);
-        q.enqueue(make_request(1, "hello"), 50);
-
         let cooldown = std::time::Duration::from_secs(60);
 
-        // First notify — should be allowed.
-        assert!(q.should_notify_admin(cooldown));
-        q.mark_notified();
+        // First request is announced.
+        assert!(q.request(make_request(1, "hello"), 50, cooldown).is_some());
 
-        // Immediately after — should be rate-limited.
-        assert!(!q.should_notify_admin(cooldown));
+        // A repeat is refused, and a second user inside the cooldown is
+        // queued without an announcement.
+        assert!(q.request(make_request(1, "again"), 50, cooldown).is_none());
+        assert!(q.request(make_request(2, "hello"), 50, cooldown).is_none());
+        assert_eq!(q.list().len(), 2);
     }
 
     #[test]
@@ -368,12 +417,12 @@ mod tests {
         let mut q = AccessQueue::load(&state_dir);
         q.enqueue(make_request(5, "please let me in"), 50);
 
-        let removed = q.approve(5);
+        let removed = q.remove(5);
         assert!(removed.is_some());
         assert_eq!(q.list().len(), 0);
 
-        // Approving again returns None.
-        assert!(q.approve(5).is_none());
+        // Removing again returns None.
+        assert!(q.remove(5).is_none());
     }
 
     #[test]
@@ -382,7 +431,7 @@ mod tests {
         let mut q = AccessQueue::load(&state_dir);
         q.enqueue(make_request(7, "let me in"), 50);
 
-        let removed = q.deny(7);
+        let removed = q.remove(7);
         assert!(removed.is_some());
         assert_eq!(q.list().len(), 0);
     }

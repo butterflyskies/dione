@@ -5,33 +5,19 @@ use crate::{config::LoadedConfig, timestamp::Timestamp};
 use serenity::{
     http::Http,
     model::{
-        Permissions,
-        channel::{Channel, ChannelType, PermissionOverwrite},
-        id::{ChannelId, EmojiId, GuildId, RoleId, UserId},
+        channel::{Channel, ChannelType, GuildChannel, PermissionOverwrite},
+        guild::{Emoji, GuildInfo, Role},
+        id::{ChannelId, GuildId, RoleId, UserId},
+        user::User,
     },
 };
-use std::{fmt, num::NonZeroU16, sync::Arc};
+use std::{fmt, sync::Arc};
 use thiserror::Error;
 
 /// Dependencies selected at tool-call entry.
 pub(crate) struct IntrospectionCtx {
     pub(crate) http: Arc<Http>,
     pub(crate) config: Arc<LoadedConfig>,
-}
-
-/// A guild visible to the bot.
-#[derive(Debug)]
-pub(crate) struct GuildObservation {
-    pub(crate) id: GuildId,
-    pub(crate) name: String,
-}
-
-/// A channel returned by a guild listing.
-#[derive(Debug)]
-pub(crate) struct ListedChannel {
-    pub(crate) id: ChannelId,
-    pub(crate) name: String,
-    pub(crate) kind: ChannelType,
 }
 
 /// A channel's category and resolved name.
@@ -52,15 +38,6 @@ pub(crate) enum ChannelObservation {
     },
 }
 
-/// A Discord user, retaining the optional legacy discriminator.
-#[derive(Debug)]
-pub(crate) struct UserObservation {
-    pub(crate) id: UserId,
-    pub(crate) name: String,
-    pub(crate) discriminator: Option<NonZeroU16>,
-    pub(crate) bot: bool,
-}
-
 /// A guild member with a join time localized using the call's configuration.
 #[derive(Debug)]
 pub(crate) struct MemberObservation {
@@ -69,35 +46,6 @@ pub(crate) struct MemberObservation {
     pub(crate) nick: Option<String>,
     pub(crate) roles: Vec<RoleId>,
     pub(crate) joined_at: Option<Timestamp>,
-}
-
-/// A role's hierarchy position as normalized by Discord's SDK.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RolePosition(u16);
-
-impl RolePosition {
-    /// Returns the numeric hierarchy position for protocol projection.
-    pub(crate) fn get(self) -> u16 {
-        self.0
-    }
-}
-
-/// A guild role's displayed metadata.
-#[derive(Debug)]
-pub(crate) struct RoleObservation {
-    pub(crate) id: RoleId,
-    pub(crate) name: String,
-    pub(crate) position: RolePosition,
-    pub(crate) mentionable: bool,
-    pub(crate) permissions: Permissions,
-}
-
-/// A guild emoji's identity and animation state.
-#[derive(Debug)]
-pub(crate) struct EmojiObservation {
-    pub(crate) id: EmojiId,
-    pub(crate) name: String,
-    pub(crate) animated: bool,
 }
 
 /// A metadata read and its required targets.
@@ -160,37 +108,21 @@ impl IntrospectionError {
 /// Lists the SDK's default page of guilds in response order.
 pub(crate) async fn list_guilds(
     ctx: &IntrospectionCtx,
-) -> Result<Vec<GuildObservation>, IntrospectionError> {
-    let guilds = ctx
-        .http
+) -> Result<Vec<GuildInfo>, IntrospectionError> {
+    ctx.http
         .get_guilds(None, None)
         .await
-        .map_err(|cause| IntrospectionError::discord(IntrospectionOperation::Guilds, cause))?;
-    Ok(guilds
-        .into_iter()
-        .map(|guild| GuildObservation {
-            id: guild.id,
-            name: guild.name,
-        })
-        .collect())
+        .map_err(|cause| IntrospectionError::discord(IntrospectionOperation::Guilds, cause))
 }
 
 /// Lists a guild's channels in response order.
 pub(crate) async fn list_channels(
     ctx: &IntrospectionCtx,
     guild: GuildId,
-) -> Result<Vec<ListedChannel>, IntrospectionError> {
-    let channels = ctx.http.get_channels(guild).await.map_err(|cause| {
+) -> Result<Vec<GuildChannel>, IntrospectionError> {
+    ctx.http.get_channels(guild).await.map_err(|cause| {
         IntrospectionError::discord(IntrospectionOperation::Channels(guild), cause)
-    })?;
-    Ok(channels
-        .into_iter()
-        .map(|channel| ListedChannel {
-            id: channel.id,
-            name: channel.name,
-            kind: channel.kind,
-        })
-        .collect())
+    })
 }
 
 /// Reads a channel, resolving private-channel names through the SDK.
@@ -224,17 +156,11 @@ pub(crate) async fn get_channel(
 pub(crate) async fn get_user(
     ctx: &IntrospectionCtx,
     user: UserId,
-) -> Result<UserObservation, IntrospectionError> {
-    let user =
-        ctx.http.get_user(user).await.map_err(|cause| {
-            IntrospectionError::discord(IntrospectionOperation::User(user), cause)
-        })?;
-    Ok(UserObservation {
-        id: user.id,
-        name: user.name,
-        discriminator: user.discriminator,
-        bot: user.bot,
-    })
+) -> Result<User, IntrospectionError> {
+    ctx.http
+        .get_user(user)
+        .await
+        .map_err(|cause| IntrospectionError::discord(IntrospectionOperation::User(user), cause))
 }
 
 /// Reads a guild member and localizes the optional join time.
@@ -271,20 +197,11 @@ pub(crate) async fn get_member(
 pub(crate) async fn list_roles(
     ctx: &IntrospectionCtx,
     guild: GuildId,
-) -> Result<Vec<RoleObservation>, IntrospectionError> {
-    let roles = ctx.http.get_guild_roles(guild).await.map_err(|cause| {
-        IntrospectionError::discord(IntrospectionOperation::Roles(guild), cause)
-    })?;
-    Ok(roles
-        .into_iter()
-        .map(|role| RoleObservation {
-            id: role.id,
-            name: role.name,
-            position: RolePosition(role.position),
-            mentionable: role.mentionable,
-            permissions: role.permissions,
-        })
-        .collect())
+) -> Result<Vec<Role>, IntrospectionError> {
+    ctx.http
+        .get_guild_roles(guild)
+        .await
+        .map_err(|cause| IntrospectionError::discord(IntrospectionOperation::Roles(guild), cause))
 }
 
 pub(crate) fn is_thread(kind: ChannelType) -> bool {
@@ -298,18 +215,11 @@ pub(crate) fn is_thread(kind: ChannelType) -> bool {
 pub(crate) async fn list_emojis(
     ctx: &IntrospectionCtx,
     guild: GuildId,
-) -> Result<Vec<EmojiObservation>, IntrospectionError> {
-    let emojis = ctx.http.get_emojis(guild).await.map_err(|cause| {
-        IntrospectionError::discord(IntrospectionOperation::Emojis(guild), cause)
-    })?;
-    Ok(emojis
-        .into_iter()
-        .map(|emoji| EmojiObservation {
-            id: emoji.id,
-            name: emoji.name,
-            animated: emoji.animated,
-        })
-        .collect())
+) -> Result<Vec<Emoji>, IntrospectionError> {
+    ctx.http
+        .get_emojis(guild)
+        .await
+        .map_err(|cause| IntrospectionError::discord(IntrospectionOperation::Emojis(guild), cause))
 }
 
 #[cfg(test)]

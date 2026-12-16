@@ -6,20 +6,19 @@ use super::{
     runtime::SlackBridge,
 };
 use crate::{
-    discord::messaging_wire::{add_auto_rewrite_lines, bounce_json},
+    discord::messaging_wire::{add_auto_rewrite_lines, bounce_json, hook_halted_json},
     mcp::tool_registry::{
         McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
-        ToolNameError,
+        ToolNameError, typed_arguments,
     },
     no_rly::ConsentGate,
     pre_send::HookName,
 };
 use camino::Utf8Path;
 use futures_util::future::BoxFuture;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use thiserror::Error;
 
 /// Builds the Slack reply and thread-read tools. An absent bridge contributes none.
 ///
@@ -47,7 +46,8 @@ pub fn mcp_tools(
                 "text": { "type": "string", "description": "Reply text in Slack mrkdwn. Text longer than [slack] text_chunk_limit (default 40000 bytes) posts as several messages in the thread" }
             }
         }),
-    );
+    )
+    .with_resident_access();
     let read = ToolDefinition::new(
         ToolName::new("slack_read_thread")?,
         "Read the Slack thread a reply handle came from, oldest message first.",
@@ -59,32 +59,17 @@ pub fn mcp_tools(
                 "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Most messages to return (default 20)" }
             }
         }),
-    );
+    )
+    .with_resident_access();
     Ok(vec![
         RegisteredTool::new(
             reply,
             Arc::new(SlackReplyTool {
                 outbound: SlackOutbound::new(bridge.clone(), gate, state_dir),
             }),
-        )
-        .with_resident_access(),
-        RegisteredTool::new(read, Arc::new(SlackReadThreadTool { bridge })).with_resident_access(),
+        ),
+        RegisteredTool::new(read, Arc::new(SlackReadThreadTool { bridge })),
     ])
-}
-
-#[derive(Debug, Error)]
-#[error("expected an object")]
-struct ExpectedObject;
-
-fn arguments<T: DeserializeOwned>(arguments: &Value) -> Result<T, ToolCallError> {
-    if !arguments.is_object() {
-        return Err(ToolCallError {
-            kind: ToolCallErrorKind::Arguments(Box::new(ExpectedObject)),
-        });
-    }
-    serde_path_to_error::deserialize(arguments).map_err(|error| ToolCallError {
-        kind: ToolCallErrorKind::Arguments(Box::new(error)),
-    })
 }
 
 fn execution(error: impl std::error::Error + Send + Sync + 'static) -> ToolCallError {
@@ -109,7 +94,7 @@ struct ReplyArguments {
 impl McpTool for SlackReplyTool {
     fn call<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move {
-            let request: ReplyArguments = arguments(args)?;
+            let request: ReplyArguments = typed_arguments(args)?;
             let hooks = request
                 .no_rly_hooks
                 .into_iter()
@@ -125,7 +110,7 @@ impl McpTool for SlackReplyTool {
             {
                 Ok(report) => report,
                 Err(SlackOutboundError::HookHalted { reason, feedback }) => {
-                    return Ok(json!({"error": reason, "pre_send_feedback": feedback}));
+                    return Ok(hook_halted_json(&reason, &feedback));
                 }
                 Err(error) => return Err(execution(error)),
             };
@@ -158,7 +143,7 @@ fn default_limit() -> u16 {
 impl McpTool for SlackReadThreadTool {
     fn call<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move {
-            let request: ReadArguments = arguments(args)?;
+            let request: ReadArguments = typed_arguments(args)?;
             let messages = self
                 .bridge
                 .read_thread(&request.reply_handle, request.limit)

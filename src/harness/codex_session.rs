@@ -2,10 +2,14 @@
 use super::{
     HarnessConnection,
     session::{HarnessSessionError, HarnessSessionErrorKind},
+    supervise,
 };
 use crate::{
     attention::delivery::AttentionDeliveryGuard,
-    codex::{CodexDeliveryConfig, CodexEventQueue, CodexThreadId, run_delivery_worker},
+    codex::{
+        CodexDeliveryConfig, CodexDeliveryError, CodexEventQueue, CodexThreadId,
+        run_delivery_worker,
+    },
     config::DeliveryConfig,
     durable::EndpointId,
 };
@@ -46,7 +50,7 @@ pub(super) struct CodexSession {
 pub(super) struct RunningCodexSession {
     queue: CodexEventQueue,
     cancellation: CancellationToken,
-    worker: JoinHandle<()>,
+    worker: JoinHandle<Result<(), CodexDeliveryError>>,
 }
 
 impl CodexSession {
@@ -122,16 +126,17 @@ impl CodexSession {
                 kind: HarnessSessionErrorKind::InitialBinding(source),
             })?;
         let cancellation = CancellationToken::new();
-        let worker_cancel = cancellation.clone();
         let queue = self.queue.clone();
-        let worker = tokio::spawn(async move {
-            if let Err(error) =
-                run_delivery_worker(self.queue, config, self.binding_rx, worker_cancel).await
-            {
-                tracing::error!(error = %error, "Codex live delivery worker exited");
-                process_shutdown.cancel();
-            }
-        });
+        let worker = run_delivery_worker(self.queue, config, self.binding_rx, cancellation.clone());
+        let worker = tokio::spawn(supervise(
+            cancellation.clone(),
+            process_shutdown,
+            async move {
+                worker.await.inspect_err(
+                    |error| tracing::error!(error = %error, "Codex live delivery worker exited"),
+                )
+            },
+        ));
         Ok(RunningCodexSession {
             queue,
             cancellation,
@@ -141,11 +146,17 @@ impl CodexSession {
 }
 
 impl RunningCodexSession {
+    /// Stops the worker and drains the lane. The worker's own error was
+    /// logged and has already stopped the process, so only a join failure returns.
     pub(super) async fn shutdown(self) -> Result<(), HarnessSessionError> {
         self.cancellation.cancel();
-        let result = self.worker.await.map_err(|source| HarnessSessionError {
-            kind: HarnessSessionErrorKind::Join(source),
-        });
+        let result = self
+            .worker
+            .await
+            .map(drop)
+            .map_err(|source| HarnessSessionError {
+                kind: HarnessSessionErrorKind::Join(source),
+            });
         self.queue.drain_owned().await;
         result
     }

@@ -5,8 +5,9 @@
 //! to rebuild the in-memory `MuteState` projection — there is no cache file;
 //! the receipt log is small enough that replay is always fast.
 //!
-//! All mutations (mute, unmute, extend) are serialized through a
-//! `tokio::sync::Mutex`. The receipt is appended to the log *first* — this
+//! All mutations (mute, unmute, extend) run one at a time through an
+//! [`OwnedLane`], so an operation that has started finishes even if its
+//! caller is dropped. The receipt is appended to the log *first* — this
 //! is the commit point. Only after a successful append is the in-memory
 //! projection updated. If the receipt write fails, the operation fails and
 //! no state changes.
@@ -21,33 +22,35 @@
 //! `Expire` receipts promptly. When no active mutes exist it parks on a
 //! `Notify` that `mute_guild` triggers.
 
+use crate::{
+    clock::{Clock, SystemClock},
+    owned_lane::OwnedLane,
+};
 use arc_swap::ArcSwap;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, Notify};
-
-// ── Clock ───────────────────────────────────────────────────────────────────
-
-/// Abstraction over the system clock so tests can use deterministic time.
-pub trait Clock: Send + Sync + 'static {
-    fn now(&self) -> DateTime<Utc>;
-}
-
-/// Production clock — delegates to `chrono::Utc::now()`.
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
-}
+use std::{collections::HashMap, io::Write as _, sync::Arc, time::Duration};
+use tokio::sync::Notify;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
 /// Maximum allowed TTL in minutes (30 days).
 pub const MAX_TTL_MINUTES: u64 = 43200;
+
+/// The one TTL range rule: `1..=MAX_TTL_MINUTES` minutes, as a duration.
+pub fn ttl_duration(ttl_minutes: u64) -> Result<chrono::Duration, String> {
+    if ttl_minutes == 0 {
+        return Err("ttl_minutes must be at least 1".to_string());
+    }
+    if ttl_minutes > MAX_TTL_MINUTES {
+        return Err(format!(
+            "ttl_minutes ({ttl_minutes}) exceeds maximum ({MAX_TTL_MINUTES})"
+        ));
+    }
+    chrono::Duration::try_minutes(ttl_minutes as i64)
+        .ok_or_else(|| format!("ttl_minutes ({ttl_minutes}) overflows duration"))
+}
 
 /// A single guild mute entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,14 +167,19 @@ fn replay_receipt_log(
 
 /// Thread-safe mute store with lock-free reads and receipt-log-canonical persistence.
 ///
-/// All mutations go through `write_lock` to serialize operations. The receipt
+/// All mutations go through `write_lane` to serialize operations. The receipt
 /// log append is the commit point — the ArcSwap is updated only after a
 /// successful write.
 pub struct MuteStore {
-    state: ArcSwap<MuteState>,
-    receipt_path: camino::Utf8PathBuf,
+    core: Arc<MuteCore>,
     /// Serializes all write operations (mute, unmute, extend, reconcile).
-    write_lock: Mutex<()>,
+    write_lane: OwnedLane<()>,
+}
+
+/// The state a write operation carries onto the blocking pool.
+struct MuteCore {
+    state: ArcSwap<MuteState>,
+    receipt_path: Utf8PathBuf,
     /// Wakes the background expiry task when a new mute is created.
     expiry_notify: Notify,
     /// Pluggable clock — [`SystemClock`] in production, a Tokio-aware clock
@@ -207,13 +215,7 @@ impl MuteStore {
         let total = state.mutes.len();
         tracing::info!(active, total, "loaded guild mute state from receipt log");
 
-        let store = Self {
-            state: ArcSwap::from_pointee(state),
-            receipt_path,
-            write_lock: Mutex::new(()),
-            expiry_notify: Notify::new(),
-            clock,
-        };
+        let store = Self::new(state, receipt_path, clock);
 
         // Reconcile expired entries — emits Expire receipts for entries
         // that expired while we were offline.
@@ -250,22 +252,36 @@ impl MuteStore {
         replay_receipt_log(&log_contents)
     }
 
+    fn new(state: MuteState, receipt_path: Utf8PathBuf, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            core: Arc::new(MuteCore {
+                state: ArcSwap::from_pointee(state),
+                receipt_path,
+                expiry_notify: Notify::new(),
+                clock,
+            }),
+            write_lane: OwnedLane::new(()),
+        }
+    }
+
     /// Create a store from an initial state (for testing or wiring).
     pub fn from_state(state: MuteState, state_dir: &Utf8Path) -> Self {
-        Self {
-            state: ArcSwap::from_pointee(state),
-            receipt_path: state_dir.join("guild_mute_receipts.jsonl"),
-            write_lock: Mutex::new(()),
-            expiry_notify: Notify::new(),
-            clock: Arc::new(SystemClock),
-        }
+        Self::new(
+            state,
+            state_dir.join("guild_mute_receipts.jsonl"),
+            Arc::new(SystemClock),
+        )
     }
 
     /// Replace the clock (builder-style). Used in tests to inject a
     /// Tokio-aware clock for deterministic time control.
     #[cfg(test)]
     pub(crate) fn with_clock(self, clock: Arc<dyn Clock>) -> Self {
-        Self { clock, ..self }
+        let core = Arc::into_inner(self.core).expect("clock is set before the store is shared");
+        Self {
+            core: Arc::new(MuteCore { clock, ..core }),
+            write_lane: self.write_lane,
+        }
     }
 
     /// Spawn a background task that reconciles expired mutes at their
@@ -295,13 +311,7 @@ impl MuteStore {
                 // Overdue entries (expired but unreceipted) need immediate
                 // reconciliation — don't park on Notify when work is pending.
                 if has_overdue {
-                    match store.reconcile_expiries().await {
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!("expiry reconciliation retry failed: {e}");
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                    }
+                    store.reconcile_or_back_off().await;
                     continue;
                 }
                 match next_deadline {
@@ -312,19 +322,11 @@ impl MuteStore {
                         // Register the notified future BEFORE the select to
                         // avoid a race where a notification fires between the
                         // deadline calculation and the sleep.
-                        let notified = store.expiry_notify.notified();
+                        let notified = store.core.expiry_notify.notified();
                         tokio::select! {
                             _ = tokio::time::sleep(duration) => {
                                 // Deadline reached — reconcile expired entries.
-                                match store.reconcile_expiries().await {
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        tracing::warn!("expiry reconciliation failed: {e}");
-                                        // Retry after backoff so failed entries
-                                        // aren't forgotten.
-                                        tokio::time::sleep(Duration::from_secs(5)).await;
-                                    }
-                                }
+                                store.reconcile_or_back_off().await;
                             }
                             _ = notified => {
                                 // New mute arrived — recalculate deadline.
@@ -334,21 +336,30 @@ impl MuteStore {
                     }
                     None => {
                         // No active mutes — park until notified.
-                        store.expiry_notify.notified().await;
+                        store.core.expiry_notify.notified().await;
                     }
                 }
             }
         })
     }
 
+    /// Reconcile expiries; on failure, wait 5 s before the caller retries so
+    /// failed entries are not forgotten.
+    async fn reconcile_or_back_off(&self) {
+        if let Err(e) = self.reconcile_expiries().await {
+            tracing::warn!("expiry reconciliation failed: {e}");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
     /// Current time according to the injected clock.
     pub fn now(&self) -> DateTime<Utc> {
-        self.clock.now()
+        self.core.clock.now()
     }
 
     /// Lock-free read of current mute state.
     pub fn load_state(&self) -> Arc<MuteState> {
-        self.state.load_full()
+        self.core.state.load_full()
     }
 
     /// Returns `true` if the guild is currently muted.
@@ -356,7 +367,8 @@ impl MuteStore {
     /// Pure read — does not emit receipts or modify state.
     pub fn is_guild_muted(&self, guild_id: u64) -> bool {
         let now = self.now();
-        self.state
+        self.core
+            .state
             .load()
             .mutes
             .get(&guild_id)
@@ -378,20 +390,71 @@ impl MuteStore {
         muted_by: String,
         reason: Option<String>,
     ) -> Result<GuildMute, String> {
-        if ttl_minutes > MAX_TTL_MINUTES {
-            return Err(format!(
-                "ttl_minutes ({ttl_minutes}) exceeds maximum ({MAX_TTL_MINUTES})"
-            ));
-        }
+        let duration = ttl_duration(ttl_minutes)?;
+        let core = Arc::clone(&self.core);
+        self.write_lane
+            .run(move |_| core.mute_guild(guild_id, duration, ttl_minutes, muted_by, reason))
+            .await
+            .map_err(|e| format!("mute operation failed to run: {e}"))?
+    }
 
+    /// Manually unmute a guild. Returns the removed mute entry, or an error
+    /// if the guild was not muted.
+    pub async fn unmute_guild(&self, guild_id: u64) -> Result<GuildMute, String> {
+        let core = Arc::clone(&self.core);
+        self.write_lane
+            .run(move |_| core.unmute_guild(guild_id))
+            .await
+            .map_err(|e| format!("unmute operation failed to run: {e}"))?
+    }
+
+    /// Reconcile expired mute entries by emitting `Expire` receipts and
+    /// removing them from the projection.
+    ///
+    /// Called at startup (after replay) and periodically by the expiry task.
+    /// Each `Expire` receipt carries the original `muted_until` and
+    /// `cutoff_event_id` for audit continuity.
+    pub async fn reconcile_expiries(
+        &self,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let core = Arc::clone(&self.core);
+        self.write_lane
+            .run(move |_| core.reconcile_expiries())
+            .await?
+    }
+
+    /// List all currently active mutes.
+    pub fn list_muted(&self) -> Vec<GuildMute> {
         let now = self.now();
-        let duration = chrono::Duration::try_minutes(ttl_minutes as i64)
-            .ok_or_else(|| format!("ttl_minutes ({ttl_minutes}) overflows duration"))?;
+        let state = self.core.state.load();
+        state
+            .mutes
+            .values()
+            .filter(|m| m.is_active(now))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Write operations. Each runs on the blocking pool while it owns the
+/// store's write lane.
+impl MuteCore {
+    fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
+    fn mute_guild(
+        &self,
+        guild_id: u64,
+        duration: chrono::Duration,
+        ttl_minutes: u64,
+        muted_by: String,
+        reason: Option<String>,
+    ) -> Result<GuildMute, String> {
+        let now = self.now();
         let muted_until = now + duration;
 
-        let _guard = self.write_lock.lock().await;
-
-        // Re-read state under the lock to get a consistent snapshot.
+        // Read state under the lane to get a consistent snapshot.
         let current = self.state.load_full();
         let is_extend = if let Some(existing) = current.mutes.get(&guild_id) {
             let active = existing.is_active(now);
@@ -426,26 +489,21 @@ impl MuteStore {
             actor: muted_by.clone(),
             reason: reason.clone(),
             muted_until: Some(muted_until),
-            cutoff_event_id: Some(cutoff_event_id.clone()),
+            cutoff_event_id: Some(cutoff_event_id),
         };
-
-        // Append receipt FIRST — this is the commit point.
-        self.append_receipt(&receipt)
-            .await
-            .map_err(|e| format!("failed to append mute receipt: {e}"))?;
 
         // Derive projection from the receipt.
-        let mute = GuildMute {
-            guild_id,
-            muted_until,
-            muted_by: muted_by.clone(),
-            reason: reason.clone(),
-            muted_at: now,
-            cutoff_event_id,
-        };
-
         let mut new_state = MuteState::clone(&current);
-        new_state.mutes.insert(guild_id, mute.clone());
+        apply_receipt(&mut new_state, &receipt);
+        let mute = new_state
+            .mutes
+            .get(&guild_id)
+            .cloned()
+            .ok_or_else(|| format!("mute receipt for guild {guild_id} carries no expiry"))?;
+
+        // Append the receipt before publishing — this is the commit point.
+        self.append_receipt(&receipt)
+            .map_err(|e| format!("failed to append mute receipt: {e}"))?;
 
         // Update in-memory projection.
         self.state.store(Arc::new(new_state));
@@ -466,12 +524,8 @@ impl MuteStore {
         Ok(mute)
     }
 
-    /// Manually unmute a guild. Returns the removed mute entry, or an error
-    /// if the guild was not muted.
-    pub async fn unmute_guild(&self, guild_id: u64) -> Result<GuildMute, String> {
-        let _guard = self.write_lock.lock().await;
-
-        // Re-read state under the lock.
+    fn unmute_guild(&self, guild_id: u64) -> Result<GuildMute, String> {
+        // Read state under the lane.
         let now = self.now();
         let current = self.state.load_full();
         let existing = current
@@ -494,12 +548,11 @@ impl MuteStore {
 
         // Append receipt FIRST — this is the commit point.
         self.append_receipt(&receipt)
-            .await
             .map_err(|e| format!("failed to append unmute receipt: {e}"))?;
 
-        // Derive projection.
+        // Derive projection from the receipt.
         let mut new_state = MuteState::clone(&current);
-        new_state.mutes.remove(&guild_id);
+        apply_receipt(&mut new_state, &receipt);
 
         // Update in-memory projection.
         self.state.store(Arc::new(new_state));
@@ -513,17 +566,7 @@ impl MuteStore {
         Ok(existing)
     }
 
-    /// Reconcile expired mute entries by emitting `Expire` receipts and
-    /// removing them from the projection.
-    ///
-    /// Called at startup (after replay) and periodically by the expiry task.
-    /// Each `Expire` receipt carries the original `muted_until` and
-    /// `cutoff_event_id` for audit continuity.
-    pub async fn reconcile_expiries(
-        &self,
-    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-        let _guard = self.write_lock.lock().await;
-
+    fn reconcile_expiries(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
         let now = self.now();
         let current = self.state.load_full();
 
@@ -542,7 +585,7 @@ impl MuteStore {
         // Process each expired entry individually: only remove entries whose
         // Expire receipt was successfully appended. Failed entries stay in the
         // projection so the next reconciliation pass can retry them.
-        let mut succeeded: Vec<u64> = Vec::new();
+        let mut succeeded: Vec<MuteReceipt> = Vec::new();
         let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
 
         for mute in &expired {
@@ -559,8 +602,8 @@ impl MuteStore {
                     Some(mute.cutoff_event_id.clone())
                 },
             };
-            match self.append_receipt(&receipt).await {
-                Ok(()) => succeeded.push(mute.guild_id),
+            match self.append_receipt(&receipt) {
+                Ok(()) => succeeded.push(receipt),
                 Err(e) => {
                     tracing::warn!(
                         guild_id = mute.guild_id,
@@ -575,8 +618,8 @@ impl MuteStore {
         // Only remove entries whose receipts were successfully written.
         if !succeeded.is_empty() {
             let mut new_state = MuteState::clone(&current);
-            for guild_id in &succeeded {
-                new_state.mutes.remove(guild_id);
+            for receipt in &succeeded {
+                apply_receipt(&mut new_state, receipt);
             }
             self.state.store(Arc::new(new_state));
         }
@@ -595,40 +638,25 @@ impl MuteStore {
         Ok(ok_count)
     }
 
-    /// List all currently active mutes.
-    pub fn list_muted(&self) -> Vec<GuildMute> {
-        let now = self.now();
-        let state = self.state.load();
-        state
-            .mutes
-            .values()
-            .filter(|m| m.is_active(now))
-            .cloned()
-            .collect()
-    }
-
     /// Append a receipt to the JSONL receipt log.
     ///
     /// Flushes and fsyncs (`sync_data`) before returning so the receipt is
     /// durable on disk before the in-memory projection is updated.
-    async fn append_receipt(
+    fn append_receipt(
         &self,
         receipt: &MuteReceipt,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        use tokio::io::AsyncWriteExt;
-
         let line = serde_json::to_string(receipt)?;
         let mut with_newline = line;
         with_newline.push('\n');
 
-        let mut file = tokio::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.receipt_path)
-            .await?;
-        file.write_all(with_newline.as_bytes()).await?;
-        file.flush().await?;
-        file.sync_data().await?;
+            .open(&self.receipt_path)?;
+        file.write_all(with_newline.as_bytes())?;
+        file.flush()?;
+        file.sync_data()?;
 
         Ok(())
     }
@@ -639,14 +667,23 @@ impl MuteStore {
 /// Process-global mute store, initialized at startup.
 static MUTE_STORE: std::sync::OnceLock<Arc<MuteStore>> = std::sync::OnceLock::new();
 
-/// Initialize the global mute store. Called once at startup.
-pub fn init_global(store: MuteStore) {
-    MUTE_STORE.set(Arc::new(store)).ok();
+/// Initialize the global mute store and return it. Called once at startup;
+/// a later call keeps the first store.
+pub fn init_global(store: MuteStore) -> Arc<MuteStore> {
+    MUTE_STORE.get_or_init(|| Arc::new(store)).clone()
 }
 
 /// Load the global mute store. Returns `None` if not yet initialized.
 pub fn global() -> Option<Arc<MuteStore>> {
     MUTE_STORE.get().cloned()
+}
+
+/// Whether the global store holds an active mute for the guild. A missing
+/// store counts as unmuted.
+pub fn guild_muted(guild_id: u64) -> bool {
+    MUTE_STORE
+        .get()
+        .is_some_and(|store| store.is_guild_muted(guild_id))
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -1217,13 +1254,11 @@ mod tests {
     async fn receipt_append_failure_prevents_state_change() {
         // Verify that if append_receipt fails (unwritable dir),
         // the ArcSwap is NOT updated.
-        let store = MuteStore {
-            state: ArcSwap::from_pointee(MuteState::default()),
-            receipt_path: camino::Utf8PathBuf::from("/nonexistent/dir/guild_mute_receipts.jsonl"),
-            write_lock: Mutex::new(()),
-            expiry_notify: Notify::new(),
-            clock: Arc::new(SystemClock),
-        };
+        let store = MuteStore::new(
+            MuteState::default(),
+            Utf8PathBuf::from("/nonexistent/dir/guild_mute_receipts.jsonl"),
+            Arc::new(SystemClock),
+        );
 
         let result = store.mute_guild(42, 60, "admin".into(), None).await;
         assert!(result.is_err(), "mute should fail when receipt write fails");
@@ -1231,6 +1266,51 @@ mod tests {
             !store.is_guild_muted(42),
             "ArcSwap must not be updated when receipt write fails"
         );
+    }
+
+    /// Blocks its first reading until the test releases it, so a test can
+    /// act while a write operation is running.
+    struct GateClock {
+        gate:
+            std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    }
+
+    impl Clock for GateClock {
+        fn now(&self) -> DateTime<Utc> {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((reached, release)) = gate {
+                reached.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            Utc::now()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_started_mute_publishes_after_its_caller_is_aborted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let clock = Arc::new(GateClock {
+            gate: std::sync::Mutex::new(Some((reached_tx, release_rx))),
+        });
+        let store = Arc::new(empty_store(path).with_clock(clock));
+        let caller = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.mute_guild(42, 60, "admin".into(), None).await }
+        });
+        tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+            .await
+            .unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        release_tx.send(()).unwrap();
+        store.write_lane.drain().await;
+
+        assert!(store.is_guild_muted(42));
+        let contents = std::fs::read_to_string(path.join("guild_mute_receipts.jsonl")).unwrap();
+        assert_eq!(contents.lines().count(), 1);
     }
 
     #[tokio::test]
@@ -1348,11 +1428,11 @@ mod tests {
                     cutoff_event_id: "cutoff-99".into(),
                 },
             );
-            store.state.store(Arc::new(new_state));
+            store.core.state.store(Arc::new(new_state));
         }
 
         // Wake the scheduler — same mechanism mute_guild uses.
-        store.expiry_notify.notify_one();
+        store.core.expiry_notify.notify_one();
 
         // Under start_paused, tokio::time::sleep suspends the test task
         // and lets the runtime park — which polls the IO driver for

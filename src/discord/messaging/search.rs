@@ -2,23 +2,20 @@
 use crate::{
     config::LoadedConfig,
     discord::{
-        ids::Snowflake,
         messaging::{
             MessagingCtx,
             queries::{MessageView, ObservationError},
         },
+        search_wire::{deserialize_channel_ids, deserialize_timestamp, deserialize_user_ids},
     },
     gate::OutboundGate,
+    state::SharedState,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serenity::model::{
     channel::Message,
     id::{ChannelId, GuildId, MessageId, UserId},
-};
-use std::{
-    collections::{BTreeMap, HashSet},
-    fmt,
 };
 use thiserror::Error;
 
@@ -135,7 +132,7 @@ impl SearchTimestamp {
 }
 
 /// Attachment type filter for search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SearchHas {
     Link,
@@ -147,123 +144,64 @@ pub(crate) enum SearchHas {
     Sticker,
 }
 
-impl fmt::Display for SearchHas {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Link => f.write_str("link"),
-            Self::Embed => f.write_str("embed"),
-            Self::File => f.write_str("file"),
-            Self::Video => f.write_str("video"),
-            Self::Image => f.write_str("image"),
-            Self::Sound => f.write_str("sound"),
-            Self::Sticker => f.write_str("sticker"),
-        }
-    }
-}
-
 /// Sort field for search results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SortBy {
     Timestamp,
     Relevance,
 }
 
-impl fmt::Display for SortBy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Timestamp => f.write_str("timestamp"),
-            Self::Relevance => f.write_str("relevance"),
-        }
-    }
-}
-
 /// Sort direction for search results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SortOrder {
     Asc,
     Desc,
 }
 
-impl fmt::Display for SortOrder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Asc => f.write_str("asc"),
-            Self::Desc => f.write_str("desc"),
-        }
-    }
-}
-
 const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
-/// Typed search choices awaiting filter and calendar-bound validation.
-#[derive(Debug)]
-pub(crate) struct SearchRequestBuilder {
-    guild: GuildId,
-    content: Option<String>,
-    author_ids: Vec<UserId>,
-    mentions: Vec<UserId>,
-    has: Vec<SearchHas>,
-    before: Option<SearchTimestamp>,
-    after: Option<SearchTimestamp>,
-    channel_ids: Vec<ChannelId>,
-    pinned: Option<bool>,
-    sort_by: Option<SortBy>,
-    sort_order: Option<SortOrder>,
-    limit: Option<SearchLimit>,
-    offset: Option<SearchOffset>,
+/// Owner search arguments, as the `search_messages` tool accepts them.
+#[derive(Debug, Deserialize)]
+pub(crate) struct SearchArguments {
+    #[serde(default)]
+    pub(crate) content: Option<String>,
+    #[serde(
+        default,
+        rename = "author_id",
+        deserialize_with = "deserialize_user_ids"
+    )]
+    pub(crate) author_ids: Vec<UserId>,
+    #[serde(default, deserialize_with = "deserialize_user_ids")]
+    pub(crate) mentions: Vec<UserId>,
+    #[serde(default)]
+    pub(crate) has: Vec<SearchHas>,
+    /// Snowflake ID or ISO 8601 date (YYYY-MM-DD). Converted to `max_id`.
+    #[serde(default, deserialize_with = "deserialize_timestamp")]
+    pub(crate) before: Option<SearchTimestamp>,
+    /// Snowflake ID or ISO 8601 date (YYYY-MM-DD). Converted to `min_id`.
+    #[serde(default, deserialize_with = "deserialize_timestamp")]
+    pub(crate) after: Option<SearchTimestamp>,
+    #[serde(
+        default,
+        rename = "channel_id",
+        deserialize_with = "deserialize_channel_ids"
+    )]
+    pub(crate) channel_ids: Vec<ChannelId>,
+    #[serde(default)]
+    pub(crate) pinned: Option<bool>,
+    #[serde(default)]
+    pub(crate) sort_by: Option<SortBy>,
+    #[serde(default)]
+    pub(crate) sort_order: Option<SortOrder>,
+    #[serde(default)]
+    pub(crate) limit: Option<SearchLimit>,
+    #[serde(default)]
+    pub(crate) offset: Option<SearchOffset>,
 }
 
-impl SearchRequestBuilder {
-    pub(crate) fn content(mut self, value: String) -> Self {
-        self.content = Some(value);
-        self
-    }
-    pub(crate) fn author_ids(mut self, value: Vec<UserId>) -> Self {
-        self.author_ids = value;
-        self
-    }
-    pub(crate) fn mentions(mut self, value: Vec<UserId>) -> Self {
-        self.mentions = value;
-        self
-    }
-    pub(crate) fn has(mut self, value: Vec<SearchHas>) -> Self {
-        self.has = value;
-        self
-    }
-    pub(crate) fn before(mut self, value: SearchTimestamp) -> Self {
-        self.before = Some(value);
-        self
-    }
-    pub(crate) fn after(mut self, value: SearchTimestamp) -> Self {
-        self.after = Some(value);
-        self
-    }
-    pub(crate) fn channel_ids(mut self, value: Vec<ChannelId>) -> Self {
-        self.channel_ids = value;
-        self
-    }
-    pub(crate) fn pinned(mut self, value: bool) -> Self {
-        self.pinned = Some(value);
-        self
-    }
-    pub(crate) fn sort_by(mut self, value: SortBy) -> Self {
-        self.sort_by = Some(value);
-        self
-    }
-    pub(crate) fn sort_order(mut self, value: SortOrder) -> Self {
-        self.sort_order = Some(value);
-        self
-    }
-    pub(crate) fn limit(mut self, value: SearchLimit) -> Self {
-        self.limit = Some(value);
-        self
-    }
-    pub(crate) fn offset(mut self, value: SearchOffset) -> Self {
-        self.offset = Some(value);
-        self
-    }
+impl SearchArguments {
     fn has_any_filter(&self) -> bool {
         self.content.is_some()
             || !self.author_ids.is_empty()
@@ -274,59 +212,14 @@ impl SearchRequestBuilder {
             || !self.channel_ids.is_empty()
             || self.pinned.is_some()
     }
+}
 
-    pub(crate) fn build(self) -> Result<SearchRequest, SearchPreparationError> {
-        if !self.has_any_filter() {
-            return Err(SearchPreparationErrorKind::NoFilters.into());
-        }
-        let mut query: Vec<(&'static str, String)> = Vec::new();
-
-        if let Some(content) = self.content {
-            query.push(("content", content));
-        }
-        for id in &self.author_ids {
-            query.push(("author_id", id.get().to_string()));
-        }
-        for id in &self.mentions {
-            query.push(("mentions", id.get().to_string()));
-        }
-        for h in &self.has {
-            query.push(("has", h.to_string()));
-        }
-        if let Some(ref before) = self.before {
-            query.push(("max_id", before.to_query_param()?));
-        }
-        if let Some(ref after) = self.after {
-            query.push(("min_id", after.to_query_param()?));
-        }
-        for id in &self.channel_ids {
-            query.push(("channel_id", id.get().to_string()));
-        }
-        if let Some(pinned) = self.pinned {
-            query.push(("pinned", pinned.to_string()));
-        }
-        if let Some(sort_by) = self.sort_by {
-            query.push(("sort_by", sort_by.to_string()));
-        }
-        if let Some(sort_order) = self.sort_order {
-            query.push(("sort_order", sort_order.to_string()));
-        }
-
-        let limit = self.limit.unwrap_or_default();
-        query.push(("limit", limit.get().to_string()));
-
-        let offset = self.offset.unwrap_or_default();
-        if offset.get() > 0 {
-            query.push(("offset", offset.get().to_string()));
-        }
-
-        Ok(SearchRequest {
-            guild: self.guild,
-            query,
-            limit,
-            offset,
-        })
-    }
+/// Serde's name for a unit variant: the same name `Deserialize` accepts.
+fn wire_name(value: impl Serialize) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|name| name.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 /// An executable guild search with a filter and prepared bounds.
@@ -339,22 +232,61 @@ pub(crate) struct SearchRequest {
 }
 
 impl SearchRequest {
-    pub(crate) fn builder(guild: GuildId) -> SearchRequestBuilder {
-        SearchRequestBuilder {
-            guild,
-            content: Default::default(),
-            author_ids: Default::default(),
-            mentions: Default::default(),
-            has: Default::default(),
-            before: Default::default(),
-            after: Default::default(),
-            channel_ids: Default::default(),
-            pinned: Default::default(),
-            sort_by: Default::default(),
-            sort_order: Default::default(),
-            limit: Default::default(),
-            offset: Default::default(),
+    /// Refuses arguments without a filter, then encodes the Discord query.
+    pub(crate) fn new(
+        guild: GuildId,
+        arguments: SearchArguments,
+    ) -> Result<Self, SearchPreparationError> {
+        if !arguments.has_any_filter() {
+            return Err(SearchPreparationErrorKind::NoFilters.into());
         }
+        let mut query: Vec<(&'static str, String)> = Vec::new();
+
+        if let Some(content) = arguments.content {
+            query.push(("content", content));
+        }
+        for id in &arguments.author_ids {
+            query.push(("author_id", id.get().to_string()));
+        }
+        for id in &arguments.mentions {
+            query.push(("mentions", id.get().to_string()));
+        }
+        for h in &arguments.has {
+            query.push(("has", wire_name(h)));
+        }
+        if let Some(ref before) = arguments.before {
+            query.push(("max_id", before.to_query_param()?));
+        }
+        if let Some(ref after) = arguments.after {
+            query.push(("min_id", after.to_query_param()?));
+        }
+        for id in &arguments.channel_ids {
+            query.push(("channel_id", id.get().to_string()));
+        }
+        if let Some(pinned) = arguments.pinned {
+            query.push(("pinned", pinned.to_string()));
+        }
+        if let Some(sort_by) = arguments.sort_by {
+            query.push(("sort_by", wire_name(sort_by)));
+        }
+        if let Some(sort_order) = arguments.sort_order {
+            query.push(("sort_order", wire_name(sort_order)));
+        }
+
+        let limit = arguments.limit.unwrap_or_default();
+        query.push(("limit", limit.get().to_string()));
+
+        let offset = arguments.offset.unwrap_or_default();
+        if offset.get() > 0 {
+            query.push(("offset", offset.get().to_string()));
+        }
+
+        Ok(Self {
+            guild,
+            query,
+            limit,
+            offset,
+        })
     }
 }
 
@@ -436,11 +368,11 @@ impl SearchError {
 pub(crate) enum SearchErrorKind {
     #[error(transparent)]
     Observation(#[from] ObservationError),
-    #[error("http request failed: {0}")]
+    #[error("HTTP request failed: {0}")]
     Request(#[source] reqwest::Error),
-    #[error("rate limited by Discord")]
+    #[error("rate limited by Discord, retry after {}s", retry_after_text(.retry_after))]
     RateLimited { retry_after: Option<String> },
-    #[error("discord API error {status}: {body}")]
+    #[error("Discord API error {status}: {body}")]
     Api {
         status: reqwest::StatusCode,
         body: String,
@@ -449,6 +381,11 @@ pub(crate) enum SearchErrorKind {
     Read(#[source] reqwest::Error),
     #[error("failed to parse response: {0}")]
     Parse(#[source] serde_json::Error),
+}
+
+/// The `Retry-After` header text, or `unknown` when Discord sent none or it is not text.
+pub(crate) fn retry_after_text(retry_after: &Option<String>) -> &str {
+    retry_after.as_deref().unwrap_or("unknown")
 }
 
 /// Discord search endpoint; production always uses the fixed Discord API base.
@@ -534,15 +471,8 @@ async fn execute_search(
             request.limit,
         ));
     };
-    let state = ctx.state.read().await;
-    let messages = filter_results(
-        &ctx.config,
-        &state.dm_channel_ids,
-        &state.thread_parents,
-        raw_messages,
-    )
-    .map_err(|source| error(SearchErrorKind::Observation(source)))?;
-    drop(state);
+    let messages = filter_results(&ctx.config, &*ctx.state.read().await, raw_messages)
+        .map_err(|source| error(SearchErrorKind::Observation(source)))?;
     Ok(SearchPage::new(
         messages,
         request.offset,
@@ -552,8 +482,7 @@ async fn execute_search(
 }
 fn filter_results(
     config: &LoadedConfig,
-    dm_channel_ids: &HashSet<u64>,
-    thread_parents: &BTreeMap<u64, Option<u64>>,
+    state: &SharedState,
     raw_messages: &[Value],
 ) -> Result<Vec<SearchHit>, ObservationError> {
     let mut messages: Vec<SearchHit> = Vec::new();
@@ -564,36 +493,23 @@ fn filter_results(
             _ => continue,
         };
 
-        let Some(channel) = inner["channel_id"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .and_then(Snowflake::new)
-            .map(Snowflake::channel)
-        else {
-            continue;
-        };
-
-        if !OutboundGate::check_channel_with_threads(
-            config,
-            channel.get(),
-            dm_channel_ids,
-            thread_parents,
-        ) {
-            continue;
-        }
-
-        match serde_json::from_value::<Message>(inner.clone()) {
-            Ok(msg) => {
-                messages.push(SearchHit::from_discord(config, &msg)?);
-            }
+        let msg = match serde_json::from_value::<Message>(inner.clone()) {
+            Ok(msg) => msg,
             Err(e) => {
                 tracing::warn!(
                     error = %e,
-                    channel_id = channel.get(),
+                    channel_id = %inner["channel_id"],
                     "failed to deserialize search result message, skipping"
                 );
+                continue;
             }
+        };
+
+        if !OutboundGate::allows(config, state, msg.channel_id.get()) {
+            continue;
         }
+
+        messages.push(SearchHit::from_discord(config, &msg)?);
     }
 
     Ok(messages)
@@ -701,14 +617,9 @@ mod tests {
         (search_wire::result(result), received)
     }
 
-    fn filtered_wire(
-        config: &LoadedConfig,
-        dm: &HashSet<u64>,
-        threads: &BTreeMap<u64, Option<u64>>,
-        raw: &[Value],
-    ) -> Vec<Value> {
+    fn filtered_wire(config: &LoadedConfig, state: &SharedState, raw: &[Value]) -> Vec<Value> {
         let page = SearchPage::new(
-            filter_results(config, dm, threads, raw).unwrap(),
+            filter_results(config, state, raw).unwrap(),
             SearchOffset::default(),
             raw.len(),
             SearchLimit::default(),
@@ -766,11 +677,13 @@ mod tests {
             json!({"messages":[
             {"id":"30","author":"test","author_id":"1","content":"test message",
              "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"42"},
+            {"id":"40","author":"test","author_id":"1","content":"test message",
+             "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"42"},
             {"id":"10","author":"test","author_id":"1","content":"test message",
              "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"42"},
             {"id":"30","author":"test","author_id":"1","content":"test message",
              "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"42"}
-        ],"count":3,"offset":16,"has_more":true})
+        ],"count":4,"offset":16,"has_more":true})
         );
         assert_eq!(
             request.lines().next(),
@@ -1131,10 +1044,9 @@ mod tests {
         });
         let raw_messages = vec![json!([configured_msg]), json!([unconfigured_msg])];
 
-        let dm_ids = HashSet::new();
-        let thread_parents = BTreeMap::new();
+        let state = SharedState::new();
 
-        let results = filtered_wire(&config, &dm_ids, &thread_parents, &raw_messages);
+        let results = filtered_wire(&config, &state, &raw_messages);
 
         assert_eq!(
             results.len(),
@@ -1156,11 +1068,10 @@ mod tests {
         let thread_msg = wire_search_message("100", "77");
 
         let raw_messages = vec![json!([thread_msg])];
-        let dm_ids = HashSet::new();
-        let mut thread_parents = BTreeMap::new();
-        thread_parents.insert(77u64, Some(42u64));
+        let mut state = SharedState::new();
+        state.thread_parents.insert(77, Some(42));
 
-        let results = filtered_wire(&config, &dm_ids, &thread_parents, &raw_messages);
+        let results = filtered_wire(&config, &state, &raw_messages);
 
         assert_eq!(results.len(), 1, "thread of configured channel should pass");
     }
@@ -1172,11 +1083,10 @@ mod tests {
         let dm_msg = wire_search_message("101", "55");
 
         let raw_messages = vec![json!([dm_msg])];
-        let mut dm_ids = HashSet::new();
-        dm_ids.insert(55u64);
-        let thread_parents = BTreeMap::new();
+        let mut state = SharedState::new();
+        state.dm_channel_ids.insert(55);
 
-        let results = filtered_wire(&config, &dm_ids, &thread_parents, &raw_messages);
+        let results = filtered_wire(&config, &state, &raw_messages);
 
         assert_eq!(results.len(), 1, "known DM channel should pass");
     }
@@ -1217,12 +1127,9 @@ mod tests {
             json!([{"channel_id":"42","id":"invalid"}]),
             json!([wire_search_message("10", "42")]),
         ];
-        let results = filtered_wire(
-            &config,
-            &HashSet::from([42]),
-            &BTreeMap::new(),
-            &raw_messages,
-        );
+        let mut state = SharedState::new();
+        state.dm_channel_ids.insert(42);
+        let results = filtered_wire(&config, &state, &raw_messages);
         assert_eq!(
             results,
             vec![
@@ -1235,22 +1142,21 @@ mod tests {
     }
 
     #[test]
-    fn search_has_display() {
-        assert_eq!(SearchHas::Link.to_string(), "link");
-        assert_eq!(SearchHas::Image.to_string(), "image");
-        assert_eq!(SearchHas::Sticker.to_string(), "sticker");
-    }
-
-    #[test]
-    fn sort_by_display() {
-        assert_eq!(SortBy::Timestamp.to_string(), "timestamp");
-        assert_eq!(SortBy::Relevance.to_string(), "relevance");
-    }
-
-    #[test]
-    fn sort_order_display() {
-        assert_eq!(SortOrder::Asc.to_string(), "asc");
-        assert_eq!(SortOrder::Desc.to_string(), "desc");
+    fn search_enum_names_encode_back_unchanged() {
+        for name in [
+            "link", "embed", "file", "video", "image", "sound", "sticker",
+        ] {
+            let value: SearchHas = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(wire_name(value), name);
+        }
+        for name in ["timestamp", "relevance"] {
+            let value: SortBy = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(wire_name(value), name);
+        }
+        for name in ["asc", "desc"] {
+            let value: SortOrder = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(wire_name(value), name);
+        }
     }
 
     #[test]
@@ -1318,11 +1224,10 @@ mod tests {
         let page1_raw = vec![json!([make_msg("100")]), json!([make_msg("101")])];
         let page2_raw = vec![json!([make_msg("200")]), json!([make_msg("201")])];
 
-        let dm_ids = HashSet::new();
-        let thread_parents = BTreeMap::new();
+        let state = SharedState::new();
 
-        let page1 = filtered_wire(&config, &dm_ids, &thread_parents, &page1_raw);
-        let page2 = filtered_wire(&config, &dm_ids, &thread_parents, &page2_raw);
+        let page1 = filtered_wire(&config, &state, &page1_raw);
+        let page2 = filtered_wire(&config, &state, &page2_raw);
 
         assert_eq!(page1.len(), 2);
         assert_eq!(page2.len(), 2);

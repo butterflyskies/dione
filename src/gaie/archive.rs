@@ -1,19 +1,24 @@
-use crate::gaie::{CorpusId, Event, backfill::parse_or_migrate_checkpoint};
+use crate::{
+    discord::ids::Snowflake,
+    gaie::{CorpusId, Event, backfill::parse_or_migrate_checkpoint},
+    private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind},
+};
 use camino::{Utf8Path, Utf8PathBuf};
-use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs::{self, File, OpenOptions},
-    io::{self, Read as _, Write as _},
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{DirBuilder, File},
+    io::{self, Write as _},
 };
 use thiserror::Error;
 
 const FORMAT_VERSION: &str = "2";
+const ATTACHMENTS: &str = "attachments";
+const ORIGIN_EVIDENCE: &str = "origin-evidence";
 
 #[derive(Serialize)]
 struct FormatHeader<'a> {
@@ -40,30 +45,34 @@ pub struct ArchivePaths {
     lock: Utf8PathBuf,
     attachments: Utf8PathBuf,
     origin_evidence: Utf8PathBuf,
-    corpus_id: String,
+    corpus: CorpusId,
 }
 
 impl ArchivePaths {
     /// Constructs corpus paths below an absolute, traversal-free data directory.
     pub fn new(data_dir: Utf8PathBuf, corpus: &CorpusId) -> Result<Self, ArchiveError> {
-        if !data_dir.is_absolute()
-            || data_dir
-                .components()
-                .any(|component| component.as_str() == "..")
-        {
+        if !is_safe_data_dir(&data_dir) {
             return Err(ArchiveError::UnsafePath(data_dir));
         }
         let paths = Self {
             events: data_dir.join(format!("{}.ndjson", corpus.as_str())),
             checkpoint: data_dir.join(format!("{}.checkpoint.json", corpus.as_str())),
             lock: data_dir.join(format!("{}.lock", corpus.as_str())),
-            attachments: data_dir.join("attachments"),
-            origin_evidence: data_dir.join("origin-evidence"),
-            corpus_id: corpus.as_str().to_owned(),
+            attachments: data_dir.join(ATTACHMENTS),
+            origin_evidence: data_dir.join(ORIGIN_EVIDENCE),
+            corpus: corpus.clone(),
             data_dir,
         };
         Ok(paths)
     }
+}
+
+/// Whether `path` may hold archive data: absolute, with no `..` component.
+pub(crate) fn is_safe_data_dir(path: &Utf8Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|component| component.as_str() != "..")
 }
 
 /// A durable incremental cursor for one verified capture stream.
@@ -87,6 +96,35 @@ pub struct Checkpoint {
     pub updated_at: String,
 }
 
+impl Checkpoint {
+    /// Checks the version, the corpus, the `(guild, parent channel)` binding
+    /// when one is given, and that every stream key and cursor is a snowflake.
+    pub(crate) fn validate(
+        &self,
+        corpus_id: &str,
+        binding: Option<(&str, &str)>,
+    ) -> Result<(), &'static str> {
+        if self.version != 2 || self.corpus_id != corpus_id {
+            return Err("checkpoint corpus does not match archive");
+        }
+        if binding.is_some_and(|(guild_id, parent_channel_id)| {
+            self.guild_id != guild_id || self.parent_channel_id != parent_channel_id
+        }) {
+            return Err("checkpoint root does not match archive");
+        }
+        if self.streams.iter().any(|(stream_id, stream)| {
+            stream_id.parse::<Snowflake>().is_err()
+                || stream
+                    .after_message_id
+                    .as_deref()
+                    .is_some_and(|cursor| cursor.parse::<Snowflake>().is_err())
+        }) {
+            return Err("checkpoint stream identifiers must be nonzero Discord snowflakes");
+        }
+        Ok(())
+    }
+}
+
 /// Committed archive contents and whether an incomplete tail was ignored.
 #[derive(Debug)]
 pub struct ReadResult {
@@ -98,6 +136,7 @@ pub struct ReadResult {
     pub torn_or_uncommitted_tail: bool,
     pub last_sequence: u64,
     committed_prefix: Vec<u8>,
+    rules: BatchRules,
 }
 
 /// A structurally committed event whose claimed origin evidence failed validation.
@@ -143,61 +182,46 @@ pub enum ArchiveError {
     Integrity(String),
 }
 
-/// An exclusively locked format-v2 archive writer and reader.
+/// An exclusively locked format-v2 archive writer and reader. Every file is
+/// read and written through the data directory pinned at open.
 pub struct Archive {
     paths: ArchivePaths,
-    corpus: CorpusId,
+    data: PrivateDir,
+    origin: PrivateDir,
     _lock: File,
     events: File,
-    sequence: u64,
-    event_ids: HashSet<String>,
-    sync_directory: fn(&Utf8Path) -> Result<(), ArchiveError>,
+    rules: BatchRules,
 }
 
 impl Archive {
     /// Opens one corpus, recovering only a final torn or uncommitted tail.
-    pub fn open(
-        paths: ArchivePaths,
-        corpus: CorpusId,
-        created_at: &str,
-    ) -> Result<Self, ArchiveError> {
-        if paths.corpus_id != corpus.as_str() {
-            return Err(ArchiveError::Integrity(
-                "archive paths belong to another corpus".to_owned(),
-            ));
-        }
-        create_hardened_dir(&paths.data_dir)?;
-        create_hardened_dir(&paths.attachments)?;
-        create_hardened_dir(&paths.origin_evidence)?;
-        sync_directory(&paths.data_dir)?;
-        reject_symlink(&paths.lock)?;
-        reject_symlink(&paths.events)?;
-        let mut lock_options = OpenOptions::new();
-        lock_options
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false);
-        #[cfg(unix)]
-        lock_options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let lock = lock_options
-            .open(paths.lock.as_std_path())
-            .map_err(|source| io_error(&paths.lock, source))?;
-        harden_file(&lock, &paths.lock)?;
-        lock.try_lock_exclusive()
-            .map_err(|_| ArchiveError::Locked(paths.lock.clone()))?;
-        let read = read_committed_structure_unlocked(&paths)?;
+    pub fn open(paths: ArchivePaths, created_at: &str) -> Result<Self, ArchiveError> {
+        let mut data = open_data_dir(&paths.data_dir)?;
+        data.owned_child(ATTACHMENTS)
+            .map_err(|error| storage(&paths.attachments, error))?;
+        let origin = data
+            .owned_child(ORIGIN_EVIDENCE)
+            .map_err(|error| storage(&paths.origin_evidence, error))?;
+        data.sync_now()
+            .map_err(|error| storage(&paths.data_dir, error))?;
+        let lock =
+            data.lock(file_name(&paths.lock), Legacy::Tighten)
+                .map_err(|error| match error.kind {
+                    StorageErrorKind::Locked => ArchiveError::Locked(paths.lock.clone()),
+                    _ => storage(&paths.lock, error),
+                })?;
+        let bytes = read_events(&data, &paths)?;
+        let read = parse_committed(&bytes)?;
         if read.torn_or_uncommitted_tail {
-            recover_committed_prefix(&paths, &read.committed_prefix)?;
+            recover_committed_prefix(&mut data, &paths, &read.committed_prefix)?;
         }
-        let mut event_options = OpenOptions::new();
-        event_options.create(true).append(true).read(true);
-        #[cfg(unix)]
-        event_options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut events = event_options
-            .open(paths.events.as_std_path())
-            .map_err(|source| io_error(&paths.events, source))?;
-        harden_file(&events, &paths.events)?;
+        let mut events = data
+            .open_file(
+                file_name(&paths.events),
+                libc::O_RDWR | libc::O_APPEND | libc::O_CREAT,
+                Legacy::Tighten,
+            )
+            .map_err(|error| storage(&paths.events, error))?;
         if events
             .metadata()
             .map_err(|source| io_error(&paths.events, source))?
@@ -213,25 +237,19 @@ impl Archive {
                 .and_then(|()| events.sync_all())
                 .map_err(|source| io_error(&paths.events, source))?;
         }
-        let event_ids = read
-            .events
-            .iter()
-            .map(|event| event.event_id.clone())
-            .collect();
         Ok(Self {
             paths,
-            corpus,
+            data,
+            origin,
             _lock: lock,
             events,
-            sequence: read.last_sequence,
-            event_ids,
-            sync_directory,
+            rules: read.rules,
         })
     }
 
     /// Returns the highest committed archive sequence.
     pub fn last_sequence(&self) -> u64 {
-        self.sequence
+        self.rules.last_seq
     }
 
     /// Returns the hardened content-addressed attachment directory.
@@ -245,82 +263,19 @@ impl Archive {
         bytes: &[u8],
     ) -> Result<StoredOriginEvidence, ArchiveError> {
         let digest = hex_sha256(bytes);
-        let destination = self.paths.origin_evidence.join(&digest);
-        validate_evidence_directory(&self.paths.origin_evidence)?;
-        reject_symlink(&destination)?;
-        if destination.exists() {
-            let stored = read_regular_file(&destination)?;
-            if stored != bytes || hex_sha256(&stored) != digest {
-                return Err(ArchiveError::Integrity(
-                    "origin-evidence object does not match its digest".to_owned(),
-                ));
-            }
-            // Re-check immediately before fsync so a directory substitution between
-            // the initial lookup and durability barrier fails closed.
-            validate_evidence_directory(&self.paths.origin_evidence)?;
-            (self.sync_directory)(&self.paths.origin_evidence)?;
-            return Ok(StoredOriginEvidence {
-                sha256: digest.clone(),
-            });
-        }
-
-        let temporary = self
-            .paths
-            .origin_evidence
-            .join(format!(".observation-{}", uuid::Uuid::new_v4().simple()));
-        reject_symlink(&temporary)?;
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut file = options
-            .open(temporary.as_std_path())
-            .map_err(|source| io_error(&temporary, source))?;
-        if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            let _ = fs::remove_file(temporary.as_std_path());
-            return Err(io_error(&temporary, source));
-        }
-        let written = match fs::read(temporary.as_std_path()) {
-            Ok(written) => written,
-            Err(source) => {
-                let _ = fs::remove_file(temporary.as_std_path());
-                return Err(io_error(&temporary, source));
-            }
-        };
-        if written != bytes || hex_sha256(&written) != digest {
-            let _ = fs::remove_file(temporary.as_std_path());
-            return Err(ArchiveError::Integrity(
-                "origin-evidence write verification failed".to_owned(),
-            ));
-        }
-
-        match fs::hard_link(temporary.as_std_path(), destination.as_std_path()) {
-            Ok(()) => {
-                fs::remove_file(temporary.as_std_path())
-                    .map_err(|source| io_error(&temporary, source))?;
-            }
-            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-                fs::remove_file(temporary.as_std_path())
-                    .map_err(|source| io_error(&temporary, source))?;
-                let stored = read_regular_file(&destination)?;
-                if stored != bytes || hex_sha256(&stored) != digest {
-                    return Err(ArchiveError::Integrity(
-                        "origin-evidence object does not match its digest".to_owned(),
-                    ));
-                }
-            }
-            Err(source) => {
-                let _ = fs::remove_file(temporary.as_std_path());
-                return Err(io_error(&destination, source));
-            }
-        }
-        // Re-check immediately before fsync so a directory substitution during
-        // publication cannot redirect the durability barrier.
-        validate_evidence_directory(&self.paths.origin_evidence)?;
-        (self.sync_directory)(&self.paths.origin_evidence)?;
-        Ok(StoredOriginEvidence {
-            sha256: digest.clone(),
-        })
+        put_content_addressed(self.origin()?, &digest, bytes).map_err(|error| match error {
+            PutError::Mismatch => ArchiveError::Integrity(
+                "origin-evidence object does not match its digest".to_owned(),
+            ),
+            PutError::Storage { name, error } => storage(
+                &name.map_or_else(
+                    || self.paths.origin_evidence.clone(),
+                    |name| self.paths.origin_evidence.join(name),
+                ),
+                error,
+            ),
+        })?;
+        Ok(StoredOriginEvidence { sha256: digest })
     }
 
     /// Appends and fsyncs one message-scoped event batch and its commit marker.
@@ -330,42 +285,34 @@ impl Archive {
         message_id: &str,
         committed_at: &str,
     ) -> Result<(), ArchiveError> {
-        if events.is_empty()
-            || events
-                .iter()
-                .any(|event| event.source.message_id != message_id)
+        if events
+            .iter()
+            .any(|event| event.corpus_id != self.paths.corpus.as_str())
         {
             return Err(ArchiveError::Integrity(
-                "a batch must contain events for exactly one message".to_owned(),
+                "event corpus does not match archive".to_owned(),
             ));
         }
+        let admitted = self.rules.admit(
+            message_id,
+            events.iter().map(|event| BatchEntry {
+                event_id: Some(&event.event_id),
+                archive_seq: Some(event.archive_seq),
+                message_id: Some(&event.source.message_id),
+            }),
+        )?;
         let mut content = String::new();
-        let mut previous = self.sequence;
-        let mut batch_ids = HashSet::new();
         let has_origin_evidence = events.iter().any(|event| event.origin_evidence.is_some());
-        if has_origin_evidence {
-            validate_evidence_directory(&self.paths.origin_evidence)?;
-        }
+        let origin = if has_origin_evidence {
+            Some(self.origin()?)
+        } else {
+            None
+        };
         let mut origin_cache = HashMap::new();
         for event in events {
-            if event.corpus_id != self.corpus.as_str() {
-                return Err(ArchiveError::Integrity(
-                    "event corpus does not match archive".to_owned(),
-                ));
+            if let Some(origin) = origin {
+                validate_event_origin(origin, &self.paths, event, &mut origin_cache)?;
             }
-            if event.archive_seq <= previous {
-                return Err(ArchiveError::Integrity(
-                    "archive_seq must increase monotonically".to_owned(),
-                ));
-            }
-            if self.event_ids.contains(&event.event_id) || !batch_ids.insert(event.event_id.clone())
-            {
-                return Err(ArchiveError::Integrity("duplicate event_id".to_owned()));
-            }
-            if event.origin_evidence.is_some() {
-                validate_event_origin(&self.paths, event, &mut origin_cache)?;
-            }
-            previous = event.archive_seq;
             content.push_str(&compact(event)?);
             content.push('\n');
         }
@@ -378,130 +325,109 @@ impl Archive {
             committed_at,
         };
         let commit_line = compact(&commit)?;
-        if has_origin_evidence {
-            validate_evidence_directory(&self.paths.origin_evidence)?;
-            (self.sync_directory)(&self.paths.origin_evidence)?;
+        if let Some(origin) = origin {
+            origin
+                .sync_now()
+                .map_err(|error| storage(&self.paths.origin_evidence, error))?;
         }
         self.events
             .write_all(content.as_bytes())
             .and_then(|()| writeln!(self.events, "{commit_line}"))
             .and_then(|()| self.events.sync_all())
             .map_err(|source| io_error(&self.paths.events, source))?;
-        self.sequence = previous;
-        self.event_ids.extend(batch_ids);
+        self.rules.record(admitted);
         Ok(())
     }
 
     /// Atomically replaces and fsyncs the incremental checkpoint.
-    pub fn save_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), ArchiveError> {
-        if checkpoint.version != 2 || checkpoint.corpus_id != self.corpus.as_str() {
-            return Err(ArchiveError::Integrity(
-                "checkpoint corpus does not match archive".to_owned(),
-            ));
-        }
-        if checkpoint.streams.iter().any(|(stream_id, stream)| {
-            !is_nonzero_snowflake(stream_id)
-                || stream
-                    .after_message_id
-                    .as_deref()
-                    .is_some_and(|cursor| !is_nonzero_snowflake(cursor))
-        }) {
-            return Err(ArchiveError::Integrity(
-                "checkpoint stream identifiers must be nonzero Discord snowflakes".to_owned(),
-            ));
-        }
-        reject_symlink(&self.paths.checkpoint)?;
-        let temporary = self
-            .paths
-            .data_dir
-            .join(format!(".{}.checkpoint.tmp", self.corpus.as_str()));
-        reject_symlink(&temporary)?;
+    pub fn save_checkpoint(&mut self, checkpoint: &Checkpoint) -> Result<(), ArchiveError> {
+        checkpoint
+            .validate(self.paths.corpus.as_str(), None)
+            .map_err(|reason| ArchiveError::Integrity(reason.to_owned()))?;
+        let temporary_name = format!(".{}.checkpoint.tmp", self.paths.corpus.as_str());
+        let temporary = self.paths.data_dir.join(&temporary_name);
         let bytes = serde_json::to_vec(checkpoint)
             .map_err(|source| ArchiveError::Json { line: 0, source })?;
-        let mut options = OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut file = options
-            .open(temporary.as_std_path())
-            .map_err(|source| io_error(&temporary, source))?;
-        harden_file(&file, &temporary)?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|source| io_error(&temporary, source))?;
-        fs::rename(temporary.as_std_path(), self.paths.checkpoint.as_std_path())
-            .map_err(|source| io_error(&self.paths.checkpoint, source))?;
-        sync_directory(&self.paths.data_dir)
+        let file = open_fixed_temporary(&self.data, &temporary_name)
+            .map_err(|error| storage(&temporary, error))?;
+        self.data
+            .commit(
+                file,
+                &temporary_name,
+                file_name(&self.paths.checkpoint),
+                &bytes,
+            )
+            .map_err(|error| storage(&self.paths.checkpoint, error))
     }
 
-    /// Loads a checkpoint after verifying that it belongs to this corpus.
+    /// Loads a checkpoint after verifying that it belongs to this corpus and
+    /// root. The flag is true when the stored file is the legacy v1 shape, so
+    /// the migrated checkpoint has not been saved yet.
     pub fn load_checkpoint(
         &self,
         guild_id: &str,
         parent_channel_id: &str,
-    ) -> Result<Option<Checkpoint>, ArchiveError> {
-        reject_symlink(&self.paths.checkpoint)?;
-        let bytes = match fs::read(self.paths.checkpoint.as_std_path()) {
-            Ok(bytes) => bytes,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => return Err(io_error(&self.paths.checkpoint, source)),
+    ) -> Result<Option<(Checkpoint, bool)>, ArchiveError> {
+        let Some(bytes) = self.read_checkpoint()? else {
+            return Ok(None);
         };
-        parse_or_migrate_checkpoint(&bytes, self.corpus.as_str(), guild_id, parent_channel_id)
-            .map(Some)
-            .map_err(|error| ArchiveError::Integrity(error.to_string()))
+        parse_or_migrate_checkpoint(
+            &bytes,
+            self.paths.corpus.as_str(),
+            guild_id,
+            parent_channel_id,
+        )
+        .map(Some)
+        .map_err(|error| ArchiveError::Integrity(error.to_string()))
     }
 
-    /// Reports whether the durable checkpoint is the exact legacy v1 shape.
-    pub(crate) fn checkpoint_is_legacy(&self) -> Result<bool, ArchiveError> {
-        reject_symlink(&self.paths.checkpoint)?;
-        let bytes = match fs::read(self.paths.checkpoint.as_std_path()) {
-            Ok(bytes) => bytes,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(source) => return Err(io_error(&self.paths.checkpoint, source)),
-        };
-        let value: Value = serde_json::from_slice(&bytes)
-            .map_err(|source| ArchiveError::Json { line: 0, source })?;
-        let Some(object) = value.as_object() else {
-            return Ok(false);
-        };
-        let expected: BTreeSet<_> = ["after_message_id", "channel_id", "corpus_id", "updated_at"]
-            .into_iter()
-            .collect();
-        let actual: BTreeSet<_> = object.keys().map(String::as_str).collect();
-        Ok(actual == expected && object.values().all(Value::is_string))
+    fn read_checkpoint(&self) -> Result<Option<Vec<u8>>, ArchiveError> {
+        self.data
+            .read(
+                file_name(&self.paths.checkpoint),
+                Legacy::Tighten,
+                usize::MAX,
+            )
+            .map_err(|error| storage(&self.paths.checkpoint, error))
     }
 
     /// Reads the current committed snapshot while retaining the writer lock.
     pub fn read_committed(&self) -> Result<ReadResult, ArchiveError> {
-        read_committed_unlocked(&self.paths)
+        let read = parse_committed(&read_events(&self.data, &self.paths)?)?;
+        Ok(partition_origin_validation(
+            self.origin(),
+            &self.paths,
+            read,
+        ))
+    }
+
+    /// The pinned origin-evidence directory, once its path through the data
+    /// directory is confirmed to still be an owned 0700 directory.
+    fn origin(&self) -> Result<&PrivateDir, ArchiveError> {
+        self.data
+            .owned_child(ORIGIN_EVIDENCE)
+            .map_err(|error| storage(&self.paths.origin_evidence, error))?;
+        Ok(&self.origin)
     }
 }
 
-fn is_nonzero_snowflake(value: &str) -> bool {
-    value.parse::<u64>().is_ok_and(|value| value != 0)
+fn read_events(data: &PrivateDir, paths: &ArchivePaths) -> Result<Vec<u8>, ArchiveError> {
+    data.read(file_name(&paths.events), Legacy::Tighten, usize::MAX)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| storage(&paths.events, error))
 }
 
-fn read_committed_unlocked(paths: &ArchivePaths) -> Result<ReadResult, ArchiveError> {
-    let read = read_committed_structure_unlocked(paths)?;
-    Ok(partition_origin_validation(paths, read))
-}
-
-fn read_committed_structure_unlocked(paths: &ArchivePaths) -> Result<ReadResult, ArchiveError> {
-    let path = &paths.events;
-    reject_symlink(path)?;
-    let bytes = match fs::read(path.as_std_path()) {
-        Ok(bytes) => bytes,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(ReadResult {
-                events: Vec::new(),
-                quarantined_events: Vec::new(),
-                torn_or_uncommitted_tail: false,
-                last_sequence: 0,
-                committed_prefix: Vec::new(),
-            });
-        }
-        Err(source) => return Err(io_error(path, source)),
-    };
+fn parse_committed(bytes: &[u8]) -> Result<ReadResult, ArchiveError> {
+    if bytes.is_empty() {
+        return Ok(ReadResult {
+            events: Vec::new(),
+            quarantined_events: Vec::new(),
+            torn_or_uncommitted_tail: false,
+            last_sequence: 0,
+            committed_prefix: Vec::new(),
+            rules: BatchRules::default(),
+        });
+    }
     let final_line_lacks_newline = !bytes.is_empty() && !bytes.ends_with(b"\n");
     let mut torn_physical_tail = false;
     let physical_lines: Vec<_> = bytes.split(|byte| *byte == b'\n').collect();
@@ -551,6 +477,7 @@ fn read_committed_structure_unlocked(paths: &ArchivePaths) -> Result<ReadResult,
             torn_or_uncommitted_tail: torn_physical_tail,
             last_sequence: 0,
             committed_prefix: Vec::new(),
+            rules: BatchRules::default(),
         });
     }
     if raw_lines[0].1.get("event_kind").and_then(Value::as_str) != Some("format_header")
@@ -562,8 +489,7 @@ fn read_committed_structure_unlocked(paths: &ArchivePaths) -> Result<ReadResult,
     }
     let mut committed = Vec::new();
     let mut pending = Vec::new();
-    let mut ids = HashSet::new();
-    let mut last_sequence = 0;
+    let mut rules = BatchRules::default();
     let mut committed_line_count = 1;
     for (index, (text, value)) in raw_lines.iter().enumerate().skip(1) {
         if value.get("event_kind").and_then(Value::as_str) == Some("format_header") {
@@ -572,7 +498,8 @@ fn read_committed_structure_unlocked(paths: &ArchivePaths) -> Result<ReadResult,
             ));
         }
         if value.get("event_kind").and_then(Value::as_str) == Some("batch_commit") {
-            validate_batch(&pending, value, &mut ids, &mut last_sequence)?;
+            let admitted = validate_batch(&pending, value, &rules)?;
+            rules.record(admitted);
             for (_, value) in pending.drain(..) {
                 let event: Event = serde_json::from_value(value)
                     .map_err(|source| ArchiveError::Json { line: 0, source })?;
@@ -596,30 +523,36 @@ fn read_committed_structure_unlocked(paths: &ArchivePaths) -> Result<ReadResult,
         torn_or_uncommitted_tail: final_line_lacks_newline
             || torn_physical_tail
             || !pending.is_empty(),
-        last_sequence,
+        last_sequence: rules.last_seq,
         committed_prefix,
+        rules,
     })
 }
 
-fn partition_origin_validation(paths: &ArchivePaths, mut read: ReadResult) -> ReadResult {
+fn partition_origin_validation(
+    origin: Result<&PrivateDir, ArchiveError>,
+    paths: &ArchivePaths,
+    mut read: ReadResult,
+) -> ReadResult {
     let mut page_cache = HashMap::new();
     let mut verified = Vec::with_capacity(read.events.len());
-    let directory_error = validate_evidence_directory(&paths.origin_evidence)
-        .err()
-        .map(|error| error.to_string());
+    let (origin, directory_error) = match origin {
+        Ok(origin) => (Some(origin), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     for event in read.events.drain(..) {
         if event.origin_evidence.is_none() {
             verified.push(event);
             continue;
         }
-        if let Some(error) = &directory_error {
+        let Some(origin) = origin else {
             read.quarantined_events.push(QuarantinedEvent {
                 event,
-                origin_error: error.clone(),
+                origin_error: directory_error.clone().unwrap_or_default(),
             });
             continue;
-        }
-        match validate_event_origin(paths, &event, &mut page_cache) {
+        };
+        match validate_event_origin(origin, paths, &event, &mut page_cache) {
             Ok(()) => verified.push(event),
             Err(error) => read.quarantined_events.push(QuarantinedEvent {
                 event,
@@ -632,6 +565,7 @@ fn partition_origin_validation(paths: &ArchivePaths, mut read: ReadResult) -> Re
 }
 
 fn validate_event_origin(
+    origin_dir: &PrivateDir,
     paths: &ArchivePaths,
     event: &Event,
     page_cache: &mut HashMap<String, Value>,
@@ -665,7 +599,7 @@ fn validate_event_origin(
     }
     if !page_cache.contains_key(&origin.sha256) {
         let destination = paths.origin_evidence.join(&origin.sha256);
-        let bytes = read_regular_file(&destination)?;
+        let bytes = read_object(origin_dir, &destination)?;
         if hex_sha256(&bytes) != origin.sha256 {
             return Err(ArchiveError::Integrity(
                 "origin-evidence object does not match its digest".to_owned(),
@@ -690,45 +624,20 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn validate_evidence_directory(path: &Utf8Path) -> Result<(), ArchiveError> {
-    reject_symlink_ancestors(path)?;
-    reject_symlink(path)?;
-    let metadata = fs::metadata(path.as_std_path()).map_err(|source| io_error(path, source))?;
-    if !metadata.is_dir() {
-        return Err(ArchiveError::Integrity(format!(
-            "origin-evidence path `{path}` is not a directory"
-        )));
-    }
-    Ok(())
+/// Reads one origin-evidence object that must exist.
+fn read_object(origin: &PrivateDir, path: &Utf8Path) -> Result<Vec<u8>, ArchiveError> {
+    origin
+        .read(file_name(path), Legacy::Tighten, usize::MAX)
+        .map_err(|error| storage(path, error))?
+        .ok_or_else(|| io_error(path, io::ErrorKind::NotFound.into()))
 }
 
-fn read_regular_file(path: &Utf8Path) -> Result<Vec<u8>, ArchiveError> {
-    reject_symlink(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let mut file = options
-        .open(path.as_std_path())
-        .map_err(|source| io_error(path, source))?;
-    let metadata = file.metadata().map_err(|source| io_error(path, source))?;
-    if !metadata.file_type().is_file() {
-        return Err(ArchiveError::Integrity(format!(
-            "origin-evidence object `{path}` is not a regular file"
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|source| io_error(path, source))?;
-    Ok(bytes)
-}
-
+/// Checks one committed batch's framing and admits its events under `rules`.
 fn validate_batch(
     pending: &[(String, Value)],
     commit: &Value,
-    ids: &mut HashSet<String>,
-    last: &mut u64,
-) -> Result<(), ArchiveError> {
+    rules: &BatchRules,
+) -> Result<Admitted, ArchiveError> {
     let message_id = commit
         .get("message_id")
         .and_then(Value::as_str)
@@ -747,109 +656,207 @@ fn validate_batch(
     {
         return Err(ArchiveError::Integrity("batch SHA-256 mismatch".to_owned()));
     }
-    for (_, event) in pending {
-        if event.pointer("/source/message_id").and_then(Value::as_str) != Some(message_id) {
-            return Err(ArchiveError::Integrity(
-                "batch contains another message".to_owned(),
-            ));
-        }
-        let id = event
-            .get("event_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ArchiveError::Integrity("event lacks event_id".to_owned()))?;
-        if !ids.insert(id.to_owned()) {
-            return Err(ArchiveError::Integrity("duplicate event_id".to_owned()));
-        }
-        let sequence = event
-            .get("archive_seq")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| ArchiveError::Integrity("event lacks archive_seq".to_owned()))?;
-        if sequence <= *last {
-            return Err(ArchiveError::Integrity(
-                "non-monotonic archive_seq".to_owned(),
-            ));
-        }
-        *last = sequence;
-    }
-    Ok(())
+    rules.admit(
+        message_id,
+        pending.iter().map(|(_, event)| BatchEntry {
+            event_id: event.get("event_id").and_then(Value::as_str),
+            archive_seq: event.get("archive_seq").and_then(Value::as_u64),
+            message_id: event.pointer("/source/message_id").and_then(Value::as_str),
+        }),
+    )
 }
 
-fn recover_committed_prefix(paths: &ArchivePaths, prefix: &[u8]) -> Result<(), ArchiveError> {
-    let backup = paths
-        .events
-        .with_extension(format!("pre-repair-{}.bak", uuid::Uuid::new_v4().simple()));
-    fs::copy(paths.events.as_std_path(), backup.as_std_path())
-        .map_err(|source| io_error(&backup, source))?;
-    let backup_file =
-        File::open(backup.as_std_path()).map_err(|source| io_error(&backup, source))?;
-    harden_file(&backup_file, &backup)?;
-    backup_file
-        .sync_all()
-        .map_err(|source| io_error(&backup, source))?;
-    sync_directory(&paths.data_dir)?;
-    let temporary = paths.events.with_extension("repair");
-    reject_symlink(&temporary)?;
-    let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut file = options
-        .open(temporary.as_std_path())
-        .map_err(|source| io_error(&temporary, source))?;
-    harden_file(&file, &temporary)?;
-    file.write_all(prefix)
-        .map_err(|source| io_error(&temporary, source))?;
-    file.sync_all()
-        .map_err(|source| io_error(&temporary, source))?;
-    fs::rename(temporary.as_std_path(), paths.events.as_std_path())
-        .map_err(|source| io_error(&paths.events, source))?;
-    sync_directory(&paths.data_dir)
+/// The identity fields of one event that the batch rules read.
+struct BatchEntry<'a> {
+    event_id: Option<&'a str>,
+    archive_seq: Option<u64>,
+    message_id: Option<&'a str>,
 }
 
-fn create_hardened_dir(path: &Utf8Path) -> Result<(), ArchiveError> {
-    reject_symlink_ancestors(path)?;
-    reject_symlink(path)?;
-    fs::create_dir_all(path.as_std_path()).map_err(|source| io_error(path, source))?;
-    reject_symlink(path)?;
-    #[cfg(unix)]
-    fs::set_permissions(path.as_std_path(), fs::Permissions::from_mode(0o700))
-        .map_err(|source| io_error(path, source))?;
-    Ok(())
+/// The rules every committed batch keeps, for the writer and the reader alike:
+/// a batch holds at least one event, all for its commit's message; each
+/// `archive_seq` is above the one before; and each `event_id` is new.
+#[derive(Debug, Default)]
+struct BatchRules {
+    ids: HashSet<String>,
+    last_seq: u64,
 }
-fn reject_symlink_ancestors(path: &Utf8Path) -> Result<(), ArchiveError> {
-    for ancestor in path.ancestors().skip(1) {
-        match fs::symlink_metadata(ancestor.as_std_path()) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(ArchiveError::UnsafePath(ancestor.to_owned()));
+
+/// A batch that passed [`BatchRules::admit`], to be recorded once it commits.
+struct Admitted {
+    ids: Vec<String>,
+    last_seq: u64,
+}
+
+impl BatchRules {
+    fn admit<'a>(
+        &self,
+        message_id: &str,
+        batch: impl IntoIterator<Item = BatchEntry<'a>>,
+    ) -> Result<Admitted, ArchiveError> {
+        let mut admitted = Admitted {
+            ids: Vec::new(),
+            last_seq: self.last_seq,
+        };
+        let mut batch_ids = HashSet::new();
+        for entry in batch {
+            if entry.message_id != Some(message_id) {
+                return Err(ArchiveError::Integrity(
+                    "a batch must contain events for exactly one message".to_owned(),
+                ));
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(io_error(ancestor, source)),
+            let event_id = entry
+                .event_id
+                .ok_or_else(|| ArchiveError::Integrity("event lacks event_id".to_owned()))?;
+            let archive_seq = entry
+                .archive_seq
+                .ok_or_else(|| ArchiveError::Integrity("event lacks archive_seq".to_owned()))?;
+            if archive_seq <= admitted.last_seq {
+                return Err(ArchiveError::Integrity(
+                    "archive_seq must increase monotonically".to_owned(),
+                ));
+            }
+            if self.ids.contains(event_id) || !batch_ids.insert(event_id) {
+                return Err(ArchiveError::Integrity("duplicate event_id".to_owned()));
+            }
+            admitted.ids.push(event_id.to_owned());
+            admitted.last_seq = archive_seq;
+        }
+        if admitted.ids.is_empty() {
+            return Err(ArchiveError::Integrity(
+                "a batch must contain events for exactly one message".to_owned(),
+            ));
+        }
+        Ok(admitted)
+    }
+
+    fn record(&mut self, admitted: Admitted) {
+        self.ids.extend(admitted.ids);
+        self.last_seq = admitted.last_seq;
+    }
+}
+
+/// Why [`put_content_addressed`] failed.
+#[derive(Debug)]
+pub(crate) enum PutError {
+    /// The stored or written object does not hold the given bytes.
+    Mismatch,
+    /// Storage failed for the named entry, or for the directory itself.
+    Storage {
+        name: Option<String>,
+        error: StorageError,
+    },
+}
+
+/// Stores `bytes` as the object `name` of the content-addressed directory
+/// `store`, where `name` begins with the SHA-256 of `bytes`. An existing object
+/// must be a private regular file holding exactly `bytes`; it is verified and
+/// never replaced. A new object is written to a fresh temporary, synced, read
+/// back, verified and published by hard link. The directory is synced last.
+pub(crate) fn put_content_addressed(
+    store: &PrivateDir,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), PutError> {
+    let at = |name: &str| {
+        let name = name.to_owned();
+        move |error: StorageError| PutError::Storage {
+            name: Some(name),
+            error,
+        }
+    };
+    let verify = |stored: Option<Vec<u8>>| match stored {
+        Some(stored) if stored == bytes => Ok(()),
+        _ => Err(PutError::Mismatch),
+    };
+    let existing = store
+        .read(name, Legacy::Tighten, usize::MAX)
+        .map_err(at(name))?;
+    if existing.is_some() {
+        verify(existing)?;
+    } else {
+        let temporary = format!(".put-{}", uuid::Uuid::new_v4().simple());
+        let published = store
+            .create_new(&temporary)
+            .and_then(|mut file| Ok(file.write_all(bytes).and_then(|()| file.sync_all())?))
+            .map_err(at(&temporary))
+            .and_then(|()| {
+                verify(
+                    store
+                        .read(&temporary, Legacy::Refuse, usize::MAX)
+                        .map_err(at(&temporary))?,
+                )
+            })
+            .and_then(|()| store.link(&temporary, name).map_err(at(name)));
+        let _ = store.unlink(&temporary);
+        if !published? {
+            verify(
+                store
+                    .read(name, Legacy::Tighten, usize::MAX)
+                    .map_err(at(name))?,
+            )?;
         }
     }
-    Ok(())
+    store
+        .sync_now()
+        .map_err(|error| PutError::Storage { name: None, error })
 }
-fn harden_file(file: &File, path: &Utf8Path) -> Result<(), ArchiveError> {
+
+/// Atomically replaces the events file with its committed prefix, dropping
+/// the uncommitted tail that the run which wrote it will refetch.
+fn recover_committed_prefix(
+    data: &mut PrivateDir,
+    paths: &ArchivePaths,
+    prefix: &[u8],
+) -> Result<(), ArchiveError> {
+    let temporary = paths.events.with_extension("repair");
+    let file = open_fixed_temporary(data, file_name(&temporary))
+        .map_err(|error| storage(&temporary, error))?;
+    data.commit(
+        file,
+        file_name(&temporary),
+        file_name(&paths.events),
+        prefix,
+    )
+    .map_err(|error| storage(&paths.events, error))
+}
+
+/// Opens the store's data directory as an owned 0700 child of its parent,
+/// creating missing ancestors at 0700.
+fn open_data_dir(path: &Utf8Path) -> Result<PrivateDir, ArchiveError> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(ArchiveError::UnsafePath(path.to_owned()));
+    };
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|source| io_error(path, source))?;
-    Ok(())
+    builder.mode(0o700);
+    builder
+        .create(parent.as_std_path())
+        .map_err(|source| io_error(parent, source))?;
+    PrivateDir::open(parent.as_std_path())
+        .and_then(|parent| parent.owned_child(name))
+        .map_err(|error| storage(path, error))
 }
-fn reject_symlink(path: &Utf8Path) -> Result<(), ArchiveError> {
-    match fs::symlink_metadata(path.as_std_path()) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err(ArchiveError::UnsafePath(path.to_owned()))
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(io_error(path, source)),
+
+/// Opens a reused fixed-name temporary, checking it before truncating it.
+fn open_fixed_temporary(data: &PrivateDir, name: &str) -> Result<File, StorageError> {
+    let file = data.open_file(name, libc::O_WRONLY | libc::O_CREAT, Legacy::Tighten)?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
+fn file_name(path: &Utf8Path) -> &str {
+    path.file_name().unwrap_or_default()
+}
+
+fn storage(path: &Utf8Path, error: StorageError) -> ArchiveError {
+    match error.kind {
+        StorageErrorKind::UnsafeLayout => ArchiveError::UnsafePath(path.to_owned()),
+        _ => io_error(path, error.into_io()),
     }
 }
-fn sync_directory(path: &Utf8Path) -> Result<(), ArchiveError> {
-    File::open(path.as_std_path())
-        .and_then(|file| file.sync_all())
-        .map_err(|source| io_error(path, source))
-}
+
 fn io_error(path: &Utf8Path, source: io::Error) -> ArchiveError {
     ArchiveError::Io {
         path: path.to_owned(),
@@ -866,11 +873,15 @@ pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gaie::{
-        EventKind, Ingest, Lineage, MessageContext, Payload, Relations, Source,
-        service::{MessageOriginEvidence, message_batch_with_origin},
+    use crate::{
+        gaie::{
+            EventKind, Ingest, Lineage, MessageContext, Payload, Relations, Source,
+            service::{MessageOriginEvidence, message_batch_with_origin},
+        },
+        private_dir::PersistFailure,
     };
     use proptest::prelude::*;
+    use std::fs::{self, OpenOptions};
 
     fn fixture_event(sequence: u64) -> Event {
         Event {
@@ -949,11 +960,18 @@ mod tests {
         event
     }
 
-    fn injected_sync_failure(path: &Utf8Path) -> Result<(), ArchiveError> {
-        Err(io_error(
-            path,
-            io::Error::other("injected directory sync failure"),
-        ))
+    /// A data directory must be exactly 0700, and a plain temporary directory
+    /// follows the umask.
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    fn reopen(paths: &ArchivePaths) -> Archive {
+        Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap()
     }
 
     #[test]
@@ -976,13 +994,12 @@ mod tests {
 
     #[test]
     fn test_reader_ignores_uncommitted_and_torn_tail() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
             archive
                 .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
                 .unwrap();
@@ -994,7 +1011,7 @@ mod tests {
             .unwrap();
         file.write_all(b"{\"archive_seq\":2").unwrap();
         drop(file);
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert_eq!(read.events.len(), 1);
         assert!(!read.torn_or_uncommitted_tail);
@@ -1002,26 +1019,15 @@ mod tests {
             fs::read(archive.paths.events.as_std_path()).unwrap(),
             committed_prefix
         );
-        assert!(
-            fs::read_dir(archive.paths.data_dir.as_std_path())
-                .unwrap()
-                .any(|entry| {
-                    entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .contains("pre-repair-")
-                })
-        );
     }
 
     #[test]
     fn test_checkpoint_round_trip_is_idempotent() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let checkpoint = Checkpoint {
             version: 2,
             corpus_id: "fixture".into(),
@@ -1037,16 +1043,19 @@ mod tests {
         };
         archive.save_checkpoint(&checkpoint).unwrap();
         archive.save_checkpoint(&checkpoint).unwrap();
-        assert_eq!(archive.load_checkpoint("1", "2").unwrap(), Some(checkpoint));
+        assert_eq!(
+            archive.load_checkpoint("1", "2").unwrap(),
+            Some((checkpoint, false))
+        );
     }
 
     #[test]
     fn test_origin_evidence_store_preserves_exact_bytes_and_reuses_verified_object() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[ { "z":null, "a": 1 } ]"#;
 
         let first = archive.store_origin_evidence(bytes).unwrap();
@@ -1065,17 +1074,17 @@ mod tests {
 
     #[test]
     fn test_origin_evidence_sync_failure_blocks_fast_path_and_append_until_retry() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
         let event = fixture_event_with_evidence(1, &stored, &page, "/0");
 
-        archive.sync_directory = injected_sync_failure;
+        archive.origin.failure = Some(PersistFailure::AfterRename);
         assert!(matches!(
             archive.store_origin_evidence(bytes),
             Err(ArchiveError::Io { .. })
@@ -1086,7 +1095,7 @@ mod tests {
         ));
         assert!(archive.read_committed().unwrap().events.is_empty());
 
-        archive.sync_directory = sync_directory;
+        archive.origin.failure = None;
         assert_eq!(archive.store_origin_evidence(bytes).unwrap(), stored);
         archive
             .append_batch(&[event], "3", "2026-01-01T00:00:00Z")
@@ -1096,11 +1105,11 @@ mod tests {
 
     #[test]
     fn test_append_rejects_fabricated_origin_reference() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1116,11 +1125,11 @@ mod tests {
 
     #[test]
     fn test_origin_validation_does_not_pin_collector_version() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1140,11 +1149,11 @@ mod tests {
 
     #[test]
     fn test_origin_validation_dispatches_by_recorded_adapter_version() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1160,11 +1169,11 @@ mod tests {
 
     #[test]
     fn test_read_quarantines_unsupported_adapter_version() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1195,7 +1204,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert!(read.events.is_empty());
         assert_eq!(read.quarantined_events.len(), 1);
@@ -1207,11 +1216,11 @@ mod tests {
 
     #[test]
     fn test_origin_validation_accepts_embedded_thread_on_thread_target() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","channel_id":"2","guild_id":"1","content":"hello","thread":{"id":"2"}}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1245,11 +1254,11 @@ mod tests {
 
     #[test]
     fn test_append_rejects_mutated_message_projection_fields() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello","author":{"id":"4"},"timestamp":"2026-01-01T00:00:00Z","edited_timestamp":null,"attachments":[{"id":"8","filename":"proof.txt","content_type":"text/plain","size":5,"url":"https://cdn.discordapp.com/proof.txt"}],"message_reference":{"message_id":"2"}}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1272,11 +1281,11 @@ mod tests {
 
     #[test]
     fn test_append_rejects_mutated_reaction_key_and_count() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","attachments":[],"reactions":[{"emoji":{"id":"7","name":"spark"},"count":4,"count_details":{"normal":3,"burst":1}}]}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1318,11 +1327,11 @@ mod tests {
 
     #[test]
     fn test_append_authenticates_response_supplied_channel_and_guild_context() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","channel_id":"2","guild_id":"1","attachments":[],"reactions":[{"emoji":{"id":"7","name":"spark"},"count":1}]}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1363,11 +1372,11 @@ mod tests {
 
     #[test]
     fn test_read_quarantines_origin_selector_not_matching_event_source() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"},{"id":"4","content":"other"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1398,7 +1407,7 @@ mod tests {
         )
         .unwrap();
 
-        let read = read_committed_unlocked(&paths).unwrap();
+        let read = reopen(&paths).read_committed().unwrap();
         assert!(read.events.is_empty());
         assert_eq!(read.quarantined_events.len(), 1);
         assert!(
@@ -1410,11 +1419,11 @@ mod tests {
 
     #[test]
     fn test_read_quarantines_forged_response_supplied_channel_projection() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","channel_id":"2","guild_id":"1","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1445,7 +1454,7 @@ mod tests {
         )
         .unwrap();
 
-        let read = read_committed_unlocked(&paths).unwrap();
+        let read = reopen(&paths).read_committed().unwrap();
         assert!(read.events.is_empty());
         assert_eq!(read.quarantined_events.len(), 1);
         assert!(
@@ -1462,13 +1471,12 @@ mod tests {
 
         for during_read in [false, true] {
             for substitute_ancestor in [false, true] {
-                let temp = tempfile::tempdir().unwrap();
+                let temp = private_tempdir();
                 let temp_root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
                 let root = temp_root.join("archive");
                 let corpus = CorpusId::parse("fixture").unwrap();
                 let paths = ArchivePaths::new(root.clone(), &corpus).unwrap();
-                let mut archive =
-                    Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+                let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
                 let bytes = br#"[{"id":"3","content":"hello"}]"#;
                 let page: Value = serde_json::from_slice(bytes).unwrap();
                 let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1492,9 +1500,31 @@ mod tests {
                 fs::rename(target.as_std_path(), moved.as_std_path()).unwrap();
                 symlink(moved.as_std_path(), target.as_std_path()).unwrap();
 
-                if during_read {
+                if substitute_ancestor {
+                    // The open archive is pinned to the directory it opened, so
+                    // a substituted path cannot redirect it.
+                    if during_read {
+                        let read = archive.read_committed().unwrap();
+                        assert_eq!(read.events.len(), 1);
+                        assert!(read.quarantined_events.is_empty());
+                    } else {
+                        archive
+                            .append_batch(&[event], "3", "2026-01-01T00:00:00Z")
+                            .unwrap();
+                        let moved_events = moved.join("fixture.ndjson");
+                        assert!(
+                            fs::read_to_string(moved_events.as_std_path())
+                                .unwrap()
+                                .contains("batch_commit")
+                        );
+                    }
                     drop(archive);
-                    let read = read_committed_unlocked(&paths).unwrap();
+                    assert!(matches!(
+                        Archive::open(paths, "2026-01-01T00:00:00Z"),
+                        Err(ArchiveError::UnsafePath(_))
+                    ));
+                } else if during_read {
+                    let read = archive.read_committed().unwrap();
                     assert!(read.events.is_empty());
                     assert_eq!(read.quarantined_events.len(), 1);
                     assert!(
@@ -1514,11 +1544,11 @@ mod tests {
 
     #[test]
     fn test_origin_evidence_corruption_fails_before_event_append() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3"}]"#;
         let digest = hex_sha256(bytes);
         fs::write(
@@ -1536,12 +1566,11 @@ mod tests {
 
     #[test]
     fn test_structural_tail_recovers_before_committed_origin_validation() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive =
-            Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let bytes = br#"[{"id":"3","content":"hello"}]"#;
         let page: Value = serde_json::from_slice(bytes).unwrap();
         let stored = archive.store_origin_evidence(bytes).unwrap();
@@ -1564,7 +1593,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = Archive::open(paths.clone(), corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert!(read.events.is_empty());
         assert_eq!(read.quarantined_events.len(), 1);
@@ -1573,12 +1602,11 @@ mod tests {
 
     #[test]
     fn test_corrupt_origin_quarantines_only_the_affected_event() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive =
-            Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
         let good_bytes = br#"[{"id":"3","content":"good"}]"#;
         let bad_bytes = br#"[{"id":"4","content":"damaged"}]"#;
         let good_page: Value = serde_json::from_slice(good_bytes).unwrap();
@@ -1600,7 +1628,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let read = archive.read_committed().unwrap();
         assert_eq!(read.events.len(), 1);
         assert_eq!(read.events[0].source.message_id, "3");
@@ -1619,11 +1647,11 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         for link_destination in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_tempdir();
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("fixture").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let bytes = br#"[{"id":"3"}]"#;
             let outside = archive.paths.data_dir.join("outside");
             fs::write(outside.as_std_path(), b"outside").unwrap();
@@ -1654,11 +1682,11 @@ mod tests {
 
     #[test]
     fn test_checkpoint_save_rejects_invalid_stream_snowflakes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         for streams in [
             BTreeMap::from([(
                 "0".into(),
@@ -1689,18 +1717,19 @@ mod tests {
 
     #[test]
     fn test_checkpoint_exact_v1_fixture_migrates_and_saves_exact_v2_shape() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         fs::write(
             archive.paths.checkpoint.as_std_path(),
             br#"{"corpus_id":"fixture","channel_id":"2","after_message_id":"3","updated_at":"2026-01-01T00:00:00Z"}"#,
         )
         .unwrap();
 
-        let migrated = archive.load_checkpoint("1", "2").unwrap().unwrap();
+        let (migrated, from_v1) = archive.load_checkpoint("1", "2").unwrap().unwrap();
+        assert!(from_v1);
         assert_eq!(
             serde_json::to_value(&migrated).unwrap(),
             serde_json::json!({
@@ -1723,7 +1752,7 @@ mod tests {
     #[test]
     fn test_archive_rejects_symlink_data_directory() {
         use std::os::unix::fs::symlink;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let target = temp.path().join("target");
         fs::create_dir(&target).unwrap();
         let link = temp.path().join("link");
@@ -1732,7 +1761,7 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         assert!(matches!(
-            Archive::open(paths, corpus, "2026-01-01T00:00:00Z"),
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
             Err(ArchiveError::UnsafePath(_))
         ));
     }
@@ -1741,7 +1770,7 @@ mod tests {
     #[test]
     fn test_archive_rejects_symlink_ancestor() {
         use std::os::unix::fs::symlink;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let target = temp.path().join("target");
         fs::create_dir(&target).unwrap();
         let link = temp.path().join("link");
@@ -1750,18 +1779,18 @@ mod tests {
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         assert!(matches!(
-            Archive::open(paths, corpus, "2026-01-01T00:00:00Z"),
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
             Err(ArchiveError::UnsafePath(_))
         ));
     }
 
     #[test]
     fn test_writer_rejects_duplicate_event_ids_within_and_across_batches() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         let first = fixture_event(1);
         archive
             .append_batch(std::slice::from_ref(&first), "3", "2026-01-01T00:00:00Z")
@@ -1784,13 +1813,13 @@ mod tests {
 
     #[test]
     fn test_gaie_archive_recovers_header_only_missing_terminal_newline() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root.clone(), &corpus).unwrap();
         fs::write(root.join("fixture.ndjson").as_std_path(),
             br#"{"event_kind":"format_header","format_version":"2","created_at":"2026-01-01T00:00:00Z"}"#).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         assert!(
             fs::read(archive.paths.events.as_std_path())
                 .unwrap()
@@ -1800,13 +1829,12 @@ mod tests {
 
     #[test]
     fn test_gaie_archive_recovers_committed_final_json_missing_terminal_newline() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
             archive
                 .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
                 .unwrap();
@@ -1818,7 +1846,7 @@ mod tests {
             .unwrap();
         file.set_len(expected.len() as u64 - 1).unwrap();
         drop(file);
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(
             fs::read(archive.paths.events.as_std_path()).unwrap(),
             expected
@@ -1826,14 +1854,40 @@ mod tests {
     }
 
     #[test]
+    fn test_gaie_archive_empty_committed_batch_fails_closed() {
+        let temp = private_tempdir();
+        let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let corpus = CorpusId::parse("fixture").unwrap();
+        let paths = ArchivePaths::new(root, &corpus).unwrap();
+        drop(Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap());
+        let empty_commit = serde_json::json!({
+            "event_kind": "batch_commit",
+            "message_id": "3",
+            "event_count": 0,
+            "batch_sha256": format!("{:x}", Sha256::digest(b"")),
+            "committed_at": "2026-01-01T00:00:00Z",
+        });
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(paths.events.as_std_path())
+            .unwrap();
+        writeln!(file, "{empty_commit}").unwrap();
+        drop(file);
+
+        assert!(matches!(
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
+            Err(ArchiveError::Integrity(_))
+        ));
+    }
+
+    #[test]
     fn test_gaie_archive_interior_corruption_fails_closed() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
             archive
                 .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
                 .unwrap();
@@ -1851,18 +1905,18 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            Archive::open(paths, corpus, "2026-01-01T00:00:00Z"),
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
             Err(ArchiveError::Json { line: 2, .. })
         ));
     }
 
     #[test]
     fn test_gaie_archive_commit_survives_checkpoint_failure() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         archive
             .append_batch(&[fixture_event(1)], "3", "2026-01-01T00:00:00Z")
             .unwrap();
@@ -1886,12 +1940,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_archive_refuses_precreated_shared_data_directory_without_chmod() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = private_tempdir();
+        let root = Utf8PathBuf::from_path_buf(temp.path().join("shared")).unwrap();
+        fs::create_dir(root.as_std_path()).unwrap();
+        fs::set_permissions(root.as_std_path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let corpus = CorpusId::parse("fixture").unwrap();
+        let paths = ArchivePaths::new(root.clone(), &corpus).unwrap();
+        assert!(matches!(
+            Archive::open(paths, "2026-01-01T00:00:00Z"),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        assert_eq!(
+            fs::metadata(root.as_std_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_dir(root.as_std_path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_archive_artifacts_use_private_modes() {
-        let temp = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = private_tempdir();
         let root = Utf8PathBuf::from_path_buf(temp.path().join("private")).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(root, &corpus).unwrap();
-        let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(
             fs::metadata(archive.paths.data_dir.as_std_path())
                 .unwrap()
@@ -1929,11 +2009,11 @@ mod tests {
             message_id in "[1-9][0-9]{0,8}",
             contents in prop::collection::vec("[a-zA-Z0-9 ]{0,24}", 1..6),
         ) {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_tempdir();
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let events: Vec<_> = contents.iter().enumerate().map(|(index, content)| {
                 let mut event = fixture_event(index as u64 + 1);
                 event.corpus_id = "property".to_owned();
@@ -1956,11 +2036,11 @@ mod tests {
 
         #[test]
         fn prop_gaie_archive_rejects_archive_duplicate_id(previous in 1_u64..1000) {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_tempdir();
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let mut first = fixture_event(previous);
             first.corpus_id = "property".to_owned();
             archive.append_batch(std::slice::from_ref(&first), "3", "2026-01-01T00:00:00Z").unwrap();
@@ -1976,11 +2056,11 @@ mod tests {
         fn prop_gaie_archive_rejects_nonmonotonic_sequence(
             (previous, next) in (1_u64..1000).prop_flat_map(|previous| (Just(previous), 0..=previous)),
         ) {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_tempdir();
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
-            let mut archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             let mut first = fixture_event(previous);
             first.corpus_id = "property".to_owned();
             first.event_id = "fresh-previous-id".to_owned();
@@ -1997,12 +2077,12 @@ mod tests {
         fn prop_gaie_archive_arbitrary_torn_tail_preserves_committed_prefix(
             tail in prop::collection::vec(any::<u8>().prop_filter("no physical newline", |byte| *byte != b'\n'), 0..64),
         ) {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_tempdir();
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
             {
-                let mut archive = Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+                let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
                 let mut event = fixture_event(1);
                 event.corpus_id = "property".to_owned();
                 archive.append_batch(&[event], "3", "2026-01-01T00:00:00Z").unwrap();
@@ -2012,7 +2092,7 @@ mod tests {
             file.write_all(b"{broken:").unwrap();
             file.write_all(&tail).unwrap();
             drop(file);
-            let archive = Archive::open(paths, corpus, "2026-01-01T00:00:00Z").unwrap();
+            let archive = Archive::open(paths, "2026-01-01T00:00:00Z").unwrap();
             prop_assert_eq!(archive.read_committed().unwrap().events.len(), 1);
             prop_assert_eq!(fs::read(archive.paths.events.as_std_path()).unwrap(), prefix);
         }
@@ -2021,12 +2101,12 @@ mod tests {
         fn prop_gaie_archive_arbitrary_interior_line_prefix_mutation_fails_closed(
             replacement in any::<u8>().prop_filter("not a valid object opener or newline", |byte| !matches!(*byte, b'{' | b'\n')),
         ) {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_tempdir();
             let root = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
             let corpus = CorpusId::parse("property").unwrap();
             let paths = ArchivePaths::new(root, &corpus).unwrap();
             {
-                let mut archive = Archive::open(paths.clone(), corpus.clone(), "2026-01-01T00:00:00Z").unwrap();
+                let mut archive = Archive::open(paths.clone(), "2026-01-01T00:00:00Z").unwrap();
                 let mut event = fixture_event(1);
                 event.corpus_id = "property".to_owned();
                 archive.append_batch(&[event], "3", "2026-01-01T00:00:00Z").unwrap();
@@ -2035,7 +2115,7 @@ mod tests {
             let event_start = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
             bytes[event_start] = replacement;
             fs::write(paths.events.as_std_path(), bytes).unwrap();
-            prop_assert!(Archive::open(paths, corpus, "2026-01-01T00:00:00Z").is_err());
+            prop_assert!(Archive::open(paths, "2026-01-01T00:00:00Z").is_err());
         }
     }
 

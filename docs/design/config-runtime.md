@@ -70,8 +70,8 @@ Syscall-level mechanism, recorded verbatim:
 
 ### Implementation notes (commit 5)
 
-Implemented in `src/config.rs` (`promote_lkg_from`, `quarantine_canonical`,
-`restore_from_lkg`, `persist_canonical`; wired through
+Implemented in `src/config.rs` (`replace_secret`, `promote_lkg_or_warn`,
+`quarantine_canonical`, `restore_from_lkg`, `persist_canonical`; wired through
 `ConfigRuntime::{reload, startup_load, mutate}`).
 
 - Rust's `std::fs::hard_link` and `std::fs::rename` ARE `linkat` /
@@ -91,7 +91,7 @@ Implemented in `src/config.rs` (`promote_lkg_from`, `quarantine_canonical`,
   with group/other access stripped (0600 when no canonical exists) before
   any bytes are written and before the rename exposes it.
 - **RESOLVED 2026-08-28: owner chose byte-copy LKG (robustness);
-  quarantine remains same-inode.** `promote_lkg_from` receives the bytes and
+  quarantine remains same-inode.** `promote_lkg_or_warn` receives the bytes and
   permission mode captured from the same opened canonical handle during
   validation, writes them to an exclusively created temp sibling, fsyncs the
   temp, renames it over `config.toml.lkg`, and fsyncs the parent directory.

@@ -3,7 +3,8 @@
 //! The bridge deliberately records provenance, not message content or a truth
 //! claim. It is disabled unless a Vaelii server URL is configured.
 
-use reqwest::{StatusCode, Url, redirect::Policy};
+use crate::http_bounds::bounded_client_builder;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use std::time::Duration;
 use thiserror::Error;
@@ -35,10 +36,12 @@ impl Default for VaeliiConfig {
 }
 
 impl VaeliiConfig {
-    pub fn is_enabled(&self) -> bool {
+    /// The trimmed server URL, or `None` when the bridge is disabled.
+    pub fn enabled_url(&self) -> Option<&str> {
         self.server_url
             .as_deref()
-            .is_some_and(|url| !url.trim().is_empty())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
     }
 }
 
@@ -107,22 +110,14 @@ impl Atom {
 
 /// Record the six provenance-only sentexes for an explicit `get_message`.
 ///
-/// Returns `Ok(None)` when no Vaelii URL is configured. The caller controls
-/// whether and how a configured-write failure is surfaced to the MCP client.
+/// `server_url` is [`VaeliiConfig::enabled_url`]. The caller controls whether
+/// and how a write failure is surfaced to the MCP client.
 pub async fn write_get_message_receipt(
     config: &VaeliiConfig,
+    server_url: &str,
     message_id: u64,
     construct_id: &str,
-) -> Result<Option<GetMessageReceipt>, VaeliiError> {
-    let Some(server_url) = config
-        .server_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-    else {
-        return Ok(None);
-    };
-
+) -> Result<GetMessageReceipt, VaeliiError> {
     let actor_term = config.actor_term.as_deref().unwrap_or(construct_id);
     validate_symbol("actor_term", actor_term)?;
     let endpoint = operation_endpoint(server_url)?;
@@ -134,11 +129,7 @@ pub async fn write_get_message_receipt(
     validate_naked_term_invariant(&sentexes)?;
     let body = edit_body(&sentexes);
 
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .redirect(Policy::none())
-        .timeout(Duration::from_millis(config.timeout_ms.max(1)))
-        .build()?;
+    let client = bounded_client_builder(Duration::from_millis(config.timeout_ms.max(1))).build()?;
     let mut request = client
         .post(endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/edn")
@@ -153,7 +144,7 @@ pub async fn write_get_message_receipt(
         return Err(VaeliiError::Http(response.status()));
     }
 
-    Ok(Some(receipt))
+    Ok(receipt)
 }
 
 fn get_message_sentexes(
@@ -425,26 +416,32 @@ mod tests {
         assert!(validate_symbol("actor_term", "not a symbol").is_err());
     }
 
-    #[tokio::test]
-    async fn no_configured_url_means_no_receipt_write() {
-        let result = write_get_message_receipt(&VaeliiConfig::default(), 42, "Nyx")
-            .await
-            .unwrap();
-        assert_eq!(result, None);
+    #[test]
+    fn no_configured_url_means_no_receipt_write() {
+        assert_eq!(VaeliiConfig::default().enabled_url(), None);
+        let blank = VaeliiConfig {
+            server_url: Some("  ".to_owned()),
+            ..VaeliiConfig::default()
+        };
+        assert_eq!(blank.enabled_url(), None);
+        let padded = VaeliiConfig {
+            server_url: Some(" http://vaelii.example ".to_owned()),
+            ..VaeliiConfig::default()
+        };
+        assert_eq!(padded.enabled_url(), Some("http://vaelii.example"));
     }
 
     #[tokio::test]
     async fn configured_writer_posts_exact_atomic_batch_to_operation_endpoint() {
         let (server_url, captured, server) = one_shot_server("200 OK").await;
         let config = VaeliiConfig {
-            server_url: Some(server_url),
+            server_url: Some(server_url.clone()),
             actor_term: Some("Nyx".to_owned()),
             ..VaeliiConfig::default()
         };
 
-        let receipt = write_get_message_receipt(&config, 42, "ignored")
+        let receipt = write_get_message_receipt(&config, &server_url, 42, "ignored")
             .await
-            .unwrap()
             .unwrap();
         server.await.unwrap();
         assert_eq!(receipt.invocation, "Check42");
@@ -481,12 +478,12 @@ mod tests {
     async fn configured_write_refusal_is_reported_without_response_body_leakage() {
         let (server_url, _captured, server) = one_shot_server("503 Service Unavailable").await;
         let config = VaeliiConfig {
-            server_url: Some(server_url),
+            server_url: Some(server_url.clone()),
             actor_term: Some("Nyx".to_owned()),
             ..VaeliiConfig::default()
         };
 
-        let error = write_get_message_receipt(&config, 42, "ignored")
+        let error = write_get_message_receipt(&config, &server_url, 42, "ignored")
             .await
             .unwrap_err();
         server.await.unwrap();

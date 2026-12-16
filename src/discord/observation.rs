@@ -2,14 +2,12 @@
 
 use super::{
     events::Handler,
-    messaging::queries::{DiscordNativeObservation, MessageView},
+    messaging::queries::{DiscordNativeObservation, MessageView, source_instant},
     verified_action::{
-        AdmissionFacts, DiscordTransportVerifier, Resolved, VerifiedActionGate, VerifiedAppAction,
-        VerifiedGateVerdict,
+        EventBinding, EventContext, LifecycleAdmissionFacts, LifecycleProvenance,
+        VerifiedActionGate, VerifiedAppAction, VerifiedGateVerdict, effective_user_id,
     },
-    verified_action_runtime::{
-        VerifiedUpdateCandidate, fresh_policy_snapshot, resolve_webhook_action,
-    },
+    verified_action_runtime::{resolve, update_binding},
 };
 use crate::{
     config::LoadedConfig,
@@ -18,8 +16,9 @@ use crate::{
         context::ObservationOrigin,
         observation::{MessageObservation, MessageOccurrence},
     },
+    rook::SenderFilter,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serenity::{
     http::Http,
     model::{event::MessageUpdateEvent, prelude::*},
@@ -82,23 +81,18 @@ impl DispatchOutcome {
 /// Receiver payload has no lifecycle admission proof or recursive parent body.
 #[derive(Debug)]
 pub(crate) struct DiscordMessageObservation {
-    pub(crate) common: MessageObservation,
-    pub(crate) native: DiscordNativeObservation,
-    pub(crate) thread_parent: Option<ChannelId>,
+    common: MessageObservation,
+    native: DiscordNativeObservation,
+}
+impl DiscordMessageObservation {
+    pub(crate) fn common(&self) -> &MessageObservation {
+        &self.common
+    }
+    pub(crate) fn native(&self) -> &DiscordNativeObservation {
+        &self.native
+    }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "recipient modes are constructed by the subsequent durable owner"
-    )
-)]
-#[derive(Clone, Debug)]
-pub(crate) enum SenderFilter {
-    EveryoneInRoom,
-    Only(HashSet<UserId>),
-}
 #[derive(Clone, Debug)]
 pub(crate) struct RoomScope {
     pub(crate) guild: GuildId,
@@ -109,15 +103,13 @@ pub(crate) struct RoomScope {
 pub(crate) struct ObservationPolicy {
     pub(crate) rooms: Vec<RoomScope>,
     pub(crate) denied_rooms: HashSet<(GuildId, ChannelId)>,
-    pub(crate) senders: SenderFilter,
+    pub(crate) senders: SenderFilter<UserId>,
     pub(crate) own_actors: HashSet<UserId>,
     pub(crate) own_webhooks: HashSet<WebhookId>,
 }
 impl ObservationPolicy {
     fn valid(&self) -> bool {
-        !self.rooms.is_empty()
-            && !self.own_actors.is_empty()
-            && !matches!(&self.senders, SenderFilter::Only(actors) if actors.is_empty())
+        !self.rooms.is_empty() && !self.own_actors.is_empty() && self.senders.is_valid()
     }
     fn room(&self, guild: Option<GuildId>, channel: ChannelId, parent: Option<u64>) -> bool {
         if guild.is_some_and(|guild| self.denied_rooms.contains(&(guild, channel))) {
@@ -128,12 +120,6 @@ impl ObservationPolicy {
                 && (scope.channel == channel
                     || scope.include_threads && Some(scope.channel.get()) == parent)
         })
-    }
-    fn sender(&self, actor: UserId) -> bool {
-        match &self.senders {
-            SenderFilter::EveryoneInRoom => true,
-            SenderFilter::Only(actors) => actors.contains(&actor),
-        }
     }
 }
 
@@ -154,12 +140,12 @@ pub(super) enum PreparedAdmission {
     Unobserved,
     Rejected,
     Admitted {
-        facts: AdmissionFacts,
+        facts: LifecycleAdmissionFacts,
         generation: u64,
     },
 }
 impl PreparedAdmission {
-    pub(super) fn take(self, generation: u64) -> Result<Option<AdmissionFacts>, ()> {
+    pub(super) fn take(self, generation: u64) -> Result<Option<LifecycleAdmissionFacts>, ()> {
         match self {
             Self::Unobserved => Ok(None),
             Self::Rejected => Err(()),
@@ -305,7 +291,7 @@ impl ObservationIngress {
             return Err(DispatchOutcome::Filtered(Exclusion::SelfMessage));
         }
         let gate = parent.map_or(channel.get(), |parent| {
-            super::events::select_gate_channel(config, channel.get(), parent)
+            crate::gate::gate_channel(config, channel.get(), parent)
         });
         let channel_policy = config.channel_policy(gate);
         if parent.is_some() && channel_policy.is_none() {
@@ -319,10 +305,10 @@ impl ObservationIngress {
                 if config.is_ignored(author.id.get()) {
                     return Err(DispatchOutcome::Filtered(Exclusion::Ignored));
                 }
-                if !policy.sender(author.id)
-                    || author.bot && !config.is_allowed(author.id.get())
+                if !policy.senders.admits(&author.id)
+                    || crate::gate::bot_author_dropped(config, author.bot, author.id.get())
                     || channel_policy.is_some_and(|policy| {
-                        !crate::gate::direct_sender_allowed(policy, author.id.get())
+                        !crate::gate::channel_admits(policy, author.id.get(), None)
                     })
                 {
                     return Err(DispatchOutcome::Filtered(Exclusion::Sender));
@@ -347,15 +333,14 @@ impl ObservationIngress {
             super::events::resolve_thread_parent(http, &handler.state, message.channel_id.get()),
             |message: Message| async move {
                 let config = crate::config::load_config(&handler.state_dir);
-                let action = DiscordTransportVerifier::new()
-                    .verify(
-                        http,
-                        &handler.state,
-                        &config.trusted_webhook_creators,
-                        message,
-                    )
-                    .await?;
-                resolve_webhook_action(handler.pk_resolver.as_deref(), action).await
+                resolve(
+                    http,
+                    &handler.state,
+                    &config.trusted_webhook_creators,
+                    &handler.pk_resolver,
+                    EventBinding::from_message(&message)?,
+                )
+                .await
             },
         )
         .await
@@ -373,7 +358,7 @@ impl ObservationIngress {
         L: Fn() -> Arc<LoadedConfig>,
         T: std::future::Future<Output = Option<u64>>,
         V: FnOnce(Message) -> VF,
-        VF: std::future::Future<Output = Option<VerifiedAppAction<Resolved>>>,
+        VF: std::future::Future<Output = Option<VerifiedAppAction>>,
     {
         self.bounded(async {
             if let Err(outcome) = self.preflight(
@@ -421,15 +406,14 @@ impl ObservationIngress {
             http.get_message(event.channel_id, event.id),
             |message: Message| async move {
                 let config = crate::config::load_config(&handler.state_dir);
-                let action = DiscordTransportVerifier::new()
-                    .verify(
-                        http,
-                        &handler.state,
-                        &config.trusted_webhook_creators,
-                        message,
-                    )
-                    .await?;
-                resolve_webhook_action(handler.pk_resolver.as_deref(), action).await
+                resolve(
+                    http,
+                    &handler.state,
+                    &config.trusted_webhook_creators,
+                    &handler.pk_resolver,
+                    EventBinding::from_message(&message)?,
+                )
+                .await
             },
         )
         .await
@@ -455,13 +439,13 @@ impl ObservationIngress {
         T: std::future::Future<Output = Option<u64>>,
         R: std::future::Future<Output = Result<Message, serenity::Error>>,
         V: FnOnce(Message) -> VF,
-        VF: std::future::Future<Output = Option<VerifiedAppAction<Resolved>>>,
+        VF: std::future::Future<Output = Option<VerifiedAppAction>>,
     {
         self.bounded(async {
             let Some(revision) = event.edited_timestamp else {
                 return PreparedObservation::new(DispatchOutcome::Filtered(Exclusion::NonEdit));
             };
-            if VerifiedUpdateCandidate::from_gateway(event, old, new).is_err() {
+            if update_binding(event, old, new).is_err() {
                 return PreparedObservation::new(DispatchOutcome::Incomplete(
                     ObservationFailure::ConflictingFields,
                 ));
@@ -522,10 +506,12 @@ impl ObservationIngress {
             if let Err(failure) = validate_edit(event, old, &current) {
                 return PreparedObservation::new(DispatchOutcome::Incomplete(failure));
             }
-            let revision = match instant(revision) {
-                Ok(revision) => revision,
-                Err(failure) => {
-                    return PreparedObservation::new(DispatchOutcome::Incomplete(failure));
+            let revision = match source_instant(revision) {
+                Ok(revision) => revision.as_datetime().with_timezone(&Utc),
+                Err(_) => {
+                    return PreparedObservation::new(DispatchOutcome::Incomplete(
+                        ObservationFailure::InvalidTimestamp,
+                    ));
                 }
             };
             self.complete_with(
@@ -553,7 +539,7 @@ impl ObservationIngress {
     where
         L: Fn() -> Arc<LoadedConfig>,
         V: FnOnce(Message) -> VF,
-        VF: std::future::Future<Output = Option<VerifiedAppAction<Resolved>>>,
+        VF: std::future::Future<Output = Option<VerifiedAppAction>>,
     {
         let config = load();
         if let Err(outcome) = self.preflight(
@@ -592,29 +578,24 @@ impl ObservationIngress {
                     DispatchOutcome::Incomplete(ObservationFailure::UnverifiedTransport);
                 return prepared;
             };
-            let binding = action.binding();
-            let context_matches = match (binding.context(), message.guild_id) {
-                (super::verified_action::EventContext::Guild(bound), Some(guild)) => {
-                    *bound == guild
-                }
-                (super::verified_action::EventContext::DirectMessage, None) => true,
-                _ => false,
-            };
-            if binding.message_id() != message.id
-                || binding.channel_id() != message.channel_id
-                || Some(binding.webhook_id()) != message.webhook_id
-                || !context_matches
-            {
+            let context = EventContext::of(message.guild_id);
+            if !message.webhook_id.is_some_and(|webhook_id| {
+                action
+                    .binding()
+                    .matches(message.id, message.channel_id, context, webhook_id)
+            }) {
                 prepared.outcome =
                     DispatchOutcome::Incomplete(ObservationFailure::ConflictingFields);
                 return prepared;
             }
-            let gate = super::events::select_gate_channel(&fresh, message.channel_id.get(), parent);
-            let Some(policy) = fresh_policy_snapshot(&fresh, gate) else {
+            let gate = crate::gate::gate_channel(&fresh, message.channel_id.get(), parent);
+            let Some(policy) = fresh.channel_policy(gate) else {
                 prepared.outcome = DispatchOutcome::Filtered(Exclusion::Scope);
                 return prepared;
             };
-            match VerifiedActionGate::evaluate(action, policy) {
+            match VerifiedActionGate::evaluate(action, |provenance| {
+                crate::gate::channel_admits(policy, message.author.id.get(), Some(provenance))
+            }) {
                 VerifiedGateVerdict::Allow(facts) => Some(facts),
                 VerifiedGateVerdict::Deny => {
                     prepared.outcome = DispatchOutcome::Filtered(Exclusion::Sender);
@@ -649,14 +630,11 @@ impl ObservationIngress {
         let (principal, verified) = match author {
             ObservationAuthor::Direct => (message.author.id, false),
             ObservationAuthor::Verified(facts) => {
-                let provenance = facts.provenance();
-                if provenance.unavailable().is_some() {
+                if facts.provenance() == &LifecycleProvenance::Unavailable {
                     return DispatchOutcome::Incomplete(ObservationFailure::UnverifiedTransport);
                 }
                 (
-                    provenance
-                        .represented()
-                        .map_or(message.author.id, |principal| principal.discord_user_id()),
+                    effective_user_id(Some(facts.provenance()), message.author.id),
                     true,
                 )
             }
@@ -693,14 +671,18 @@ impl ObservationIngress {
         }) {
             return DispatchOutcome::Filtered(Exclusion::Muted);
         }
-        let gate = super::events::select_gate_channel(config, message.channel_id.get(), parent);
+        let gate = crate::gate::gate_channel(config, message.channel_id.get(), parent);
         let Some(channel) = config.channel_policy(gate) else {
             return DispatchOutcome::Filtered(Exclusion::Scope);
         };
-        if !policy.sender(principal)
+        if !policy.senders.admits(&principal)
             || (!verified
-                && (!crate::gate::direct_sender_allowed(channel, principal.get())
-                    || message.author.bot && !config.is_allowed(message.author.id.get())))
+                && (!crate::gate::channel_admits(channel, principal.get(), None)
+                    || crate::gate::bot_author_dropped(
+                        config,
+                        message.author.bot,
+                        message.author.id.get(),
+                    )))
         {
             return DispatchOutcome::Filtered(Exclusion::Sender);
         }
@@ -721,7 +703,7 @@ impl ObservationIngress {
 
 enum ObservationAuthor<'a> {
     Direct,
-    Verified(&'a AdmissionFacts),
+    Verified(&'a LifecycleAdmissionFacts),
 }
 
 fn read_failure(error: serenity::Error) -> ObservationFailure {
@@ -738,21 +720,12 @@ fn read_failure(error: serenity::Error) -> ObservationFailure {
     }
 }
 
-fn instant(timestamp: serenity::model::Timestamp) -> Result<DateTime<Utc>, ObservationFailure> {
-    let value = timestamp
-        .to_rfc3339()
-        .ok_or(ObservationFailure::InvalidTimestamp)?;
-    DateTime::parse_from_rfc3339(&value)
-        .map(|value| value.with_timezone(&Utc))
-        .map_err(|_| ObservationFailure::InvalidTimestamp)
-}
 fn validate_edit(
     event: &MessageUpdateEvent,
     old: Option<&Message>,
     current: &Message,
 ) -> Result<(), ObservationFailure> {
-    VerifiedUpdateCandidate::from_gateway(event, old, Some(current))
-        .map_err(|_| ObservationFailure::ConflictingFields)?;
+    update_binding(event, old, Some(current)).map_err(|_| ObservationFailure::ConflictingFields)?;
     if event.edited_timestamp.is_none() || current.edited_timestamp != event.edited_timestamp {
         return Err(ObservationFailure::RevisionMismatch);
     }
@@ -779,7 +752,7 @@ fn validate_edit(
     }
     Ok(())
 }
-fn project(
+pub(super) fn project(
     source: &ModuleInstanceId,
     config: &LoadedConfig,
     message: &Message,
@@ -827,8 +800,9 @@ fn project(
         MessageObservation::new(context, occurrence).ok_or(ObservationFailure::RevisionMismatch)?;
     Ok(DiscordMessageObservation {
         common,
-        native: view.into_native(),
-        thread_parent: parent.map(ChannelId::new),
+        native: view
+            .into_native()
+            .with_thread_parent(parent.map(ChannelId::new)),
     })
 }
 
@@ -870,7 +844,7 @@ mod tests {
         core::{ModuleSlotId, ProviderId},
         gate::{GateDecision, InboundGate},
     };
-    use std::num::NonZeroUsize;
+    use std::{collections::BTreeSet, num::NonZeroUsize};
 
     fn source() -> ModuleInstanceId {
         ModuleInstanceId::new(
@@ -959,7 +933,7 @@ mod tests {
             &source()
         );
         assert_eq!(observed.native.message_id(), message.id);
-        assert!(observed.thread_parent.is_none());
+        assert!(serde_json::to_value(&observed.native).unwrap()["thread_parent"].is_null());
         assert_eq!(
             InboundGate::check_guild(&config(), 10, 20, true, Some(40)),
             GateDecision::Deliver
@@ -996,7 +970,7 @@ mod tests {
             .unwrap()
             .own_actors
             .remove(&candidate.author.id);
-        policy.write().unwrap().senders = SenderFilter::Only(HashSet::from([UserId::new(22)]));
+        policy.write().unwrap().senders = SenderFilter::Only(BTreeSet::from([UserId::new(22)]));
         assert_eq!(
             offer(&ingress, &candidate, MessageOccurrence::Created),
             DispatchOutcome::Filtered(Exclusion::Sender)
@@ -1025,7 +999,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(created.common.identity(), repeated.common.identity());
-        let first = instant(update().edited_timestamp.unwrap()).unwrap();
+        let first = source_instant(update().edited_timestamp.unwrap())
+            .unwrap()
+            .as_datetime()
+            .with_timezone(&Utc);
         message.edited_timestamp =
             Some(serenity::model::Timestamp::parse("2026-10-13T12:00:01.123456789Z").unwrap());
         let edit = project(
@@ -1142,12 +1119,11 @@ mod tests {
             tx,
             state_dir,
             bot_user_id: std::sync::atomic::AtomicU64::new(0),
-            discord_cmd_rx: tokio::sync::Mutex::new(None),
             presence: super::super::presence::SharedPresence::new(),
             pronoun_service: None,
             nameplate_service: None,
             ingress_ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
-            pk_resolver: None,
+            pk_resolver: Arc::new(crate::pluralkit::PkResolver::with_defaults()),
             observation: ObservationIngress::disabled(source()),
         };
         let http = Http::new("unused-local-fixture");
@@ -1200,7 +1176,7 @@ mod tests {
         assert!(absent.message_reference.is_none());
         assert!(explicit_null.message_reference.is_none());
     }
-    fn no_verification(_: Message) -> std::future::Ready<Option<VerifiedAppAction<Resolved>>> {
+    fn no_verification(_: Message) -> std::future::Ready<Option<VerifiedAppAction>> {
         std::future::ready(None)
     }
 
@@ -1467,8 +1443,8 @@ mod tests {
             DispatchOutcome::Offered
         );
         assert_eq!(
-            receiver.try_recv().unwrap().thread_parent,
-            Some(ChannelId::new(10))
+            serde_json::to_value(&receiver.try_recv().unwrap().native).unwrap()["thread_parent"],
+            "10"
         );
         let mut raw = Config::default();
         raw.channels.push(ChannelConfig {
@@ -1509,7 +1485,7 @@ mod tests {
                 || cfg.clone(),
                 async {
                     policy.write().unwrap().senders =
-                        SenderFilter::Only(HashSet::from([UserId::new(21)]));
+                        SenderFilter::Only(BTreeSet::from([UserId::new(21)]));
                     None
                 },
                 no_verification,

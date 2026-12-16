@@ -194,6 +194,9 @@ async fn binding_control_preserves_public_primary_without_registering_a_resident
             .await
             .unwrap_err()
             .kind,
-        LiveQueueErrorKind::ResidentUnavailable(_)
+        CodexQueueErrorKind::Durable(QueueError {
+            kind: QueueErrorKind::ResidentUnavailable,
+            ..
+        })
     ));
 }

@@ -439,7 +439,10 @@ release hygiene checks the changelog and, when the version moves, its ordering;
 it does not prove Rust API compatibility. For changes outside `src/`, the
 script exits without those checks.
 For public API changes, identify affected consumers and verify their builds and
-behavior. Keep the compile-fail tests that protect verified-action boundaries.
+behavior. Dione's library surface has no external consumers and is not a
+compatibility promise. Before relying on that, check that no other
+repository's `Cargo.toml` depends on `dione`, and say so in the changelog.
+Keep the compile-fail tests that protect verified-action boundaries.
 
 Every PR into `main` requires an independent six-lens review and approval of
 the final candidate. Any member of `lacuna-constructs`, `friends-of-lacuna`, or

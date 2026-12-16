@@ -2,20 +2,24 @@
 //!
 //! Claude Code does not acknowledge `notifications/claude/channel`, so an
 //! event counts as delivered once its stdout write succeeds.
-use super::{ProtocolOutput, inbox_codec::InboxCodec, output::ProtocolOutputError};
+use super::{
+    ProtocolOutput,
+    inbox_codec::{InboxCodec, RESIDENT_LEASE, resident_options},
+    output::ProtocolOutputError,
+    supervise,
+};
 use crate::{
     delivery::{
-        Admission, InboxError, InboxErrorKind, InboxEvent, MetaValue, ProviderEventKey,
-        ResidentInbox,
+        Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
     durable::{
         BindingController, DurableQueue, EndpointId, IdentityError, LeasedEvent, QueueError,
-        QueueOptions, ReplayClass, ResidentHandle,
+        ResidentHandle,
     },
 };
 use camino::Utf8Path;
 use futures_util::future::BoxFuture;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::task::{JoinError, JoinHandle};
@@ -28,7 +32,6 @@ mod tests;
 /// The one endpoint this host binds. Every Claude process on a state
 /// directory inherits the same backlog.
 const ENDPOINT: &str = "claude";
-const LEASE_DURATION: Duration = Duration::from_secs(120);
 /// The queue caps a lease wait at 55 seconds.
 const LEASE_WAIT: Duration = Duration::from_secs(55);
 type Queue = DurableQueue<InboxEvent, ProviderEventKey>;
@@ -88,16 +91,12 @@ impl ClaudeInbox {
         let queue = Queue::open(
             directory.to_owned(),
             Arc::new(InboxCodec::new(|endpoint| endpoint == ENDPOINT)),
-            QueueOptions {
-                file_name: "claude-inbox.json",
-                lock_name: "claude-inbox.lock",
-                consumer_prefix: "claude",
-                resident_label: "claude-stdio",
-                replay_class: |_| ReplayClass::Timed,
-                rolling_limit: 0,
-                timed_limit: 8192,
-                timed_retention: chrono::Duration::days(7),
-            },
+            resident_options(
+                "claude-inbox.json",
+                "claude-inbox.lock",
+                "claude",
+                "claude-stdio",
+            ),
         )
         .await?;
         let endpoint = EndpointId::new(ENDPOINT).map_err(ClaudeInboxError::Endpoint)?;
@@ -140,19 +139,15 @@ impl ClaudeInbox {
         };
         let initialized = self.link.initialized;
         let pump_stopped = stopped.clone();
-        let pump = tokio::spawn(async move {
-            let result = tokio::select! {
+        let pump_shutdown = process_shutdown.clone();
+        let pump = tokio::spawn(supervise(stopped.clone(), process_shutdown, async move {
+            tokio::select! {
                 biased;
                 _ = pump_stopped.cancelled() => Ok(()),
-                _ = process_shutdown.cancelled() => Ok(()),
+                _ = pump_shutdown.cancelled() => Ok(()),
                 result = pump.run(&initialized) => result,
-            };
-            pump_stopped.cancel();
-            if result.is_err() {
-                process_shutdown.cancel();
             }
-            result
-        });
+        }));
         RunningClaudeInbox { stopped, pump }
     }
 }
@@ -178,16 +173,12 @@ impl ResidentInbox for ClaudeAdmission {
                 ));
             }
             let key = event.key().clone();
-            match self
-                .queue
+            self.queue
                 .enqueue_resident_with(Some(key), deliver_after, move || {
                     Ok::<_, QueueError>((event, false))
                 })
                 .await
-            {
-                Ok(outcome) => Ok(outcome.into()),
-                Err(error) => Err(InboxError::new(InboxErrorKind::from(&error.kind), error)),
-            }
+                .map_err(|error| InboxError::new(InboxErrorKind::from(&error.kind), error))
         })
     }
 }
@@ -219,27 +210,14 @@ impl Pump {
     async fn next(&mut self) -> Result<Option<LeasedEvent<InboxEvent>>, QueueError> {
         self.resident = self.controller.renew_resident().await?;
         self.resident
-            .next_event(&self.endpoint, LEASE_WAIT, LEASE_DURATION)
+            .next_event(&self.endpoint, LEASE_WAIT, RESIDENT_LEASE)
             .await
     }
 }
 
-/// Claude Code accepts only string channel attributes.
 fn notification(event: &InboxEvent) -> Value {
-    let meta: Map<String, Value> = event
-        .meta()
-        .iter()
-        .map(|(key, value)| {
-            let value = match value {
-                MetaValue::Text(value) => value.clone(),
-                MetaValue::Flag(value) => value.to_string(),
-            };
-            (key.to_owned(), Value::String(value))
-        })
-        .collect();
-    json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/claude/channel",
-        "params": { "content": event.content(), "meta": meta },
-    })
+    super::frame::claude_channel(
+        event.content(),
+        event.meta().iter().map(|(key, value)| (key, json!(value))),
+    )
 }

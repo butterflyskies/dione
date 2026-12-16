@@ -3,7 +3,6 @@
 use super::*;
 use crate::{
     core::{MessageRef, delivery::Delivery},
-    harness::HarnessDelivery,
     mcp::{
         harness_wire::HarnessProtocol,
         tool_registry::{
@@ -27,19 +26,17 @@ impl McpTool for FakeTool {
     }
 }
 fn fake(name: &str, resident: bool) -> RegisteredTool {
-    let tool = RegisteredTool::new(
-        ToolDefinition::new(
-            ToolName::new(name).expect("valid name"),
-            "Test tool",
-            json!({"type":"object"}),
-        ),
-        Arc::new(FakeTool),
+    let definition = ToolDefinition::new(
+        ToolName::new(name).expect("valid name"),
+        "Test tool",
+        json!({"type":"object"}),
     );
-    if resident {
-        tool.with_resident_access()
+    let definition = if resident {
+        definition.with_resident_access()
     } else {
-        tool
-    }
+        definition
+    };
+    RegisteredTool::new(definition, Arc::new(FakeTool))
 }
 async fn server(harness: HarnessConnection) -> (tempfile::TempDir, DioneServer) {
     server_with_http(harness, Arc::new(serenity::http::Http::new("fake"))).await
@@ -50,13 +47,11 @@ async fn server_with_http(
 ) -> (tempfile::TempDir, DioneServer) {
     let dir = tempfile::TempDir::new().expect("state directory");
     let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("UTF-8 path");
-    let (tx, _rx) = mpsc::channel(1);
     let server = DioneServer::new(
         crate::state::new_state(),
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
         http,
         path.clone(),
-        tx,
         TraceLevelController::noop(),
         harness,
         Arc::new(ConsentGate::new(&path)),
@@ -377,7 +372,7 @@ impl TeamsReplyAuthority for CausalReplyAuthority {
     ) -> BoxFuture<'a, Result<LiveReplyReceipt, TeamsRuntimeError>> {
         Box::pin(async move {
             if text == "fail" {
-                return Err(crate::teams::ReplyStoreError { kind: crate::teams::ReplyStoreErrorKind::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-token message tenant actor https://service.example/private teams-00000000-0000-4000-8000-000000000099")) }.into());
+                return Err(crate::teams::ReplyStoreError { kind: crate::teams::reply_store::ReplyStoreErrorKind::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-token message tenant actor https://service.example/private teams-00000000-0000-4000-8000-000000000099")) }.into());
             }
             Ok(LiveReplyReceipt {
                 incoming_activity_id: "in".parse().unwrap(),
@@ -419,7 +414,7 @@ struct PrivateControlFixture {
     calls: Arc<AtomicUsize>,
 }
 
-impl HarnessDelivery for PrivateControlFixture {
+impl HarnessProtocol for PrivateControlFixture {
     fn attention_policy(&self) -> AttentionPolicy {
         AttentionPolicy::Direct
     }
@@ -429,13 +424,10 @@ impl HarnessDelivery for PrivateControlFixture {
     fn invalidate_attention(&self, _: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-
-impl HarnessProtocol for PrivateControlFixture {
     fn capabilities(&self) -> Value {
         json!({"tools": {}})
     }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<crate::mcp::tool_registry::ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {
@@ -596,10 +588,47 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
         ),
     )
     .await
-    .expect("stdio EOF must finish")
-    .expect("stdio server exits");
+    .expect("stdio EOF must finish");
     assert!(cancel.is_cancelled());
     assert!(!initialized.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_failed_response_write_ends_the_server_and_stops_the_process() {
+    use tokio::io::AsyncWriteExt;
+
+    let (stdout, closed_host) = tokio::io::duplex(64);
+    drop(closed_host);
+    let harness = HarnessConnection::from_adapter(
+        PrivateControlFixture {
+            initialized: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        },
+        ProtocolOutput::new(stdout),
+    );
+    let (_dir, server) = server(harness).await;
+    let (_events, receiver) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    // Stdin stays open and the policy detaches, so only the failed write can
+    // end the loop and cancel the process.
+    let (mut host, stdin) = tokio::io::duplex(1024);
+    host.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel.clone(),
+            StdioExitPolicy::DetachUntilCancellation,
+            BufReader::new(stdin),
+        ),
+    )
+    .await
+    .expect("a failed response write must end the server");
+    assert!(cancel.is_cancelled());
+    drop(host);
 }
 
 #[path = "teams_omp_tests.rs"]

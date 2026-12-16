@@ -14,9 +14,10 @@ impl SlackMessage {
         reply_handle: &SlackReplyHandle,
         timestamp: &Timestamp,
     ) -> Result<InboxEvent, InboxEventError> {
-        let mut meta = InboxMeta::new([
-            ("provider", MetaValue::from("slack")),
-            ("team_id", self.team_id.as_str().into()),
+        let mut meta =
+            InboxMeta::platform("slack", timestamp.to_string(), Some(reply_handle.as_str()))?;
+        meta.extend([
+            ("team_id", MetaValue::from(self.team_id.as_str())),
             ("channel_id", self.channel_id.as_str().into()),
             ("user_id", self.user_id.as_str().into()),
             ("surface", self.surface.label().into()),
@@ -24,8 +25,6 @@ impl SlackMessage {
             ("thread_ts", self.thread_ts.as_str().into()),
             ("revision", self.revision.label().into()),
             ("is_admin", self.is_admin.into()),
-            ("reply_handle", reply_handle.as_str().into()),
-            ("timestamp", timestamp.to_string().into()),
         ])?;
         if let Some(name) = &self.sender_name {
             meta.insert(

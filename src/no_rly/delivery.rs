@@ -1,6 +1,9 @@
 //! Typed publication failures and the private state required to resume a send.
 
-use crate::{contradictionary::DiaryRecord, discord::chunker::FenceChunkError};
+use crate::{
+    contradictionary::DiaryRecord,
+    discord::{FenceContext, chunker::FenceChunkError},
+};
 use serde::{Serialize, Serializer};
 use serenity::model::id::{ChannelId, MessageId};
 use thiserror::Error;
@@ -108,6 +111,9 @@ pub struct PartialFailure {
     pub(crate) sent: PostedMessages,
     pub(crate) remainder: String,
     pub(crate) diary: Vec<DiaryRecord>,
+    /// Fence state active before `remainder`, so a retry renders it the same
+    /// way. Boxed to keep failures small.
+    pub(crate) fence: Option<Box<FenceContext>>,
 }
 
 /// A failed attempt with structurally valid retry state.
@@ -132,17 +138,19 @@ impl DeliverError {
     }
 
     /// Construct a partial failure with required nonempty progress and retry content.
-    pub fn partial(
+    pub(crate) fn partial(
         cause: DeliveryCause,
         sent: PostedMessages,
         remainder: String,
         diary: Vec<DiaryRecord>,
+        fence: Option<FenceContext>,
     ) -> Self {
         Self::Partial(PartialFailure {
             cause,
             sent,
             remainder,
             diary,
+            fence: fence.map(Box::new),
         })
     }
 

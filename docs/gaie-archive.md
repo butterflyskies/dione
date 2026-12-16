@@ -2,6 +2,8 @@
 
 GAIE archive support is disabled by default and runs only through the explicit
 `gaie_archive` one-shot binary. Normal Dione daemon startup never backfills.
+The binary has two subcommands, `backfill` and `latest-state`. The `reconcile`
+subcommand was removed in the concept-golf refactor (#971).
 
 Every successful non-empty Discord message-page response is retained
 byte-for-byte in `origin-evidence/<sha256>` before any normalized event derived
@@ -30,9 +32,18 @@ content hashes and capture-context fields—corpus, guild, channel, context-only
 thread values, observation time, sequence, and event ID—are outside this
 response-body receipt's authentication claim when absent from the response.
 When Discord supplies `channel_id` or `guild_id`, the projection authenticates
-that value against the normalized source. Symlink and ancestor checks run
-again at validation and fsync boundaries; residual pathname check/use races
-remain until a future fd-relative storage redesign.
+that value against the normalized source. The archive opens its data
+directory by a descriptor walk from `/` that refuses symlinks, and reads and
+writes every file through that pinned directory, so a substituted path cannot
+redirect it.
+
+The data directory must be owned by Dione's user with mode exactly 0700; the
+archive creates it that way when it is missing. Every ancestor directory must
+be owned by root or Dione's user, and must not be group- or world-writable
+unless it has the sticky bit. Every file inside must be a regular file owned by
+Dione's user, with mode 0600 and a single hard link. A legacy 0644 file inside
+the 0700 directory is tightened to 0600 when it is opened. Any other mismatch
+refuses the archive rather than repairing it.
 
 Append fails closed on any invalid receipt. Reads first recover the structural
 committed prefix, then partition origin failures into typed quarantined events.
@@ -139,7 +150,7 @@ batch SHA-256, and oracle-defined raw-payload hashing are tested separately.
 Run the Atom 1b acceptance slice with:
 
 ```console
-cargo nextest run -E 'test(/atom_1b|capture_root_accepts_optional_category_parent|incremental_backfill|incremental_short_after|fresh_backfill_short_before|pagination_cursor|repairs_stale_stream_cursor|default_backfill|wrong_parent|checkpoint|discovery_permutations|root_thread_route_matrix|incompatible_thread_type|http_trace_endpoint|archive_cursors/)'
+cargo nextest run -E 'test(/atom_1b|capture_root_accepts_optional_category_parent|incremental_backfill|incremental_short_after|fresh_backfill_short_before|pagination_cursor|repairs_stale_stream_cursor|default_backfill|wrong_parent|checkpoint|discovery_permutations|root_thread_route_matrix|incompatible_thread_type|archive_cursors/)'
 ```
 
 The expression selects the production discovery/backfill transcripts, root
@@ -156,9 +167,9 @@ The example and property suites make these contracts explicit:
 - compact event lines plus their exact trailing newlines are the bytes covered
   by each batch hash, and generated small ASCII per-message batches round-trip
   semantically;
-- readers expose only committed prefixes, final torn/uncommitted bytes are
-  recoverable without reserializing the prefix, and interior corruption fails
-  closed;
+- readers expose only committed prefixes; opening for append drops final
+  torn/uncommitted bytes without reserializing the prefix and keeps no copy of
+  them, and interior corruption fails closed;
 - replay reaction add/remove behavior agrees with an independent nonnegative
   counter model, and checked overflow fails closed;
 - corpus identifiers and archive paths cannot introduce traversal;

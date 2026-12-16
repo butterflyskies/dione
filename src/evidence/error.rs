@@ -1,6 +1,6 @@
 //! Typed failures while validating externally supplied sentex handles.
 
-use super::locators::{MAX_SENTEX_MARKER_BYTES, MAX_SENTEX_REFS};
+use super::locators::MAX_SENTEX_REFS;
 use std::{fmt, num::ParseIntError};
 use thiserror::Error;
 
@@ -46,8 +46,6 @@ pub(crate) enum SentexErrorKind {
         #[source]
         cause: HandleError,
     },
-    #[error("sentex marker suffix exceeds {MAX_SENTEX_MARKER_BYTES} bytes")]
-    MarkerBytes,
 }
 #[derive(Debug, Error)]
 #[error("invalid sentex handle: {kind}")]

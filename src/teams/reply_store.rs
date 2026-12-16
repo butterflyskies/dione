@@ -1,19 +1,25 @@
 //! Bounded, owner-only persistence for authenticated Teams reply authority.
 
 use super::{ActivityId, ActorId, ApplicationId, BotId, ConversationId, TenantId};
-use crate::teams::{
-    AdmissionPolicy, AuthenticatedConversationReference, AuthenticatedTeamsEnvelope, ReplyHandle,
+#[cfg(test)]
+pub(super) use crate::private_dir::PersistFailure;
+use crate::{
+    durable::{ParseError, parse_document},
+    owned_lane::OwnedLane,
+    private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind},
+    teams::{
+        AdmissionPolicy, AuthenticatedConversationReference, AuthenticatedTeamsEnvelope,
+        ReplyHandle,
+    },
 };
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use chrono::{DateTime, Utc};
-use fs2::FileExt;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs::File,
+    io,
     sync::{Arc, Mutex},
 };
 use thiserror::Error;
@@ -110,17 +116,7 @@ impl SealedReplyAuthority {
         let url = Url::parse(&self.service_url).map_err(|source| ReplyStoreError {
             kind: ReplyStoreErrorKind::ServiceUrl(source),
         })?;
-        if url.scheme() != "https"
-            || url.cannot_be_a_base()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.port_or_known_default() != Some(443)
-            || url
-                .host_str()
-                .is_none_or(|host| !policy.allowed_service_hosts.contains(host))
-        {
+        if policy.check_service_origin(&url).is_err() {
             return Err(ReplyStoreError {
                 kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::ServiceOriginDenied),
             });
@@ -150,21 +146,13 @@ pub(crate) enum StoreReceipt<T> {
     VisibleDurabilityUncertain(T, io::Error),
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum PersistFailure {
-    BeforeWrite,
-    BeforeRename,
-    AfterRename,
-}
-
 /// A failed sealed reply-authority operation.
 #[derive(Debug, Error)]
 #[error("{kind}")]
 pub struct ReplyStoreError {
     /// The semantic classification and retained original cause.
     #[source]
-    pub kind: ReplyStoreErrorKind,
+    pub(crate) kind: ReplyStoreErrorKind,
 }
 
 impl From<ReplyStoreErrorKind> for ReplyStoreError {
@@ -189,13 +177,10 @@ impl From<serde_json::Error> for ReplyStoreError {
 
 /// Exhaustive failures from sealed reply-authority operations.
 #[derive(Debug, Error)]
-pub enum ReplyStoreErrorKind {
+pub(crate) enum ReplyStoreErrorKind {
     /// A persisted service URL could not be parsed.
     #[error("invalid stored Teams service URL")]
     ServiceUrl(#[source] url::ParseError),
-    /// The bounded offload semaphore was closed.
-    #[error("reply store offload closed")]
-    OffloadClosed(#[source] tokio::sync::AcquireError),
     /// The offload task panicked or was cancelled.
     #[error("reply store offload task failed")]
     Task(#[source] tokio::task::JoinError),
@@ -210,7 +195,7 @@ pub enum ReplyStoreErrorKind {
     Io(#[from] io::Error),
     /// Teams reply authority JSON failed.
     #[error("teams reply authority JSON failed")]
-    Json(#[source] serde_path_to_error::Error<serde_json::Error>),
+    Json(#[source] ParseError),
     /// Teams reply authority encoding failed.
     #[error("teams reply authority encoding failed")]
     Encode(#[from] serde_json::Error),
@@ -230,13 +215,10 @@ pub enum ReplyStoreErrorKind {
 
 /// Semantic failures while reopening or mutating sealed authority.
 #[derive(Debug, Error)]
-pub enum InvalidRecordKind {
+pub(crate) enum InvalidRecordKind {
     /// The source is not an owned bounded mode-0600 regular file.
     #[error("reply authority source is not a safe owned file")]
     UnsafeSource,
-    /// The opened inode differs from the checked source.
-    #[error("reply authority file changed during open")]
-    SourceChanged,
     /// Teams reply authority is outside current admission policy.
     #[error("teams reply authority is outside current admission policy")]
     PolicyMismatch,
@@ -252,9 +234,6 @@ pub enum InvalidRecordKind {
     /// Reply authority file exceeds its size limit.
     #[error("reply authority file exceeds its size limit")]
     FileTooLarge,
-    /// Reply store has no directory.
-    #[error("reply store has no directory")]
-    MissingDirectory,
     /// The persisted schema version is unsupported.
     #[error("unsupported reply authority schema version")]
     SchemaVersion,
@@ -268,35 +247,27 @@ pub enum InvalidRecordKind {
 
 pub(crate) struct TeamsReplyStore {
     _lock_file: File,
-    path: Utf8PathBuf,
-    temporary_path: Utf8PathBuf,
+    directory: PrivateDir,
+    temporary_name: String,
     state: ReplyAuthorityState,
     policy: AdmissionPolicy,
-    directory_sync_pending: bool,
-    #[cfg(test)]
-    persist_failure: Option<PersistFailure>,
-    #[cfg(test)]
-    fail_directory_sync: bool,
 }
 
-/// A single bounded offload lane for the file-backed authority registry. Once
-/// an operation starts, caller cancellation does not cancel its disk commit.
+/// A single owned lane for the file-backed authority registry. Once an
+/// operation starts, caller cancellation does not cancel its disk commit.
 #[derive(Clone)]
 pub(crate) struct AsyncTeamsReplyStore {
+    // The lane orders operations; this lock is uncontended and is kept so a
+    // panicking operation poisons the store.
     inner: Arc<Mutex<TeamsReplyStore>>,
-    io_slot: Arc<tokio::sync::Semaphore>,
+    lane: OwnedLane<()>,
 }
 
 impl AsyncTeamsReplyStore {
     #[cfg(test)]
-    pub(super) async fn set_persist_failure_for_test(
-        &self,
-        failure: Option<PersistFailure>,
-        fail_directory_sync: bool,
-    ) {
+    pub(super) async fn set_persist_failure_for_test(&self, failure: Option<PersistFailure>) {
         self.run(move |store| {
-            store.persist_failure = failure;
-            store.fail_directory_sync = fail_directory_sync;
+            store.directory.failure = failure;
             Ok(())
         })
         .await
@@ -313,7 +284,7 @@ impl AsyncTeamsReplyStore {
             .map_err(join_error)??;
         Ok(Self {
             inner: Arc::new(Mutex::new(store)),
-            io_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            lane: OwnedLane::new(()),
         })
     }
 
@@ -363,24 +334,16 @@ impl AsyncTeamsReplyStore {
         &self,
         operation: impl FnOnce(&mut TeamsReplyStore) -> Result<T, ReplyStoreError> + Send + 'static,
     ) -> Result<T, ReplyStoreError> {
-        let permit = self
-            .io_slot
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|source| ReplyStoreError {
-                kind: ReplyStoreErrorKind::OffloadClosed(source),
-            })?;
         let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let mut store = inner.lock().map_err(|_| ReplyStoreError {
-                kind: ReplyStoreErrorKind::LockPoisoned,
-            })?;
-            operation(&mut store)
-        })
-        .await
-        .map_err(join_error)?
+        self.lane
+            .run(move |_| {
+                let mut store = inner.lock().map_err(|_| ReplyStoreError {
+                    kind: ReplyStoreErrorKind::LockPoisoned,
+                })?;
+                operation(&mut store)
+            })
+            .await
+            .map_err(join_error)?
     }
 }
 
@@ -396,62 +359,33 @@ impl TeamsReplyStore {
         policy: AdmissionPolicy,
     ) -> Result<Self, ReplyStoreError> {
         std::fs::create_dir_all(state_dir)?;
+        let mut directory = PrivateDir::open(state_dir.as_std_path()).map_err(storage_error)?;
         // This lock belongs to the authority registry, independently of either
         // harness queue. Retain its handle before reading any snapshot bytes.
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(state_dir.join(LOCK_NAME))?;
-        let metadata = lock_file.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.nlink() != 1
-            || metadata.permissions().mode() & 0o777 != 0o600
-        {
-            return Err(ReplyStoreError {
-                kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::UnsafeSource),
-            });
-        }
-        FileExt::try_lock_exclusive(&lock_file).map_err(|source| ReplyStoreError {
-            kind: if source.kind() == io::ErrorKind::WouldBlock {
-                ReplyStoreErrorKind::Owned(source)
-            } else {
-                ReplyStoreErrorKind::Io(source)
-            },
-        })?;
-        let path = state_dir.join(FILE_NAME);
-        // A fresh create_new path cannot truncate a pre-existing hard link in the
+        let lock_file = directory
+            .lock(LOCK_NAME, Legacy::Refuse)
+            .map_err(storage_error)?;
+        // A fresh exclusive name cannot truncate a pre-existing hard link in the
         // state directory, even when a stale temporary file remains after a crash.
-        let temporary_path = state_dir.join(format!("{FILE_NAME}.{}.tmp", Uuid::new_v4()));
-        let (state, directory_sync_pending) = match read_no_follow(&path) {
-            Ok(bytes) => (
-                super::json::decode_json(&bytes).map_err(|source| ReplyStoreError {
+        let temporary_name = format!("{FILE_NAME}.{}.tmp", Uuid::new_v4());
+        let state = match directory
+            .read(FILE_NAME, Legacy::Refuse, MAX_STORE_BYTES)
+            .map_err(storage_error)?
+        {
+            Some(bytes) => {
+                directory.mark_sync_pending();
+                parse_document(&bytes).map_err(|source| ReplyStoreError {
                     kind: ReplyStoreErrorKind::Json(source),
-                })?,
-                true,
-            ),
-            Err(ReplyStoreError {
-                kind: ReplyStoreErrorKind::Io(error),
-            }) if error.kind() == io::ErrorKind::NotFound => {
-                (ReplyAuthorityState::default(), false)
+                })?
             }
-            Err(error) => return Err(error),
+            None => ReplyAuthorityState::default(),
         };
         let mut store = Self {
             _lock_file: lock_file,
-            path,
-            temporary_path,
+            directory,
+            temporary_name,
             state,
             policy,
-            directory_sync_pending,
-            #[cfg(test)]
-            persist_failure: None,
-            #[cfg(test)]
-            fail_directory_sync: false,
         };
         store.validate_state()?;
         store.sync_pending_directory()?;
@@ -609,69 +543,17 @@ impl TeamsReplyStore {
                 kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::FileTooLarge),
             });
         }
-        #[cfg(test)]
-        if self.persist_failure == Some(PersistFailure::BeforeWrite) {
-            return Err(io::Error::other("injected reply-store prewrite failure").into());
-        }
-        let mut options = OpenOptions::new();
-        options
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        let mut temporary = options.open(&self.temporary_path)?;
-        if let Err(error) = temporary
-            .write_all(&bytes)
-            .and_then(|()| temporary.sync_all())
-        {
-            drop(temporary);
-            let _ = std::fs::remove_file(&self.temporary_path);
-            return Err(error.into());
-        }
-        drop(temporary);
-        #[cfg(test)]
-        if self.persist_failure == Some(PersistFailure::BeforeRename) {
-            let _ = std::fs::remove_file(&self.temporary_path);
-            return Err(io::Error::other("injected reply-store prerename failure").into());
-        }
-        if let Err(error) = std::fs::rename(&self.temporary_path, &self.path) {
-            let _ = std::fs::remove_file(&self.temporary_path);
-            return Err(error.into());
-        }
-        self.directory_sync_pending = true;
-        #[cfg(test)]
-        if self.persist_failure == Some(PersistFailure::AfterRename) {
-            return Err(ReplyStoreError {
-                kind: ReplyStoreErrorKind::DurabilityUncertain(io::Error::other(
-                    "injected reply-store postrename failure",
-                )),
-            });
-        }
-        self.sync_pending_directory()
+        let temporary = self
+            .directory
+            .create_new(&self.temporary_name)
+            .map_err(storage_error)?;
+        self.directory
+            .commit(temporary, &self.temporary_name, FILE_NAME, &bytes)
+            .map_err(storage_error)
     }
 
     fn sync_pending_directory(&mut self) -> Result<(), ReplyStoreError> {
-        if !self.directory_sync_pending {
-            return Ok(());
-        }
-        #[cfg(test)]
-        if self.fail_directory_sync {
-            return Err(ReplyStoreError {
-                kind: ReplyStoreErrorKind::DurabilityUncertain(io::Error::other(
-                    "injected reply-store parent sync failure",
-                )),
-            });
-        }
-        let parent = self.path.parent().ok_or(ReplyStoreError {
-            kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::MissingDirectory),
-        })?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|source| ReplyStoreError {
-                kind: ReplyStoreErrorKind::DurabilityUncertain(source),
-            })?;
-        self.directory_sync_pending = false;
-        Ok(())
+        self.directory.sync_pending().map_err(storage_error)
     }
 
     fn validate_state(&self) -> Result<(), ReplyStoreError> {
@@ -697,50 +579,34 @@ impl TeamsReplyStore {
     }
 }
 
-fn read_no_follow(path: &Utf8Path) -> Result<Vec<u8>, ReplyStoreError> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.permissions().mode() & 0o777 != 0o600
-        || metadata.nlink() != 1
-        || metadata.len() > MAX_STORE_BYTES as u64
-    {
-        return Err(ReplyStoreError {
-            kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::UnsafeSource),
-        });
-    }
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = options.open(path)?;
-    let opened = file.metadata()?;
-    if !opened.file_type().is_file()
-        || opened.uid() != metadata.uid()
-        || opened.ino() != metadata.ino()
-        || opened.nlink() != 1
-        || opened.len() > MAX_STORE_BYTES as u64
-    {
-        return Err(ReplyStoreError {
-            kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::SourceChanged),
-        });
-    }
-    let mut bytes = Vec::with_capacity(opened.len() as usize);
-    file.take((MAX_STORE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_STORE_BYTES {
-        return Err(ReplyStoreError {
-            kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::FileTooLarge),
-        });
-    }
-    Ok(bytes)
+fn storage_error(error: StorageError) -> ReplyStoreError {
+    let kind = match error.kind {
+        StorageErrorKind::Locked => ReplyStoreErrorKind::Owned(error.into_io()),
+        StorageErrorKind::UnsafeLayout => {
+            ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::UnsafeSource)
+        }
+        StorageErrorKind::TooLarge => {
+            ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::FileTooLarge)
+        }
+        StorageErrorKind::VisibleDurabilityUncertain => {
+            ReplyStoreErrorKind::DurabilityUncertain(error.into_io())
+        }
+        StorageErrorKind::BeforeCommit | StorageErrorKind::Unsupported | StorageErrorKind::Io => {
+            ReplyStoreErrorKind::Io(error.into_io())
+        }
+    };
+    ReplyStoreError { kind }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::teams::ChannelPolicy;
-    use std::collections::{BTreeMap, BTreeSet};
+    use camino::Utf8PathBuf;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        os::unix::fs::PermissionsExt,
+    };
     use tempfile::TempDir;
 
     fn state_dir(temp: &TempDir) -> Utf8PathBuf {
@@ -842,7 +708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offload_failures_preserve_task_and_semaphore_causes() {
+    async fn offload_failures_preserve_task_and_poison_causes() {
         let temp = TempDir::new().unwrap();
         let store = AsyncTeamsReplyStore::load(&state_dir(&temp), policy())
             .await
@@ -855,14 +721,6 @@ mod tests {
         assert!(matches!(error.kind, ReplyStoreErrorKind::Task(source) if source.is_panic()));
         let poisoned = store.run(|_| Ok(())).await.unwrap_err();
         assert!(matches!(poisoned.kind, ReplyStoreErrorKind::LockPoisoned));
-        let temp = TempDir::new().unwrap();
-        let healthy = AsyncTeamsReplyStore::load(&state_dir(&temp), policy())
-            .await
-            .unwrap();
-        assert!(healthy.run(|_| Ok(())).await.is_ok());
-        healthy.io_slot.close();
-        let closed = healthy.run(|_| Ok(())).await.unwrap_err();
-        assert!(matches!(closed.kind, ReplyStoreErrorKind::OffloadClosed(_)));
     }
 
     #[test]
@@ -876,7 +734,7 @@ mod tests {
         let error = TeamsReplyStore::load(&path, policy()).err().unwrap();
         assert_eq!(error.to_string(), "teams reply authority JSON failed");
         assert!(
-            matches!(error.kind, ReplyStoreErrorKind::Json(source) if source.path().to_string().ends_with(".sender_id"))
+            matches!(error.kind, ReplyStoreErrorKind::Json(ParseError::Decode(source)) if source.path().to_string().ends_with(".sender_id"))
         );
         let mut sealed = authority(Utc::now());
         sealed.service_url = "private-url-sentinel".into();
@@ -1077,7 +935,7 @@ mod tests {
         let rejected = handle();
         let retained = handle();
         let mut store = TeamsReplyStore::load(&dir, policy()).expect("load empty store");
-        store.persist_failure = Some(PersistFailure::BeforeRename);
+        store.directory.failure = Some(PersistFailure::BeforeRename);
         assert!(matches!(
             store.insert(rejected.clone(), authority(now), now),
             Err(ReplyStoreError { kind: ReplyStoreErrorKind::Io(source) }) if source.kind() == io::ErrorKind::Other
@@ -1089,18 +947,17 @@ mod tests {
             })
         ));
 
-        store.persist_failure = Some(PersistFailure::AfterRename);
+        store.directory.failure = Some(PersistFailure::AfterRename);
         assert!(matches!(
             store.insert(retained.clone(), authority(now), now),
             Ok(StoreReceipt::VisibleDurabilityUncertain((), _))
         ));
-        store.fail_directory_sync = true;
         assert!(matches!(
             store.get(&retained, now),
             Err(ReplyStoreError { kind: ReplyStoreErrorKind::DurabilityUncertain(source) }) if source.kind() == io::ErrorKind::Other
         ));
         assert_eq!(store.state.pending.len(), 1);
-        store.fail_directory_sync = false;
+        store.directory.failure = None;
         assert!(store.get(&retained, now).is_ok());
         drop(store);
 
@@ -1203,6 +1060,29 @@ mod tests {
                 kind: ReplyStoreErrorKind::InvalidRecord(InvalidRecordKind::UnsafeSource)
             })
         ));
+    }
+
+    #[test]
+    fn state_directory_readable_by_others_under_a_readable_parent_opens() {
+        let temp = TempDir::new().expect("create fixture root");
+        let parent = temp.path().join("service");
+        let state = parent.join("state");
+        std::fs::create_dir_all(&state).expect("create state directory");
+        for directory in [temp.path(), parent.as_path(), state.as_path()] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
+                .expect("make directory readable by others");
+        }
+        let dir = Utf8PathBuf::from_path_buf(state).expect("UTF-8 state path");
+        let now = Utc::now();
+        let handle = handle();
+        let mut store = TeamsReplyStore::load(&dir, policy()).expect("load in 0755 layout");
+        assert!(matches!(
+            store.insert(handle.clone(), authority(now), now),
+            Ok(StoreReceipt::Persisted(()))
+        ));
+        drop(store);
+        let mut reopened = TeamsReplyStore::load(&dir, policy()).expect("reload in 0755 layout");
+        assert!(reopened.get(&handle, now).is_ok());
     }
 
     #[tokio::test]

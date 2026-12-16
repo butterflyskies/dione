@@ -3,20 +3,17 @@
 use super::{
     introspection::{IntrospectionCtx, is_thread},
     visibility::{
-        CanView, ChannelPermissionContext, ThreadAccess, ViewVerdict, VisibilityRequest,
-        compute_can_view,
+        CanView, PreparedVisibility, ThreadAccess, ViewVerdict, VisibilityRequest, compute_can_view,
     },
 };
 use serenity::{
     http::HttpError,
     model::{
-        Permissions,
-        channel::{Channel, ChannelType, PermissionOverwrite},
+        channel::{Channel, ChannelType},
         guild::{Member, ThreadMember},
-        id::{ChannelId, GuildId, RoleId, UserId},
+        id::{ChannelId, RoleId, UserId},
     },
 };
-use std::collections::HashMap;
 use thiserror::Error;
 
 /// Ordered visibility observations for one requested channel.
@@ -67,34 +64,6 @@ pub(crate) enum VisibilityErrorKind {
     Guild(#[source] Box<serenity::Error>),
 }
 
-/// One observed channel and guild permission context shared by visibility reads.
-pub(super) struct PreparedVisibility {
-    pub(super) guild: GuildId,
-    pub(super) owner: UserId,
-    pub(super) roles: HashMap<RoleId, Permissions>,
-    pub(super) overwrites: Vec<PermissionOverwrite>,
-    pub(super) private_thread: bool,
-}
-
-impl PreparedVisibility {
-    pub(super) fn context(&self) -> ChannelPermissionContext<'_> {
-        ChannelPermissionContext {
-            guild_id: self.guild,
-            owner_id: self.owner,
-            role_permissions: &self.roles,
-            overwrites: &self.overwrites,
-        }
-    }
-
-    pub(super) fn initial_access(&self) -> ThreadAccess {
-        if self.private_thread {
-            ThreadAccess::Unknown
-        } else {
-            ThreadAccess::NotRequired
-        }
-    }
-}
-
 /// Evaluates users in request order and reads private membership only when decisive.
 pub(crate) async fn can_view_channel(
     ctx: &IntrospectionCtx,
@@ -102,14 +71,13 @@ pub(crate) async fn can_view_channel(
 ) -> Result<VisibilityObservation, VisibilityError> {
     let channel_id = request.channel();
     let prepared = prepare_visibility(ctx, channel_id).await?;
-    let context = prepared.context();
     let initial_access = prepared.initial_access();
     let mut results = Vec::with_capacity(request.users().len());
     for &user in request.users() {
         let outcome = match member_roles(ctx.http.get_member(prepared.guild, user).await) {
             Err(cause) => VisibilityOutcome::MemberLookupFailed(cause),
             Ok(roles) => {
-                let verdict = compute_can_view(&context, user, roles.as_deref(), initial_access);
+                let verdict = compute_can_view(&prepared, user, roles.as_deref(), initial_access);
                 if verdict.can_view() == CanView::Unknown {
                     match thread_membership(
                         ctx.http
@@ -117,7 +85,7 @@ pub(crate) async fn can_view_channel(
                             .await,
                     ) {
                         Ok(access) => VisibilityOutcome::Determined(compute_can_view(
-                            &context,
+                            &prepared,
                             user,
                             roles.as_deref(),
                             access,
