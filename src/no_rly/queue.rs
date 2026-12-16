@@ -165,7 +165,8 @@ impl<T> HoldQueue<T> {
     }
 
     /// Park a bounced payload and mint its handle. `ttl` is captured per
-    /// entry so a live config reload only affects future bounces.
+    /// entry so a live config reload only affects future bounces. A `ttl`
+    /// too large for an `Instant` holds the entry for a year instead.
     pub fn hold(
         &mut self,
         payload: T,
@@ -184,7 +185,10 @@ impl<T> HoldQueue<T> {
                 parent,
                 bounced_at: Timestamp::now(),
                 bounced_instant: now,
-                deadline: now + ttl,
+                deadline: now
+                    .checked_add(ttl)
+                    .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 60 * 60)))
+                    .unwrap_or(now),
                 in_flight: false,
                 sent_ids: Vec::new(),
                 original_message: None,
@@ -440,6 +444,23 @@ mod tests {
             matches!(q.reserve(&handle, later), Err(ClaimError::Unknown)),
             "expired entry must be removed by the failed reserve"
         );
+    }
+
+    #[test]
+    fn hold_with_an_overflowing_ttl_stays_live_for_a_year() {
+        let mut q: HoldQueue<String> = HoldQueue::new();
+        let now = Instant::now();
+        let handle = q.hold("msg".into(), reason(), None, Duration::MAX, now);
+        let year = Duration::from_secs(365 * 24 * 60 * 60);
+        assert!(
+            q.reserve(&handle, now + year - Duration::from_secs(1))
+                .is_ok()
+        );
+        q.release_reservation(&handle);
+        assert!(matches!(
+            q.reserve(&handle, now + year),
+            Err(ClaimError::Expired(_))
+        ));
     }
 
     #[test]

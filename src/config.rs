@@ -1698,8 +1698,8 @@ impl LoadedConfig {
     ///
     /// Clamped to a sane ceiling (24h): a hold queue is a short decision
     /// window, and an absurd `hold_ttl_secs` (billions of years) would
-    /// otherwise overflow `Instant + ttl` at the first bounce. The queue also
-    /// saturates the deadline defensively, so this is the primary guard.
+    /// otherwise overflow `Instant + ttl` at the first bounce. This is the
+    /// primary guard; the queue also falls back to a one-year deadline.
     pub fn no_rly_hold_ttl(&self) -> std::time::Duration {
         const MAX_HOLD_TTL_SECS: u64 = 24 * 60 * 60;
         std::time::Duration::from_secs(
