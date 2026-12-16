@@ -27,7 +27,10 @@ use std::{
     fmt::Display,
     future::Future,
     net::{AddrParseError, SocketAddr},
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -346,8 +349,20 @@ pub async fn run() -> Result<(), StartupError> {
             .map_err(StartupErrorKind::ModuleToolRegistration)?,
     );
 
+    let ingresses = PlatformIngresses::new(
+        [
+            teams.is_some(),
+            slack.is_some(),
+            periapsis.is_some(),
+            discord_client.is_some(),
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count(),
+        cancel.clone(),
+    );
     let teams_handle = teams.as_ref().map(|prepared| {
-        spawn_ingress(
+        ingresses.spawn(
             "Teams",
             crate::teams::runtime::run_listener(
                 prepared.bridge.clone(),
@@ -357,13 +372,13 @@ pub async fn run() -> Result<(), StartupError> {
         )
     });
     let slack_handle = slack.clone().map(|bridge| {
-        spawn_ingress(
+        ingresses.spawn(
             "Slack",
             crate::slack::runtime::run_socket_mode(bridge, cancel.clone()),
         )
     });
     let periapsis_handle = periapsis.map(|prepared| {
-        spawn_ingress(
+        ingresses.spawn(
             "Periapsis",
             crate::periapsis::runtime::run_listener(
                 prepared.voice,
@@ -431,7 +446,7 @@ pub async fn run() -> Result<(), StartupError> {
 
     let discord_handle = discord_client
         .take()
-        .map(|mut client| spawn_ingress("Discord", async move { client.start().await }));
+        .map(|mut client| ingresses.spawn("Discord", async move { client.start().await }));
 
     let mcp_handle = tokio::spawn(crate::mcp::server::run(
         server,
@@ -532,17 +547,62 @@ async fn join_owned(
     }
 }
 
-/// Runs one platform's ingress. Its failure is logged and stays local: the
-/// other platforms keep running.
-fn spawn_ingress<E: Display + 'static>(
-    platform: &'static str,
-    work: impl Future<Output = Result<(), E>> + Send + 'static,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(error) = work.await {
-            tracing::error!(%error, platform, "platform ingress failed; other platforms keep running");
+/// The platform ingresses still running. A failure stays local while another
+/// platform is live; the failure of the last live one stops the process, so
+/// the supervisor restarts it.
+#[derive(Clone)]
+struct PlatformIngresses {
+    live: Arc<AtomicUsize>,
+    process_shutdown: CancellationToken,
+}
+
+impl PlatformIngresses {
+    /// `count` is every ingress this process will spawn, fixed before the
+    /// first one starts so an early failure cannot see a later one as absent.
+    fn new(count: usize, process_shutdown: CancellationToken) -> Self {
+        Self {
+            live: Arc::new(AtomicUsize::new(count)),
+            process_shutdown,
         }
-    })
+    }
+
+    fn spawn<E: Display + 'static>(
+        &self,
+        platform: &'static str,
+        work: impl Future<Output = Result<(), E>> + Send + 'static,
+    ) -> JoinHandle<()> {
+        let exit = IngressExit(self.clone());
+        tokio::spawn(async move {
+            let result = work.await;
+            let others_live = exit.leave();
+            if let Err(error) = result {
+                if others_live {
+                    tracing::error!(%error, platform, "platform ingress failed; other platforms keep running");
+                } else {
+                    tracing::error!(%error, platform, "last platform ingress failed; stopping");
+                    exit.0.process_shutdown.cancel();
+                }
+            }
+        })
+    }
+}
+
+/// Counts an ingress out exactly once, even when its task panics.
+struct IngressExit(PlatformIngresses);
+
+impl IngressExit {
+    /// Counts this ingress out and reports whether another is still live.
+    fn leave(&self) -> bool {
+        self.0.live.fetch_sub(1, Ordering::AcqRel) > 1
+    }
+}
+
+impl Drop for IngressExit {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.leave();
+        }
+    }
 }
 
 /// The platforms the environment enables, read once. Teams and Slack treat

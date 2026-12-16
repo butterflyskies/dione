@@ -1,6 +1,6 @@
 use super::{
-    EnabledPlatforms, SecretEnvironmentError, StartupErrorKind, drain_shutdown, prepare_periapsis,
-    prepare_slack, prepare_teams, spawn_ingress, validate_teams_control,
+    EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, StartupErrorKind, drain_shutdown,
+    prepare_periapsis, prepare_slack, prepare_teams, validate_teams_control,
 };
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
@@ -20,19 +20,65 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+async fn failed_ingress() -> Result<(), io::Error> {
+    Err(io::Error::from(io::ErrorKind::AddrInUse))
+}
+
+async fn panicking_ingress() -> Result<(), io::Error> {
+    panic!("ingress panic sentinel")
+}
+
+#[tokio::test]
+async fn the_last_live_platform_ingress_failing_stops_the_process() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(1, process.clone());
+    ingresses
+        .spawn("Discord", failed_ingress())
+        .await
+        .expect("a failed ingress joins cleanly, so the drain reports no failure");
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
+async fn an_ingress_that_already_ended_does_not_count_as_live() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(2, process.clone());
+    ingresses
+        .spawn("Slack", async { Ok::<(), io::Error>(()) })
+        .await
+        .unwrap();
+    assert!(!process.is_cancelled());
+    ingresses.spawn("Teams", failed_ingress()).await.unwrap();
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
+async fn an_ingress_that_panicked_does_not_count_as_live() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(2, process.clone());
+    let panicked = ingresses
+        .spawn("Periapsis", panicking_ingress())
+        .await
+        .unwrap_err();
+    assert!(panicked.is_panic());
+    assert!(!process.is_cancelled());
+    ingresses.spawn("Teams", failed_ingress()).await.unwrap();
+    assert!(process.is_cancelled());
+}
+
 #[tokio::test]
 async fn a_platform_ingress_failure_leaves_the_other_platforms_running() {
     let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(2, process.clone());
     let running_until = process.clone();
-    let running = spawn_ingress("Slack", async move {
+    let running = ingresses.spawn("Slack", async move {
         running_until.cancelled().await;
         Ok::<(), io::Error>(())
     });
-    spawn_ingress("Teams", async {
-        Err::<(), _>(io::Error::from(io::ErrorKind::AddrInUse))
-    })
-    .await
-    .expect("a failed ingress joins cleanly, so the drain reports no failure");
+    ingresses
+        .spawn("Teams", failed_ingress())
+        .await
+        .expect("a failed ingress joins cleanly, so the drain reports no failure");
     tokio::task::yield_now().await;
     assert!(!process.is_cancelled());
     assert!(!running.is_finished());
