@@ -10,6 +10,7 @@ use crate::{
     mcp::tool_registry::{ToolDefinition, ToolName},
 };
 use serde_json::{Value, json};
+use std::{collections::BTreeSet, sync::LazyLock};
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
@@ -49,11 +50,18 @@ pub(crate) fn tools_list(
     json!({ "tools": tools })
 }
 
-/// Whether the resident socket may call this built-in tool.
-pub(crate) fn builtin_resident(name: &str) -> bool {
+/// The built-in tools the resident socket may call, computed once.
+static BUILTIN_RESIDENT: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
     builtin_definitions(false, EvidenceMarkerVersion::default())
         .iter()
-        .any(|definition| definition.name().as_str() == name && definition.resident())
+        .filter(|definition| definition.resident())
+        .map(|definition| definition.name().as_str().to_owned())
+        .collect()
+});
+
+/// Whether the resident socket may call this built-in tool.
+pub(crate) fn builtin_resident(name: &str) -> bool {
+    BUILTIN_RESIDENT.contains(name)
 }
 
 /// The built-in tools. `send_dm` advertises evidence handles only while they are enabled.
