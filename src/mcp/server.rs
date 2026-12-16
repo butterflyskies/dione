@@ -197,7 +197,7 @@ impl DioneServer {
         self
     }
 
-    /// Selects the direct, queued, or unavailable presence connection.
+    /// Selects the direct or unavailable presence connection.
     pub fn with_presence(mut self, presence: PresenceCapability) -> Self {
         self.presence = presence;
         self
