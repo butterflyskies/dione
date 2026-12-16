@@ -504,7 +504,8 @@ pub async fn run() -> Result<(), StartupError> {
     Ok(())
 }
 
-/// What first asked the process to stop.
+/// The first stop request recorded. This is not which event the OS saw first:
+/// a signal can be pending before its handler runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StopTrigger {
     /// SIGINT or SIGTERM, before anything else cancelled the process.
@@ -513,8 +514,8 @@ enum StopTrigger {
     Cancellation,
 }
 
-/// Whether a signal was the first request to stop, recorded where the signal
-/// is handled rather than when `run` next wakes.
+/// Whether a signal was the first stop request recorded, latched where the
+/// signal is handled rather than when `run` next wakes.
 #[derive(Clone, Default)]
 struct SignalStop(Arc<AtomicBool>);
 
