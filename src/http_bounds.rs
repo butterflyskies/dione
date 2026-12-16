@@ -9,10 +9,19 @@ use reqwest::{
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-/// Longest Retry-After wait `send_retrying_429` honors.
+/// Longest wait `send_retrying_429` makes before a retry.
 const MAX_RETRY_429_DELAY: Duration = Duration::from_secs(30);
-/// First fallback wait when a 429 carries no usable Retry-After; it doubles per attempt.
+/// First `Doubling` fallback wait.
 const INITIAL_RETRY_429_DELAY: Duration = Duration::from_millis(100);
+
+/// The wait after a 429 that carries no usable Retry-After, chosen per caller.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Retry429Fallback {
+    /// 100 ms, doubling per attempt.
+    Doubling,
+    /// The same wait before every retry.
+    Fixed(Duration),
+}
 
 /// A rustls client that follows no redirect, sends no referer and bounds every request by
 /// `total`. Callers add their own values (headers, `https_only`, connect timeout) before `build`.
@@ -85,6 +94,7 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 pub(crate) async fn send_retrying_429(
     build: impl Fn() -> RequestBuilder,
     max_attempts: u32,
+    fallback: Retry429Fallback,
 ) -> Result<Response, reqwest::Error> {
     let mut attempt = 0u32;
     loop {
@@ -102,17 +112,19 @@ pub(crate) async fn send_retrying_429(
         {
             return Ok(response);
         }
-        tokio::time::sleep(retry_429_delay(response.headers(), attempt)).await;
+        tokio::time::sleep(retry_429_delay(response.headers(), attempt, fallback)).await;
         attempt += 1;
     }
 }
 
-/// The wait before retry `attempt + 1`: Retry-After clamped to 30 s, or with no usable header
-/// 100 ms × 2^attempt capped at 30 s.
-fn retry_429_delay(headers: &HeaderMap, attempt: u32) -> Duration {
+/// The wait before retry `attempt + 1`: Retry-After, or with no usable header the caller's
+/// fallback, clamped to 30 s.
+fn retry_429_delay(headers: &HeaderMap, attempt: u32, fallback: Retry429Fallback) -> Duration {
     parse_retry_after(headers)
-        .unwrap_or_else(|| {
-            INITIAL_RETRY_429_DELAY.saturating_mul(2u32.checked_pow(attempt).unwrap_or(u32::MAX))
+        .unwrap_or_else(|| match fallback {
+            Retry429Fallback::Doubling => INITIAL_RETRY_429_DELAY
+                .saturating_mul(2u32.checked_pow(attempt).unwrap_or(u32::MAX)),
+            Retry429Fallback::Fixed(delay) => delay,
         })
         .min(MAX_RETRY_429_DELAY)
 }
@@ -240,17 +252,24 @@ mod tests {
         assert_eq!(parse_retry_after(&HeaderMap::new()), None);
     }
 
-    #[test_case(retry_after("2.5"), 0, Duration::from_millis(2500); "header honored")]
-    #[test_case(retry_after("600"), 0, Duration::from_secs(30); "header clamped to 30 s")]
-    #[test_case(HeaderMap::new(), 0, Duration::from_millis(100); "fallback first attempt")]
-    #[test_case(HeaderMap::new(), 3, Duration::from_millis(800); "fallback doubles")]
-    #[test_case(HeaderMap::new(), 20, Duration::from_secs(30); "fallback capped at 30 s")]
-    fn retry_429_delay_clamps_the_header_and_falls_back_exponentially(
+    const FIXED_7S: Retry429Fallback = Retry429Fallback::Fixed(Duration::from_secs(7));
+
+    #[test_case(retry_after("2.5"), 0, Retry429Fallback::Doubling, Duration::from_millis(2500); "header honored")]
+    #[test_case(retry_after("2.5"), 0, FIXED_7S, Duration::from_millis(2500); "header beats a fixed fallback")]
+    #[test_case(retry_after("600"), 0, Retry429Fallback::Doubling, Duration::from_secs(30); "header clamped to 30 s")]
+    #[test_case(HeaderMap::new(), 0, Retry429Fallback::Doubling, Duration::from_millis(100); "fallback first attempt")]
+    #[test_case(HeaderMap::new(), 3, Retry429Fallback::Doubling, Duration::from_millis(800); "fallback doubles")]
+    #[test_case(HeaderMap::new(), 20, Retry429Fallback::Doubling, Duration::from_secs(30); "fallback capped at 30 s")]
+    #[test_case(HeaderMap::new(), 0, FIXED_7S, Duration::from_secs(7); "fixed fallback first attempt")]
+    #[test_case(retry_after("soon"), 3, FIXED_7S, Duration::from_secs(7); "fixed fallback stays fixed")]
+    #[test_case(HeaderMap::new(), 0, Retry429Fallback::Fixed(Duration::from_secs(60)), Duration::from_secs(30); "fixed fallback capped at 30 s")]
+    fn retry_429_delay_clamps_the_header_and_falls_back_per_caller(
         headers: HeaderMap,
         attempt: u32,
+        fallback: Retry429Fallback,
         expected: Duration,
     ) {
-        assert_eq!(retry_429_delay(&headers, attempt), expected);
+        assert_eq!(retry_429_delay(&headers, attempt, fallback), expected);
     }
 
     #[tokio::test]
@@ -259,7 +278,7 @@ mod tests {
         let (url, served) = scripted_server(vec![limited, sized("200 OK", "", "done")]).await;
         let client = reqwest::Client::new();
 
-        let response = send_retrying_429(|| client.get(url.clone()), 5)
+        let response = send_retrying_429(|| client.get(url.clone()), 5, Retry429Fallback::Doubling)
             .await
             .unwrap();
 
@@ -279,7 +298,7 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
 
-        let response = send_retrying_429(|| client.get(url.clone()), 3)
+        let response = send_retrying_429(|| client.get(url.clone()), 3, Retry429Fallback::Doubling)
             .await
             .unwrap();
 

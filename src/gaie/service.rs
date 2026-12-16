@@ -13,7 +13,9 @@ use crate::{
             project_discord_message, project_discord_reaction,
         },
     },
-    http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429},
+    http_bounds::{
+        CappedReadError, Retry429Fallback, bounded_client_builder, read_capped, send_retrying_429,
+    },
     private_dir::{PrivateDir, StorageError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
@@ -28,6 +30,8 @@ use uuid::Uuid;
 /// Sends per archive request: the first try and up to four 429 retries. With the 30 s client
 /// timeout and the 30 s Retry-After clamp this bounds one request at about 270 s.
 const ARCHIVE_MAX_ATTEMPTS: u32 = 5;
+/// The wait before an archive retry when a 429 carries no usable Retry-After.
+const ARCHIVE_429_FALLBACK: Retry429Fallback = Retry429Fallback::Fixed(Duration::from_secs(5));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DownloadedAttachment {
@@ -497,7 +501,7 @@ impl DiscordArchiveClient {
 async fn send_with_retries(
     build: impl Fn() -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, DiscordArchiveError> {
-    send_retrying_429(build, ARCHIVE_MAX_ATTEMPTS)
+    send_retrying_429(build, ARCHIVE_MAX_ATTEMPTS, ARCHIVE_429_FALLBACK)
         .await
         .map_err(DiscordArchiveError::Request)
 }
@@ -1364,6 +1368,56 @@ mod tests {
         assert_eq!(error.to_string(), "attachment request failed");
         assert!(std::error::Error::source(&error).is_none());
         assert!(!format!("{error:?}").contains("do-not-leak"));
+    }
+
+    #[test_case(""; "missing Retry-After")]
+    #[test_case("Retry-After: soon\r\n"; "invalid Retry-After")]
+    #[tokio::test]
+    async fn gaie_archive_waits_5_s_after_a_429_without_a_usable_retry_after(retry_after: &str) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limited = format!(
+            "HTTP/1.1 429 Too Many Requests\r\n{retry_after}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let server = tokio::spawn(async move {
+            let mut arrivals = Vec::new();
+            for response in [
+                limited.as_bytes(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                arrivals.push(std::time::Instant::now());
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request).await.unwrap();
+                stream.write_all(response).await.unwrap();
+            }
+            arrivals
+        });
+        let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
+        let client = DiscordArchiveClient::with_base_url(base).unwrap();
+        assert!(
+            client
+                .raw_message_page(
+                    "secret",
+                    &CaptureTarget {
+                        channel_id: "1".to_owned(),
+                        thread_id: None,
+                        thread_parent_channel_id: None,
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let arrivals = server.await.unwrap();
+        let waited = arrivals[1] - arrivals[0];
+        assert!(
+            waited >= Duration::from_secs(5) && waited < Duration::from_secs(15),
+            "waited {waited:?}"
+        );
     }
 
     #[tokio::test]

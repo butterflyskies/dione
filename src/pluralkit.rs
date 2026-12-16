@@ -19,7 +19,9 @@
 
 use crate::{
     discord::verified_action::{EventBinding, EventContext},
-    http_bounds::{CappedReadError, bounded_client_builder, read_capped, send_retrying_429},
+    http_bounds::{
+        CappedReadError, Retry429Fallback, bounded_client_builder, read_capped, send_retrying_429,
+    },
     recent_map::RecentMap,
 };
 use serenity::model::id::{MessageId, UserId};
@@ -462,6 +464,7 @@ impl PkResolver {
         let response = send_retrying_429(
             || self.client.get(&url),
             self.config.max_retries.saturating_add(1),
+            Retry429Fallback::Doubling,
         )
         .await
         .map_err(map_reqwest_error)?;
