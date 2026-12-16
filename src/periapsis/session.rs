@@ -78,6 +78,9 @@ pub(crate) enum Input {
     Traffic,
     /// A frame that was not a contract frame, with the reason.
     BadFrame(String),
+    /// A frame Dione could not take in because of its own failure, with the
+    /// reason. It is answered with `internal`.
+    Internal(String),
     /// The inbox took the last `heard` event, durably or not.
     Admitted,
     /// The inbox refused the last `heard` event, or already held it and so
@@ -102,7 +105,8 @@ impl Input {
             | Self::End(_)
             | Self::Ping
             | Self::Traffic
-            | Self::BadFrame(_) => true,
+            | Self::BadFrame(_)
+            | Self::Internal(_) => true,
             Self::Admitted | Self::AdmitRefused | Self::Say { .. } | Self::Tick => false,
         }
     }
@@ -123,7 +127,8 @@ pub(crate) enum Output {
         turn: TurnNumber,
     },
     SayRefused(SayRefusal),
-    /// Close the connection. The session takes no further input.
+    /// Close the connection. It is always the last output, and the task
+    /// steps the session no further.
     Close,
 }
 
@@ -170,11 +175,13 @@ enum Reply {
 }
 
 impl Reply {
-    fn refusal_after_close(self) -> SayRefusal {
+    /// Why a say for a turn in this state, open or closed, is refused.
+    fn refusal(self) -> SayRefusal {
         match self {
             Self::Said => SayRefusal::AlreadyAnswered,
             Self::TimedOut => SayRefusal::Expired,
-            Self::Admitting | Self::Pending | Self::Away => SayRefusal::TurnClosed,
+            Self::Pending | Self::Away => SayRefusal::TurnClosed,
+            Self::Admitting => SayRefusal::UnknownHandle,
         }
     }
 }
@@ -189,6 +196,21 @@ struct OpenTurn {
 }
 
 impl OpenTurn {
+    /// Times out a pending turn whose deadline has passed, and says whether
+    /// it did.
+    fn expire_if_due(
+        &mut self,
+        config: &PeriapsisSettings,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) -> bool {
+        let due = self.reply == Reply::Pending && now >= self.deadline;
+        if due {
+            self.time_out(config, out);
+        }
+        due
+    }
+
     fn time_out(&mut self, config: &PeriapsisSettings, out: &mut Vec<Output>) {
         self.reply = Reply::TimedOut;
         if let Some(notice) = &config.timeout_notice {
@@ -242,7 +264,6 @@ struct Ready {
 enum Phase {
     AwaitingHello,
     Ready(Ready),
-    Closed,
 }
 
 /// One connection's protocol state.
@@ -269,7 +290,6 @@ fn ready_for_frame<'a>(phase: &'a mut Phase, out: &mut Vec<Output>) -> Option<&'
             bad_frame(out, "the first frame must be hello");
             None
         }
-        Phase::Closed => None,
     }
 }
 
@@ -288,12 +308,11 @@ impl Session {
         matches!(self.phase, Phase::Ready(_))
     }
 
-    /// When the task must send [`Input::Tick`], or `None` once closed.
-    pub(crate) fn next_wake(&self) -> Option<Instant> {
+    /// When the task must send [`Input::Tick`].
+    pub(crate) fn next_wake(&self) -> Instant {
         let silence = self.last_received + CLOSE_AFTER;
         match &self.phase {
-            Phase::Closed => None,
-            Phase::AwaitingHello => Some(silence),
+            Phase::AwaitingHello => silence,
             Phase::Ready(ready) => {
                 let mut wake = silence.min(self.last_sent + PING_AFTER);
                 if let Some(open) = &ready.open
@@ -301,7 +320,7 @@ impl Session {
                 {
                     wake = wake.min(open.deadline);
                 }
-                Some(wake)
+                wake
             }
         }
     }
@@ -309,23 +328,21 @@ impl Session {
     /// Applies one input and returns what the task must do, in order.
     pub(crate) fn step(&mut self, input: Input, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        if matches!(self.phase, Phase::Closed) {
-            if matches!(input, Input::Say { .. }) {
-                out.push(Output::SayRefused(SayRefusal::NoConnection));
-            }
-            return out;
-        }
         if input.is_traffic() {
             self.last_received = now;
         }
         match input {
             Input::Hello(hello) => self.hello(&hello, &mut out),
             Input::BadFrame(reason) => bad_frame(&mut out, reason),
+            Input::Internal(reason) => out.push(Output::Send(FromEndpoint::error(
+                ErrorCode::Internal,
+                reason,
+            ))),
             Input::Ping | Input::Traffic => {}
             Input::Tick => self.tick(now, &mut out),
             Input::Say { handle, text } => match &mut self.phase {
                 Phase::Ready(ready) => ready.say(&self.config, &handle, text, now, &mut out),
-                Phase::AwaitingHello | Phase::Closed => {
+                Phase::AwaitingHello => {
                     out.push(Output::SayRefused(SayRefusal::NoConnection));
                 }
             },
@@ -367,9 +384,6 @@ impl Session {
         if out.iter().any(|output| matches!(output, Output::Send(_))) {
             self.last_sent = now;
         }
-        if out.iter().any(|output| matches!(output, Output::Close)) {
-            self.phase = Phase::Closed;
-        }
         out
     }
 
@@ -377,7 +391,6 @@ impl Session {
         match self.phase {
             Phase::AwaitingHello => {}
             Phase::Ready(_) => return bad_frame(out, "hello was already accepted"),
-            Phase::Closed => return,
         }
         if hello.protocol != PROTOCOL {
             out.push(Output::Send(FromEndpoint::error(
@@ -408,11 +421,8 @@ impl Session {
         let Phase::Ready(ready) = &mut self.phase else {
             return;
         };
-        if let Some(open) = &mut ready.open
-            && open.reply == Reply::Pending
-            && now >= open.deadline
-        {
-            open.time_out(&self.config, out);
+        if let Some(open) = &mut ready.open {
+            open.expire_if_due(&self.config, now, out);
         }
         if out.is_empty() && now.duration_since(self.last_sent) >= PING_AFTER {
             out.push(Output::Send(FromEndpoint::Ping));
@@ -421,6 +431,16 @@ impl Session {
 }
 
 impl Ready {
+    /// Moves the open turn, if any, into `last_closed`.
+    fn close_open(&mut self) {
+        if let Some(open) = self.open.take() {
+            self.last_closed = Some(ClosedTurn {
+                handle: open.handle,
+                reply: open.reply,
+            });
+        }
+    }
+
     fn heard(
         &mut self,
         config: &PeriapsisSettings,
@@ -504,37 +524,29 @@ impl Ready {
         if let Some(open) = &mut self.open
             && open.handle == *handle
         {
-            let refusal = match open.reply {
-                Reply::Pending if now >= open.deadline => {
-                    open.time_out(config, out);
-                    SayRefusal::Expired
-                }
-                Reply::Pending => {
-                    open.reply = Reply::Said;
-                    if !text.is_empty() {
-                        out.push(Output::Send(FromEndpoint::Say {
-                            conversation: open.conversation.clone(),
-                            turn: open.turn,
-                            text,
-                        }));
-                    }
-                    open.finish(out);
-                    out.push(Output::SayAccepted {
-                        conversation: open.conversation.clone(),
-                        turn: open.turn,
-                    });
-                    return;
-                }
-                Reply::Said => SayRefusal::AlreadyAnswered,
-                Reply::TimedOut => SayRefusal::Expired,
-                Reply::Away => SayRefusal::TurnClosed,
-                Reply::Admitting => SayRefusal::UnknownHandle,
-            };
-            out.push(Output::SayRefused(refusal));
+            if open.expire_if_due(config, now, out) {
+                return out.push(Output::SayRefused(SayRefusal::Expired));
+            }
+            if open.reply != Reply::Pending {
+                return out.push(Output::SayRefused(open.reply.refusal()));
+            }
+            open.reply = Reply::Said;
+            if !text.is_empty() {
+                out.push(Output::Send(FromEndpoint::Say {
+                    conversation: open.conversation.clone(),
+                    turn: open.turn,
+                    text,
+                }));
+            }
+            open.finish(out);
+            out.push(Output::SayAccepted {
+                conversation: open.conversation.clone(),
+                turn: open.turn,
+            });
             return;
         }
         let refusal = match &self.last_closed {
-            Some(closed) if closed.handle == *handle => closed.reply.refusal_after_close(),
+            Some(closed) if closed.handle == *handle => closed.reply.refusal(),
             Some(_) | None => SayRefusal::UnknownHandle,
         };
         out.push(Output::SayRefused(refusal));
@@ -567,12 +579,7 @@ impl Ready {
             Ok(event) => event,
             Err(error) => return bad_frame(out, error.to_string()),
         };
-        if let Some(open) = self.open.take() {
-            self.last_closed = Some(ClosedTurn {
-                handle: open.handle,
-                reply: open.reply,
-            });
-        }
+        self.close_open();
         out.push(Output::Record(event));
     }
 
@@ -582,12 +589,7 @@ impl Ready {
         {
             return bad_frame(out, "end names a conversation that is not in progress");
         }
-        if let Some(open) = self.open.take() {
-            self.last_closed = Some(ClosedTurn {
-                handle: open.handle,
-                reply: open.reply,
-            });
-        }
+        self.close_open();
         self.current = None;
     }
 }
@@ -824,11 +826,6 @@ mod tests {
             assert_eq!(error_codes(&out), [error(code)]);
             assert!(closes(&out));
             assert!(!machine.session.is_ready());
-            assert_eq!(machine.session.next_wake(), None);
-            let handle = ReplyHandle::generate().unwrap();
-            let out = machine.say(&handle, "hello");
-            assert_eq!(refusal(&out), Some(SayRefusal::NoConnection));
-            assert!(machine.step(Input::Ping).is_empty());
         }
     }
 
@@ -1134,7 +1131,7 @@ mod tests {
     fn idle_connections_ping_after_ten_seconds_and_close_after_thirty_silent() {
         let mut machine = Machine::ready(None);
         let start = machine.now;
-        assert_eq!(machine.session.next_wake(), Some(start + PING_AFTER));
+        assert_eq!(machine.session.next_wake(), start + PING_AFTER);
         machine.advance(Duration::from_secs(9));
         assert!(machine.step(Input::Tick).is_empty());
         machine.advance(Duration::from_secs(1));
@@ -1142,10 +1139,7 @@ mod tests {
             frames(&machine.step(Input::Tick)),
             [json!({"type": "ping"})]
         );
-        assert_eq!(
-            machine.session.next_wake(),
-            Some(start + Duration::from_secs(20))
-        );
+        assert_eq!(machine.session.next_wake(), start + Duration::from_secs(20));
         machine.advance(Duration::from_secs(10));
         machine.step(Input::Traffic);
         machine.advance(Duration::from_secs(29));
@@ -1155,7 +1149,6 @@ mod tests {
         let out = machine.step(Input::Tick);
         assert!(closes(&out));
         assert!(frames(&out).is_empty());
-        assert_eq!(machine.session.next_wake(), None);
     }
 
     #[test]
@@ -1186,12 +1179,9 @@ mod tests {
         }));
         let start = machine.now;
         let handle = machine.thinking(1);
-        assert_eq!(
-            machine.session.next_wake(),
-            Some(start + Duration::from_secs(5))
-        );
+        assert_eq!(machine.session.next_wake(), start + Duration::from_secs(5));
         assert!(accepted(&machine.say(&handle, "answer")));
-        assert_eq!(machine.session.next_wake(), Some(start + PING_AFTER));
+        assert_eq!(machine.session.next_wake(), start + PING_AFTER);
     }
 
     #[test]
