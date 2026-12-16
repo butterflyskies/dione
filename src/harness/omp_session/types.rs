@@ -104,6 +104,8 @@ pub(crate) struct OmpSessionError {
 }
 #[derive(Debug, Error)]
 pub(crate) enum OmpSessionErrorKind {
+    #[error("admission refused before enqueue")]
+    BeforeEnqueue(#[source] Box<OmpSessionError>),
     #[error("invalid saved session identity")]
     InvalidSession,
     #[error("invalid binding identity")]

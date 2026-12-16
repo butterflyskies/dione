@@ -1257,3 +1257,82 @@ async fn raw_ambiguous_queue_errors_never_flatten_into_precommit_refusals() {
         assert!(cause.downcast_ref::<OmpSessionError>().is_some());
     }
 }
+
+#[tokio::test]
+async fn admission_distinguishes_real_renewal_faults_from_enqueue_ambiguity() {
+    for mode in 0..4 {
+        let directory = TempDir::new().unwrap();
+        let session = OmpSession::open(&path(&directory)).await.unwrap();
+        let queue = session.queue.clone();
+        let control = session.control();
+        let running = session.start(
+            ProtocolOutput::new(tokio::io::sink()),
+            CancellationToken::new(),
+        );
+        ready(&control, "saved-fault-boundary").await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (controls, received) = oneshot::channel();
+        let pause = Pause {
+            lose_response: true,
+            controls,
+        };
+        let fault = match mode {
+            0 => AdmissionFault::RenewPersist,
+            1 => AdmissionFault::RenewLost(pause),
+            2 => AdmissionFault::EnqueuePersist,
+            3 => AdmissionFault::EnqueueLost(pause),
+            _ => unreachable!(),
+        };
+        let sender = control.sender.clone();
+        let counted = attempts.clone();
+        let operation = tokio::spawn(async move {
+            request(&sender, |reply| {
+                Command::FaultedAdmit(Box::new(event("fault-boundary")), fault, counted, reply)
+            })
+            .await
+        });
+        if mode == 1 || mode == 3 {
+            let (entered, proceed) = timeout(Duration::from_secs(5), received)
+                .await
+                .unwrap()
+                .unwrap();
+            timeout(Duration::from_secs(5), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            proceed.send(()).unwrap();
+        }
+        let result = admission(
+            timeout(Duration::from_secs(5), operation)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        if mode < 2 {
+            let refused = result.unwrap_err();
+            assert_eq!(refused.kind, crate::delivery::InboxErrorKind::Storage);
+            let cause = refused.source.downcast_ref::<OmpSessionError>().unwrap();
+            let OmpSessionErrorKind::BeforeEnqueue(inner) = &cause.kind else {
+                panic!("lost pre-enqueue provenance: {cause:?}")
+            };
+            assert!(matches!(&inner.kind, OmpSessionErrorKind::Queue(error)
+                if matches!(&error.kind, QueueErrorKind::DurabilityUncertain(_)) == (mode == 0)
+                && matches!(&error.kind, QueueErrorKind::CompletionUnknown(_)) == (mode == 1)));
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+            assert!(queue.test_snapshot().await.entries.is_empty());
+        } else {
+            match result.unwrap() {
+                Admission::CommittedDurabilityUncertain(cause) if mode == 2 => {
+                    assert!(cause.downcast_ref::<crate::durable::QueueError>().is_some())
+                }
+                Admission::CompletionUnknown(cause) if mode == 3 => {
+                    assert!(cause.downcast_ref::<tokio::task::JoinError>().is_some())
+                }
+                other => panic!("enqueue ambiguity lost: {other:?}"),
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(queue.test_snapshot().await.entries.len(), 1);
+        }
+        running.shutdown().await.unwrap();
+    }
+}

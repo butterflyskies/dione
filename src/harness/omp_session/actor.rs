@@ -62,6 +62,13 @@ enum Command {
     #[cfg(test)]
     FaultedRenew(PersistFailure, Reply<()>),
     #[cfg(test)]
+    FaultedAdmit(
+        Box<InboxEvent>,
+        AdmissionFault,
+        Arc<AtomicUsize>,
+        Reply<AdmissionOutcome>,
+    ),
+    #[cfg(test)]
     KeepBusy(mpsc::Sender<Command>, Arc<AtomicUsize>),
 }
 #[cfg(test)]
@@ -70,6 +77,13 @@ struct Pause {
     controls: oneshot::Sender<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
 }
 
+#[cfg(test)]
+enum AdmissionFault {
+    RenewPersist,
+    RenewLost(Pause),
+    EnqueuePersist,
+    EnqueueLost(Pause),
+}
 #[derive(Clone)]
 pub(crate) struct OmpAdmission {
     sender: mpsc::Sender<Command>,
@@ -138,6 +152,7 @@ fn admission(result: Result<AdmissionOutcome, OmpSessionError>) -> Result<Admiss
                 OmpSessionErrorKind::CompletionUnknown(_) => {
                     return Ok(Admission::CompletionUnknown(Box::new(error)));
                 }
+                OmpSessionErrorKind::BeforeEnqueue(_) => InboxErrorKind::Storage,
                 OmpSessionErrorKind::Queue(queue) => InboxErrorKind::from(&queue.kind),
                 OmpSessionErrorKind::Unavailable
                 | OmpSessionErrorKind::StaleBinding
@@ -268,6 +283,10 @@ impl OmpSession {
             frames,
             #[cfg(test)]
             admission_pause: None,
+            #[cfg(test)]
+            enqueue_counter: None,
+            #[cfg(test)]
+            enqueue_failure: None,
         };
         let actor_stop = stop.clone();
         let actor_shutdown = process_shutdown.clone();
@@ -344,6 +363,10 @@ struct Owner {
     frames: mpsc::Sender<Frame>,
     #[cfg(test)]
     admission_pause: Option<Pause>,
+    #[cfg(test)]
+    enqueue_counter: Option<Arc<AtomicUsize>>,
+    #[cfg(test)]
+    enqueue_failure: Option<PersistFailure>,
 }
 impl Owner {
     fn publish(&mut self, state: State) {
@@ -476,7 +499,9 @@ impl Owner {
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<AdmissionOutcome, OmpSessionError> {
         if self.state.binding().is_some() {
-            self.renew().await?;
+            self.renew()
+                .await
+                .map_err(|error| OmpSessionErrorKind::BeforeEnqueue(Box::new(error)))?;
         }
         let bound = self.state.binding().is_some();
         let key = event.key().clone();
@@ -484,6 +509,15 @@ impl Owner {
         if let Some(pause) = self.admission_pause.take() {
             let controls = self.queue.test_pause_owned_completion(pause.lose_response);
             let _ = pause.controls.send(controls);
+        }
+        #[cfg(test)]
+        {
+            if let Some(counter) = &self.enqueue_counter {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(failure) = self.enqueue_failure.take() {
+                self.queue.test_set_persist_failure(Some(failure)).await;
+            }
         }
         let result = self
             .queue
@@ -623,6 +657,29 @@ impl Owner {
                 self.queue.test_set_persist_failure(Some(failure)).await;
                 let result = self.renew().await;
                 self.queue.test_set_persist_failure(None).await;
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            Command::FaultedAdmit(event, fault, counter, reply) => {
+                self.enqueue_counter = Some(counter);
+                match fault {
+                    AdmissionFault::RenewPersist => {
+                        self.queue
+                            .test_set_persist_failure(Some(PersistFailure::AfterRename))
+                            .await
+                    }
+                    AdmissionFault::RenewLost(pause) => {
+                        let controls = self.queue.test_pause_owned_completion(true);
+                        let _ = pause.controls.send(controls);
+                    }
+                    AdmissionFault::EnqueuePersist => {
+                        self.enqueue_failure = Some(PersistFailure::AfterRename)
+                    }
+                    AdmissionFault::EnqueueLost(pause) => self.admission_pause = Some(pause),
+                }
+                let result = self.admit(*event, None).await;
+                self.queue.test_set_persist_failure(None).await;
+                self.enqueue_counter = None;
                 let _ = reply.send(result);
             }
             #[cfg(test)]
