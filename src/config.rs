@@ -2362,20 +2362,27 @@ pub(crate) async fn attention_effect_guard() -> tokio::sync::MutexGuard<'static,
     CONFIG_WRITER.lock().await
 }
 
-/// Loads contradictionary sidecar entries for an already-parsed raw config.
+/// Reads contradictionary sidecar entries for an already-parsed raw config,
+/// without logging.
 ///
 /// Returns an empty list when the contradictionary is disabled or the sidecar
 /// file is missing/empty. An unparseable sidecar is an `Err` for the whole
-/// file — both pipelines treat that as fatal for the operation rather than
+/// file — every pipeline treats that as fatal for the operation rather than
 /// silently publishing a config without its gate entries.
-fn load_sidecar_for(config_path: &Utf8Path, raw: &Config) -> Result<Vec<Entry>, String> {
+fn read_sidecar_for(config_path: &Utf8Path, raw: &Config) -> Result<Vec<Entry>, String> {
     if !raw.contradictionary.enabled {
         return Ok(Vec::new());
     }
-    let sidecar = resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path);
-    load_sidecar_entries(sidecar.as_std_path()).inspect_err(|e| {
+    load_sidecar_entries(
+        resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path).as_std_path(),
+    )
+}
+
+/// [`read_sidecar_for`] for the seat's pipelines, which also log a parse error.
+fn load_sidecar_for(config_path: &Utf8Path, raw: &Config) -> Result<Vec<Entry>, String> {
+    read_sidecar_for(config_path, raw).inspect_err(|e| {
         tracing::warn!(
-            path = %sidecar,
+            path = %resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path),
             error = %e,
             "contradictionary sidecar parse error"
         );
@@ -2779,13 +2786,12 @@ pub enum ReadOnlyConfigError {
 ///
 /// Nothing on this path logs a raw parse/IO error: their `Display` can
 /// embed the offending source line (a `token = "..."` line included), and
-/// one-shot callers treat stderr as human-readable but not secret-safe. The
-/// one log line here is a corrupt sidecar's warning, whose error text is the
-/// sidecar loader's own value-free summary.
+/// one-shot callers treat stderr as human-readable but not secret-safe.
+/// A corrupt sidecar is not logged either: the caller reports the error.
 pub fn load_config_readonly(config_path: &Utf8Path) -> Result<LoadedConfig, ReadOnlyConfigError> {
     let (raw, _snapshot) = try_load_config(config_path)?;
     let sidecar_entries =
-        load_sidecar_for(config_path, &raw).map_err(ReadOnlyConfigError::Sidecar)?;
+        read_sidecar_for(config_path, &raw).map_err(ReadOnlyConfigError::Sidecar)?;
     Ok(compose_candidate(
         raw,
         sidecar_entries,

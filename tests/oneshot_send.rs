@@ -693,6 +693,51 @@ fn binary_never_leaks_token_bytes_on_either_stream() {
     );
 }
 
+/// Real-binary oracle: a corrupt contradictionary sidecar refuses with
+/// exactly one stderr line, the refusal itself, and no log line.
+#[test]
+fn binary_corrupt_sidecar_prints_only_the_refusal_on_stderr() {
+    let state_dir = tempfile::TempDir::new().unwrap();
+    let config_path = state_dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[contradictionary]\nenabled = true\nsidecar_path = \"sidecar.toml\"\n",
+    )
+    .unwrap();
+    std::fs::write(state_dir.path().join("sidecar.toml"), "[[entry]\nbroken").unwrap();
+    let config_path = config_path.to_str().unwrap();
+
+    let output = dione_send_command(state_dir.path())
+        .env_remove("RUST_LOG")
+        .args([
+            "--channel",
+            "1",
+            "--expect-identity",
+            "2",
+            "--message",
+            "x",
+            "--config",
+            config_path,
+        ])
+        .output()
+        .expect("dione-send runs");
+
+    let detail = format!(
+        "{config_path}: contradictionary sidecar failed to load (details withheld; see stderr)"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr, format!("dione-send: {detail}\n"));
+    assert_eq!(output.status.code(), Some(1), "stdout={stdout}");
+    let mut lines = stdout.lines();
+    let json: serde_json::Value = serde_json::from_str(lines.next().expect("one JSON line"))
+        .unwrap_or_else(|e| panic!("stdout must be one JSON object: {e}\n{stdout}"));
+    assert!(lines.next().is_none(), "exactly one stdout line: {stdout}");
+    assert_eq!(json["status"], json!("refused"));
+    assert_eq!(json["reason"], json!("config_invalid"));
+    assert_eq!(json["detail"], json!(detail));
+}
+
 /// Real-binary oracle for a VALID config: every warning-producing field
 /// carries a sentinel, and at RUST_LOG=trace none of them may reach either
 /// stream. The token is omitted so the run stops at `no_token` (exit 2)
