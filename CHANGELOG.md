@@ -108,6 +108,14 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
     and the type parameter on `TeamsEdge`. `teams::messages_router`,
     `read_request`, `reject` and `AdmissionPolicy::msteams` are added.
 
+### Fixed
+
+- Slack: with a delivery delay set, a DM is one conversation, as
+  `docs/slack.md` says. Its top-level and threaded messages share one window,
+  keyed by the DM channel. Before, each top-level DM message opened a window
+  of its own, so two quick DMs reached the host apart. Channel threads are
+  unchanged (#1029).
+
 ## [0.92.2]
 
 ### Fixed

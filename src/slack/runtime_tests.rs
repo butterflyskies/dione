@@ -913,6 +913,102 @@ delivery_delay_ms = 0",
     assert_eq!(holds[3], None, "the channel override of 0 delivers at once");
 }
 
+/// A posted message in `channel`, `ts` its own timestamp and `thread` its root.
+fn posted(
+    surface: crate::slack::SlackSurface,
+    channel: &str,
+    ts: &str,
+    thread: &str,
+) -> SlackMessage {
+    SlackMessage {
+        team_id: "T1".parse().unwrap(),
+        channel_id: channel.parse().unwrap(),
+        user_id: "UALLOWED".parse().unwrap(),
+        bot_id: None,
+        external: false,
+        surface,
+        message_ts: ts.parse().unwrap(),
+        thread_ts: thread.parse().unwrap(),
+        revision: SlackRevision::Posted,
+        event_ts: Some(ts.parse().unwrap()),
+        text: "hello".into(),
+        is_admin: false,
+        sender_name: None,
+    }
+}
+
+#[test]
+fn a_dm_channel_is_one_delivery_window_and_a_channel_thread_is_another() {
+    use crate::slack::SlackSurface::{DirectMessage, Mention};
+    let dm = |ts: &str, thread: &str| window_key(&posted(DirectMessage, "D1", ts, thread));
+    let first = dm("1700000001.000100", "1700000001.000100");
+    assert_eq!(
+        dm("1700000002.000100", "1700000002.000100"),
+        first,
+        "top-level DMs share one window"
+    );
+    assert_eq!(
+        dm("1700000003.000100", "1700000001.000100"),
+        first,
+        "a threaded DM reply shares the DM's window"
+    );
+    let channel = |ts: &str, thread: &str| window_key(&posted(Mention, "C1", ts, thread));
+    assert_ne!(
+        channel("1700000001.000100", "1700000001.000100"),
+        channel("1700000002.000100", "1700000002.000100"),
+        "each top-level channel message starts its own thread"
+    );
+    assert_eq!(
+        channel("1700000003.000100", "1600000000.000001"),
+        channel("1700000004.000100", "1600000000.000001"),
+        "replies in one channel thread share its window"
+    );
+}
+
+#[tokio::test]
+async fn delivery_delay_holds_a_dms_top_level_messages_in_one_window() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let config: crate::config::Config = toml::from_str(
+        "[delivery]
+delivery_delay_ms = 60000
+[slack]
+allowed_users = ['UALLOWED']
+direct_message_users = ['UALLOWED']",
+    )
+    .unwrap();
+    let policy = config.slack.policy().unwrap();
+    let (events, mut received) = mpsc::unbounded_channel();
+    let holds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inbox = Inbox::new(RecordingSink {
+        events,
+        outcome: committed,
+        holds: holds.clone(),
+    });
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        SlackPolicySource::fixed_with(policy, config),
+        state(&temp),
+        inbox,
+        crate::slack::test_support::access_queue(state(&temp)),
+    )
+    .await
+    .unwrap();
+    for ts in ["1700000001.000100", "1700000002.000100"] {
+        let mut dm = direct("UALLOWED");
+        dm["ts"] = json!(ts);
+        let event = json!({"type":"event_callback","team_id":"T1","event":dm});
+        assert!(bridge.admit(event, false).await);
+        received.try_recv().unwrap();
+    }
+    let holds = holds.lock().unwrap().clone();
+    assert!(holds[0].is_some(), "a delayed DM holds its events");
+    assert_eq!(
+        holds[1], holds[0],
+        "a DM's top-level messages share one window"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
     let slack = FakeSlack::start().await;
