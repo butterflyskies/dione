@@ -480,8 +480,8 @@ implement, so it is not one integration per platform and host pair today.
 
 Discord's Claude path writes straight to stdout through `ClaudeAdapter`
 (`src/harness/claude.rs:56-78`). Before that, the in-memory scheduler batches
-events (`src/discord/scheduling.rs:121-130`), and `deliver_flushed` sends them
-(`src/mcp/server.rs:1103-1150`). That path carries four things the envelope
+events (`src/delivery_buffer.rs`, `DeliveryBuffer`), and `deliver_flushed` sends them
+(`src/mcp/server.rs:1067-1106`). That path carries four things the envelope
 has no slot for: batching, attention policy, edits, and permission relay. On
 Codex, Discord uses the legacy public queue with
 attention descriptors (`src/codex/queue.rs:106-120`), not the resident route.

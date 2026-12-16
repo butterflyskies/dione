@@ -9,6 +9,41 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ## [Unreleased]
 
+### Changed
+
+- Concept-golf refactor (epic #971). Each repeated rule now has one
+  implementation, across 31 areas of the code. Wire formats, `dione-send`
+  output, the Periapsis voice contract, and every memory and time limit are
+  unchanged. Operators may notice these changes:
+  - gaie refuses an existing data directory unless its mode is exactly 0700.
+  - Stored access-request previews are cut at 100 characters, as documented,
+    not 100 bytes (#1008).
+  - When one platform's ingress fails, the other platforms keep running. A
+    failure in shared state, or a failed response write, still stops the
+    process.
+  - Discord presence updates are no longer queued. The `ack_reaction` config
+    key is ignored, and old configs that set it still load.
+  - A guild mute reads its clock when it takes the writer, and a mute that
+    has started finishes even if its caller goes away. A config change that
+    was still waiting when its caller went away is no longer applied.
+  - Message search returns hits whose `channel_id` is numeric, and logs and
+    skips malformed hits.
+  - A guild mute with a TTL of 0 is refused.
+  - An access-request notice to an admin whose id is 0 is skipped with a
+    warning.
+  - Prepared Rook payloads use codec v2.
+  - Ignore-parent tier 2 no longer trusts a webhook parent whose PluralKit
+    lookup failed (half of #1010).
+  - The Teams edge uses one HTTP client that never follows redirects, so a
+    307 or 308 from the token endpoint can't resend the client secret
+    (#1028). The resident Teams handler now logs a clock before the Unix
+    epoch before it answers 500.
+  - Public API: `ServerConstructionErrorKind::Definition`,
+    `teams::BotTokenProvider`, the public `teams::ClientSecretTokenProvider`
+    and the type parameter on `TeamsEdge` are removed.
+    `teams::messages_router`, `read_request`, `reject` and
+    `AdmissionPolicy::msteams` are added.
+
 ## [0.92.2]
 
 ### Fixed
