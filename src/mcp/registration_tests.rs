@@ -603,6 +603,61 @@ async fn stdio_eof_revokes_readiness_before_the_server_returns() {
     assert_eq!(end, StdioEnd::ClientClosed);
 }
 
+/// Stdin that cancels the process inside the same poll that reports EOF, so
+/// the biased arm order can't catch the cancellation first.
+struct CancelAtEof(CancellationToken);
+
+impl tokio::io::AsyncRead for CancelAtEof {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.0.cancel();
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncBufRead for CancelAtEof {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        self.0.cancel();
+        std::task::Poll::Ready(Ok(&[]))
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, _: usize) {}
+}
+
+#[tokio::test]
+async fn an_eof_that_arrives_with_another_stop_is_not_a_client_close() {
+    let harness = HarnessConnection::from_adapter(
+        PrivateControlFixture {
+            initialized: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            revoke_fails: false,
+        },
+        ProtocolOutput::new(tokio::io::sink()),
+    );
+    let (_dir, server) = server(harness).await;
+    let (_events, receiver) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let end = tokio::time::timeout(
+        Duration::from_secs(2),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel.clone(),
+            StdioExitPolicy::ShutdownProcess,
+            CancelAtEof(cancel.clone()),
+        ),
+    )
+    .await
+    .expect("stdio EOF must finish");
+    assert_eq!(end, StdioEnd::Stopped);
+}
+
 #[tokio::test]
 async fn a_clean_eof_whose_readiness_revoke_fails_is_not_a_client_close() {
     let harness = HarnessConnection::from_adapter(
