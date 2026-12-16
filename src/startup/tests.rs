@@ -234,6 +234,22 @@ async fn a_signal_before_a_failure_stays_an_orderly_stop() {
     assert_eq!(stop.trigger(), StopTrigger::Signal);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settling_waits_for_a_handled_signal_and_aborts_an_idle_watcher() {
+    let process = CancellationToken::new();
+    let watch = SignalStop::spawn(async { "SIGTERM" }, process.clone());
+    process.cancelled().await;
+    assert_eq!(watch.settle().await, StopTrigger::Signal);
+
+    let process = CancellationToken::new();
+    let watch = SignalStop::spawn(std::future::pending(), process.clone());
+    process.cancel();
+    let trigger = timeout(Duration::from_secs(5), watch.settle())
+        .await
+        .expect("an idle watcher must not hold settle");
+    assert_eq!(trigger, StopTrigger::Cancellation);
+}
+
 #[tokio::test]
 async fn a_panicked_mcp_task_is_a_drain_failure() {
     let mcp = tokio::spawn(async { panic!("mcp panic sentinel") });

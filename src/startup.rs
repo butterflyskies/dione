@@ -461,8 +461,7 @@ pub async fn run() -> Result<(), StartupError> {
     // failure that cancelled first keeps its cause.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(StartupErrorKind::Signal)?;
-    let signal_stop = SignalStop::default();
-    tokio::spawn(signal_stop.clone().watch(
+    let signal_watch = SignalStop::spawn(
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => "SIGINT",
@@ -470,9 +469,9 @@ pub async fn run() -> Result<(), StartupError> {
             }
         },
         cancel.clone(),
-    ));
+    );
     cancel.cancelled().await;
-    let trigger = signal_stop.trigger();
+    let trigger = signal_watch.settle().await;
     if trigger == StopTrigger::Cancellation {
         tracing::info!("shutdown requested by internal cancellation");
     }
@@ -519,7 +518,35 @@ enum StopTrigger {
 #[derive(Clone, Default)]
 struct SignalStop(Arc<AtomicBool>);
 
+/// A running [`SignalStop::watch`]; [`SignalWatch::settle`] reads its decision.
+struct SignalWatch {
+    stop: SignalStop,
+    task: JoinHandle<()>,
+}
+
+impl SignalWatch {
+    /// Call once the process token is cancelled. Joins the watcher before
+    /// reading it: the watcher checks the token and records the signal in one
+    /// poll, possibly on another thread, so a worker's cancel can land between
+    /// the two and wake `run` before the record is written. After the join the
+    /// decision is final. A watcher that never saw a signal is aborted first.
+    async fn settle(self) -> StopTrigger {
+        self.task.abort();
+        let _ = self.task.await;
+        self.stop.trigger()
+    }
+}
+
 impl SignalStop {
+    fn spawn(
+        signal: impl Future<Output = &'static str> + Send + 'static,
+        process_shutdown: CancellationToken,
+    ) -> SignalWatch {
+        let stop = Self::default();
+        let task = tokio::spawn(stop.clone().watch(signal, process_shutdown));
+        SignalWatch { stop, task }
+    }
+
     /// Waits for `signal`, then stops the process. The stop counts as the
     /// signal's only if nothing had cancelled the process yet; when both are
     /// ready the cancellation wins, so an ambiguous order exits non-zero.
