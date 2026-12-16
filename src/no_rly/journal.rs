@@ -26,6 +26,7 @@
 //! leaves the original journal intact.
 
 use crate::{
+    audit::{AUDIT_TEXT_MAX_CHARS, append_jsonl},
     no_rly::{judge::RejectReason, queue::HoldHandle},
     timestamp::Timestamp,
     util::truncate_chars,
@@ -43,27 +44,6 @@ use tokio::sync::{mpsc, oneshot};
 /// Name of the journal file, created under the channel state directory
 /// (`~/.claude/channels/dione/no_rly_journal.jsonl`).
 pub const JOURNAL_FILE_NAME: &str = "no_rly_journal.jsonl";
-
-/// Maximum number of characters of message text retained per audit record,
-/// in this journal and in the contradictionary diary. Longer messages are
-/// truncated with an ellipsis to bound line size.
-pub const AUDIT_TEXT_MAX_CHARS: usize = 2000;
-
-/// Append `record` to `path` as one JSONL line, creating the file and any
-/// missing parent directories on demand. The journal and the diary both
-/// write through this.
-pub fn append_jsonl(path: &std::path::Path, record: &impl Serialize) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
-    line.push('\n');
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(line.as_bytes())
-}
 
 /// Terminal outcome of a bounce. Every held message resolves to exactly one
 /// of these.

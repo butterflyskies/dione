@@ -1,5 +1,5 @@
 use crate::{
-    no_rly::journal::{AUDIT_TEXT_MAX_CHARS, append_jsonl},
+    audit::{AUDIT_TEXT_MAX_CHARS, append_jsonl},
     timestamp::Timestamp,
     util::truncate_chars,
 };
