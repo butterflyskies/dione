@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,8 @@ class PacketTests(unittest.TestCase):
         reviews = result["sections"]["reviews"]["value"]["items"]
         self.assertEqual([(2, False, True, True), (3, True, False, False)],
                          sorted((r["id"], r["official"], r["stale"], r["dismissed"]) for r in reviews))
+        self.assertEqual({2: None, 3: "d86a1de8200cd812426a241bb5ef41af0672c5b1ac98d8e5ff5f2c1936e9f148"},
+                         {r["id"]: r["body_sha256"] for r in reviews})
         self.assertNotIn(b"Example review evidence", packet.canonical(result))
         self.assertEqual("7498bbf82d1401be21944e0a672d4cb23f9876d2bb7ff349b5ab2be0adb426a2",
                          result["sections"]["rules"]["value"]["AGENTS.md"]["value"]["sha256"])
@@ -257,6 +260,29 @@ class PacketTests(unittest.TestCase):
                     self.assertEqual([expected], [item["field"] for item in changes])
                     self.assertNotEqual(changes[0]["before_sha256"], changes[0]["after_sha256"])
 
+    def test_previous_validates_commit_verification_without_conflating_zero_and_false(self):
+        current = packet.collect(FakeForge())
+        old = copy.deepcopy(current)
+        commit = old["sections"]["commits"]["value"]["items"][0]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "old.json"
+            for field, invalid in (("verified", 0), ("verified", 1), ("reason", None)):
+                with self.subTest(field=field, invalid=invalid):
+                    actual = current["sections"]["commits"]["value"]["items"][0]
+                    actual["forge_verification"]["value"]["verified"] = bool(invalid)
+                    evidence = actual["forge_verification"]["value"].copy()
+                    evidence[field] = invalid
+                    commit["forge_verification"] = packet.observed(evidence)
+                    path.write_bytes(packet.canonical(old))
+                    with self.assertRaises(packet.PacketError):
+                        packet.previous(path, current)
+            for state in ("missing", "malformed", "unavailable"):
+                with self.subTest(state=state):
+                    commit["forge_verification"] = packet.gap(state, "not-reported")
+                    path.write_bytes(packet.canonical(old))
+                    changes = packet.previous(path, current)["value"]["changes"]
+                    self.assertEqual(["commits"], [item["field"] for item in changes])
+
     def test_malformed_previous_state_types_are_controlled_not_unhashable(self):
         current = packet.collect(FakeForge())
         with tempfile.TemporaryDirectory() as temp:
@@ -333,7 +359,9 @@ class PacketTests(unittest.TestCase):
             root = Path(temp)
             responses = wire()
             marker = root / "executed"
-            responses["pulls/7/reviews?limit=50&page=1"][0]["user"]["login"] = f"$(touch {marker}); echo oops"
+            # The isolated PATH has no external utilities. Use shell builtins only.
+            login = f"$(: > {shlex.quote(str(marker))}); echo oops"
+            responses["pulls/7/reviews?limit=50&page=1"][0]["user"]["login"] = login
             responses[f"contents/.forgejo/scripts/review_receipt.py?ref={BASE}"]["content"] = base64.b64encode(
                 f"from pathlib import Path; Path({str(marker)!r}).touch()".encode()).decode()
             fixture = root / "wire.json"
@@ -367,7 +395,8 @@ print(json.dumps(data))
             first = subprocess.run(argv, env=env, capture_output=True, timeout=10)
             self.assertEqual((0, b""), (first.returncode, first.stderr))
             result = json.loads(first.stdout)
-            self.assertIn("$(touch", next(r["login"] for r in result["sections"]["reviews"]["value"]["items"] if r["id"] == 3))
+            reviews = result["sections"]["reviews"]["value"]["items"]
+            self.assertEqual(login, next(r["login"] for r in reviews if r["id"] == 3))
             self.assertFalse(marker.exists())
             saved = root / "packet.json"
             saved.write_bytes(first.stdout)

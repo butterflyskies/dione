@@ -434,13 +434,24 @@ def previous(path: Path, current: dict) -> dict:
             elif name == "statuses":
                 obj = dict(obj, creator={"login": obj.get("creator")}
                            if obj.get("creator") is not None else None)
+            elif name == "commits":
+                signature = fields(obj.get("forge_verification"))
+                if signature.get("state") == "observed":
+                    evidence = fields(signature.get("value"))
+                    boolean(evidence.get("verified"))
+                    text(evidence.get("reason"))
+                elif signature.get("state") in ("missing", "malformed", "unavailable"):
+                    text(signature.get("reason"))
+                else:
+                    raise PacketError("previous-verification-mismatch")
             projector(obj)
     changes = []
     for name in ("pins", "candidate_changed_rules", *sorted(SECTIONS)):
         old = sections[name] if name in SECTIONS else value[name]
         new = current["sections"][name] if name in SECTIONS else current[name]
-        if old != new:
-            changes.append({"field": name, "before_sha256": digest(old), "after_sha256": digest(new)})
+        before, after = digest(old), digest(new)
+        if before != after:
+            changes.append({"field": name, "before_sha256": before, "after_sha256": after})
     return observed({"source_sha256": hashlib.sha256(raw).hexdigest(),
                      "authenticity": "unverified-local-input", "changes": changes})
 
