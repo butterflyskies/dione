@@ -2,7 +2,7 @@
 # Prepare a release commit (#1035): move the `## [Unreleased]` entries under a
 # new `## [VERSION]` heading, leave an empty `## [Unreleased]` above it, and set
 # the package version in Cargo.toml and Cargo.lock. Run from the repository
-# root on a branch cut from main; review and merge the result like any PR.
+# root on a branch cut from develop (main before rollout); review and merge the result like any PR.
 set -eu
 
 if [ "$#" -ne 1 ]; then

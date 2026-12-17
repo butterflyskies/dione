@@ -1,12 +1,14 @@
 name: Dione review receipt
 
-# This workflow is loaded from main for PR and comment events. It reads receipt
-# text from official review bodies, never from editable issue comments.
+# Forgejo loads this file from the PR's base branch (main or develop) or, for
+# comments, the default branch. Every run checks out and executes the checker
+# from main. It reads receipt text from official review bodies, never from
+# editable issue comments.
 on:
   push:
     branches: [main]
   pull_request_target:
-    branches: [main]
+    branches: [main, develop]
     types: [opened, synchronize, reopened, edited]
   issue_comment:
     types: [created, edited, deleted]

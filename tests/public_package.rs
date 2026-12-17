@@ -87,7 +87,8 @@ fn commit_fixture(root: &Path, message: &str) -> String {
 }
 
 /// Runs release hygiene for a PR into an integration branch, or for a push.
-/// Integration branches keep the version-counter rules; see
+/// Existing integration branches keep their counters (CODING_STANDARDS.md,
+/// "Branches, versions, and releases"). See
 /// [`run_release_hygiene_into_main`] for the release rules on `main` (#1035).
 fn run_release_hygiene(
     root: &Path,
@@ -824,8 +825,11 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
     let github_ci = include_str!("../.github/workflows/build.yml");
     let github_release = include_str!("../.github/workflows/release.yml");
 
-    let forgejo_triggers = "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches:\n      - main\n      - refactor/vertical-slices\n      - refactor/teams-identities-publication\n      - fix/reply-secure-publication\n      - publication/secure-management-tools\n      - publication/secure-query-tools\n      - publication/secure-reply-teams-base\n      - refactor/owned-durable-admission\n      - refactor/discord-query-observation-errors\n      - refactor/generic-durable-store\n      - feat/rook-event-ingress\n";
+    let forgejo_triggers = "on:\n  push:\n    branches: [main, develop]\n  pull_request:\n    branches:\n      - main\n      - develop\n      - refactor/vertical-slices\n      - refactor/teams-identities-publication\n      - fix/reply-secure-publication\n      - publication/secure-management-tools\n      - publication/secure-query-tools\n      - publication/secure-reply-teams-base\n      - refactor/owned-durable-admission\n      - refactor/discord-query-observation-errors\n      - refactor/generic-durable-store\n      - feat/rook-event-ingress\n";
     assert!(workflow.contains(forgejo_triggers));
+    let protected_runs =
+        "cancel-in-progress: ${{ forgejo.ref_name != 'main' && forgejo.ref_name != 'develop' }}";
+    assert!(workflow.contains(protected_runs));
     assert!(!workflow.contains("\n  workflow_dispatch:"));
     assert_eq!(workflow.matches("toolchain: \"1.98.0\"").count(), 7);
     assert!(!workflow.contains("1.95.0"));
@@ -946,6 +950,11 @@ fn forgejo_ci_gates_pull_requests_and_tags_only_qualified_trusted_main() {
     assert!(legacy_hygiene.contains("name: Release Hygiene"));
     assert!(legacy_hygiene.contains("name: Version + changelog accompany source changes"));
     assert!(legacy_hygiene.contains(forgejo_triggers));
+    assert!(legacy_hygiene.contains(protected_runs));
+    for gate in [hygiene, legacy_hygiene] {
+        assert!(gate.contains("PUSH_REF: ${{ forgejo.ref }}"));
+        assert!(gate.contains("PR_BASE_REF: ${{ forgejo.event.pull_request.base.ref }}"));
+    }
     assert!(legacy_hygiene.contains("run: sh .forgejo/scripts/release-hygiene.sh"));
 
     let release_tag = workflow
@@ -1824,6 +1833,132 @@ fn release_prs_into_main_move_unreleased_and_feature_prs_leave_the_version() {
     let output = run_release_hygiene_into_main(root, &main, &empty_release);
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).contains("cut from an empty '## [Unreleased]' section"));
+
+    // Roll out develop. A source change lands there, not directly on main.
+    let update = |name: &str, commit: &str| {
+        assert!(
+            git_output(root, &["update-ref", name, commit])
+                .status
+                .success()
+        );
+    };
+    let into_develop = |base: &str, head: &str| {
+        release_hygiene(
+            root,
+            &[
+                ("EVENT_NAME", "pull_request"),
+                ("PR_BASE_REF", "develop"),
+                ("PR_BASE", base),
+                ("PR_HEAD", head),
+            ],
+        )
+    };
+    update("refs/remotes/origin/main", &main);
+    update("refs/remotes/origin/develop", &feature);
+    assert!(into_develop(&main, &feature).status.success());
+    assert!(!into_develop(&feature, &subheading_only).status.success());
+    assert!(!into_develop(&feature, &release).status.success());
+    assert!(
+        !run_release_hygiene_into_main(root, &main, &feature)
+            .status
+            .success()
+    );
+    assert!(
+        !run_release_hygiene_into_main(root, &main, &bumping)
+            .status
+            .success()
+    );
+
+    // Only the final release commit must be metadata-only, even if develop advances.
+    checkout("newer", &feature);
+    changelog("# Changelog\n\n## [Unreleased]\n\n- Newer.\n- Feature.\n\n## [0.1.0]\n\nInitial.\n");
+    let newer = commit_fixture(root, "newer work");
+    update("refs/remotes/origin/develop", &newer);
+    let output = run_release_hygiene_into_main(root, &main, &release);
+    assert!(
+        output.status.success(),
+        "aggregate release: {}",
+        stdout(&output)
+    );
+    assert!(
+        run_release_hygiene(root, "push", "", "", &main, &release)
+            .status
+            .success()
+    );
+    // Squashing the release into main loses its develop parent. The back-merge
+    // must still distinguish the released entries from newer work.
+    checkout("squashed-release", &main);
+    assert!(
+        git_output(root, &["checkout", &release, "--", "."])
+            .status
+            .success()
+    );
+    let release = commit_fixture(root, "squash release into main");
+    update("refs/remotes/origin/main", &release);
+    checkout("back-merge", &newer);
+    assert!(
+        git_output(
+            root,
+            &[
+                "-c",
+                "user.name=Dione Tests",
+                "-c",
+                "user.email=dione-tests@example.invalid",
+                "merge",
+                "--no-commit",
+                "-s",
+                "ours",
+                &release
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git_output(
+            root,
+            &["checkout", &release, "--", "Cargo.toml", "Cargo.lock"]
+        )
+        .status
+        .success()
+    );
+    changelog(
+        "# Changelog\n\n## [Unreleased]\n\n- Newer.\n\n## [0.2.0]\n\n- Feature.\n\n## [0.1.0]\n\nInitial.\n",
+    );
+    let sync = commit_fixture(root, "import release");
+    assert!(into_develop(&newer, &sync).status.success());
+    let push_sync = |after: &str| {
+        release_hygiene(
+            root,
+            &[
+                ("EVENT_NAME", "push"),
+                ("PUSH_REF", "refs/heads/develop"),
+                ("PUSH_BEFORE", &newer),
+                ("PUSH_AFTER", after),
+            ],
+        )
+    };
+    assert!(push_sync(&sync).status.success());
+
+    // Taking main's copy in a changelog conflict loses the newer entry.
+    assert!(
+        git_output(root, &["checkout", &release, "--", "CHANGELOG.md"])
+            .status
+            .success()
+    );
+    let dropped = commit_fixture(root, "take main changelog");
+    assert!(!into_develop(&newer, &dropped).status.success());
+    assert!(!push_sync(&dropped).status.success());
+
+    // The same tree without main ancestry breaks the next release cut.
+    checkout("squashed-sync", &newer);
+    assert!(
+        git_output(root, &["checkout", &sync, "--", "."])
+            .status
+            .success()
+    );
+    let squashed = commit_fixture(root, "squash release sync");
+    assert!(!push_sync(&squashed).status.success());
 }
 
 #[test]

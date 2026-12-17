@@ -23,6 +23,9 @@ INTERNAL_HOST = "forgejo-http.forgejo.svc.cluster.local:3443"
 INTERNAL_SERVICE = f"https://{INTERNAL_HOST}"
 ALLOWED_API_URLS = (PUBLIC_API, f"{INTERNAL_SERVICE}/api/v1")
 MAX_LIST_PAGES = 20
+# PRs into these branches get the receipt status: work PRs into develop and
+# release PRs into main.
+REVIEWED_BASES = frozenset({"main", "develop"})
 
 
 class CommitReference(TypedDict):
@@ -146,14 +149,14 @@ def positive_id(value: object, context: str) -> int:
 
 
 def targets_other_branch(value: object, event_name: str) -> bool:
-    """Recognize explicit non-main PR targets before requesting credentials."""
+    """Recognize explicit unreviewed PR targets before requesting credentials."""
     if event_name not in {"pull_request", "pull_request_target"}:
         return False
     fields = object_fields(value, "event")
     pull = object_fields(fields.get("pull_request", {}), "event.pull_request")
     base = object_fields(pull.get("base", {}), "event.pull_request.base")
     ref = base.get("ref")
-    return isinstance(ref, str) and bool(ref) and ref != "main"
+    return isinstance(ref, str) and bool(ref) and ref not in REVIEWED_BASES
 
 
 def parse_event(value: object, event_name: str) -> PushEvent | PullEvent:
@@ -202,7 +205,7 @@ def parse_status_target(value: object) -> PrStatusTarget | None:
     if string_field(fields, "state", "PR") != "open":
         return None
     base = object_fields(fields.get("base"), "PR.base")
-    if string_field(base, "ref", "PR.base") != "main":
+    if string_field(base, "ref", "PR.base") not in REVIEWED_BASES:
         return None
     return target_fields(fields)
 

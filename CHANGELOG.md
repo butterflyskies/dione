@@ -11,6 +11,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- Prepare protected `develop` for work PRs with CI and six-lens review
+  (#849). A release PR carries reviewed changes into `main`, where the
+  tag job remains. See CODING_STANDARDS.md for rollout and merge rules.
+
 - Concept-golf refactor (epic #971). Each repeated rule now has one
   implementation, across 31 areas of the code. Wire formats, `dione-send`
   output and the Periapsis voice contract are unchanged. Memory and time
