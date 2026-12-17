@@ -196,14 +196,20 @@ def parse_event(value: object, event_name: str) -> PushEvent | PullEvent:
 
 
 def target_fields(fields: Mapping[str, object]) -> PrStatusTarget:
-    """Read the status routing fields required on every PR refresh."""
+    """Read the status routing fields required on every PR refresh.
+
+    The receipt's `Base` is the PR's merge base, not `base.sha`: Forgejo reports
+    `base.sha` as the target branch's current tip, so pinning it would revoke
+    every approval whenever main advanced, even for source nobody changed
+    (#1038). The merge base moves only when the PR itself is rebased.
+    """
     state = string_field(fields, "state", "PR")
     head = object_fields(fields.get("head"), "PR.head")
     base = object_fields(fields.get("base"), "PR.base")
     head_sha = string_field(head, "sha", "PR.head")
-    base_sha = string_field(base, "sha", "PR.base")
+    base_sha = string_field(fields, "merge_base", "PR")
     if not re.fullmatch(r"[0-9a-f]{40}", head_sha) or not re.fullmatch(r"[0-9a-f]{40}", base_sha):
-        raise ValueError("PR head or base is not a commit SHA")
+        raise ValueError("PR head or merge base is not a commit SHA")
     return PrStatusTarget(
         state, string_field(base, "ref", "PR.base"), head_sha, base_sha,
         string_field(fields, "html_url", "PR"), fields,
