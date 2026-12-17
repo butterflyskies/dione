@@ -122,6 +122,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   keeps running). A service unit with `Restart=on-failure` now restarts it.
   SIGINT, SIGTERM and the MCP client closing stdin still exit 0. Before, every
   stop exited 0 and the failure showed only in the log (#1023).
+- Slack: a failed write of the record of threads Dione has posted in no longer
+  leaves the thread recorded in memory only. Memory changes after the record
+  file is renamed into place, so until a restart Dione no longer treats a
+  thread as recorded that disk doesn't have (#1002).
 
 ## [0.92.2]
 

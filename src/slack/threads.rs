@@ -81,30 +81,38 @@ impl SlackThreads {
     }
 }
 
-/// Notes `thread` in memory, then writes the whole record to `path`.
+/// Writes the record with `thread` added to `path`, then notes it in memory.
+/// A write that fails before the rename leaves memory and file as they were;
+/// once the rename lands, memory matches the file even if the directory sync
+/// then fails. Only the owning lane calls this, so no other update can land
+/// between the copy and the swap.
 fn record_and_write(
     path: &Utf8Path,
     known: &Mutex<RecentMap<SlackThread, ()>>,
     thread: SlackThread,
 ) -> io::Result<()> {
-    let bytes = {
-        let mut known = known
+    let mut next = {
+        let known = known
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if known.iter().next_back().map(|(newest, ())| newest) == Some(&thread) {
             return Ok(());
         }
-        known.insert(thread, (), Instant::now());
-        let oldest_first: Vec<_> = known.iter().map(|(thread, ())| thread).collect();
-        serde_json::to_vec(&oldest_first)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        known.clone()
     };
+    next.insert(thread, (), Instant::now());
+    let oldest_first: Vec<_> = next.iter().map(|(thread, ())| thread).collect();
+    let bytes = serde_json::to_vec(&oldest_first)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let temporary = path.with_extension("json.tmp");
     let mut file = std::fs::File::create(&temporary)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, path)?;
+    *known
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
     if let Some(directory) = path.parent() {
         std::fs::File::open(directory)?.sync_all()?;
     }
@@ -141,5 +149,26 @@ mod tests {
         let mut elsewhere = thread("2.1");
         elsewhere.channel_id = "C2".parse().unwrap();
         assert!(!reloaded.contains(&elsewhere));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_before_the_rename_leaves_memory_as_it_was() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = Utf8Path::from_path(temp.path()).unwrap();
+        let threads = SlackThreads::load(dir).await.unwrap();
+        threads.record(thread("1.1")).await.unwrap();
+        // A directory where the temporary file goes makes `File::create`
+        // fail, as root too, before anything reaches the record file.
+        std::fs::create_dir(dir.join("slack-threads.json.tmp")).unwrap();
+
+        assert!(threads.record(thread("2.1")).await.is_err());
+        assert!(
+            !threads.contains(&thread("2.1")),
+            "memory ran ahead of disk"
+        );
+        assert!(threads.contains(&thread("1.1")));
+        let reloaded = SlackThreads::load(dir).await.unwrap();
+        assert!(!reloaded.contains(&thread("2.1")));
+        assert!(reloaded.contains(&thread("1.1")));
     }
 }
