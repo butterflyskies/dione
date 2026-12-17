@@ -363,10 +363,11 @@ your local work. Do not discard or force-refresh files in the old checkout.
 
 Read [CODING_STANDARDS.md](CODING_STANDARDS.md) before changing code. Before
 opening a pull request, follow [the PR readiness checks](docs/pr-ready.md),
-which run `sh scripts/pr-ready.sh origin/main` on a committed head. A change
-under `src/` adds an entry under `## [Unreleased]` in
-[CHANGELOG.md](CHANGELOG.md) and leaves the version alone; releases are their
-own PRs (see CODING_STANDARDS.md, "Versions and releases").
+which run `sh scripts/pr-ready.sh origin/develop` on a committed head. Open
+work PRs against `develop`. A change under `src/` needs an entry under
+`## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), not a version bump. The
+release PR from `develop` into `main` sets the version, as described in
+[Branches, versions, and releases](CODING_STANDARDS.md#branches-versions-and-releases).
 
 ## License
 

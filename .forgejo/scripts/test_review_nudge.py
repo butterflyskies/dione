@@ -100,11 +100,12 @@ class ReviewNudgeTests(unittest.TestCase):
         self.assertNotIn("Asked main's", result.stdout)
         self.assertNotIn(TOKEN, result.stdout + result.stderr)
 
-    def test_nudge_listens_only_for_submitted_reviews_on_main(self) -> None:
+    def test_nudge_listens_only_for_submitted_reviews_on_reviewed_bases(self) -> None:
         events = self.workflow.split("\non:\n", 1)[1].split("\njobs:", 1)[0].strip()
         self.assertEqual("pull_request_review:\n    types: [submitted]", events)
         for required in (
-            "    if: ${{ forgejo.event.pull_request.base.ref == 'main' }}\n",
+            "    if: ${{ forgejo.event.pull_request.base.ref == 'main'"
+            " || forgejo.event.pull_request.base.ref == 'develop' }}\n",
             "    runs-on: [docker, docs-release]\n",
             "    timeout-minutes: 5\n",
             "          FORGEJO_TOKEN: ${{ forgejo.token }}\n",

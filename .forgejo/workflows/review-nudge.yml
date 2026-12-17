@@ -1,7 +1,7 @@
 name: Dione review nudge
 
 # This workflow carries no authority. Forgejo loads pull_request_review
-# workflows from the reviewed commit on the PR head, not from main, so a PR can
+# workflows from the reviewed commit on the PR head, not from its base, so a PR can
 # edit or delete its own copy of this file. All it does is ask main's
 # review-receipt.yml to re-check one PR number through workflow_dispatch at
 # main. A tampered copy can only skip the nudge, which leaves the six-lens
@@ -19,7 +19,7 @@ on:
 jobs:
   nudge:
     name: Re-check six-lens receipt
-    if: ${{ forgejo.event.pull_request.base.ref == 'main' }}
+    if: ${{ forgejo.event.pull_request.base.ref == 'main' || forgejo.event.pull_request.base.ref == 'develop' }}
     # Same in-cluster runner as review-receipt.yml: there the API URL is
     # Forgejo's in-cluster service, which off-cluster runners cannot resolve.
     runs-on: [docker, docs-release]

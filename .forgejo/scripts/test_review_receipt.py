@@ -282,6 +282,7 @@ class ReceiptTests(unittest.TestCase):
             for event_name, event in (
                 ("pull_request", {"pull_request": {"base": {"ref": "main"}}}),
                 ("pull_request_target", {"pull_request": {"base": {"ref": "main"}}}),
+                ("pull_request_target", {"pull_request": {"base": {"ref": "develop"}}}),
                 ("pull_request", {"number": 513}),
                 ("pull_request", {"pull_request": {"base": {"ref": ""}}}),
                 ("issue_comment", {"pull_request": {"base": {"ref": "refactor/example"}}}),
@@ -489,6 +490,18 @@ class ReceiptTests(unittest.TestCase):
                 self.assertIn("Safety", result(body))
         self.assertIn("unexpected", result(receipt() + "\nExtra: unreviewed"))
         self.assertIn("marker", result("I retract approval.\n" + receipt()))
+
+    def test_generic_in_lens_evidence_is_not_a_placeholder(self) -> None:
+        def idiomacy(value: str) -> ReviewFixture:
+            return review(body=receipt().replace("Idiomacy: pass - checked the changed behavior", f"Idiomacy: {value}"))
+
+        approved = idiomacy("pass - checked PostedMessages<Id = MessageId> and Foo<Bar> usage")
+        self.assertEqual((None, approved["html_url"]), evaluate(pr(), {"example-reviewer": approved}))
+        for placeholder in ("pass - <evidence>", "pass - Foo<Bar> then <evidence>"):
+            with self.subTest(placeholder=placeholder):
+                error = evaluate(pr(), {"example-reviewer": idiomacy(placeholder)})[0]
+                assert error is not None
+                self.assertIn("specific evidence", error)
 
     def test_latest_trusted_receipt_controls_status(self) -> None:
         earlier = review(number=1)
@@ -951,6 +964,13 @@ class ReceiptTests(unittest.TestCase):
                 check_with([value], [], posted)
             self.assertEqual([], posted)
 
+    def test_develop_pr_gets_the_receipt_status(self) -> None:
+        develop = review_receipt.object_fields(pr(), "fixture")
+        develop["base"] = {"sha": BASE, "ref": "develop"}
+        posted: list[StatusPayload] = []
+        self.assertEqual(0, check_with([develop] * 3, [[review()]] * 3, posted))
+        self.assertEqual(["pending", "success"], [item["state"] for item in posted])
+
     def test_selected_review_validation_preserves_blockers_without_receipts(self) -> None:
         blocker = review_receipt.object_fields(review(state="REQUEST_CHANGES"), "fixture")
         del blocker["html_url"]
@@ -1327,7 +1347,7 @@ class ReceiptTests(unittest.TestCase):
                 "push:",
                 "    branches: [main]",
                 "  pull_request_target:",
-                "    branches: [main]",
+                "    branches: [main, develop]",
                 "    types: [opened, synchronize, reopened, edited]",
                 "  issue_comment:",
                 "    types: [created, edited, deleted]",
@@ -1357,7 +1377,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(1, workflow.count("ref: main"))
         for required in (
             "  push:\n    branches: [main]",
-            "  pull_request_target:\n    branches: [main]\n    types: [opened, synchronize, reopened, edited]",
+            "  pull_request_target:\n    branches: [main, develop]\n    types: [opened, synchronize, reopened, edited]",
             "  issue_comment:\n    types: [created, edited, deleted]",
             "  workflow_dispatch:\n    inputs:\n      pr: {description: PR number to re-check, type: string, required: true}",
             "    enable-openid-connect: true",
