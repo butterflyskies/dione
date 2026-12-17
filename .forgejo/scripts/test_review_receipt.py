@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 from email.message import Message
@@ -17,10 +19,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qsl
 from urllib.request import OpenerDirector, Request, build_opener
 
 import review_receipt
-from review_receipt import ApprovalReceipt, PullRequest, ReviewAuthor, ReviewSelection, StatusPayload, evaluate
+from review_receipt import (
+    CANDIDATE_CONTEXT, CONTEXT, ApprovalReceipt, PullRequest, ReviewAuthor, ReviewSelection, StatusPayload, evaluate,
+)
 
 
 HEAD = "a" * 40
@@ -46,7 +51,7 @@ def pr() -> PullRequest:
         "head": {"sha": HEAD},
         "base": {"sha": BASE, "ref": "main"},
         # Forgejo's API returns this beside `base`; the receipt pins it (#1038).
-        "merge_base": BASE,  # type: ignore[typeddict-unknown-key]
+        "merge_base": BASE,
         "user": {"login": "author"},
         "html_url": "https://forgejo.example/pr/1",
     }
@@ -200,6 +205,14 @@ def run_with_api(api: Callable[..., object], name: str = "workflow_dispatch", ev
 
 
 class ReceiptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These tests cover the six-lens status. CandidateTests cover the
+        # candidate-merge status that check_pr also writes.
+        for name in ("revoke_candidate", "check_candidate"):
+            patcher = patch.object(review_receipt, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_api_request_accepts_internal_and_rejects_unknown_api_url(self) -> None:
         rejected = (
             "https://forgejo.example/api/v1",
@@ -301,6 +314,7 @@ class ReceiptTests(unittest.TestCase):
                 ("pull_request", {"pull_request": {"base": {"ref": ""}}}),
                 ("issue_comment", {"pull_request": {"base": {"ref": "refactor/example"}}}),
                 ("push", {"ref": "refs/heads/main"}),
+                ("push", {"ref": "refs/heads/develop"}),
             ):
                 event_path.write_text(json.dumps(event), encoding="utf-8")
                 env = {
@@ -879,7 +893,7 @@ class ReceiptTests(unittest.TestCase):
                     return [], 1
                 if path == "repos/lacuna/dione/pulls/1":
                     changed = pr()
-                    changed["merge_base"] = "c" * 40  # type: ignore[typeddict-unknown-key]
+                    changed["merge_base"] = "c" * 40
                     return changed
                 if path == f"repos/lacuna/dione/statuses/{HEAD}":
                     if payload is None:
@@ -1379,7 +1393,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(
             "\n".join((
                 "push:",
-                "    branches: [main]",
+                "    branches: [main, develop]",
                 "  pull_request_target:",
                 "    branches: [main, develop]",
                 "    types: [opened, synchronize, reopened, edited]",
@@ -1410,7 +1424,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn("          python3 .forgejo/scripts/review_receipt.py\n", workflow)
         self.assertEqual(1, workflow.count("ref: main"))
         for required in (
-            "  push:\n    branches: [main]",
+            "  push:\n    branches: [main, develop]",
             "  pull_request_target:\n    branches: [main, develop]\n    types: [opened, synchronize, reopened, edited]",
             "  issue_comment:\n    types: [created, edited, deleted]",
             "  workflow_dispatch:\n    inputs:\n      pr: {description: PR number to re-check, type: string, required: true}",
@@ -1421,6 +1435,414 @@ class ReceiptTests(unittest.TestCase):
         ):
             with self.subTest(required=required):
                 self.assertIn(required, workflow)
+
+
+NEWEST_PUSH_AT = "2026-12-15T13:57:39Z"
+AFTER_PUSH = "2026-12-15T13:57:40Z"
+PASSED = f"tested merged with main at {MAIN_TIP[:8]}"
+NOT_PASSED = "candidate merge has not passed at this head"
+BEHIND = "candidate merge is behind main; re-run the PR's CI"
+ROUTED = "workflow change needs a blinker's eyes"
+
+
+def push_activity(sha: str = MAIN_TIP, created: str = NEWEST_PUSH_AT, ref: str = "refs/heads/main",
+                  number: int = 1, content: str | None = None) -> dict[str, object]:
+    """A branch push as Forgejo's activity feed lists it. The commit's own
+    timestamp is old on purpose: only the activity's `created` may count."""
+    pushed = {"Sha1": sha, "Message": "Merge pull request", "Timestamp": "2020-01-01T00:00:00Z"}
+    if content is None:
+        content = json.dumps({"Commits": [pushed], "HeadCommit": pushed, "CompareURL": "", "Len": 1})
+    return {"id": number, "op_type": "commit_repo", "ref_name": ref, "created": created, "content": content}
+
+
+def candidate_task(number: int = 10, created_at: str = AFTER_PUSH, **changes: object) -> dict[str, object]:
+    """A task as Forgejo's `actions/tasks` lists it."""
+    task: dict[str, object] = {
+        "id": number, "name": "Candidate merge", "head_branch": "feature", "head_sha": HEAD, "run_number": 7,
+        "event": "pull_request", "display_title": "A PR", "status": "success", "workflow_id": "linux.yml",
+        "url": "https://forgejo.example/lacuna/dione/actions/runs/7", "created_at": created_at,
+        "updated_at": created_at, "run_started_at": created_at,
+    }
+    task.update(changes)
+    return task
+
+
+class FakeForgejo:
+    """Serve PR #1 with one current approval, its files, the task list, the
+    activity feed and the base branch, and record every status write."""
+
+    def __init__(self, files: list[dict[str, object]] | None = None, tasks: list[dict[str, object]] | None = None,
+                 activities: list[dict[str, object]] | None = None, tips: Sequence[str] = (MAIN_TIP,),
+                 base: str = "main", status_error: Exception | None = None) -> None:
+        self.pr = api_pr()
+        self.pr["base"] = {"sha": MAIN_TIP, "ref": base}
+        self.files = [{"filename": "src/lib.rs", "status": "changed"}] if files is None else files
+        self.tasks = [candidate_task()] if tasks is None else tasks
+        self.activities = [push_activity(ref=f"refs/heads/{base}")] if activities is None else activities
+        self.tips = list(tips)
+        self.status_error = status_error
+        self.posted: list[StatusPayload] = []
+        self.reads: list[str] = []
+
+    def __call__(self, _opener: OpenerDirector, _base_url: str, _token: str, path: str,
+                 payload: StatusPayload | None = None, with_total: bool = False) -> object:
+        if payload is not None:
+            self.posted.append(payload)
+            if self.status_error is not None and payload["state"] == "success":
+                raise self.status_error
+            return payload
+        self.reads.append(path)
+        route, _, query = path.partition("?")
+        page = int(dict(parse_qsl(query)).get("page", "1"))
+        window = slice((page - 1) * 50, page * 50)
+        prefix = "repos/lacuna/dione/"
+        if route == prefix + "pulls/1":
+            return self.pr
+        if route == prefix + "pulls/1/reviews":
+            return ([review()] if page == 1 else []), 1
+        if route == prefix + "pulls/1/files":
+            return self.files[window], len(self.files)
+        if route == prefix + "actions/tasks":
+            return {"workflow_runs": self.tasks[window], "total_count": len(self.tasks)}
+        if route == prefix + "activities/feeds":
+            return self.activities[window], len(self.activities)
+        if route.startswith(prefix + "branches/"):
+            tip = self.tips.pop(0) if len(self.tips) > 1 else self.tips[0]
+            return {"name": route.rsplit("/", 1)[1], "commit": {"id": tip, "message": "tip"}}
+        raise AssertionError(f"unexpected API path: {path}")
+
+    def states(self, context: str = CANDIDATE_CONTEXT) -> list[tuple[str, str]]:
+        return [(item["state"], item["description"]) for item in self.posted if item["context"] == context]
+
+
+def run_candidate(forgejo: FakeForgejo) -> list[tuple[str, str]]:
+    """Publish the candidate-merge status for PR #1 and return what was posted."""
+    target = review_receipt.target_fields(forgejo.pr)
+    with patch.object(review_receipt, "api_request", side_effect=forgejo), redirect_stdout(io.StringIO()):
+        review_receipt.check_candidate(build_opener(), "base", "token", "lacuna/dione", 1, target)
+    return forgejo.states()
+
+
+def job_block(workflow: str, job: str) -> str:
+    """Return one job of a workflow, up to the next top-level job line or comment."""
+    lines = workflow.splitlines(keepends=True)
+    start = lines.index(f"  {job}:\n")
+    end = next((index for index in range(start + 1, len(lines)) if re.match(r"  \S", lines[index])), len(lines))
+    return "".join(lines[start:end])
+
+
+def run_script(block: str) -> str:
+    """Return the dedented script of the first `run: |` step in a block."""
+    lines = block.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.strip() == "run: |")
+    indent = len(lines[start]) - len(lines[start].lstrip()) + 2
+    body: list[str] = []
+    for line in lines[start + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        body.append(line)
+    return textwrap.dedent("\n".join(body)) + "\n"
+
+
+class CandidateTests(unittest.TestCase):
+    def test_fresh_candidate_merge_succeeds_after_the_receipt_status(self) -> None:
+        forgejo = FakeForgejo()
+        with patch.object(review_receipt, "api_request", side_effect=forgejo), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(0, review_receipt.check_pr(build_opener(), "base", "token", "lacuna/dione", 1))
+        self.assertEqual(
+            [(CONTEXT, "pending"), (CANDIDATE_CONTEXT, "pending"), (CONTEXT, "success"), (CANDIDATE_CONTEXT, "success")],
+            [(item["context"], item["state"]) for item in forgejo.posted],
+        )
+        self.assertEqual(("success", PASSED), forgejo.states()[-1])
+        self.assertEqual({"https://forgejo.example/pr/1"},
+                         {item["target_url"] for item in forgejo.posted if item["context"] == CANDIDATE_CONTEXT})
+        self.assertIn(f"{CANDIDATE_CONTEXT}: success: {PASSED}\n", output.getvalue())
+        develop = FakeForgejo(base="develop")
+        self.assertEqual([("success", f"tested merged with develop at {MAIN_TIP[:8]}")], run_candidate(develop))
+        self.assertIn("repos/lacuna/dione/branches/develop", develop.reads)
+
+    def test_failed_receipt_check_leaves_the_candidate_pending(self) -> None:
+        forgejo = FakeForgejo()
+        with (patch.object(review_receipt, "api_request", side_effect=forgejo),
+              patch.object(review_receipt, "official_reviewers", side_effect=OSError("review API unavailable"))):
+            with self.assertRaises(OSError):
+                review_receipt.check_pr(build_opener(), "base", "token", "lacuna/dione", 1)
+        self.assertEqual([(CONTEXT, "pending"), (CANDIDATE_CONTEXT, "pending")],
+                         [(item["context"], item["state"]) for item in forgejo.posted])
+
+    def test_workflow_change_never_succeeds(self) -> None:
+        routed: tuple[dict[str, object], ...] = (
+            {"filename": ".forgejo/workflows/linux.yml"},
+            {"filename": ".forgejo/workflows/new.yml"},
+            {"filename": ".forgejo/scripts/review_receipt.py"},
+            {"filename": "scripts/pr-ready.sh"},
+            {"filename": "docs/old-ci.md", "previous_filename": ".forgejo/scripts/old.py"},
+        )
+        for changed in routed:
+            forgejo = FakeForgejo(files=[{"filename": "src/lib.rs"}, changed])
+            with self.subTest(changed=changed):
+                self.assertEqual([("pending", ROUTED)], run_candidate(forgejo))
+                self.assertFalse(any("actions/tasks" in path for path in forgejo.reads))
+        # A routed path on the second page of files still counts.
+        many: list[dict[str, object]] = [{"filename": f"src/file{number}.rs"} for number in range(50)]
+        many.append({"filename": "scripts/x.sh"})
+        self.assertEqual([("pending", ROUTED)], run_candidate(FakeForgejo(files=many)))
+        for near in ("docs/scripts/x.md", ".forgejo/workflows.md", "src/.forgejo/workflows/x.yml",
+                     "Scripts/x.sh", ".forgejo/other/x.yml"):
+            with self.subTest(near=near):
+                self.assertEqual([("success", PASSED)], run_candidate(FakeForgejo(files=[{"filename": near}])))
+        with self.assertRaisesRegex(review_receipt.CandidateCheckError, "previous_filename"):
+            run_candidate(FakeForgejo(files=[{"filename": "src/lib.rs", "previous_filename": 1}]))
+
+    def test_missing_or_unsuccessful_task_is_pending(self) -> None:
+        cases: dict[str, list[dict[str, object]]] = {
+            "no tasks": [],
+            "other head": [candidate_task(head_sha="c" * 40)],
+            "other job": [candidate_task(name="Tests")],
+            "other event": [candidate_task(event="push")],
+            "other workflow": [candidate_task(workflow_id="review-receipt.yml")],
+            "newest failed": [candidate_task(number=11, status="failure"), candidate_task(number=10)],
+            "beyond the page limit": [candidate_task(number=5000 - index, name="Tests") for index in range(1000)]
+            + [candidate_task(number=1)],
+        }
+        for status in ("failure", "running", "waiting", "cancelled", "skipped", "blocked", "unknown"):
+            cases[status] = [candidate_task(status=status)]
+        for label, tasks in cases.items():
+            forgejo = FakeForgejo(tasks=tasks)
+            with self.subTest(label):
+                self.assertEqual([("pending", NOT_PASSED)], run_candidate(forgejo))
+                self.assertFalse(any("activities/feeds" in path for path in forgejo.reads))
+        deep = FakeForgejo(tasks=[candidate_task(number=500 - index, name="Tests") for index in range(60)] + [candidate_task(number=1)])
+        self.assertEqual([("success", PASSED)], run_candidate(deep))
+        self.assertEqual(2, sum("actions/tasks" in path for path in deep.reads))
+
+    def test_task_created_no_later_than_the_newest_base_push_is_behind(self) -> None:
+        for created_at, push_created, expected in (
+            ("2026-12-15T13:57:00Z", NEWEST_PUSH_AT, BEHIND),
+            (NEWEST_PUSH_AT, NEWEST_PUSH_AT, BEHIND),
+            ("2026-12-15T14:57:39+01:00", NEWEST_PUSH_AT, BEHIND),
+            ("2026-12-15T13:57:38Z", "2026-12-15T12:57:39-01:00", BEHIND),
+            (AFTER_PUSH, NEWEST_PUSH_AT, PASSED),
+            ("2026-12-15T14:57:40+01:00", NEWEST_PUSH_AT, PASSED),
+            (AFTER_PUSH, "2026-12-15T12:57:39-01:00", PASSED),
+        ):
+            forgejo = FakeForgejo(tasks=[candidate_task(created_at=created_at)], activities=[push_activity(created=push_created)])
+            with self.subTest(created_at=created_at, push_created=push_created):
+                self.assertEqual(expected, run_candidate(forgejo)[-1][1])
+
+    def test_newest_base_push_must_be_the_branch_tip(self) -> None:
+        other = "e" * 40
+        cases: tuple[tuple[str, list[dict[str, object]], str], ...] = (
+            ("feed names another tip", [push_activity(sha=other)], BEHIND),
+            ("an older push named the tip", [push_activity(sha=other, number=2),
+                                             push_activity(created="2026-12-15T13:00:00Z")], BEHIND),
+            ("branch creation names no tip", [push_activity(content="")], BEHIND),
+            ("other branches do not count", [push_activity(sha=other, ref="refs/heads/develop", created="2026-12-15T14:00:00Z", number=3),
+                                             push_activity(sha=other, ref="refs/tags/main", created="2026-12-15T14:00:00Z", number=2),
+                                             push_activity()], PASSED),
+            ("other activities do not count", [{"id": 2, "op_type": "merge_pull_request", "ref_name": "refs/heads/main",
+                                                "created": "2026-12-15T14:00:00Z", "content": "1|merged"},
+                                               push_activity()], PASSED),
+        )
+        for label, activities, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(expected, run_candidate(FakeForgejo(activities=activities))[-1][1])
+        self.assertEqual(BEHIND, run_candidate(FakeForgejo(tips=(other,)))[-1][1])
+
+    def test_exhausted_feed_is_behind(self) -> None:
+        comments = [{"id": 2000 - index, "op_type": "comment_issue", "ref_name": "", "created": NEWEST_PUSH_AT, "content": "1|x"}
+                    for index in range(1000)]
+        for label, activities in (("empty feed", []), ("only comments", comments[:60]),
+                                  ("push beyond the page limit", comments + [push_activity()])):
+            forgejo = FakeForgejo(activities=activities)
+            with self.subTest(label):
+                self.assertEqual([("pending", BEHIND)], run_candidate(forgejo))
+                self.assertLessEqual(sum("activities/feeds" in path for path in forgejo.reads), review_receipt.MAX_LIST_PAGES)
+
+    def test_malformed_evidence_fails_closed_without_a_status(self) -> None:
+        cases: tuple[tuple[str, FakeForgejo, str], ...] = (
+            ("fractional task time", FakeForgejo(tasks=[candidate_task(created_at="2026-12-15T13:57:40.5Z")]), "whole seconds"),
+            ("task time without offset", FakeForgejo(tasks=[candidate_task(created_at="2026-12-15T13:57:40")]), "whole seconds"),
+            ("missing task time", FakeForgejo(tasks=[candidate_task() | {"created_at": None}]), "created_at"),
+            ("tasks oldest first", FakeForgejo(tasks=[candidate_task(number=5, name="Tests"), candidate_task(number=10)]), "newest first"),
+            ("activities oldest first", FakeForgejo(activities=[
+                {"id": 1, "op_type": "comment_issue", "ref_name": "", "created": "2026-12-15T13:00:00Z", "content": ""},
+                push_activity()]), "newest first"),
+            ("activity time", FakeForgejo(activities=[push_activity(created="yesterday")]), "whole seconds"),
+            ("content not JSON", FakeForgejo(activities=[push_activity(content="not json")]), "Expecting value"),
+            ("content without head", FakeForgejo(activities=[push_activity(content='{"Commits": []}')]), "HeadCommit"),
+            ("short head", FakeForgejo(activities=[push_activity(sha="abc")]), "Sha1 must be a commit SHA"),
+            ("content not a string", FakeForgejo(activities=[push_activity(content=None) | {"content": {"HeadCommit": {}}}]),
+             "content must be a string"),
+            ("task id", FakeForgejo(tasks=[candidate_task(number=0)]), "task.id"),
+        )
+        for label, forgejo, message in cases:
+            with self.subTest(label), self.assertRaisesRegex(review_receipt.CandidateCheckError, message):
+                run_candidate(forgejo)
+            self.assertEqual([], forgejo.posted)
+        pages: tuple[object, ...] = ({"workflow_runs": None, "total_count": 0}, {"workflow_runs": [], "total_count": True},
+                                     {"workflow_runs": [], "total_count": -1}, [], {"total_count": 0})
+        for page in pages:
+            forgejo = FakeForgejo()
+            serve = forgejo.__call__
+
+            def malformed(opener: OpenerDirector, base_url: str, token: str, path: str,
+                          payload: StatusPayload | None = None, with_total: bool = False,
+                          page: object = page, serve: Callable[..., object] = serve) -> object:
+                return page if "actions/tasks" in path else serve(opener, base_url, token, path, payload, with_total)
+
+            target = review_receipt.target_fields(forgejo.pr)
+            with (self.subTest(page=page), patch.object(review_receipt, "api_request", side_effect=malformed),
+                  self.assertRaisesRegex(review_receipt.CandidateCheckError, "task page")):
+                review_receipt.check_candidate(build_opener(), "base", "token", "lacuna/dione", 1, target)
+            self.assertEqual([], forgejo.posted)
+
+    def test_success_is_retracted_when_the_base_moves_or_the_write_is_ambiguous(self) -> None:
+        moved = FakeForgejo(tips=(MAIN_TIP, "e" * 40))
+        with self.assertRaisesRegex(review_receipt.CandidateCheckError, "main moved after candidate status write"):
+            run_candidate(moved)
+        self.assertEqual(["success", "pending"], [state for state, _ in moved.states()])
+        ambiguous = FakeForgejo(status_error=TimeoutError("success may have been accepted"))
+        with self.assertRaisesRegex(review_receipt.CandidateCheckError, "may have been accepted"):
+            run_candidate(ambiguous)
+        self.assertEqual(["success", "pending"], [state for state, _ in ambiguous.states()])
+
+    def test_dispatched_candidate_error_marks_only_the_candidate_status(self) -> None:
+        forgejo = FakeForgejo(tasks=[candidate_task(created_at="2026-12-15T13:57:40.5Z")])
+        code, stdout = run_with_api(forgejo)
+        self.assertEqual(0, code)
+        self.assertEqual(
+            [(CONTEXT, "pending"), (CANDIDATE_CONTEXT, "pending"), (CONTEXT, "success"), (CANDIDATE_CONTEXT, "error")],
+            [(item["context"], item["state"]) for item in forgejo.posted],
+        )
+        self.assertIn(f"{CANDIDATE_CONTEXT}: error on {HEAD}\n", stdout)
+        self.assertIn("whole seconds", forgejo.posted[-1]["description"])
+
+    def test_base_push_refreshes_only_prs_into_that_branch(self) -> None:
+        pulls = [{"id": number, "number": number, "base": {"ref": ref}}
+                 for number, ref in ((1, "main"), (2, "develop"), (3, "feature"), (4, "develop"))]
+        for branch, expected in (("main", [1]), ("develop", [2, 4])):
+            with (self.subTest(branch=branch), patch.object(review_receipt, "complete_list", return_value=pulls),
+                  patch.object(review_receipt, "check_pr", return_value=0) as check):
+                self.assertEqual(0, run_event({"ref": f"refs/heads/{branch}"}, "push"))
+                self.assertEqual(expected, [call.args[4] for call in check.call_args_list])
+        for ref in ("refs/heads/feature", "refs/tags/main", "refs/heads/main/x", "main", "refs/heads/develop "):
+            with (self.subTest(ref=ref), patch.object(review_receipt, "complete_list") as listing,
+                  patch.object(review_receipt, "check_pr") as check):
+                with self.assertRaisesRegex(ValueError, "unexpected push branch"):
+                    run_event({"ref": ref}, "push")
+                listing.assert_not_called()
+                check.assert_not_called()
+
+    def test_candidate_job_tests_the_merge_and_its_nudge_has_no_authority(self) -> None:
+        root = Path(__file__).parents[2]
+        linux = (root / ".forgejo/workflows/linux.yml").read_text(encoding="utf-8")
+        candidate = job_block(linux, "candidate")
+        tests = job_block(linux, "test")
+        for required in (
+            f"    name: {review_receipt.CANDIDATE_JOB}\n",
+            "    if: ${{ forgejo.event_name == 'pull_request' }}\n",
+            "          persist-credentials: false\n",
+            "          fetch-depth: 0\n",
+            "          BASE_REF: ${{ forgejo.event.pull_request.base.ref }}\n",
+            '          git -c user.name=ci -c user.email=ci@invalid merge --no-edit --no-commit --no-ff "origin/$BASE_REF"\n',
+            "        run: cargo clippy --workspace --all-targets --locked -- -D warnings\n",
+            "        run: cargo nextest run --workspace --locked --no-fail-fast --features oneshot-test-seam\n",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, candidate)
+        # The same toolchain and checksummed nextest as the Tests job.
+        for pinned in ('          toolchain: "1.98.0"\n', "cargo-nextest-0.9.136-x86_64-unknown-linux-gnu.tar.gz",
+                       "a098eed56f2dd88c7fdca1e554a6b99fa1ffbd2a7a1c41b865700112981f6f52  /tmp/cargo-nextest.tar.gz"):
+            with self.subTest(pinned=pinned):
+                self.assertIn(pinned, tests)
+                self.assertIn(pinned, candidate)
+        for forbidden in ("enable-openid-connect", "secrets.", "vars.", "forgejo.token", "git push"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, candidate)
+        self.assertNotIn("candidate", job_block(linux, "required"))
+        nudge = job_block(linux, "candidate-nudge")
+        for required in ("    needs: [candidate]\n", "    runs-on: [docker, docs-release]\n", "    timeout-minutes: 5\n",
+                         "    if: ${{ always() && forgejo.event_name == 'pull_request' && (forgejo.event.pull_request.base.ref"
+                         " == 'main' || forgejo.event.pull_request.base.ref == 'develop') }}\n"):
+            with self.subTest(required=required):
+                self.assertIn(required, nudge)
+        for forbidden in ("enable-openid-connect", "uses:", "secrets.", "vars.", "checkout"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, nudge)
+        # Apart from comments and its warning, the nudge is review-nudge.yml's
+        # dispatch, which test_review_nudge.py runs against a stub curl.
+        review_nudge = (root / ".forgejo/workflows/review-nudge.yml").read_text(encoding="utf-8")
+
+        def bare(script: str) -> list[str]:
+            return [line for line in script.splitlines()
+                    if line.strip() and not line.lstrip().startswith(("#", 'echo "::warning::'))]
+
+        self.assertEqual(bare(run_script(review_nudge)), bare(run_script(nudge)))
+        self.assertIn("Post a PR comment to refresh the Dione integration / Candidate merge status.", nudge)
+
+    def test_merge_step_merges_the_base_without_committing(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("git is not available")
+        linux = (Path(__file__).parents[2] / ".forgejo/workflows/linux.yml").read_text(encoding="utf-8")
+        script = run_script(job_block(linux, "candidate"))
+        self.assertIn("merge --no-edit --no-commit --no-ff", script)
+
+        def run(directory: Path, *args: str) -> str:
+            return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@invalid",
+                                   "-c", "commit.gpgsign=false", *args], cwd=directory, check=True,
+                                  capture_output=True, text=True, env=git_env).stdout.strip()
+
+        def repository(pr_text: str, base_text: str) -> tuple[Path, str]:
+            directory = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, directory)
+            run(directory, "init", "-q")
+            (directory / "shared.txt").write_text("start\n", encoding="utf-8")
+            run(directory, "add", "shared.txt")
+            run(directory, "commit", "-q", "-m", "start")
+            start = run(directory, "rev-parse", "HEAD")
+            (directory / "shared.txt").write_text(base_text, encoding="utf-8")
+            (directory / "base.txt").write_text("base\n", encoding="utf-8")
+            run(directory, "add", ".")
+            run(directory, "commit", "-q", "-m", "base")
+            run(directory, "update-ref", "refs/remotes/origin/main", "HEAD")
+            run(directory, "checkout", "-q", "--detach", start)
+            (directory / "shared.txt").write_text(pr_text, encoding="utf-8")
+            (directory / "pr.txt").write_text("pr\n", encoding="utf-8")
+            run(directory, "add", ".")
+            run(directory, "commit", "-q", "-m", "pr")
+            return directory, run(directory, "rev-parse", "HEAD")
+
+        def step(directory: Path, base_ref: str) -> tuple[subprocess.CompletedProcess[str], str]:
+            output = directory / "output"
+            output.write_text("", encoding="utf-8")
+            result = subprocess.run(["sh", "-c", script], cwd=directory, capture_output=True, text=True,
+                                    env={**git_env, "BASE_REF": base_ref, "GITHUB_OUTPUT": str(output)})
+            return result, output.read_text(encoding="utf-8")
+
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home)
+        git_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1"}
+
+        clean, head = repository("start\n", "start\n")
+        result, output = step(clean, "main")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("merged=true\n", output)
+        self.assertEqual(head, run(clean, "rev-parse", "HEAD"), "the merge must not be committed")
+        self.assertEqual(run(clean, "rev-parse", "origin/main"), run(clean, "rev-parse", "MERGE_HEAD"))
+        self.assertTrue((clean / "base.txt").exists())
+
+        conflict, _ = repository("from the PR\n", "from the base\n")
+        result, output = step(conflict, "main")
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", output)
+
+        other, _ = repository("start\n", "start\n")
+        result, output = step(other, "refactor/example")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("merged=false\n", output)
+        self.assertIn("::notice::Candidate merge covers only PRs into main or develop", result.stdout)
+        self.assertFalse((other / "base.txt").exists())
 
 
 if __name__ == "__main__":
