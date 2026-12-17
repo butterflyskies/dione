@@ -11,6 +11,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- Prepare protected `develop` for work PRs with CI and six-lens review
+  (#849). A release PR carries reviewed changes into `main`, where the
+  tag job remains. See CODING_STANDARDS.md for rollout and merge rules.
+
 - Concept-golf refactor (epic #971). Each repeated rule now has one
   implementation, across 31 areas of the code. Wire formats, `dione-send`
   output and the Periapsis voice contract are unchanged. Memory and time
@@ -122,6 +126,14 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   keeps running). A service unit with `Restart=on-failure` now restarts it.
   SIGINT, SIGTERM and the MCP client closing stdin still exit 0. Before, every
   stop exited 0 and the failure showed only in the log (#1023).
+- A durable store's owner lane lets go of the store before it frees the
+  next turn. Before, an operation whose caller was cancelled could still
+  hold the store, and its file lock, for a moment after `drain_owned`
+  returned, so reopening the store at once could fail as locked (#865).
+- A private store unlocks its owner lock when it closes, rather than only
+  closing the descriptor. A child process another thread was starting at
+  that moment shares the lock until its `exec`, so a store reopened at once
+  could fail as locked (#865).
 - Slack: a failed write of the record of threads Dione has posted in no longer
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a

@@ -20,6 +20,9 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 base_ref=${1:-origin/main}
+if [ "$#" = 0 ] && git show-ref --verify --quiet refs/remotes/origin/develop; then
+  base_ref=origin/develop
+fi
 base_commit=$(git rev-parse --verify "${base_ref}^{commit}")
 head_commit=$(git rev-parse --verify HEAD)
 echo "Checking PR head $head_commit against $base_ref ($base_commit)"

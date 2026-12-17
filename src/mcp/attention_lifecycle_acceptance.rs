@@ -1429,9 +1429,12 @@ fn membership_revalidation_is_finite_and_distinguishes_outage_from_known_loss() 
             .raw
             .attention
             .clone();
+        let configured_window = settings.revalidate_ms;
         settings.revalidate_ms = 100;
         fixture
-            .control(AttentionCommand::Configure { settings })
+            .control(AttentionCommand::Configure {
+                settings: settings.clone(),
+            })
             .await;
         drop(fixture.attention);
         fixture.attention = runtime_for(fixture.path.clone(), &fixture.network).await;
@@ -1492,6 +1495,14 @@ fn membership_revalidation_is_finite_and_distinguishes_outage_from_known_loss() 
             fixture.control(AttentionCommand::Status).await["store"]["active_digest"].is_null()
         );
 
+        // Recovery on the real clock must not race the 100 ms window: both the
+        // fetch deadline and the freshness check (wall-clock `now_ms`) span
+        // every source fetch, which can exceed 100 ms on a loaded machine.
+        // The finite bound was proven above on the paused clock.
+        settings.revalidate_ms = configured_window;
+        fixture
+            .control(AttentionCommand::Configure { settings })
+            .await;
         gate.add_permits(64);
         fixture.network.state.lock().source_gate = None;
         fixture.attention.clone().maintain().await;
