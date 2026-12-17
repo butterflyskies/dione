@@ -3,9 +3,9 @@
 
 #[cfg(test)]
 pub(crate) use crate::private_dir::PersistFailure as Failure;
-use crate::private_dir::{Legacy, PrivateDir};
+use crate::private_dir::{Legacy, OwnerLock, PrivateDir};
 pub use crate::private_dir::{StorageError, StorageErrorKind};
-use std::{fs::File, path::Path};
+use std::path::Path;
 
 const SNAPSHOT: &str = "snapshot.json";
 const TEMPORARY: &str = "snapshot.tmp";
@@ -13,7 +13,7 @@ const LOCK: &str = "owner.lock";
 
 pub(crate) struct PrivateStore {
     directory: PrivateDir,
-    _lock: File,
+    _lock: OwnerLock,
 }
 
 impl PrivateStore {

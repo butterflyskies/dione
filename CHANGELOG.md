@@ -130,6 +130,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   next turn. Before, an operation whose caller was cancelled could still
   hold the store, and its file lock, for a moment after `drain_owned`
   returned, so reopening the store at once could fail as locked (#865).
+- A private store unlocks its owner lock when it closes, rather than only
+  closing the descriptor. A child process another thread was starting at
+  that moment shares the lock until its `exec`, so a store reopened at once
+  could fail as locked (#865).
 
 ## [0.92.2]
 

@@ -6,7 +6,7 @@ pub(super) use crate::private_dir::PersistFailure;
 use crate::{
     durable::{ParseError, parse_document},
     owned_lane::OwnedLane,
-    private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind},
+    private_dir::{Legacy, OwnerLock, PrivateDir, StorageError, StorageErrorKind},
     teams::{
         AdmissionPolicy, AuthenticatedConversationReference, AuthenticatedTeamsEnvelope,
         ReplyHandle,
@@ -18,7 +18,6 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::File,
     io,
     sync::{Arc, Mutex},
 };
@@ -246,7 +245,7 @@ pub(crate) enum InvalidRecordKind {
 }
 
 pub(crate) struct TeamsReplyStore {
-    _lock_file: File,
+    _lock_file: OwnerLock,
     directory: PrivateDir,
     temporary_name: String,
     state: ReplyAuthorityState,

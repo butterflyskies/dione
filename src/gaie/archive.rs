@@ -1,7 +1,7 @@
 use crate::{
     discord::ids::Snowflake,
     gaie::{CorpusId, Event, backfill::parse_or_migrate_checkpoint},
-    private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind},
+    private_dir::{Legacy, OwnerLock, PrivateDir, StorageError, StorageErrorKind},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -188,7 +188,7 @@ pub struct Archive {
     paths: ArchivePaths,
     data: PrivateDir,
     origin: PrivateDir,
-    _lock: File,
+    _lock: OwnerLock,
     events: File,
     rules: BatchRules,
 }
