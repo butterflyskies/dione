@@ -228,9 +228,9 @@ runner, so for that window a PR can show green against a base that has since
 moved. Only Forgejo's outdated-branch rule runs inside the merge itself.
 Turning the rule off needs a check that is atomic with the merge and refuses
 it when the base's old tip differs from the PR's tested target, plus this
-status required by the `main` and `develop` branch rules (#1040). Until then a
-merger relying on this status should confirm that the `<sha>` it names is the
-base's current tip.
+status required by the `main` and `develop` branch rules (#1040). A manual
+check of the named `<sha>` is not a substitute: another merge can land
+between the read and the merge.
 
 ## Review before opening a PR
 
