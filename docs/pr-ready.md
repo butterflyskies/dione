@@ -62,9 +62,9 @@ Keep the legacy `Release Hygiene / Version + changelog accompany source changes`
 workflow until its required branch-rule context has been retired.
 The disposable PR must also prove that the workflow token can read official PR
 reviews and publish a status, and that rebasing the PR revokes a stale receipt.
-Keep `block_on_outdated_branch` and stale-approval dismissal enabled until the
-`Dione integration / Candidate merge` status is green on `main` and required.
-See [Candidate merge status](#candidate-merge-status).
+Keep `block_on_outdated_branch` and stale-approval dismissal enabled. The
+`Dione integration / Candidate merge` status alone does not make it safe to
+turn off; see [Candidate merge status](#candidate-merge-status).
 Repository files cannot prove the server rule is enabled.
 
 ## Collect evidence without running the candidate
@@ -222,9 +222,15 @@ that made the base tip, the status stays `pending` until a visible push. A run
 does not record which base it merged, so after changing a PR's target branch,
 re-run its CI before relying on this status.
 
-Turning off `block_on_outdated_branch` is a separate admin step. Take it only
-after this status is green on `main` and required by the `main` and `develop`
-branch rules.
+Keep `block_on_outdated_branch` enabled. This status is not a merge-time
+guarantee: a `success` stays posted until a base push's re-check gets a
+runner, so for that window a PR can show green against a base that has since
+moved. Only Forgejo's outdated-branch rule runs inside the merge itself.
+Turning the rule off needs a check that is atomic with the merge and refuses
+it when the base's old tip differs from the PR's tested target, plus this
+status required by the `main` and `develop` branch rules (#1040). Until then a
+merger relying on this status should confirm that the `<sha>` it names is the
+base's current tip.
 
 ## Review before opening a PR
 
@@ -310,10 +316,10 @@ next comment, review or push. The `main` branch rule's
 the merger must check the live review state. A reviewer can post a PR comment
 after changing a review to refresh the status. `Base` is the PR's merge base,
 so the base branch advancing leaves a receipt valid and only a rebase or a new
-head makes it stale (#1038). Until the
-[candidate merge status](#candidate-merge-status) is required, keep
-`block_on_outdated_branch` enabled so an untested
-combination cannot merge. After a reviewer leaves an eligible
+head makes it stale (#1038). Keep `block_on_outdated_branch` enabled so an
+untested combination cannot merge; the
+[candidate merge status](#candidate-merge-status) does not replace it on its
+own. After a reviewer leaves an eligible
 team, dismiss that person's pending approvals and refresh affected PR statuses
 with a new comment before another merge. The `lacuna-blinkers` merger confirms
 the reviewer is still authorized and all required approvals and checks cover
