@@ -126,6 +126,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   keeps running). A service unit with `Restart=on-failure` now restarts it.
   SIGINT, SIGTERM and the MCP client closing stdin still exit 0. Before, every
   stop exited 0 and the failure showed only in the log (#1023).
+- A durable store's owner lane lets go of the store before it frees the
+  next turn. Before, an operation whose caller was cancelled could still
+  hold the store, and its file lock, for a moment after `drain_owned`
+  returned, so reopening the store at once could fail as locked (#865).
 
 ## [0.92.2]
 

@@ -5,7 +5,7 @@ use crate::{
     contradictionary::{Contradictionary, ContradictionaryConfig, Entry, load_sidecar_entries},
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
-    owned_lane::OwnedLane,
+    owned_lane::{LaneGuard, OwnedLane},
     periapsis::{
         BlankConstructName, BodyName, ConstructName, TimeoutNotice, TimeoutNoticeError,
         TurnTimeout, TurnTimeoutError,
@@ -2358,7 +2358,7 @@ static CONFIG_WRITER: std::sync::LazyLock<OwnedLane<()>> =
 
 /// Serialize durable attention admission with the canonical config publication.
 /// Callers must perform network work before acquiring this guard.
-pub(crate) async fn attention_effect_guard() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn attention_effect_guard() -> LaneGuard<'static, ()> {
     CONFIG_WRITER.lock().await
 }
 
