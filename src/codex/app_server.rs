@@ -1482,7 +1482,11 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
+    // The worker's settlement backoff doubles on each failed retry while the
+    // test is still observing the first deferral. On a real clock a slow
+    // observer lets it grow past the bound below. Paused, the clock moves only
+    // when every task is idle, so the observer always runs before the retry.
+    #[tokio::test(start_paused = true)]
     async fn uncertain_deferral_keeps_attention_backoff_after_token_reconciliation() {
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();

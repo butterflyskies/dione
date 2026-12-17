@@ -3,7 +3,7 @@
 use super::{QueueCodec, QueueError, QueueErrorKind, QueueOptions, QueueSnapshot};
 #[cfg(test)]
 pub(crate) use crate::private_dir::PersistFailure;
-use crate::private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind};
+use crate::private_dir::{Legacy, OwnerLock, PrivateDir, StorageError, StorageErrorKind};
 use camino::{Utf8Path, Utf8PathBuf};
 use std::{
     fs::{self, File},
@@ -19,7 +19,7 @@ pub(super) struct DurableStore<P, K> {
     path: Utf8PathBuf,
     temporary_name: String,
     pub(super) directory: PrivateDir,
-    _lock_file: File,
+    _lock_file: OwnerLock,
 }
 
 impl<P: Clone, K: Clone + Eq + Hash> DurableStore<P, K> {

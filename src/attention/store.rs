@@ -14,7 +14,7 @@ use super::{
         FeedbackLabel, Probability, RecipientId, RecordId, SourceKey, SourceVersion,
     },
 };
-use crate::private_dir::{Legacy, PrivateDir, StorageError, StorageErrorKind};
+use crate::private_dir::{Legacy, OwnerLock, PrivateDir, StorageError, StorageErrorKind};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -254,7 +254,7 @@ impl Default for StoreState {
 pub struct AttentionStore {
     path: Utf8PathBuf,
     directory: PrivateDir,
-    _lock_file: fs::File,
+    _lock_file: OwnerLock,
     pub(super) limits: StoreLimits,
     pub(super) state: StoreState,
 }
@@ -1278,7 +1278,7 @@ fn read_state(directory: &mut PrivateDir, path: &Utf8Path) -> Result<StoreState,
     Ok(state)
 }
 
-fn lock_store(directory: &PrivateDir, path: &Utf8Path) -> Result<fs::File, StoreError> {
+fn lock_store(directory: &PrivateDir, path: &Utf8Path) -> Result<OwnerLock, StoreError> {
     let lock_path = path.with_file_name(format!(".{}.lock", file_name(path)));
     directory
         .lock(lock_path.file_name().unwrap_or(".lock"), Legacy::Tighten)

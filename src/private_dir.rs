@@ -101,7 +101,7 @@ impl PrivateDir {
 }
 
 #[cfg(unix)]
-pub(crate) use unix::PrivateDir;
+pub(crate) use unix::{OwnerLock, PrivateDir};
 
 #[cfg(unix)]
 mod unix {
@@ -111,6 +111,7 @@ mod unix {
         ffi::{CStr, CString},
         fs::{File, Metadata, Permissions},
         io::{self, Read, Write},
+        ops::Deref,
         os::{
             fd::{AsRawFd, FromRawFd},
             unix::{
@@ -120,6 +121,30 @@ mod unix {
         },
         path::Component,
     };
+
+    /// A store's held owner lock, released when this is dropped.
+    ///
+    /// A `flock` belongs to the open file description, and a child forked
+    /// by any thread of this process shares that description until its
+    /// `exec` closes it. Closing our descriptor alone would leave the lock
+    /// held for as long as such a child takes to reach `exec`, so the drop
+    /// unlocks the description first.
+    pub(crate) struct OwnerLock(File);
+
+    impl Deref for OwnerLock {
+        type Target = File;
+
+        fn deref(&self) -> &File {
+            &self.0
+        }
+    }
+
+    impl Drop for OwnerLock {
+        fn drop(&mut self) {
+            // The descriptor closes next whatever this returns.
+            let _ = FileExt::unlock(&self.0);
+        }
+    }
 
     /// An open directory that every child operation goes through.
     pub(crate) struct PrivateDir {
@@ -180,7 +205,7 @@ mod unix {
         }
 
         /// Opens or creates the lock file `name` and takes its exclusive lock.
-        pub(crate) fn lock(&self, name: &str, legacy: Legacy) -> Result<File, StorageError> {
+        pub(crate) fn lock(&self, name: &str, legacy: Legacy) -> Result<OwnerLock, StorageError> {
             let lock = self.open_file(name, libc::O_RDWR | libc::O_CREAT, legacy)?;
             lock.try_lock_exclusive().map_err(|error| {
                 let kind = if error.kind() == io::ErrorKind::WouldBlock {
@@ -190,7 +215,7 @@ mod unix {
                 };
                 StorageError::io(kind, error)
             })?;
-            Ok(lock)
+            Ok(OwnerLock(lock))
         }
 
         /// Opens `name` with `flags`, creating it at 0600 under `O_CREAT`, and
@@ -503,6 +528,27 @@ mod unix {
 mod tests {
     use super::{Legacy, PrivateDir, StorageErrorKind};
     use std::{fs, fs::OpenOptions};
+
+    #[test]
+    fn a_dropped_owner_lock_is_free_while_a_shared_descriptor_stays_open() {
+        let root = tempfile::TempDir::new().unwrap();
+        let directory = PrivateDir::open(root.path()).unwrap();
+        let held = directory.lock("store.lock", Legacy::Refuse).unwrap();
+        // A duplicate shares the open file description, as a descriptor a
+        // forked child inherits does until its exec closes it.
+        let inherited = held.try_clone().unwrap();
+        match directory.lock("store.lock", Legacy::Refuse) {
+            Ok(_) => panic!("a second owner took a held lock"),
+            Err(error) => assert_eq!(error.kind, StorageErrorKind::Locked),
+        }
+        drop(held);
+        let reopened = directory.lock("store.lock", Legacy::Refuse);
+        assert!(
+            reopened.is_ok(),
+            "the shared descriptor kept a dropped owner's lock"
+        );
+        drop(inherited);
+    }
 
     #[test]
     fn actual_file_sync_error_does_not_rename_or_sync_the_directory() {
