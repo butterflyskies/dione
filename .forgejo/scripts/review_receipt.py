@@ -244,7 +244,8 @@ def parse_receipt(body: str, head: str, base: str) -> str | None:
         value = fields.get(lens, "")
         if not re.fullmatch(r"(?:pass|n/a) - \S.{7,}", value):
             return f"{lens} needs a pass or n/a with evidence"
-        if re.search(r"<[^<>]*>", value) or value == "n/a - not applicable":
+        # A `<` after an identifier is a generic such as Foo<Bar>, not a template placeholder.
+        if re.search(r"(?<![A-Za-z0-9_])<[^<>]*>", value) or value == "n/a - not applicable":
             return f"{lens} needs specific evidence or a reason"
     if set(fields) != {"Head", "Base", "Decision", "Unresolved P1-P3", *LENSES}:
         return "unexpected receipt field"

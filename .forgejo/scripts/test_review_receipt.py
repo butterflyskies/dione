@@ -447,6 +447,18 @@ class ReceiptTests(unittest.TestCase):
         self.assertIn("unexpected", result(receipt() + "\nExtra: unreviewed"))
         self.assertIn("marker", result("I retract approval.\n" + receipt()))
 
+    def test_generic_in_lens_evidence_is_not_a_placeholder(self) -> None:
+        def idiomacy(value: str) -> ReviewFixture:
+            return review(body=receipt().replace("Idiomacy: pass - checked the changed behavior", f"Idiomacy: {value}"))
+
+        approved = idiomacy("pass - checked PostedMessages<Id = MessageId> and Foo<Bar> usage")
+        self.assertEqual((None, approved["html_url"]), evaluate(pr(), {"example-reviewer": approved}))
+        for placeholder in ("pass - <evidence>", "pass - Foo<Bar> then <evidence>"):
+            with self.subTest(placeholder=placeholder):
+                error = evaluate(pr(), {"example-reviewer": idiomacy(placeholder)})[0]
+                assert error is not None
+                self.assertIn("specific evidence", error)
+
     def test_latest_trusted_receipt_controls_status(self) -> None:
         earlier = review(number=1)
         later = review(number=2, body=receipt(head="c" * 40))
