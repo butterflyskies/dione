@@ -1,41 +1,42 @@
-use crate::gaie::{
-    Attachment, CaptureRoot, CaptureTarget, Event, EventKind, Ingest, Lineage, OriginAdapter,
-    OriginEvidenceRef, Payload, Relations, Source,
-    archive::StoredOriginEvidence,
-    backfill::{
-        DiscoveryPage, DiscoveryRoute, RootKind, ThreadCandidate, ThreadKind,
-        discover_capture_targets,
+use crate::{
+    discord::ids::Snowflake,
+    gaie::{
+        Attachment, CaptureRoot, CaptureTarget, Event, EventKind, Ingest, Lineage, OriginAdapter,
+        OriginEvidenceRef, Payload, Relations, Source,
+        archive::{PutError, StoredOriginEvidence, put_content_addressed},
+        backfill::{
+            DiscoveryPage, DiscoveryRoute, RootKind, ThreadCandidate, ThreadKind,
+            discover_capture_targets,
+        },
+        origin::{
+            DISCORD_COLLECTOR_VERSION, DISCORD_HTTP_ADAPTER_NAME, DISCORD_HTTP_ADAPTER_VERSION,
+            project_discord_message, project_discord_reaction,
+        },
     },
-    origin::{
-        DISCORD_COLLECTOR_VERSION, DISCORD_HTTP_ADAPTER_NAME, DISCORD_HTTP_ADAPTER_VERSION,
-        project_discord_message, project_discord_reaction,
+    http_bounds::{
+        CappedReadError, Retry429Fallback, bounded_client_builder, read_capped, send_retrying_429,
     },
+    private_dir::{PrivateDir, StorageError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::Write as _,
-    net::IpAddr,
-    time::{Duration, Instant},
-};
+use std::os::unix::fs::DirBuilderExt as _;
+use std::{fs::DirBuilder, net::IpAddr, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
+
+/// Sends per archive request: the first try and up to four 429 retries. With the 30 s client
+/// timeout and the 30 s Retry-After clamp this bounds one request at about 270 s.
+const ARCHIVE_MAX_ATTEMPTS: u32 = 5;
+/// The wait before an archive retry when a 429 carries no usable Retry-After.
+const ARCHIVE_429_FALLBACK: Retry429Fallback = Retry429Fallback::Fixed(Duration::from_secs(5));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DownloadedAttachment {
     pub(crate) sha256: String,
     pub(crate) size: u64,
-}
-
-/// Summary returned by a one-shot backfill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackfillReport {
-    pub new_messages: usize,
-    pub skipped_messages: usize,
 }
 
 /// Stable archive context applied while converting one Discord message.
@@ -140,8 +141,6 @@ impl Default for DiscordArchiveClient {
 pub enum DiscordArchiveError {
     #[error("archive request failed")]
     Request(#[source] reqwest::Error),
-    #[error("archive request exceeded its total retry deadline")]
-    RequestTimeout,
     #[error("Discord returned a non-success archive response")]
     Status,
     #[error("archive response did not have the expected shape")]
@@ -222,19 +221,19 @@ impl DiscordArchiveClient {
             .base_url
             .join(&format!("channels/{channel_id}/messages"))
             .map_err(|_| DiscordArchiveError::Shape)?;
-        let mut request = self
-            .client
-            .get(url)
-            .header("Authorization", format!("Bot {token}"))
-            .header("User-Agent", "GAIE/gaie-alpha-0.8.0")
-            .query(&[("limit", "100")]);
-        if let Some(before) = before {
-            request = request.query(&[("before", before)]);
-        }
-        if let Some(after) = after {
-            request = request.query(&[("after", after)]);
-        }
-        let response = self.send_with_retries(request).await?;
+        let response = send_with_retries(|| {
+            let mut request = self
+                .authorized_get(token, url.clone())
+                .query(&[("limit", "100")]);
+            if let Some(before) = before {
+                request = request.query(&[("before", before)]);
+            }
+            if let Some(after) = after {
+                request = request.query(&[("after", after)]);
+            }
+            request
+        })
+        .await?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
@@ -267,9 +266,7 @@ impl DiscordArchiveClient {
             .base_url
             .join(&format!("channels/{parent_channel_id}"))
             .map_err(|_| DiscordArchiveError::Shape)?;
-        let response = self
-            .send_with_retries(self.authorized_get(token, url))
-            .await?;
+        let response = send_with_retries(|| self.authorized_get(token, url.clone())).await?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
@@ -307,18 +304,19 @@ impl DiscordArchiveClient {
                 .await?,
         );
         pages.extend(
-            self.archived_threads(token, root, "public", DiscoveryRoute::PublicArchived)
+            self.archived_threads(token, root, DiscoveryRoute::PublicArchived)
                 .await?,
         );
         if root.kind == RootKind::Text {
             match self
-                .archived_threads(token, root, "private", DiscoveryRoute::PrivateArchived)
+                .archived_threads(token, root, DiscoveryRoute::PrivateArchived)
                 .await
             {
                 Ok(private) => pages.extend(private),
-                Err(DiscordArchiveError::OutsideScope { .. }) => {
-                    pages.extend(self.joined_private_threads(token, root).await?)
-                }
+                Err(DiscordArchiveError::OutsideScope { .. }) => pages.extend(
+                    self.archived_threads(token, root, DiscoveryRoute::JoinedPrivateArchived)
+                        .await?,
+                ),
                 Err(error) => return Err(error),
             }
         }
@@ -333,7 +331,6 @@ impl DiscordArchiveClient {
         self.client
             .get(url)
             .header("Authorization", format!("Bot {token}"))
-            .header("User-Agent", "GAIE/gaie-alpha-0.8.0")
     }
 
     async fn active_threads(
@@ -346,9 +343,7 @@ impl DiscordArchiveClient {
             .base_url
             .join(&format!("guilds/{}/threads/active", root.guild_id))
             .map_err(|_| DiscordArchiveError::Shape)?;
-        let response = self
-            .send_with_retries(self.authorized_get(token, url))
-            .await?;
+        let response = send_with_retries(|| self.authorized_get(token, url.clone())).await?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
@@ -356,35 +351,53 @@ impl DiscordArchiveClient {
         Ok(DiscoveryPage {
             route,
             candidates: parse_thread_candidates(&value, root)?,
-            has_more: false,
-            before: None,
         })
     }
 
+    /// Pages one archived-thread route backward until Discord reports no more.
     async fn archived_threads(
         &self,
         token: &str,
         root: &CaptureRoot,
-        visibility: &str,
         route: DiscoveryRoute,
     ) -> Result<Vec<DiscoveryPage>, DiscordArchiveError> {
+        let parent = &root.parent_channel_id;
+        let (path, cursor, forbidden_falls_back) = match route {
+            DiscoveryRoute::PublicArchived => (
+                format!("channels/{parent}/threads/archived/public"),
+                ThreadCursor::ArchiveTimestamp,
+                false,
+            ),
+            DiscoveryRoute::PrivateArchived => (
+                format!("channels/{parent}/threads/archived/private"),
+                ThreadCursor::ArchiveTimestamp,
+                true,
+            ),
+            DiscoveryRoute::JoinedPrivateArchived => (
+                format!("channels/{parent}/users/@me/threads/archived/private"),
+                ThreadCursor::ThreadId,
+                false,
+            ),
+            DiscoveryRoute::ActiveSnapshotA | DiscoveryRoute::ActiveSnapshotB => {
+                return Err(DiscordArchiveError::Shape);
+            }
+        };
+        let url = self
+            .base_url
+            .join(&path)
+            .map_err(|_| DiscordArchiveError::Shape)?;
         let mut before = None::<String>;
-        let mut seen = std::collections::HashSet::new();
         let mut pages = Vec::new();
         loop {
-            let url = self
-                .base_url
-                .join(&format!(
-                    "channels/{}/threads/archived/{visibility}",
-                    root.parent_channel_id
-                ))
-                .map_err(|_| DiscordArchiveError::Shape)?;
-            let mut request = self.authorized_get(token, url);
-            if let Some(cursor) = before.as_deref() {
-                request = request.query(&[("before", cursor)]);
-            }
-            let response = self.send_with_retries(request).await?;
-            if response.status() == reqwest::StatusCode::FORBIDDEN && visibility == "private" {
+            let response = send_with_retries(|| {
+                let request = self.authorized_get(token, url.clone());
+                match before.as_deref() {
+                    Some(cursor) => request.query(&[("before", cursor)]),
+                    None => request,
+                }
+            })
+            .await?;
+            if response.status() == reqwest::StatusCode::FORBIDDEN && forbidden_falls_back {
                 return Err(DiscordArchiveError::OutsideScope {
                     requested: "private-all".to_owned(),
                     allowed: "joined-private".to_owned(),
@@ -399,109 +412,24 @@ impl DiscordArchiveClient {
                 .and_then(Value::as_bool)
                 .ok_or(DiscordArchiveError::Shape)?;
             let candidates = parse_thread_candidates(&value, root)?;
-            let next = candidates
-                .last()
-                .and_then(|candidate| {
-                    value
-                        .get("threads")
-                        .and_then(Value::as_array)
-                        .and_then(|threads| {
-                            threads.iter().find(|thread| {
-                                thread.get("id").and_then(Value::as_str)
-                                    == Some(candidate.channel_id.as_str())
-                            })
-                        })
-                })
-                .and_then(|thread| thread.get("thread_metadata"))
-                .and_then(|metadata| metadata.get("archive_timestamp"))
+            let next = value
+                .get("threads")
+                .and_then(Value::as_array)
+                .and_then(|threads| threads.last())
+                .and_then(|thread| thread.pointer(cursor.pointer()))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            pages.push(DiscoveryPage {
-                route,
-                candidates,
-                has_more,
-                before: before.clone(),
-            });
+            pages.push(DiscoveryPage { route, candidates });
             if !has_more {
                 break;
             }
             let next = next.ok_or(DiscordArchiveError::Shape)?;
-            before = Some(advance_archive_timestamp_cursor(
-                before.as_deref(),
-                &mut seen,
-                next,
-            )?);
-        }
-        Ok(pages)
-    }
-
-    async fn joined_private_threads(
-        &self,
-        token: &str,
-        root: &CaptureRoot,
-    ) -> Result<Vec<DiscoveryPage>, DiscordArchiveError> {
-        let mut before = None::<String>;
-        let mut seen = std::collections::HashSet::new();
-        let mut pages = Vec::new();
-        loop {
-            let url = self
-                .base_url
-                .join(&format!(
-                    "channels/{}/users/@me/threads/archived/private",
-                    root.parent_channel_id
-                ))
-                .map_err(|_| DiscordArchiveError::Shape)?;
-            let mut request = self.authorized_get(token, url);
-            if let Some(cursor) = before.as_deref() {
-                request = request.query(&[("before", cursor)]);
-            }
-            let response = self.send_with_retries(request).await?;
-            if !response.status().is_success() {
-                return Err(DiscordArchiveError::Status);
-            }
-            let value = Self::response_json(response).await?;
-            let has_more = value
-                .get("has_more")
-                .and_then(Value::as_bool)
-                .ok_or(DiscordArchiveError::Shape)?;
-            let candidates = parse_thread_candidates(&value, root)?;
-            let next = candidates
-                .last()
-                .map(|candidate| candidate.channel_id.clone());
-            pages.push(DiscoveryPage {
-                route: DiscoveryRoute::JoinedPrivateArchived,
-                candidates,
-                has_more,
-                before: before.clone(),
-            });
-            if !has_more {
-                break;
-            }
-            let next = next.ok_or(DiscordArchiveError::Shape)?;
-            before = Some(advance_archive_snowflake_cursor(
-                before.as_deref(),
-                &mut seen,
-                next,
-            )?);
+            before = Some(cursor.advance(before.as_deref(), next)?);
         }
         Ok(pages)
     }
 
     /// Downloads, verifies, and durably stores one content-addressed attachment.
-    pub async fn download_attachment(
-        &self,
-        url: &str,
-        directory: &Utf8Path,
-    ) -> Result<String, DiscordArchiveError> {
-        self.download_attachment_limited(
-            url,
-            directory,
-            crate::config::DEFAULT_ARCHIVE_MAX_ATTACHMENT_BYTES,
-        )
-        .await
-        .map(|download| download.sha256)
-    }
-
     pub(crate) async fn download_attachment_limited(
         &self,
         url: &str,
@@ -512,89 +440,32 @@ impl DiscordArchiveClient {
         if !self.attachment_url_allowed(&url) {
             return Err(DiscordArchiveError::UnsafeAttachmentUrl);
         }
-        reject_symlink_ancestors(directory)?;
-        reject_symlink(directory)?;
-        fs::create_dir_all(directory.as_std_path())
-            .map_err(|source| attachment_io(directory, source))?;
-        #[cfg(unix)]
-        fs::set_permissions(directory.as_std_path(), fs::Permissions::from_mode(0o700))
-            .map_err(|source| attachment_io(directory, source))?;
-        let request = self
-            .client
-            .get(url.clone())
-            .header("User-Agent", "GAIE/gaie-alpha-0.8.0");
-        let mut response = self
-            .send_with_retries(request)
+        let attachments = open_attachments_dir(directory)?;
+        let response = send_with_retries(|| self.client.get(url.clone()))
             .await
             .map_err(redact_attachment_request_error)?;
         if !response.status().is_success() {
             return Err(DiscordArchiveError::Status);
         }
-        if let Some(size) = response.content_length()
-            && size > maximum_bytes
-        {
-            return Err(DiscordArchiveError::AttachmentTooLarge {
-                size,
-                maximum: maximum_bytes,
-            });
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let bytes = read_capped(response, maximum_bytes)
             .await
-            .map_err(|_| DiscordArchiveError::AttachmentRequest)?
-        {
-            let size = u64::try_from(bytes.len())
-                .unwrap_or(u64::MAX)
-                .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-            if size > maximum_bytes {
-                return Err(DiscordArchiveError::AttachmentTooLarge {
-                    size,
+            .map_err(|error| match error {
+                CappedReadError::TooLarge { observed } => DiscordArchiveError::AttachmentTooLarge {
+                    size: observed,
                     maximum: maximum_bytes,
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+                },
+                CappedReadError::Transport(_) => DiscordArchiveError::AttachmentRequest,
+            })?;
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let digest = hash_bytes(&bytes);
-        let extension = safe_extension(url.path());
-        let destination = directory.join(format!("{digest}{extension}"));
-        reject_symlink(&destination)?;
-        if destination.exists() {
-            let stored = fs::read(destination.as_std_path())
-                .map_err(|source| attachment_io(&destination, source))?;
-            if hash_bytes(&stored) != digest {
-                return Err(DiscordArchiveError::AttachmentIntegrity);
-            }
-            return Ok(DownloadedAttachment {
-                sha256: digest,
-                size,
-            });
-        }
-        let temporary = directory.join(format!(".download-{}", Uuid::new_v4().simple()));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut file = options
-            .open(temporary.as_std_path())
-            .map_err(|source| attachment_io(&temporary, source))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|source| attachment_io(&temporary, source))?;
-        if hash_bytes(
-            &fs::read(temporary.as_std_path())
-                .map_err(|source| attachment_io(&temporary, source))?,
-        ) != digest
-        {
-            let _ = fs::remove_file(temporary.as_std_path());
-            return Err(DiscordArchiveError::AttachmentIntegrity);
-        }
-        fs::rename(temporary.as_std_path(), destination.as_std_path())
-            .map_err(|source| attachment_io(&destination, source))?;
-        File::open(directory.as_std_path())
-            .and_then(|file| file.sync_all())
-            .map_err(|source| attachment_io(directory, source))?;
+        let name = format!("{digest}{}", safe_extension(url.path()));
+        put_content_addressed(&attachments, &name, &bytes).map_err(|error| match error {
+            PutError::Mismatch => DiscordArchiveError::AttachmentIntegrity,
+            PutError::Storage { name, error } => attachment_storage(
+                &name.map_or_else(|| directory.to_owned(), |name| directory.join(name)),
+                error,
+            ),
+        })?;
         Ok(DownloadedAttachment {
             sha256: digest,
             size,
@@ -617,44 +488,6 @@ impl DiscordArchiveClient {
             && (discord || test_origin)
     }
 
-    async fn send_with_retries(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, DiscordArchiveError> {
-        tokio::time::timeout(Duration::from_secs(90), async {
-            for attempt in 0..5 {
-                let retry = request.try_clone().ok_or(DiscordArchiveError::Shape)?;
-                let started = Instant::now();
-                let response = retry.send().await.map_err(DiscordArchiveError::Request)?;
-                tracing::debug!(
-                    http.status = %response.status(),
-                    http.endpoint = %safe_http_endpoint(response.url()),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    attempt,
-                    "Discord archive HTTP request completed"
-                );
-                if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Ok(response);
-                }
-                if attempt == 4 {
-                    return Ok(response);
-                }
-                let delay = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|value| value.is_finite() && *value >= 0.0)
-                    .unwrap_or(5.0)
-                    .min(30.0);
-                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
-            }
-            Err(DiscordArchiveError::Shape)
-        })
-        .await
-        .map_err(|_| DiscordArchiveError::RequestTimeout)?
-    }
-
     async fn response_json(response: reqwest::Response) -> Result<Value, DiscordArchiveError> {
         let bytes = response
             .bytes()
@@ -664,61 +497,74 @@ impl DiscordArchiveClient {
     }
 }
 
-fn safe_http_endpoint(url: &reqwest::Url) -> String {
-    format!("{}{}", url.origin().ascii_serialization(), url.path())
+/// Sends a Discord archive request, retrying 429 responses within the archive's attempt cap.
+async fn send_with_retries(
+    build: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, DiscordArchiveError> {
+    send_retrying_429(build, ARCHIVE_MAX_ATTEMPTS, ARCHIVE_429_FALLBACK)
+        .await
+        .map_err(DiscordArchiveError::Request)
 }
 
-fn advance_archive_timestamp_cursor(
-    current: Option<&str>,
-    seen: &mut std::collections::HashSet<String>,
-    next: String,
-) -> Result<String, DiscordArchiveError> {
-    let next_timestamp =
-        chrono::DateTime::parse_from_rfc3339(&next).map_err(|_| DiscordArchiveError::Shape)?;
-    if current
-        .map(chrono::DateTime::parse_from_rfc3339)
-        .transpose()
-        .map_err(|_| DiscordArchiveError::Shape)?
-        .is_some_and(|current| next_timestamp >= current)
-        || !seen.insert(next.clone())
-    {
-        return Err(DiscordArchiveError::Shape);
+/// Where an archived-thread route reads its next `before` cursor.
+#[derive(Debug, Clone, Copy)]
+enum ThreadCursor {
+    /// The last thread's archive time, an RFC 3339 timestamp.
+    ArchiveTimestamp,
+    /// The last thread's id, a snowflake.
+    ThreadId,
+}
+
+impl ThreadCursor {
+    fn pointer(self) -> &'static str {
+        match self {
+            Self::ArchiveTimestamp => "/thread_metadata/archive_timestamp",
+            Self::ThreadId => "/id",
+        }
     }
-    Ok(next)
+
+    fn advance(self, current: Option<&str>, next: String) -> Result<String, DiscordArchiveError> {
+        match self {
+            Self::ArchiveTimestamp => advance_backward(current, next, |value| {
+                chrono::DateTime::parse_from_rfc3339(value).ok()
+            }),
+            Self::ThreadId => {
+                advance_backward(current, next, |value| parse_nonzero_snowflake(value).ok())
+            }
+        }
+    }
 }
 
-fn advance_archive_snowflake_cursor(
+/// Accepts `next` as the cursor only when it parses and sorts strictly below
+/// `current`, so paging always moves backward and cannot repeat a page.
+fn advance_backward<T: PartialOrd>(
     current: Option<&str>,
-    seen: &mut std::collections::HashSet<String>,
     next: String,
+    parse: impl Fn(&str) -> Option<T>,
 ) -> Result<String, DiscordArchiveError> {
-    let next_numeric = parse_nonzero_snowflake(&next)?;
-    if current
-        .map(parse_nonzero_snowflake)
-        .transpose()?
-        .is_some_and(|current| next_numeric >= current)
-        || !seen.insert(next.clone())
-    {
-        return Err(DiscordArchiveError::Shape);
+    let next_value = parse(&next).ok_or(DiscordArchiveError::Shape)?;
+    if let Some(current) = current {
+        let current = parse(current).ok_or(DiscordArchiveError::Shape)?;
+        if next_value >= current {
+            return Err(DiscordArchiveError::Shape);
+        }
     }
     Ok(next)
 }
 
 fn archive_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .use_rustls_tls()
+    bounded_client_builder(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .user_agent(format!("GAIE/{DISCORD_COLLECTOR_VERSION}"))
         .build()
         .unwrap_or_else(|_| unreachable!("static archive HTTP client configuration is valid"))
 }
 
 fn parse_nonzero_snowflake(value: &str) -> Result<u64, DiscordArchiveError> {
     value
-        .parse::<u64>()
-        .ok()
-        .filter(|value| *value != 0)
-        .ok_or(DiscordArchiveError::Shape)
+        .parse::<Snowflake>()
+        .map(Snowflake::get)
+        .map_err(|_| DiscordArchiveError::Shape)
 }
 
 fn parse_thread_candidates(
@@ -916,35 +762,31 @@ fn safe_extension(path: &str) -> String {
         })
         .map_or_else(String::new, |extension| format!(".{extension}"))
 }
-fn reject_symlink(path: &Utf8Path) -> Result<(), DiscordArchiveError> {
-    match fs::symlink_metadata(path.as_std_path()) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err(DiscordArchiveError::AttachmentIo {
-                path: path.to_owned(),
-                source: std::io::Error::other("symlink rejected"),
-            })
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(attachment_io(path, source)),
-    }
+/// Opens the attachment directory as an owned 0700 child of its parent,
+/// creating missing ancestors at 0700.
+fn open_attachments_dir(directory: &Utf8Path) -> Result<PrivateDir, DiscordArchiveError> {
+    let (Some(parent), Some(name)) = (directory.parent(), directory.file_name()) else {
+        return Err(attachment_io(
+            directory,
+            std::io::ErrorKind::InvalidInput.into(),
+        ));
+    };
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder
+        .create(parent.as_std_path())
+        .map_err(|source| attachment_io(parent, source))?;
+    PrivateDir::open(parent.as_std_path())
+        .and_then(|parent| parent.owned_child(name))
+        .map_err(|error| attachment_storage(directory, error))
 }
-fn reject_symlink_ancestors(path: &Utf8Path) -> Result<(), DiscordArchiveError> {
-    for ancestor in path.ancestors().skip(1) {
-        match fs::symlink_metadata(ancestor.as_std_path()) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(attachment_io(
-                    ancestor,
-                    std::io::Error::other("symlink ancestor rejected"),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(attachment_io(ancestor, source)),
-        }
-    }
-    Ok(())
+
+fn attachment_storage(path: &Utf8Path, error: StorageError) -> DiscordArchiveError {
+    attachment_io(path, error.into_io())
 }
+
 fn attachment_io(path: &Utf8Path, source: std::io::Error) -> DiscordArchiveError {
     DiscordArchiveError::AttachmentIo {
         path: path.to_owned(),
@@ -962,9 +804,22 @@ fn redact_attachment_request_error(error: DiscordArchiveError) -> DiscordArchive
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
     use test_case::test_case;
     use tokio::task::JoinHandle;
+
+    /// A data directory must be exactly 0700, and a plain temporary directory
+    /// follows the umask.
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
 
     fn http_json(status: &str, body: &str) -> Vec<u8> {
         format!(
@@ -1067,71 +922,61 @@ mod tests {
     }
 
     #[test]
-    fn test_http_trace_endpoint_strips_credentials_query_and_fragment() {
-        let url = reqwest::Url::parse(
-            "https://user:password@cdn.discordapp.com/attachments/1/a.txt?ex=abc&sig=secret#frag",
-        )
-        .unwrap();
-        let safe = safe_http_endpoint(&url);
-
-        assert_eq!(safe, "https://cdn.discordapp.com/attachments/1/a.txt");
-        assert!(!safe.contains("password"));
-        assert!(!safe.contains("sig="));
-        assert!(!safe.contains("frag"));
-    }
-
-    #[test]
     fn test_archive_cursors_require_typed_strict_backward_progress_from_fresh_state() {
+        let timestamp = ThreadCursor::ArchiveTimestamp;
         assert_eq!(
-            advance_archive_timestamp_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "2026-01-01T00:00:00Z".to_owned(),
-            )
-            .unwrap(),
+            timestamp
+                .advance(None, "2026-01-01T00:00:00Z".to_owned())
+                .unwrap(),
             "2026-01-01T00:00:00Z"
         );
         assert!(
-            advance_archive_timestamp_cursor(
-                Some("2026-01-01T00:00:00Z"),
-                &mut std::collections::HashSet::new(),
-                "2027-01-01T00:00:00Z".to_owned(),
-            )
-            .is_err()
+            timestamp
+                .advance(
+                    Some("2026-01-01T00:00:00Z"),
+                    "2027-01-01T00:00:00Z".to_owned()
+                )
+                .is_err()
         );
-        assert!(
-            advance_archive_timestamp_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "not-rfc3339".to_owned(),
-            )
-            .is_err()
-        );
-        assert_eq!(
-            advance_archive_snowflake_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "250".to_owned(),
-            )
-            .unwrap(),
-            "250"
-        );
-        assert!(
-            advance_archive_snowflake_cursor(
-                Some("250"),
-                &mut std::collections::HashSet::new(),
-                "260".to_owned(),
-            )
-            .is_err()
-        );
-        assert!(
-            advance_archive_snowflake_cursor(
-                None,
-                &mut std::collections::HashSet::new(),
-                "not-a-snowflake".to_owned(),
-            )
-            .is_err()
-        );
+        assert!(timestamp.advance(None, "not-rfc3339".to_owned()).is_err());
+        let thread = ThreadCursor::ThreadId;
+        assert_eq!(thread.advance(None, "250".to_owned()).unwrap(), "250");
+        assert!(thread.advance(Some("250"), "260".to_owned()).is_err());
+        assert!(thread.advance(None, "not-a-snowflake".to_owned()).is_err());
+    }
+
+    #[test]
+    fn pagination_cursor_requires_strict_backward_progress_from_fresh_state() {
+        let thread = ThreadCursor::ThreadId;
+        assert_eq!(thread.advance(None, "10".to_owned()).unwrap(), "10");
+        assert!(thread.advance(Some("10"), "10".to_owned()).is_err());
+        assert!(thread.advance(Some("10"), "11".to_owned()).is_err());
+        assert_eq!(thread.advance(Some("10"), "9".to_owned()).unwrap(), "9");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+        #[test]
+        fn prop_gaie_archive_cursor_acceptance_matches_dedup_model(
+            candidates in proptest::collection::vec(1_u64..10_000, 0..100),
+        ) {
+            let mut accepted_prefix = Vec::new();
+            let mut current: Option<String> = None;
+            for candidate in candidates {
+                let candidate = candidate.to_string();
+                let expected = current
+                    .as_deref()
+                    .is_none_or(|current| candidate.parse::<u64>().unwrap() < current.parse::<u64>().unwrap())
+                    && !accepted_prefix.iter().any(|accepted| accepted == &candidate);
+                let actual = ThreadCursor::ThreadId.advance(current.as_deref(), candidate.clone()).is_ok();
+                proptest::prop_assert_eq!(actual, expected);
+                if actual {
+                    accepted_prefix.push(candidate.clone());
+                    current = Some(candidate);
+                }
+            }
+        }
     }
 
     #[test_case("null"; "uncategorized root")]
@@ -1381,7 +1226,7 @@ mod tests {
         });
         let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
         let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
         let download = client
             .download_attachment_limited(
@@ -1409,6 +1254,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_attachment_download_refuses_non_regular_object_at_its_name() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nblob")
+                .await
+                .unwrap();
+        });
+        let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
+        let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
+        let temp = private_tempdir();
+        let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
+        let object =
+            directory.join("fa2c8cc4f28176bbeed4b736df569a34c79cd3723e9ec42f9674b4d46ac6b8b8.txt");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(object.as_std_path())
+            .unwrap();
+
+        let error = client
+            .download_attachment_limited(
+                base.join("files/test.txt").unwrap().as_str(),
+                &directory,
+                4,
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert!(matches!(error, DiscordArchiveError::AttachmentIo { .. }));
+        assert!(fs::metadata(object.as_std_path()).unwrap().is_dir());
+        assert_eq!(fs::read_dir(directory.as_std_path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
     async fn test_attachment_download_rejects_dishonest_body_over_limit_before_publication() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1426,7 +1313,7 @@ mod tests {
         });
         let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
         let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
 
         let error = client
@@ -1467,7 +1354,7 @@ mod tests {
         });
         let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
         let client = DiscordArchiveClient::with_base_url(base.clone()).unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().join("attachments")).unwrap();
         let signed_url = base.join("files/test.txt?ex=abc&sig=do-not-leak").unwrap();
 
@@ -1481,6 +1368,56 @@ mod tests {
         assert_eq!(error.to_string(), "attachment request failed");
         assert!(std::error::Error::source(&error).is_none());
         assert!(!format!("{error:?}").contains("do-not-leak"));
+    }
+
+    #[test_case(""; "missing Retry-After")]
+    #[test_case("Retry-After: soon\r\n"; "invalid Retry-After")]
+    #[tokio::test]
+    async fn gaie_archive_waits_5_s_after_a_429_without_a_usable_retry_after(retry_after: &str) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limited = format!(
+            "HTTP/1.1 429 Too Many Requests\r\n{retry_after}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let server = tokio::spawn(async move {
+            let mut arrivals = Vec::new();
+            for response in [
+                limited.as_bytes(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]".as_slice(),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                arrivals.push(std::time::Instant::now());
+                let mut request = [0; 1024];
+                let _ = stream.read(&mut request).await.unwrap();
+                stream.write_all(response).await.unwrap();
+            }
+            arrivals
+        });
+        let base = reqwest::Url::parse(&format!("http://{address}/")).unwrap();
+        let client = DiscordArchiveClient::with_base_url(base).unwrap();
+        assert!(
+            client
+                .raw_message_page(
+                    "secret",
+                    &CaptureTarget {
+                        channel_id: "1".to_owned(),
+                        thread_id: None,
+                        thread_parent_channel_id: None,
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let arrivals = server.await.unwrap();
+        let waited = arrivals[1] - arrivals[0];
+        assert!(
+            waited >= Duration::from_secs(5) && waited < Duration::from_secs(15),
+            "waited {waited:?}"
+        );
     }
 
     #[tokio::test]
@@ -1685,11 +1622,11 @@ mod tests {
     async fn test_v1_checkpoint_is_persisted_as_v2_once_on_remote_noop() {
         use crate::gaie::{Archive, ArchivePaths, BackfillOptions, CorpusId, run_backfill};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory.clone(), &corpus).unwrap();
-        Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
         let checkpoint_path = directory.join("fixture.checkpoint.json");
         let v1 = br#"{"corpus_id":"fixture","channel_id":"100","after_message_id":"123","updated_at":"2026-07-21T00:00:00Z"}"#;
         fs::write(checkpoint_path.as_std_path(), v1).unwrap();
@@ -1702,7 +1639,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -1724,7 +1660,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -1775,7 +1710,7 @@ mod tests {
             reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
         )
         .unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory.clone(), &corpus).unwrap();
@@ -1785,15 +1720,14 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         server.await.unwrap();
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
         let events = archive.read_committed().unwrap().events;
-        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
 
         assert_eq!(added, 1);
         assert_eq!(events.len(), 1);
@@ -1820,7 +1754,7 @@ mod tests {
             Archive, ArchivePaths, BackfillOptions, CorpusId, EventKind, run_backfill,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory.clone(), &corpus).unwrap();
@@ -1862,14 +1796,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         run_one_server.await.unwrap();
 
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
         let events = archive.read_committed().unwrap().events;
         let create_ids: Vec<_> = events
             .iter()
@@ -1888,7 +1821,7 @@ mod tests {
             Some("100")
         );
 
-        let mut stale = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let mut stale = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
         stale.streams.get_mut("300").unwrap().after_message_id = Some("300".to_owned());
         archive.save_checkpoint(&stale).unwrap();
         drop(archive);
@@ -1926,7 +1859,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -1940,8 +1872,8 @@ mod tests {
         assert_eq!(calls[8], "GET /channels/400/messages?limit=100 HTTP/1.1");
         drop(calls);
 
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
-        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
         assert_eq!(
             checkpoint.streams["300"].after_message_id.as_deref(),
             Some("301")
@@ -1983,7 +1915,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -2009,11 +1940,11 @@ mod tests {
         };
         use std::collections::BTreeMap;
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
-        let archive = Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+        let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
         archive
             .save_checkpoint(&Checkpoint {
                 version: 2,
@@ -2042,7 +1973,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -2075,7 +2005,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
@@ -2091,7 +2021,51 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths,
-            corpus,
+            "2026-07-21T00:00:00Z",
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+
+        assert!(matches!(error, BackfillRunError::InvalidMessage));
+        assert!(calls.lock().unwrap()[6].contains("before=101"));
+    }
+
+    #[tokio::test]
+    async fn test_fresh_backfill_repeated_before_page_fails_closed() {
+        use crate::gaie::{
+            ArchivePaths, BackfillOptions, BackfillRunError, CorpusId, run_backfill,
+        };
+
+        let page = serde_json::to_string(
+            &(101_u64..=200)
+                .rev()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id.to_string(),
+                        "channel_id": "100",
+                        "content": id.to_string(),
+                        "author": {"id":"9"},
+                        "attachments": [],
+                        "reactions": []
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let temp = private_tempdir();
+        let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+        let corpus = CorpusId::parse("fixture").unwrap();
+        let paths = ArchivePaths::new(directory, &corpus).unwrap();
+        let mut responses = empty_text_discovery();
+        responses.push(http_json("200 OK", &page));
+        responses.push(http_json("200 OK", &page));
+        let (client, calls, server) = scripted_client(responses).await;
+        let error = run_backfill(
+            &client,
+            "secret",
+            BackfillOptions::new("fixture", "10", "100", false),
+            paths,
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -2114,13 +2088,12 @@ mod tests {
         };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
         {
-            let archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
             archive
                 .save_checkpoint(&Checkpoint {
                     version: 2,
@@ -2198,14 +2171,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         server.await.unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
         let events = archive.read_committed().unwrap().events;
         let ids: BTreeSet<_> = events
             .iter()
@@ -2228,13 +2200,12 @@ mod tests {
         use std::collections::BTreeMap;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
         {
-            let mut archive =
-                Archive::open(paths.clone(), corpus.clone(), "2026-07-21T00:00:00Z").unwrap();
+            let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
             let message = serde_json::json!({
                 "id":"160", "channel_id":"100", "content":"already committed",
                 "author":{"id":"9"}, "attachments":[], "reactions":[]
@@ -2303,14 +2274,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", false),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         server.await.unwrap();
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
-        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
+        let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
 
         assert_eq!(added, 0);
         assert_eq!(archive.read_committed().unwrap().events.len(), 1);
@@ -2334,7 +2304,7 @@ mod tests {
             run_backfill,
         };
 
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_tempdir();
         let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
         let corpus = CorpusId::parse("fixture").unwrap();
         let paths = ArchivePaths::new(directory, &corpus).unwrap();
@@ -2375,7 +2345,6 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", true).with_attachment_limits(2, 2),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
@@ -2405,14 +2374,13 @@ mod tests {
             "secret",
             BackfillOptions::new("fixture", "10", "100", true).with_attachment_limits(2, 2),
             paths.clone(),
-            corpus.clone(),
             "2026-07-21T00:00:00Z",
         )
         .await
         .unwrap();
         second_server.await.unwrap();
 
-        let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
+        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
         let committed = archive.read_committed().unwrap();
         let message_ids: Vec<_> = committed
             .events

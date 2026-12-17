@@ -7,10 +7,11 @@ name: Forgejo Linux CI
 # nine checks and checks the version and changelog bump before tagging.
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
     branches:
       - main
+      - develop
       - refactor/vertical-slices
       - refactor/teams-identities-publication
       - fix/reply-secure-publication
@@ -27,7 +28,7 @@ on:
 
 concurrency:
   group: forgejo-linux-${{ forgejo.ref }}
-  cancel-in-progress: ${{ forgejo.ref_name != 'main' }}
+  cancel-in-progress: ${{ forgejo.ref_name != 'main' && forgejo.ref_name != 'develop' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,10 +43,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Require version bump + changelog entry when src/ changes
+      - name: Require a changelog entry, and release rules when the version moves
         env:
           EVENT_NAME: ${{ forgejo.event_name }}
+          PUSH_REF: ${{ forgejo.ref }}
           PR_BASE: ${{ forgejo.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ forgejo.event.pull_request.base.ref }}
           PR_HEAD: ${{ forgejo.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ forgejo.event.before }}
           PUSH_AFTER: ${{ forgejo.sha }}

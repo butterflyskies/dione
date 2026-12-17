@@ -137,25 +137,23 @@ pub enum ClaimOutcome {
     Unavailable {
         /// Human-readable cause, for logs.
         reason: String,
-        /// Whether the `claim` request was written before the failure. If
-        /// so the server may have recorded this bot as the owner (a slow or
-        /// unreadable answer), so a caller that replies anyway should still
-        /// report `done`, or `release` if nothing goes out.
-        claim_sent: bool,
+        /// How far the `claim` request got before the failure. Once it was
+        /// written, the server may have recorded this bot as the owner (a
+        /// slow or unreadable answer), so a caller that replies anyway should
+        /// still report `done`, or `release` if nothing goes out.
+        progress: ClaimProgress,
     },
 }
 
-/// How far the acquisition request reached before the operation returned.
+/// How far the `claim` request reached before the claim failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ClaimProgress {
+pub enum ClaimProgress {
+    /// Nothing was written.
     NotSent,
+    /// The whole request was written.
     Written,
+    /// The write timed out or failed part way.
     WriteUncertain,
-}
-
-pub(crate) struct ClaimAttempt {
-    pub(crate) outcome: ClaimOutcome,
-    pub(crate) progress: ClaimProgress,
 }
 
 #[derive(Clone, Copy)]
@@ -219,13 +217,12 @@ pub fn gateway_bot_id() -> Option<u64> {
 
 /// Handle for claiming, reporting, and observing reply coordination.
 ///
-/// Cheap to clone; clones share the event broadcast.
+/// Cheap to clone. Every coordinator publishes on the process-wide bus.
 #[derive(Clone)]
 pub struct Coordinator {
     config: CoordinationConfig,
     /// Explicit identity; `None` = the gateway's bot id at call time.
     bot_id: Option<String>,
-    events: broadcast::Sender<CoordinationEvent>,
 }
 
 impl std::fmt::Debug for Coordinator {
@@ -238,28 +235,12 @@ impl std::fmt::Debug for Coordinator {
 }
 
 impl Coordinator {
-    /// Create a client for `config`, identifying as `bot_id` (the bot's
-    /// Discord user id) in every `hello`.
-    pub fn new(config: CoordinationConfig, bot_id: impl Into<String>) -> Self {
-        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        Self {
-            config,
-            bot_id: Some(bot_id.into()),
-            events,
-        }
-    }
-
-    /// Like [`Coordinator::new`], but publishing on the process-wide bus
-    /// ([`subscribe_shared`]) so events survive a config reload. With no
-    /// `bot_id` it identifies as the gateway's bot id
-    /// ([`set_gateway_bot_id`]), resolved per call. Config loading builds
-    /// coordinators this way.
+    /// A client for `config`, publishing on the process-wide bus
+    /// ([`subscribe_shared`]) so events survive a config reload. It
+    /// identifies as `bot_id` in every `hello`, or with none as the gateway's
+    /// bot id ([`set_gateway_bot_id`]), resolved per call.
     pub fn shared(config: CoordinationConfig, bot_id: Option<String>) -> Self {
-        Self {
-            config,
-            bot_id,
-            events: shared_events().clone(),
-        }
+        Self { config, bot_id }
     }
 
     /// The bot id sent in `hello`: the explicit one, else the gateway's.
@@ -285,10 +266,10 @@ impl Coordinator {
 
     /// Subscribe to pushed events. Only claims that returned
     /// [`ClaimOutcome::Wait`] produce events; subscribe before claiming to
-    /// be sure not to miss one. For a [`Coordinator::shared`] client this is
-    /// the process-wide bus, so it also carries other coordinators' events.
+    /// be sure not to miss one. This is the process-wide bus, so it also
+    /// carries other coordinators' events.
     pub fn subscribe(&self) -> broadcast::Receiver<CoordinationEvent> {
-        self.events.subscribe()
+        subscribe_shared()
     }
 
     /// Claim the right to reply to `message_id` in `channel_id`.
@@ -302,14 +283,15 @@ impl Coordinator {
     pub async fn claim(&self, channel_id: &str, message_id: &str) -> ClaimOutcome {
         self.acquire(channel_id, message_id, WaiterPolicy::Subscribe)
             .await
-            .outcome
     }
 
-    pub(crate) async fn claim_with_progress(
+    /// Claim like [`Coordinator::claim`], but close the connection on
+    /// [`ClaimOutcome::Wait`] instead of holding a waiter.
+    pub(crate) async fn claim_without_waiter(
         &self,
         channel_id: &str,
         message_id: &str,
-    ) -> ClaimAttempt {
+    ) -> ClaimOutcome {
         self.acquire(channel_id, message_id, WaiterPolicy::Close)
             .await
     }
@@ -319,9 +301,9 @@ impl Coordinator {
         channel_id: &str,
         message_id: &str,
         waiter: WaiterPolicy,
-    ) -> ClaimAttempt {
+    ) -> ClaimOutcome {
         let mut progress = ClaimProgress::NotSent;
-        let outcome = match self
+        match self
             .claim_inner(channel_id, message_id, &mut progress, waiter)
             .await
         {
@@ -335,11 +317,10 @@ impl Coordinator {
                 );
                 ClaimOutcome::Unavailable {
                     reason: err.to_string(),
-                    claim_sent: progress == ClaimProgress::Written,
+                    progress,
                 }
             }
-        };
-        ClaimAttempt { outcome, progress }
+        }
     }
 
     async fn claim_inner(
@@ -426,7 +407,6 @@ impl Coordinator {
         message_id: MessageId,
         budget: Duration,
     ) {
-        let events = self.events.clone();
         let addr = self.config.addr.clone();
         let deadline = tokio::time::Instant::now() + budget.saturating_add(LEASE_MARGIN);
         tokio::spawn(async move {
@@ -450,7 +430,7 @@ impl Coordinator {
                 match parse_event(&line, channel_id) {
                     Some(event) if event.message_id() == message_id => {
                         // A send error only means nobody is subscribed.
-                        let _ = events.send(event);
+                        let _ = shared_events().send(event);
                         return;
                     }
                     // Some other key on the same connection, or a non-event
@@ -464,65 +444,55 @@ impl Coordinator {
     /// Report that this bot replied to `message_id` with `reply_message_id`.
     /// Best-effort: failures are logged, not returned.
     pub async fn done(&self, message_id: &str, reply_message_id: &str) {
-        self.simple(
-            "done",
-            json!({
-                "msg": "done",
-                "message_id": message_id,
-                "reply_message_id": reply_message_id,
-            }),
-            message_id,
-        )
-        .await;
+        let request = json!({
+            "msg": "done",
+            "message_id": message_id,
+            "reply_message_id": reply_message_id,
+        });
+        if let Err(err) = self.acked(request, "done not acknowledged").await {
+            self.log_failed("done", message_id, &err);
+        }
     }
 
     /// Step aside on `message_id`; the next claimant in line is promoted.
     /// Best-effort: failures are logged, not returned.
     pub async fn release(&self, message_id: &str) {
-        self.simple(
-            "release",
-            json!({ "msg": "release", "message_id": message_id }),
-            message_id,
-        )
-        .await;
+        if let Err(err) = self.release_checked(message_id).await {
+            self.log_failed("release", message_id, &err);
+        }
     }
 
     /// Release a known claim and require an affirmative server acknowledgment.
     pub(crate) async fn release_checked(&self, message_id: &str) -> Result<(), CoordinationError> {
-        let reply = self
-            .simple_inner(json!({ "msg": "release", "message_id": message_id }))
-            .await?;
+        self.acked(
+            json!({ "msg": "release", "message_id": message_id }),
+            "release not acknowledged",
+        )
+        .await
+    }
+
+    /// Send `request` on a fresh session and require `ok: true` in the
+    /// answer. A refusal's text goes to the log only, and the error is
+    /// `refused`.
+    async fn acked(&self, request: Value, refused: &'static str) -> Result<(), CoordinationError> {
+        let mut session = Session::open(&self.config, &self.identity()?).await?;
+        session.send(&request).await?;
+        let reply = session.recv(ACK_TIMEOUT).await?;
         if reply.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(())
         } else {
-            Err(CoordinationError::Protocol(
-                "release not acknowledged".into(),
-            ))
+            log_server_text(&self.config.addr, refused, &reply);
+            Err(CoordinationError::Protocol(refused.to_owned()))
         }
     }
 
-    async fn simple(&self, what: &'static str, request: Value, message_id: &str) {
-        match self.simple_inner(request).await {
-            Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {}
-            Ok(reply) => tracing::warn!(
-                addr = %self.config.addr,
-                message_id,
-                %reply,
-                "claim-once: {what} not acknowledged"
-            ),
-            Err(err) => tracing::warn!(
-                addr = %self.config.addr,
-                message_id,
-                error = %err,
-                "claim-once: {what} failed"
-            ),
-        }
-    }
-
-    async fn simple_inner(&self, request: Value) -> Result<Value, CoordinationError> {
-        let mut session = Session::open(&self.config, &self.identity()?).await?;
-        session.send(&request).await?;
-        session.recv(ACK_TIMEOUT).await
+    fn log_failed(&self, what: &'static str, message_id: &str, err: &CoordinationError) {
+        tracing::warn!(
+            addr = %self.config.addr,
+            message_id,
+            error = %err,
+            "claim-once: {what} failed"
+        );
     }
 }
 
@@ -941,7 +911,7 @@ mod tests {
     }
 
     fn coordinator(addr: &str, bot_id: &str) -> Coordinator {
-        Coordinator::new(config(addr), bot_id)
+        Coordinator::shared(config(addr), Some(bot_id.to_owned()))
     }
 
     async fn recv_event(
@@ -1041,7 +1011,7 @@ mod tests {
 
         let mut cfg = config(&addr);
         cfg.connect_timeout_ms = 500;
-        let a = Coordinator::new(cfg, BOT_A);
+        let a = Coordinator::shared(cfg, Some(BOT_A.to_owned()));
         let started = std::time::Instant::now();
         let outcome = a.claim(CHANNEL, MSG).await;
         let elapsed = started.elapsed();
@@ -1049,7 +1019,7 @@ mod tests {
             matches!(
                 outcome,
                 ClaimOutcome::Unavailable {
-                    claim_sent: false,
+                    progress: ClaimProgress::NotSent,
                     ..
                 }
             ),
@@ -1157,36 +1127,55 @@ mod tests {
 
     /// With three seats, the third waits behind two leases (each promotion
     /// re-arms the lease), so its waiter must not give up after one. Lease
-    /// 1.5 s: the third seat is promoted at ~3 s, later than a single
-    /// lease + 1 s deadline (~2.5 s) would allow.
+    /// 1.5 s: the second seat is promoted at ~1.5 s and the third at ~3 s,
+    /// later than a single lease + 1 s deadline (~2.5 s) would allow. Both
+    /// waiters publish on the one bus, so the third seat's promotion is the
+    /// second event for the message.
     #[tokio::test]
     async fn third_seat_outlasts_two_silent_leases() {
         let addr = spawn_server(1_500).await;
         let a = coordinator(&addr, BOT_A);
         let b = coordinator(&addr, BOT_B);
         let c = coordinator(&addr, "333");
+        let mid = "880003";
         let mut events = c.subscribe();
         assert!(matches!(
-            a.claim(CHANNEL, MSG).await,
+            a.claim(CHANNEL, mid).await,
             ClaimOutcome::Proceed { .. }
         ));
         assert!(matches!(
-            b.claim(CHANNEL, MSG).await,
+            b.claim(CHANNEL, mid).await,
             ClaimOutcome::Wait { .. }
         ));
         assert_eq!(
-            c.claim(CHANNEL, MSG).await,
+            c.claim(CHANNEL, mid).await,
             ClaimOutcome::Wait {
                 ahead: vec![BOT_A.to_owned(), BOT_B.to_owned()],
                 lease_ms: 1_500,
             }
         );
-        assert_eq!(
-            recv_event(&mut events, Duration::from_secs(5)).await,
-            CoordinationEvent::Promoted {
-                message_id: MSG.parse::<MessageId>().unwrap(),
-                channel_id: CHANNEL.parse::<ChannelId>().unwrap(),
+        let promoted = CoordinationEvent::Promoted {
+            message_id: mid.parse::<MessageId>().unwrap(),
+            channel_id: CHANNEL.parse::<ChannelId>().unwrap(),
+        };
+        let started = std::time::Instant::now();
+        let mut promotions = Vec::new();
+        while promotions.len() < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("third seat never heard its promotion: {promotions:?}"))
+                .expect("broadcast open");
+            if event.message_id() == promoted.message_id() {
+                promotions.push((event, started.elapsed()));
             }
+        }
+        assert!(
+            promotions.iter().all(|(event, _)| *event == promoted),
+            "{promotions:?}"
+        );
+        assert!(
+            promotions[1].1 >= Duration::from_millis(2_500),
+            "the third seat waits out both leases: {promotions:?}"
         );
     }
 
@@ -1452,7 +1441,7 @@ mod tests {
         let addr = spawn_stalling_server().await;
         let mut cfg = config(&addr);
         cfg.lease_ms = 240_000;
-        let a = Coordinator::new(cfg, "111");
+        let a = Coordinator::shared(cfg, Some("111".to_owned()));
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(Duration::from_secs(5), a.claim(CHANNEL, "1001"))
             .await
@@ -1461,11 +1450,11 @@ mod tests {
             matches!(
                 outcome,
                 ClaimOutcome::Unavailable {
-                    claim_sent: true,
+                    progress: ClaimProgress::Written,
                     ..
                 }
             ),
-            "a claim that was written but not answered is Unavailable with claim_sent: {outcome:?}"
+            "a claim that was written but not answered is Unavailable with its progress: {outcome:?}"
         );
         assert!(
             started.elapsed() < ACK_TIMEOUT + Duration::from_millis(500),
@@ -1570,9 +1559,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
         });
-        let attempt = client.claim_with_progress(CHANNEL, MSG).await;
-        assert_eq!(attempt.progress, ClaimProgress::Written);
-        assert!(matches!(attempt.outcome, ClaimOutcome::Wait { .. }));
+        let outcome = client.claim_without_waiter(CHANNEL, MSG).await;
+        assert!(matches!(outcome, ClaimOutcome::Wait { .. }));
         assert_eq!(server.await.unwrap(), 0);
     }
 

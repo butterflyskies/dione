@@ -1,7 +1,10 @@
-use crate::state::{PendingPermission, State};
+use crate::{
+    discord::{ids::Snowflake, messaging::create_dm_channel},
+    state::{PendingPermission, State},
+};
 use serenity::{
     builder::{CreateActionRow, CreateButton, CreateMessage},
-    model::channel::ReactionType,
+    model::channel::{Message, ReactionType},
 };
 use thiserror::Error;
 
@@ -14,6 +17,35 @@ pub enum PermissionError {
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
+
+/// Sends `message` to one admin's DM, logging any failure as `what`.
+///
+/// An admin ID of zero is skipped.
+pub(crate) async fn dm_admin(
+    http: &serenity::http::Http,
+    admin_id: u64,
+    message: CreateMessage,
+    what: &str,
+) -> Option<Message> {
+    let Some(admin) = Snowflake::new(admin_id) else {
+        tracing::warn!(admin_id, what, "skipping admin DM: admin_id is zero");
+        return None;
+    };
+    let channel = match create_dm_channel(http, admin.user()).await {
+        Ok(channel) => channel,
+        Err(e) => {
+            tracing::warn!(admin_id, what, error = %e, "failed to open DM with admin");
+            return None;
+        }
+    };
+    match channel.id.send_message(http, message).await {
+        Ok(sent) => Some(sent),
+        Err(e) => {
+            tracing::warn!(admin_id, what, error = %e, "failed to send admin DM");
+            None
+        }
+    }
+}
 
 /// Sends a permission request DM to all configured admins.
 ///
@@ -53,39 +85,25 @@ pub async fn send_permission_request(
     let row = CreateActionRow::Buttons(vec![allow_button, deny_button]);
 
     for &admin_id in &config.admin_ids {
-        let dm_body = serde_json::json!({ "recipient_id": admin_id.to_string() });
-        let channel = match http.create_private_channel(&dm_body).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(admin_id, error = %e, "failed to open DM with admin");
-                continue;
-            }
-        };
-
         let msg = CreateMessage::new()
             .content(&content)
             .components(vec![row.clone()]);
-
-        match channel.id.send_message(http, msg).await {
-            Ok(sent_msg) => {
-                let mut locked = state.write().await;
-                locked.pending_permissions.insert(
-                    sent_msg.id.get(),
-                    PendingPermission {
-                        request_id: request_id.to_string(),
-                        channel_id: channel.id,
-                        created_at: chrono::Utc::now(),
-                    },
-                );
-                // Record the prompt as a bot-sent message so its eventual
-                // cleanup deletion is suppressed by the message_delete handler
-                // instead of being delivered as a useless notification.
-                locked.note_sent(sent_msg.id.get());
-            }
-            Err(e) => {
-                tracing::warn!(admin_id, error = %e, "failed to send permission request DM");
-            }
-        }
+        let Some(sent_msg) = dm_admin(http, admin_id, msg, "permission request").await else {
+            continue;
+        };
+        let mut locked = state.write().await;
+        locked.pending_permissions.insert(
+            sent_msg.id.get(),
+            PendingPermission {
+                request_id: request_id.to_string(),
+                channel_id: sent_msg.channel_id,
+                created_at: chrono::Utc::now(),
+            },
+        );
+        // Record the prompt as a bot-sent message so its eventual
+        // cleanup deletion is suppressed by the message_delete handler
+        // instead of being delivered as a useless notification.
+        locked.note_sent(sent_msg.id.get());
     }
 
     Ok(())

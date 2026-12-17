@@ -5,7 +5,7 @@
 //! wire format. Neither side names the other.
 
 use crate::{
-    durable::{AdmissionOutcome, QueueErrorKind},
+    durable::QueueErrorKind,
     periapsis::{self, BodyName, TurnNumber},
     slack::{SlackChannelId, SlackRevision, SlackTeamId, SlackTs},
     teams::{ActivityId, BotId, ConversationId, TenantId},
@@ -100,10 +100,35 @@ impl InboxMeta {
         entries: impl IntoIterator<Item = (K, MetaValue)>,
     ) -> Result<Self, InboxEventError> {
         let mut meta = Self::default();
-        for (key, value) in entries {
-            meta.insert(key.as_ref(), value)?;
+        meta.extend(entries)?;
+        Ok(meta)
+    }
+
+    /// The keys every platform sets: `provider`, `timestamp`, and
+    /// `reply_handle` when the event can be answered.
+    pub(crate) fn platform(
+        provider: &str,
+        timestamp: String,
+        reply_handle: Option<&str>,
+    ) -> Result<Self, InboxEventError> {
+        let mut meta = Self::new([
+            ("provider", provider.into()),
+            ("timestamp", timestamp.into()),
+        ])?;
+        if let Some(handle) = reply_handle {
+            meta.insert("reply_handle", handle)?;
         }
         Ok(meta)
+    }
+
+    pub(crate) fn extend<K: AsRef<str>>(
+        &mut self,
+        entries: impl IntoIterator<Item = (K, MetaValue)>,
+    ) -> Result<(), InboxEventError> {
+        for (key, value) in entries {
+            self.insert(key.as_ref(), value)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn insert(
@@ -201,19 +226,6 @@ pub(crate) enum Admission {
     CommittedDurabilityUncertain(BoxError),
     /// The inbox accepted the request, and its answer was lost.
     CompletionUnknown(BoxError),
-}
-
-impl From<AdmissionOutcome> for Admission {
-    fn from(outcome: AdmissionOutcome) -> Self {
-        match outcome {
-            AdmissionOutcome::Committed => Self::Committed,
-            AdmissionOutcome::Duplicate => Self::Duplicate,
-            AdmissionOutcome::CommittedDurabilityUncertain(error) => {
-                Self::CommittedDurabilityUncertain(Box::new(error))
-            }
-            AdmissionOutcome::CompletionUnknown(error) => Self::CompletionUnknown(Box::new(error)),
-        }
-    }
 }
 
 /// The inbox refused the event before committing it.

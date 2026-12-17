@@ -2,19 +2,17 @@
 
 use crate::discord::{
     presence::{
-        InvalidActivityType, InvalidOnlineStatus, PresenceAcknowledgement, PresenceActivity,
-        PresenceRequest, PresenceSetError, PresenceSnapshot, PresenceUnavailable,
+        InvalidActivityType, InvalidOnlineStatus, PresenceActivity, PresenceRequest,
+        PresenceSetError, PresenceSnapshot, PresenceUnavailable,
     },
     typing::TypingError,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
 
-pub(super) fn set(result: Result<PresenceAcknowledgement, PresenceSetError>) -> Value {
+pub(super) fn set(result: Result<(), PresenceSetError>) -> Value {
     match result {
-        Ok(acknowledgement) => {
-            json!({"ok": true, "status": match acknowledgement { PresenceAcknowledgement::Applied => "applied", PresenceAcknowledgement::Accepted => "accepted" }})
-        }
+        Ok(()) => json!({"ok": true, "status": "applied"}),
         Err(error) => json!({"error": error.to_string()}),
     }
 }

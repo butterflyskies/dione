@@ -13,7 +13,8 @@ use crate::{
     evidence::locators::SentexRole,
     timestamp::format_compact,
 };
-use serde::{Serialize, Serializer};
+use serde::Serialize;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -24,32 +25,22 @@ pub(crate) enum Presentation {
         decision: PermissionDecision,
     },
 }
-#[derive(Debug, Serialize)]
-pub(crate) struct ChannelPresentation {
-    pub(crate) content: String,
-    pub(crate) meta: BTreeMap<&'static str, MetadataValue>,
-}
+/// Only `text`, `flag` and `evidence` fill `meta`, so it holds strings, `true`
+/// flags and locator arrays, never null.
 #[derive(Debug)]
-pub(crate) enum MetadataValue {
-    Text(String),
-    Flag(bool),
-    Locators(Vec<LocatorProjection>),
+pub(crate) struct ChannelPresentation {
+    content: String,
+    meta: BTreeMap<&'static str, Value>,
 }
 #[derive(Debug, Serialize)]
-pub(crate) struct LocatorProjection {
+struct LocatorProjection {
     locator: String,
     author_id: String,
 }
-impl Serialize for MetadataValue {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Text(value) => value.serialize(serializer),
-            Self::Flag(value) => value.serialize(serializer),
-            Self::Locators(value) => value.serialize(serializer),
-        }
-    }
-}
 impl ChannelPresentation {
+    pub(crate) fn into_parts(self) -> (String, BTreeMap<&'static str, Value>) {
+        (self.content, self.meta)
+    }
     fn new(content: String) -> Self {
         Self {
             content,
@@ -57,12 +48,11 @@ impl ChannelPresentation {
         }
     }
     fn text(&mut self, key: &'static str, value: impl ToString) {
-        self.meta
-            .insert(key, MetadataValue::Text(value.to_string()));
+        self.meta.insert(key, Value::String(value.to_string()));
     }
     fn flag(&mut self, key: &'static str, value: bool) {
         if value {
-            self.meta.insert(key, MetadataValue::Flag(true));
+            self.meta.insert(key, Value::Bool(true));
         }
     }
     fn source(&mut self, source: &MessageRef) {
@@ -104,7 +94,7 @@ impl ChannelPresentation {
                 })
                 .collect();
             if !locators.is_empty() {
-                self.meta.insert(key, MetadataValue::Locators(locators));
+                self.meta.insert(key, json!(locators));
             }
         }
     }
@@ -144,7 +134,7 @@ fn message_projection(
 ) -> ChannelPresentation {
     let mut result = ChannelPresentation::new(message.content().text().to_owned());
     result.source(message.source());
-    result.actor(message.author().actor(), message.author().name());
+    result.actor(message.author().reference(), message.author().name());
     result.text("ts", message.occurred_at());
     result.flag("is_voice_message", message.is_voice());
     result.parent(message.thread_parent());
@@ -172,8 +162,11 @@ fn message_projection(
                     format!(
                         "{} ({}, {}KB)",
                         attachment.name(),
-                        attachment.media_type().unwrap_or("unknown"),
-                        attachment.size().get() / 1024
+                        attachment
+                            .media_type()
+                            .known()
+                            .map_or("unknown", String::as_str),
+                        attachment.size_bytes() / 1024
                     )
                 })
                 .collect::<Vec<_>>()
@@ -186,7 +179,7 @@ fn message_projection(
     if let Some(status) = message.bells().status() {
         result.text("bells_status", status.as_str());
     }
-    result.evidence(message.content(), message.author().actor(), evidence);
+    result.evidence(message.content(), message.author().reference(), evidence);
     result
 }
 fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresentation {
@@ -371,7 +364,7 @@ fn group(
     for event in events.clone() {
         match event {
             OrdinaryEvent::Message(message) => {
-                roster.insert((message.author().actor(), message.author().name()));
+                roster.insert((message.author().reference(), message.author().name()));
             }
             OrdinaryEvent::MessageEdited(edit) => {
                 roster.insert((edit.author(), edit.author_name()));
@@ -469,7 +462,7 @@ fn group(
 #[cfg(test)]
 mod single_tests {
     use crate::{
-        bell_rings::BellStatus,
+        core::BellStatus,
         discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
         harness::test_support::FixtureNotification,
         timestamp::Timestamp,

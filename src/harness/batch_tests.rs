@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    discord::events::{AttachmentMeta, MessageEvent, NotificationEvent},
+    core::{AttachmentSummary, Availability},
+    discord::events::{MessageEvent, NotificationEvent},
     harness::test_support,
     timestamp::Timestamp,
 };
@@ -100,10 +101,12 @@ fn msg_with_attachments(
     attachment_count: usize,
 ) -> NotificationEvent {
     let attachments = (0..attachment_count)
-        .map(|i| AttachmentMeta {
-            name: format!("file{i}.png"),
-            content_type: Some("image/png".to_string()),
-            size: 1024,
+        .map(|i| {
+            AttachmentSummary::new(
+                format!("file{i}.png"),
+                Availability::Known("image/png".to_string()),
+                1024,
+            )
         })
         .collect();
 
@@ -316,11 +319,11 @@ fn reply_and_attachments_both_present() {
         content: "replying with files".to_string(),
         targeting: crate::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-06-19T15:30:00+00:00").unwrap(),
-        attachments: vec![AttachmentMeta {
-            name: "doc.pdf".to_string(),
-            content_type: Some("application/pdf".to_string()),
-            size: 2048,
-        }],
+        attachments: vec![AttachmentSummary::new(
+            "doc.pdf".to_string(),
+            Availability::Known("application/pdf".to_string()),
+            2048,
+        )],
         is_voice_message: false,
         thread_parent_id: None,
         reply_to_message_id: Some(MessageId::new(1000)),
@@ -397,11 +400,11 @@ fn full_conversation_batch() {
             content: "here's the file".to_string(),
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-06-19T20:02:00+00:00").unwrap(),
-            attachments: vec![AttachmentMeta {
-                name: "design.png".to_string(),
-                content_type: Some("image/png".to_string()),
-                size: 4096,
-            }],
+            attachments: vec![AttachmentSummary::new(
+                "design.png".to_string(),
+                Availability::Known("image/png".to_string()),
+                4096,
+            )],
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
             reply_to_message_id: None,
@@ -613,11 +616,11 @@ fn wire_format_snapshot() {
             content: "here's the file".to_string(),
             targeting: crate::discord::events::MessageTargeting::Ambient,
             timestamp: Timestamp::parse("2026-06-19T20:02:00+00:00").unwrap(),
-            attachments: vec![AttachmentMeta {
-                name: "design.png".to_string(),
-                content_type: Some("image/png".to_string()),
-                size: 4096,
-            }],
+            attachments: vec![AttachmentSummary::new(
+                "design.png".to_string(),
+                Availability::Known("image/png".to_string()),
+                4096,
+            )],
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(666)),
             reply_to_message_id: None,

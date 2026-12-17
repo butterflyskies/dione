@@ -1,16 +1,11 @@
 #[path = "../../../src/discord/verified_action.rs"]
 mod verified_action;
 
-use verified_action::{Resolved, Unresolved, VerifiedAppAction};
+use verified_action::VerifiedAppAction;
 
 fn main() {
-    let _: VerifiedAppAction<Unresolved> = VerifiedAppAction {
-        transport: loop {},
-        binding: loop {},
-        state: loop {},
-    };
-    let _: VerifiedAppAction<Resolved> = VerifiedAppAction {
-        transport: loop {},
+    let _ = VerifiedAppAction {
+        provider: loop {},
         binding: loop {},
         state: loop {},
     };

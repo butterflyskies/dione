@@ -227,7 +227,10 @@ async fn a_halting_pre_send_hook_keeps_the_slack_reply_from_posting() {
 
     let halted = thread.reply("a clean reply").await;
     crate::pre_send::install_pipeline(None);
-    assert_eq!(halted["error"], "not on Slack", "{halted}");
+    assert_eq!(
+        halted,
+        json!({"error": "not on Slack", "pre_send_feedback": []})
+    );
     assert!(
         thread.slack.posts().is_empty(),
         "a halted reply must not post"

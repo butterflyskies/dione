@@ -14,7 +14,6 @@ pub(crate) mod observation;
 pub mod presence;
 pub mod rook_context;
 pub(crate) mod rook_observation;
-pub mod scheduling;
 pub mod typing;
 pub(crate) mod verified_action;
 pub(crate) mod verified_action_runtime;

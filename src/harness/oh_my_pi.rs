@@ -1,13 +1,13 @@
 //! Oh My Pi event projection over the shared MCP writer.
 use super::{
-    AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
-    codex::{ToolArgumentError, recognizes},
+    AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput,
+    codex::ToolArgumentError,
     omp_session::{BindingId, OmpControl, SavedSessionId},
 };
 use crate::{
     core::{MessageRef, delivery::Delivery},
     durable::DeliveryToken,
-    mcp::harness_wire::HarnessProtocol,
+    mcp::{harness_wire::HarnessProtocol, tool_registry::ToolDefinition},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -65,9 +65,10 @@ enum ProjectionErrorKind {
 }
 fn notification(delivery: &Delivery) -> Result<Value, ProjectionError> {
     match super::presentation::project(delivery) {
-        super::presentation::Presentation::Channel(channel) => Ok(
-            json!({"jsonrpc":"2.0","method":"notifications/dione/event","params":{"version":1,"content":channel.content,"meta":channel.meta}}),
-        ),
+        super::presentation::Presentation::Channel(channel) => {
+            let (content, meta) = channel.into_parts();
+            Ok(super::frame::omp_event(&content, meta))
+        }
         super::presentation::Presentation::Permission { .. } => Err(ProjectionError {
             kind: ProjectionErrorKind::Permission,
         }),
@@ -109,7 +110,7 @@ impl HarnessConnection {
     }
 }
 
-impl HarnessDelivery for OhMyPiAdapter {
+impl HarnessProtocol for OhMyPiAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
@@ -117,13 +118,7 @@ impl HarnessDelivery for OhMyPiAdapter {
     fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
             let event = notification(value).map_err(HarnessError::source)?;
-            self.output.write(&event).await.map_err(|error| {
-                if error.completion_is_unknown() {
-                    HarnessError::completion_unknown(error)
-                } else {
-                    HarnessError::source(error)
-                }
-            })?;
+            self.output.write(&event).await?;
             Ok(())
         })
     }
@@ -131,13 +126,7 @@ impl HarnessDelivery for OhMyPiAdapter {
     fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-
-impl HarnessProtocol for OhMyPiAdapter {
-    fn capabilities(&self) -> Value {
-        json!({"tools": {}})
-    }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {
@@ -199,19 +188,6 @@ impl HarnessProtocol for OhMyPiAdapter {
                     Ok(json!({"acknowledged":acknowledged}))
                 }.await,
                 _ => return None,
-            })
-        })
-    }
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        _args: &'a Value,
-    ) -> BoxFuture<'a, Option<Result<Value, HarnessError>>> {
-        Box::pin(async move {
-            recognizes(name).then(|| {
-                Err(HarnessError::source(ToolArgumentError(format!(
-                    "{name} is only available in Codex mode"
-                ))))
             })
         })
     }

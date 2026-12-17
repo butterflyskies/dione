@@ -25,7 +25,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use thiserror::Error;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
@@ -236,9 +235,7 @@ impl PeriapsisVoice {
         let (sender, mut requests) = mpsc::channel::<SayRequest>(8);
         let mut unregistered = Some(sender);
         loop {
-            let Some(wake) = session.next_wake() else {
-                return Ending::Closed;
-            };
+            let wake = session.next_wake();
             let mut answer = None;
             let input = tokio::select! {
                 biased;
@@ -249,15 +246,7 @@ impl PeriapsisVoice {
                 message = socket.next() => match message {
                     None | Some(Err(_)) => return Ending::Dropped,
                     Some(Ok(Message::Close(_))) => return Ending::Dropped,
-                    Some(Ok(message)) => match self.input(message) {
-                        Ok(input) => input,
-                        Err(frame) => {
-                            if let Err(error) = send(&mut socket, &frame, self.write_timeout).await {
-                                return error.ending();
-                            }
-                            Input::Traffic
-                        }
-                    },
+                    Some(Ok(message)) => message_input(message),
                 },
                 request = requests.recv(), if unregistered.is_none() => match request {
                     Some(request) => {
@@ -283,17 +272,33 @@ impl PeriapsisVoice {
                 match output {
                     Output::Send(frame) => {
                         let says = matches!(frame, FromEndpoint::Say { .. });
-                        if let Err(error) = send(&mut socket, &frame, self.write_timeout).await {
+                        if let Err(ending) = send(&mut socket, &frame, self.write_timeout).await {
                             if spoken && let Some(answer) = answer.take() {
                                 let _ = answer.send(Err(SayRefusal::OutcomeUnknown));
                             }
-                            return error.ending();
+                            return ending;
                         }
                         spoken |= answering && says;
                     }
                     Output::AdmitHeard(event) => {
                         let next = match self.inbox.admit(event).await {
-                            Ok(admission) => {
+                            // A duplicate stored nothing, so the seat never
+                            // receives this turn's reply handle. Waiting on it
+                            // would only end in the turn timeout. The voice
+                            // contract never resends a turn, so this is a
+                            // misbehaving bridge.
+                            Ok(Admission::Duplicate) => {
+                                tracing::warn!(
+                                    connection = id,
+                                    "Periapsis heard event was already admitted; the body shows away"
+                                );
+                                Input::AdmitRefused
+                            }
+                            Ok(
+                                admission @ (Admission::Committed
+                                | Admission::CommittedDurabilityUncertain(_)
+                                | Admission::CompletionUnknown(_)),
+                            ) => {
                                 log_admission(id, &admission);
                                 Input::Admitted
                             }
@@ -333,34 +338,32 @@ impl PeriapsisVoice {
             }
         }
     }
+}
 
-    /// The session input for one WebSocket message, or a frame to send
-    /// straight back when the message cannot become one.
-    fn input(&self, message: Message) -> Result<Input, FromEndpoint> {
-        let text = match message {
-            Message::Text(text) => text,
-            Message::Binary(_) => return Ok(Input::BadFrame("frames are JSON text".into())),
-            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) | Message::Close(_) => {
-                return Ok(Input::Traffic);
-            }
-        };
-        Ok(match ToEndpoint::parse(&text) {
-            Err(error) => Input::BadFrame(error.to_string()),
-            Ok(ToEndpoint::Hello(hello)) => Input::Hello(hello),
-            Ok(ToEndpoint::Heard(heard)) => {
-                let handle = ReplyHandle::generate()
-                    .map_err(|error| FromEndpoint::error(ErrorCode::Internal, error.to_string()))?;
-                Input::Heard {
-                    heard,
-                    handle,
-                    received: chrono::Utc::now(),
-                }
-            }
-            Ok(ToEndpoint::Played(closing)) => Input::Played(closing),
-            Ok(ToEndpoint::Interrupt(closing)) => Input::Interrupt(closing),
-            Ok(ToEndpoint::End(end)) => Input::End(end),
-            Ok(ToEndpoint::Ping) => Input::Ping,
-        })
+/// The session input for one WebSocket message.
+fn message_input(message: Message) -> Input {
+    let text = match message {
+        Message::Text(text) => text,
+        Message::Binary(_) => return Input::BadFrame("frames are JSON text".into()),
+        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) | Message::Close(_) => {
+            return Input::Traffic;
+        }
+    };
+    match ToEndpoint::parse(&text) {
+        Err(error) => Input::BadFrame(error.to_string()),
+        Ok(ToEndpoint::Hello(hello)) => Input::Hello(hello),
+        Ok(ToEndpoint::Heard(heard)) => match ReplyHandle::generate() {
+            Ok(handle) => Input::Heard {
+                heard,
+                handle,
+                received: chrono::Utc::now(),
+            },
+            Err(error) => Input::Internal(error.to_string()),
+        },
+        Ok(ToEndpoint::Played(closing)) => Input::Played(closing),
+        Ok(ToEndpoint::Interrupt(closing)) => Input::Interrupt(closing),
+        Ok(ToEndpoint::End(end)) => Input::End(end),
+        Ok(ToEndpoint::Ping) => Input::Ping,
     }
 }
 
@@ -390,37 +393,19 @@ fn log_admission(connection: u64, admission: &Admission) {
     }
 }
 
-#[derive(Debug, Error)]
-enum SendError {
-    #[error("failed to encode a Periapsis frame")]
-    Encode(#[source] serde_json::Error),
-    #[error("failed to send a Periapsis frame")]
-    Socket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
-    #[error("sending a Periapsis frame did not finish in time")]
-    TimedOut,
-}
-
-impl SendError {
-    fn ending(&self) -> Ending {
-        match self {
-            Self::TimedOut => Ending::WriteTimedOut,
-            Self::Encode(_) | Self::Socket(_) => Ending::Dropped,
-        }
-    }
-}
-
 /// Sends one frame, bounded by `bound`. On any error the connection must
-/// end: a write cut off by the bound may leave half a frame on the wire.
+/// end, and the error is how: a write cut off by the bound may leave half a
+/// frame on the wire.
 async fn send(
     socket: &mut WebSocketStream<TcpStream>,
     frame: &FromEndpoint,
     bound: Duration,
-) -> Result<(), SendError> {
-    let text = frame.to_text().map_err(SendError::Encode)?;
+) -> Result<(), Ending> {
+    let text = frame.to_text().map_err(|_| Ending::Dropped)?;
     timeout(bound, socket.send(Message::Text(text)))
         .await
-        .map_err(|_| SendError::TimedOut)?
-        .map_err(|error| SendError::Socket(Box::new(error)))
+        .map_err(|_| Ending::WriteTimedOut)?
+        .map_err(|_| Ending::Dropped)
 }
 
 /// Starts the closing handshake, bounded by `bound`. The caller drops the
