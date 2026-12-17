@@ -6,7 +6,8 @@
 //! either up to the gate-rejection path or against a local mock HTTP server.
 
 use dione::{
-    discord::events::{AttachmentMeta, MessageEvent, NotificationEvent},
+    core::{AttachmentSummary, Availability},
+    discord::events::{MessageEvent, NotificationEvent},
     harness::HarnessConnection,
     mcp::server::{DioneServer, test_helpers},
     no_rly::consent::ConsentGate,
@@ -30,7 +31,7 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{Mutex, mpsc},
+    sync::Mutex,
     task::JoinHandle,
 };
 
@@ -143,6 +144,18 @@ async fn load_config_fixture(state_dir: &camino::Utf8PathBuf, toml: &str) -> Con
     }
 }
 
+/// The `tools/list` result a host receives from a server over `state_dir`.
+async fn served_tools_list(state_dir: &camino::Utf8PathBuf) -> serde_json::Value {
+    let server = make_server(state_dir).await;
+    let response = test_helpers::dispatch_request(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await
+    .expect("tools/list response");
+    response["result"].clone()
+}
+
 async fn make_server(state_dir: &camino::Utf8PathBuf) -> DioneServer {
     make_server_with_http(
         state_dir,
@@ -174,13 +187,11 @@ async fn make_server_with_connection(
 ) -> DioneServer {
     let state = new_state();
     let queue = Arc::new(Mutex::new(AccessQueue::load(state_dir)));
-    let (tx, _rx) = mpsc::channel(4);
     DioneServer::new(
         state,
         queue,
         http,
         state_dir.clone(),
-        tx,
         TraceLevelController::noop(),
         harness,
         Arc::new(ConsentGate::new(state_dir)),
@@ -484,6 +495,69 @@ async fn harness_contract_codex_consumer_receives_and_acknowledges_event() {
 }
 
 #[tokio::test]
+async fn codex_pull_tools_raise_short_durations_and_the_queue_caps_long_ones() {
+    let (_dir, state_dir) = temp_state_dir();
+    let queue = dione::codex::CodexEventQueue::load(
+        &state_dir,
+        dione::codex::LegacyDiscordScope::new(dione::core::ModuleInstanceId::new(
+            dione::core::ProviderId::new("discord").unwrap(),
+            dione::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap();
+    queue
+        .enqueue(json!({
+            "jsonrpc": "2.0", "method": "notifications/claude/channel",
+            "params": {"content": "hello", "meta": {"message_id": "42", "chat_id": "123"}}
+        }))
+        .await
+        .unwrap();
+    let server = make_server_with_harness(
+        &state_dir,
+        HarnessConnection::codex(queue, tokio::sync::watch::channel(None).0),
+    )
+    .await;
+    let call = async |name: &str, arguments: serde_json::Value| {
+        let start = chrono::Utc::now();
+        let response = test_helpers::dispatch_request(
+            &server,
+            json!({"jsonrpc": "2.0", "id": 84, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}),
+        )
+        .await
+        .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        (start, chrono::Utc::now(), result)
+    };
+    let seconds_after = |start: chrono::DateTime<chrono::Utc>, value: &serde_json::Value| {
+        chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap())
+            .unwrap()
+            .signed_duration_since(start)
+            .num_seconds()
+    };
+
+    let (start, end, registration) = call(
+        "register_event_consumer",
+        json!({"label": "bounded", "ttl_seconds": 10, "make_primary": true,
+            "claim_unassigned": true}),
+    )
+    .await;
+    assert!(seconds_after(start, &registration["expires_at"]) >= 59);
+    assert!(seconds_after(end, &registration["expires_at"]) <= 60);
+
+    let (start, end, leased) = call(
+        "next_event",
+        json!({"consumer_id": "codex-consumer-0", "wait_seconds": 0, "lease_seconds": 7200}),
+    )
+    .await;
+    assert_eq!(leased["delivery_token"], "dione-0-0");
+    assert!(seconds_after(start, &leased["lease_expires_at"]) >= 3599);
+    assert!(seconds_after(end, &leased["lease_expires_at"]) <= 3600);
+}
+
+#[tokio::test]
 async fn test_initialize_returns_capabilities() {
     let resp = test_helpers::get_initialize_response();
     // Must advertise the tools capability.
@@ -601,7 +675,8 @@ async fn test_initialize_unknown_protocol_falls_back_to_latest_supported() {
 
 #[tokio::test]
 async fn test_tools_list_contains_expected_tools() {
-    let list = test_helpers::get_tools_list();
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
 
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -698,9 +773,10 @@ async fn test_tools_list_contains_expected_tools() {
 
 /// Wire contract: every tool schema must declare `type: "object"` — a strict
 /// MCP client (Claude Code) rejects the entire tool list otherwise.
-#[test]
-fn test_every_tool_schema_is_object_typed() {
-    let list = test_helpers::get_tools_list();
+#[tokio::test]
+async fn test_every_tool_schema_is_object_typed() {
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
     for tool in tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
@@ -714,9 +790,10 @@ fn test_every_tool_schema_is_object_typed() {
 /// The `no_rly` arg is gone from reply — the handle queue replaced the
 /// resend-with-a-flag override, and a leftover schema property would invite
 /// pre-emptive overrides the design exists to kill.
-#[test]
-fn test_reply_schema_has_no_no_rly_arg() {
-    let list = test_helpers::get_tools_list();
+#[tokio::test]
+async fn test_reply_schema_has_no_no_rly_arg() {
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
     let reply_tool = tools
         .iter()
@@ -1386,11 +1463,11 @@ fn test_notification_attachment_metadata_present() {
         content: "see file".to_string(),
         targeting: dione::discord::events::MessageTargeting::Ambient,
         timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
-        attachments: vec![AttachmentMeta {
-            name: "photo.png".to_string(),
-            content_type: Some("image/png".to_string()),
-            size: 2048,
-        }],
+        attachments: vec![AttachmentSummary::new(
+            "photo.png".to_string(),
+            Availability::Known("image/png".to_string()),
+            2048,
+        )],
         is_voice_message: false,
         thread_parent_id: None,
         reply_to_message_id: None,
@@ -1951,9 +2028,10 @@ async fn test_no_rly_condense_and_vacuum_empty_journal() {
     assert_eq!(parsed["kept"], 0);
 }
 
-#[test]
-fn test_reply_tool_schema_includes_suppress_ping() {
-    let list = test_helpers::get_tools_list();
+#[tokio::test]
+async fn test_reply_tool_schema_includes_suppress_ping() {
+    let (_dir, state_dir) = temp_state_dir();
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools must be an array");
 
     let reply_tool = tools
@@ -1969,9 +2047,12 @@ fn test_reply_tool_schema_includes_suppress_ping() {
     insta::assert_json_snapshot!(props["suppress_ping"]);
 }
 
-#[test]
-fn evidence_handle_schema_is_role_separated_and_bounded_on_send_surfaces_only() {
-    let list = test_helpers::get_tools_list_with_evidence();
+#[tokio::test]
+async fn evidence_handle_schema_is_role_separated_and_bounded_on_send_surfaces_only() {
+    let (_dir, state_dir) = temp_state_dir();
+    let _config =
+        load_config_fixture(&state_dir, "[delivery]\nevidence_markers_enabled = true\n").await;
+    let list = served_tools_list(&state_dir).await;
     let tools = list["tools"].as_array().expect("tools array");
     let send_surfaces = ["reply", "send_dm"];
     for name in send_surfaces {

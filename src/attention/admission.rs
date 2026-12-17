@@ -46,6 +46,14 @@ struct Pending {
     ready: bool,
 }
 
+impl Pending {
+    /// Only a completion from this lifetime, for the configuration the work began under, counts.
+    fn accepts(&self, record: &DecisionRecord, incarnation: &IncarnationId) -> bool {
+        record.incarnation == *incarnation
+            && record.config_generation == self.record.config_generation
+    }
+}
+
 /// Process-local work ownership and per-channel ordering for already-authorized ingress.
 pub struct AdmissionController {
     incarnation: IncarnationId,
@@ -83,24 +91,40 @@ impl AdmissionController {
 
     /// Checks both evaluating and committed-but-deferred ownership for a source.
     pub fn owns_source(&self, key: &SourceKey) -> bool {
-        self.jobs.values().any(|(owned, _)| owned == key)
-            || self.pending.values().any(|pending| {
+        self.owned_ids(key).next().is_some()
+    }
+
+    /// Evaluating and committed-but-deferred work for a source; an id may repeat.
+    fn owned_ids<'a>(&'a self, key: &'a SourceKey) -> impl Iterator<Item = &'a RecordId> {
+        let jobs = self
+            .jobs
+            .iter()
+            .filter(move |(_, (owned, _))| owned == key)
+            .map(|(id, _)| id);
+        let pending = self
+            .pending
+            .iter()
+            .filter(move |(_, pending)| {
                 pending
                     .record
                     .sources
                     .iter()
                     .any(|source| &source.key == key)
             })
+            .map(|(id, _)| id);
+        jobs.chain(pending)
     }
 
     /// The caller supplies events only after the existing ingress and rate-limit gates.
-    /// Off/direct/ineligible work does not allocate a request or wait for a judgment.
+    /// Off/direct/ineligible work does not allocate a request or wait for a judgment, and
+    /// neither does any new source while the provider outage backoff (`probe_due` false) runs.
     pub fn submit(
         &mut self,
         event: NotificationEvent,
         config: &LoadedConfig,
         now: u64,
         enforcement_supported: bool,
+        probe_due: bool,
     ) -> Submission {
         let NotificationEvent::Message(message) = event else {
             return Submission::Ordinary(event);
@@ -111,6 +135,9 @@ impl AdmissionController {
         };
         if self.owns_source(&key) {
             return Submission::Duplicate;
+        }
+        if !probe_due {
+            return Submission::Ordinary(NotificationEvent::Message(message));
         }
         let attention = &config.raw.attention;
         let configured_mode = attention.effective_mode(message.chat_id);
@@ -240,9 +267,7 @@ impl AdmissionController {
         let Some(pending) = self.pending.get_mut(&record.id) else {
             return Vec::new();
         };
-        if record.incarnation != self.incarnation
-            || record.config_generation != pending.record.config_generation
-        {
+        if !pending.accepts(&record, &self.incarnation) {
             return Vec::new();
         }
         if record.config_generation != config.generation()
@@ -255,6 +280,11 @@ impl AdmissionController {
         }
         pending.ready = true;
         self.drain_ready()
+    }
+
+    /// Committed-but-unreleased work this controller lifetime still holds.
+    pub fn pending_ids(&self) -> std::collections::BTreeSet<RecordId> {
+        self.pending.keys().cloned().collect()
     }
 
     /// Requests cancellation without releasing pending events; configuration reconciliation owns release.
@@ -271,16 +301,13 @@ impl AdmissionController {
     ) -> Vec<AdmissionResult> {
         for record in committed {
             if let Some(pending) = self.pending.get_mut(&record.id)
-                && record.incarnation == self.incarnation
-                && record.config_generation == pending.record.config_generation
+                && pending.accepts(&record, &self.incarnation)
             {
                 pending.record = record;
                 pending.ready = true;
             }
         }
-        for (_, cancel) in self.jobs.values() {
-            cancel.cancel();
-        }
+        self.cancel_work();
         self.jobs.clear();
         for pending in self.pending.values_mut() {
             pending.cancel.cancel();
@@ -298,24 +325,7 @@ impl AdmissionController {
     /// Deleted/edited old versions are never released merely because cancellation
     /// completed. Invalidating a blocked head also frees later conversation work.
     pub fn invalidate(&mut self, key: SourceKey) -> Vec<AdmissionResult> {
-        let mut ids: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, pending)| {
-                pending
-                    .record
-                    .sources
-                    .iter()
-                    .any(|source| source.key == key)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        ids.extend(
-            self.jobs
-                .iter()
-                .filter(|(_, (source, _))| *source == key)
-                .map(|(id, _)| id.clone()),
-        );
+        let mut ids: Vec<_> = self.owned_ids(&key).cloned().collect();
         ids.sort_unstable();
         ids.dedup();
         for id in ids {
@@ -389,8 +399,6 @@ impl AdmissionController {
 
 impl Drop for AdmissionController {
     fn drop(&mut self) {
-        for (_, cancel) in self.jobs.values() {
-            cancel.cancel();
-        }
+        self.cancel_work();
     }
 }

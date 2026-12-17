@@ -41,6 +41,12 @@ pub(crate) struct Lease {
     pub consumer_id: Option<ConsumerId>,
     pub expires_at: DateTime<Utc>,
 }
+impl Lease {
+    /// Whether `consumer` holds this lease under exactly `token`.
+    pub(super) fn held_by(&self, consumer: &ConsumerId, token: &DeliveryToken) -> bool {
+        &self.token == token && self.consumer_id.as_ref() == Some(consumer)
+    }
+}
 #[derive(Debug, Clone)]
 pub(crate) struct Entry<P, K> {
     pub id: EventId,

@@ -1,9 +1,9 @@
-//! Requested Discord presence, acknowledgement, and reconnect replay.
+//! Requested Discord presence and reconnect replay.
 
 use chrono::{DateTime, Utc};
 use std::{fmt, str::FromStr, sync::Arc};
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::sync::Mutex;
 
 /// Bot online status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,23 +213,21 @@ struct PresenceState {
 
 /// The shared authority for requested presence and reconnect replay.
 ///
-/// Mutations lock effects before state. Sink callbacks run outside the state
-/// lock, allowing snapshots during delivery. The effects lock orders delivery
-/// with writes and replay; a sink must not wait for another mutation.
+/// One lock covers the state and the sink call, so delivery is ordered with
+/// writes and replay. A snapshot waits for a sink call in progress; a sink
+/// must not block or wait for another mutation.
 #[derive(Clone)]
 pub struct SharedPresence {
-    state: Arc<RwLock<PresenceState>>,
-    effects: Arc<Mutex<()>>,
+    state: Arc<Mutex<PresenceState>>,
 }
 impl SharedPresence {
     /// Creates an authority with no request or sink.
     pub fn new() -> Self {
         Self {
-            state: Arc::new(RwLock::new(PresenceState {
+            state: Arc::new(Mutex::new(PresenceState {
                 sink: None,
                 desired: None,
             })),
-            effects: Arc::new(Mutex::new(())),
         }
     }
     /// Tests whether two handles refer to the same authority.
@@ -238,30 +236,21 @@ impl SharedPresence {
     }
     /// Replaces the sink and replays the stored request without restamping it.
     pub async fn install(&self, new_sink: Arc<dyn PresenceSink>) {
-        let _effects = self.effects.lock().await;
-        let replay = {
-            let mut state = self.state.write().await;
-            let replay = state.desired.clone();
-            state.sink = Some(Arc::clone(&new_sink));
-            replay
-        };
-        if let Some(desired) = replay {
+        let mut state = self.state.lock().await;
+        state.sink = Some(Arc::clone(&new_sink));
+        if let Some(desired) = &state.desired {
             tracing::info!("replaying desired presence on reconnect");
             new_sink.set_presence(&desired.request);
         }
     }
     /// Stores a request before delivering it to the currently installed sink.
     pub async fn set_presence(&self, request: PresenceRequest) {
-        let _effects = self.effects.lock().await;
-        let sink = {
-            let mut state = self.state.write().await;
-            state.desired = Some(DesiredPresence {
-                request: request.clone(),
-                set_at: Utc::now(),
-            });
-            state.sink.clone()
-        };
-        if let Some(sink) = sink {
+        let mut state = self.state.lock().await;
+        state.desired = Some(DesiredPresence {
+            request: request.clone(),
+            set_at: Utc::now(),
+        });
+        if let Some(sink) = &state.sink {
             sink.set_presence(&request);
         } else {
             tracing::warn!(
@@ -271,7 +260,7 @@ impl SharedPresence {
     }
     /// Reads requested state and sink installation under one lock.
     pub async fn snapshot(&self) -> PresenceSnapshot {
-        let state = self.state.read().await;
+        let state = self.state.lock().await;
         PresenceSnapshot {
             desired: state.desired.clone(),
             sink_installed: state.sink.is_some(),
@@ -292,60 +281,34 @@ pub enum PresenceCapability {
     Unavailable,
     /// Immediate requested-state updates and reads.
     Direct(SharedPresence),
-    /// Queue acceptance without a synchronous requested-state read.
-    Queued(mpsc::Sender<PresenceRequest>),
-}
-/// How far a presence request has progressed locally.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PresenceAcknowledgement {
-    /// Stored in the shared authority, without asserting Discord delivery.
-    Applied,
-    /// Accepted into a queue, without asserting application.
-    Accepted,
 }
 /// Failure to submit a presence request.
 #[derive(Debug, Error)]
 pub enum PresenceSetError {
-    /// No direct or queued connection is available.
+    /// No gateway connection is available.
     #[error("presence updates require the discord gateway command channel")]
     Unavailable,
-    /// The queue consumer is gone.
-    #[error("failed to send presence command: {source}")]
-    QueueClosed {
-        /// The failed queue send, retaining the original request.
-        #[source]
-        source: mpsc::error::SendError<PresenceRequest>,
-    },
 }
 /// Requested state cannot be read through this transport.
 #[derive(Debug, Error)]
 #[error("presence state is not wired on this transport")]
 pub struct PresenceUnavailable;
 impl PresenceCapability {
-    /// Applies or queues a valid request through the configured connection.
-    pub async fn set(
-        &self,
-        request: PresenceRequest,
-    ) -> Result<PresenceAcknowledgement, PresenceSetError> {
+    /// Stores a valid request in the authority, without asserting Discord delivery.
+    pub async fn set(&self, request: PresenceRequest) -> Result<(), PresenceSetError> {
         match self {
             Self::Unavailable => Err(PresenceSetError::Unavailable),
             Self::Direct(authority) => {
                 authority.set_presence(request).await;
-                Ok(PresenceAcknowledgement::Applied)
-            }
-            Self::Queued(tx) => {
-                tx.send(request)
-                    .await
-                    .map_err(|source| PresenceSetError::QueueClosed { source })?;
-                Ok(PresenceAcknowledgement::Accepted)
+                Ok(())
             }
         }
     }
-    /// Reads the direct authority, rejecting queued and unavailable connections.
+    /// Reads the direct authority, rejecting an unavailable connection.
     pub async fn snapshot(&self) -> Result<PresenceSnapshot, PresenceUnavailable> {
         match self {
             Self::Direct(authority) => Ok(authority.snapshot().await),
-            Self::Unavailable | Self::Queued(_) => Err(PresenceUnavailable),
+            Self::Unavailable => Err(PresenceUnavailable),
         }
     }
 }
@@ -354,24 +317,11 @@ pub fn wire_shared_presence() -> (SharedPresence, PresenceCapability) {
     let authority = SharedPresence::new();
     (authority.clone(), PresenceCapability::Direct(authority))
 }
-/// Drains queued requests through the authority's current sink until closure.
-pub async fn run_presence_commands(
-    presence: SharedPresence,
-    mut rx: mpsc::Receiver<PresenceRequest>,
-) {
-    while let Some(request) = rx.recv().await {
-        presence.set_presence(request).await;
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        error::Error as _,
-        slice,
-        sync::{Mutex as StdMutex, mpsc as std_mpsc},
-    };
+    use std::{slice, sync::Mutex as StdMutex};
 
     #[derive(Default)]
     struct RecordingSink {
@@ -401,10 +351,7 @@ mod tests {
         assert!(gateway.is_same_authority(server));
         assert!(!gateway.is_same_authority(&SharedPresence::new()));
         let expected = request(OnlineStatus::Dnd, "shared");
-        assert_eq!(
-            capability.set(expected.clone()).await.unwrap(),
-            PresenceAcknowledgement::Applied
-        );
+        capability.set(expected.clone()).await.unwrap();
         assert_eq!(
             gateway.snapshot().await.desired().unwrap().request(),
             &expected
@@ -412,30 +359,6 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         gateway.install(sink.clone()).await;
         assert_eq!(*sink.calls.lock().unwrap(), [expected]);
-    }
-
-    #[tokio::test]
-    async fn presence_queue_drain_last_write_wins() {
-        let authority = SharedPresence::new();
-        let sink = Arc::new(RecordingSink::default());
-        authority.install(sink.clone()).await;
-        let (tx, rx) = mpsc::channel(3);
-        let handle = tokio::spawn(run_presence_commands(authority.clone(), rx));
-        let expected = [
-            request(OnlineStatus::Online, "first"),
-            request(OnlineStatus::Idle, "second"),
-            request(OnlineStatus::Dnd, "third"),
-        ];
-        for value in &expected {
-            tx.send(value.clone()).await.unwrap();
-        }
-        drop(tx);
-        handle.await.unwrap();
-        assert_eq!(*sink.calls.lock().unwrap(), expected);
-        assert_eq!(
-            authority.snapshot().await.desired().unwrap().request(),
-            &request(OnlineStatus::Dnd, "third")
-        );
     }
 
     #[tokio::test]
@@ -453,11 +376,8 @@ mod tests {
             sink_b.calls.lock().unwrap().as_slice(),
             slice::from_ref(&first)
         );
-        let (tx, rx) = mpsc::channel(1);
         let later = request(OnlineStatus::Dnd, "after reconnect");
-        tx.send(later.clone()).await.unwrap();
-        drop(tx);
-        run_presence_commands(authority.clone(), rx).await;
+        authority.set_presence(later.clone()).await;
         assert_eq!(
             sink_a.calls.lock().unwrap().as_slice(),
             slice::from_ref(&first)
@@ -467,98 +387,5 @@ mod tests {
             authority.snapshot().await.desired().unwrap().request(),
             &later
         );
-    }
-
-    #[tokio::test]
-    async fn direct_presence_is_immediate_while_queue_is_unconsumed() {
-        let authority = SharedPresence::new();
-        let direct = PresenceCapability::Direct(authority.clone());
-        let (tx, _blocked_receiver) = mpsc::channel(1);
-        let queued = PresenceCapability::Queued(tx);
-        assert_eq!(
-            queued
-                .set(request(OnlineStatus::Idle, "queued"))
-                .await
-                .unwrap(),
-            PresenceAcknowledgement::Accepted
-        );
-        let value = request(OnlineStatus::Dnd, "direct");
-        assert_eq!(
-            direct.set(value.clone()).await.unwrap(),
-            PresenceAcknowledgement::Applied
-        );
-        assert_eq!(
-            direct
-                .snapshot()
-                .await
-                .unwrap()
-                .desired()
-                .unwrap()
-                .request(),
-            &value
-        );
-        assert!(queued.snapshot().await.is_err());
-    }
-
-    #[tokio::test]
-    async fn closed_presence_queue_preserves_error_source_and_request() {
-        let (tx, rx) = mpsc::channel(1);
-        drop(rx);
-        let value = request(OnlineStatus::Online, "unsent");
-        let error = PresenceCapability::Queued(tx)
-            .set(value.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "failed to send presence command: channel closed"
-        );
-        assert_eq!(error.source().unwrap().to_string(), "channel closed");
-        let PresenceSetError::QueueClosed { source } = error else {
-            panic!("queue error");
-        };
-        assert_eq!(source.0, value);
-    }
-
-    struct BlockingSink {
-        calls: StdMutex<Vec<PresenceRequest>>,
-        entered: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
-        release: StdMutex<std_mpsc::Receiver<()>>,
-    }
-    impl PresenceSink for BlockingSink {
-        fn set_presence(&self, request: &PresenceRequest) {
-            self.calls.lock().unwrap().push(request.clone());
-            if let Some(entered) = self.entered.lock().unwrap().take() {
-                entered.send(()).unwrap();
-                self.release.lock().unwrap().recv().unwrap();
-            }
-        }
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn presence_snapshots_remain_readable_during_delivery() {
-        let authority = SharedPresence::new();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std_mpsc::channel();
-        let sink = Arc::new(BlockingSink {
-            calls: StdMutex::new(Vec::new()),
-            entered: StdMutex::new(Some(entered_tx)),
-            release: StdMutex::new(release_rx),
-        });
-        authority.install(sink.clone()).await;
-        let first = request(OnlineStatus::Idle, "first");
-        let writer = {
-            let authority = authority.clone();
-            let first = first.clone();
-            tokio::spawn(async move { authority.set_presence(first).await })
-        };
-        entered_rx.await.unwrap();
-        let snapshot =
-            tokio::time::timeout(std::time::Duration::from_secs(2), authority.snapshot()).await;
-        release_tx.send(()).unwrap();
-        assert_eq!(snapshot.unwrap().desired().unwrap().request(), &first);
-        writer.await.unwrap();
-        let second = request(OnlineStatus::Dnd, "second");
-        authority.set_presence(second.clone()).await;
-        assert_eq!(*sink.calls.lock().unwrap(), [first, second]);
     }
 }

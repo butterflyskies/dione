@@ -21,7 +21,12 @@ jobs:
   receipt:
     name: Six lenses
     enable-openid-connect: true
-    runs-on: docker
+    # The checker reaches Forgejo through its in-cluster service, which only a
+    # runner inside the cluster can resolve. Requiring both labels keeps it off
+    # the off-cluster contabo runner (labels docker and contabo), whose receipt
+    # runs failed closed on DNS. docs-release is the in-cluster runner's only
+    # unique label today; a dedicated cluster label would be cleaner.
+    runs-on: [docker, docs-release]
     timeout-minutes: 30
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -2,11 +2,14 @@
 //! still hold pending entries. Version 1 stored platform payloads, so this is
 //! the one host-side path that names a platform. Nothing writes version 1.
 use crate::{
-    delivery::{InboxEvent, InboxMeta, MAX_CONTENT_BYTES, MetaValue, ProviderEventKey},
+    delivery::{BoxError, InboxEvent, ProviderEventKey},
     durable::{CodecError, ConsumerId, EventId, QueueSnapshot},
     harness::inbox_codec::{self, Entry, FormatError, InboxCodec, Lease, Snapshot, invalid},
     slack::{SlackMessage, SlackReplyHandle},
-    teams::{ActivityId, ActorId, BotId, ConversationId, ReplyHandle, TenantId},
+    teams::{
+        ActivityId, ActorId, BotId, ConversationId, ReplyHandle, TenantId,
+        reply_store::TeamsEventKey, runtime::inbox_event,
+    },
     timestamp::Timestamp,
 };
 use serde::Deserialize;
@@ -44,26 +47,6 @@ enum OmpPayload {
 }
 
 impl OmpPayload {
-    /// The checks version 1 ran on load, before the platforms owned them.
-    fn validate(&self) -> Result<(), CodecError> {
-        let (content, channel_id) = match self {
-            Self::Teams {
-                content,
-                channel_id,
-                ..
-            } => (content, channel_id.as_str()),
-            Self::Slack { message, .. } => (&message.text, message.channel_id.as_str()),
-        };
-        if content.len() > MAX_CONTENT_BYTES
-            || channel_id.is_empty()
-            || channel_id.len() > 512
-            || channel_id.chars().any(char::is_control)
-        {
-            return Err(invalid(FormatError::Shape));
-        }
-        Ok(())
-    }
-
     fn key(&self) -> ProviderEventKey {
         match self {
             Self::Teams {
@@ -82,9 +65,9 @@ impl OmpPayload {
         }
     }
 
-    /// The same event the platform builds today, so replay renders the same frame.
+    /// The same event the platform builds today, so replay renders the same
+    /// frame and refuses what the platform refuses.
     fn into_event(self) -> Result<InboxEvent, CodecError> {
-        let payload = |error| invalid(FormatError::Payload(Box::new(error)));
         match self {
             Self::Slack {
                 message,
@@ -104,28 +87,28 @@ impl OmpPayload {
                 reply_handle,
                 timestamp,
             } => {
-                let key = ProviderEventKey::teams(
-                    tenant_id.clone(),
-                    bot_id.clone(),
-                    conversation_id.clone(),
-                    message_id.clone(),
-                );
-                let meta = InboxMeta::new([
-                    ("provider", MetaValue::from("teams")),
-                    ("message_id", message_id.as_str().into()),
-                    ("conversation_id", conversation_id.as_str().into()),
-                    ("channel_id", channel_id.into()),
-                    ("user_id", user_id.as_str().into()),
-                    ("bot_id", bot_id.as_str().into()),
-                    ("tenant_id", tenant_id.as_str().into()),
-                    ("reply_handle", reply_handle.as_str().into()),
-                    ("timestamp", timestamp.to_string().into()),
-                ])
-                .map_err(payload)?;
-                InboxEvent::new(key, content, meta).map_err(payload)
+                let key = TeamsEventKey {
+                    tenant_id,
+                    bot_id,
+                    conversation_id,
+                    activity_id: message_id,
+                };
+                inbox_event(
+                    &key,
+                    &channel_id,
+                    &user_id,
+                    content,
+                    &reply_handle,
+                    &timestamp,
+                )
+                .map_err(payload)
             }
         }
     }
+}
+
+fn payload(error: impl Into<BoxError>) -> CodecError {
+    invalid(FormatError::Payload(error.into()))
 }
 
 pub(super) fn decode(
@@ -134,7 +117,6 @@ pub(super) fn decode(
 ) -> Result<QueueSnapshot<InboxEvent, ProviderEventKey>, CodecError> {
     let snapshot: Snapshot<V1Entry> = inbox_codec::parse(bytes)?;
     codec.restore(snapshot, |entry| {
-        entry.payload.validate()?;
         if entry.payload.key() != entry.replay_key {
             return Err(invalid(FormatError::Replay));
         }

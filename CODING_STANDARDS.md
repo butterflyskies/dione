@@ -435,11 +435,14 @@ Use the [type review checklist](docs/pr-ready.md#review-type-contracts) for evid
 ## Compatibility and review
 
 The checked-in workflows do not run `cargo-semver-checks`. For `src/` changes,
-release hygiene checks version ordering and changelog entries; it does not prove
-Rust API compatibility. For changes outside `src/`, the script exits without
-those checks.
+release hygiene checks the changelog and, when the version moves, its ordering;
+it does not prove Rust API compatibility. Version changes trigger the release checks even
+without a source change.
 For public API changes, identify affected consumers and verify their builds and
-behavior. Keep the compile-fail tests that protect verified-action boundaries.
+behavior. Dione's library surface has no external consumers and is not a
+compatibility promise. Before relying on that, check that no other
+repository's `Cargo.toml` depends on `dione`, and say so in the changelog.
+Keep the compile-fail tests that protect verified-action boundaries.
 
 Every PR into `develop` or `main` requires an independent six-lens review and
 approval of the final candidate. Any member of `lacuna-constructs`,
@@ -455,30 +458,29 @@ lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
 
 ### Branches, versions, and releases
 
-Work PRs target `develop`. Forgejo CI and the six-lens receipt status run on
-every PR into `develop`. A work PR that changes `src/` adds an entry under
-`## [Unreleased]` at the top of `CHANGELOG.md`. It does not change the version
-in `Cargo.toml`, and it must not lower that version. Release hygiene enforces
-both rules.
+Work PRs target protected `develop` after the owner creates it (#849). Until
+then use `main`. A change under `src/` adds a new entry under the single
+`## [Unreleased]` heading. A work PR leaves the package version alone (#1035).
+Keep unfinished features off by configuration. Do not start new long-lived
+integration branches. Existing integration branches can keep prerelease
+counters until they merge; reset the version to the target branch's version
+and move their changes under Unreleased before merging.
 
-A feature that is not ready for users merges into `develop` turned off by
-configuration. Teams and Slack already work this way. Teams starts only when
-`TEAMS_APP_ID` is set, and Slack starts only when `SLACK_APP_TOKEN` is set.
-See `prepare_teams` and `prepare_slack` in `src/startup.rs`. Do not start new
-long-lived feature integration branches. Integration branches that already exist keep the
-version-bump rule until they merge.
+To release:
 
-To release, follow these steps:
-
-1. Cut `release/X.Y.Z` from `develop`.
-2. Set the `dione` package version to `X.Y.Z` in `Cargo.toml` and
-   `Cargo.lock`. Change no other package in `Cargo.lock`.
-3. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z]`. Add a new,
-   empty `## [Unreleased]` section above it.
-4. Open a PR from `release/X.Y.Z` into `main`. A push to `main` tags the
-   version and publishes it.
-5. After the release PR merges, open a PR that merges `main` back into
-   `develop`.
+1. Fetch both branches. Cut `release/X.Y.Z` from `origin/develop` after it
+   includes the last release on `main`.
+2. Run `scripts/prepare-release.sh X.Y.Z`. Commit just its changes to
+   `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` as one release commit.
+3. Open the release PR into `main`. Hygiene checks that the release commit
+   sits on develop history, changes only release metadata and advances
+   main's version. After merge, the main push checks the version and
+   changelog again, not the release parent (a squash loses that parent).
+   The tag job runs only on main. If it fails, re-run the release commit's
+   workflow; never tag later source changes as that release.
+4. Merge `main` back into `develop` by PR. Keep newer Unreleased entries.
+   Use a merge commit or fast-forward for this back-merge, not squash or
+   rebase. The next release cut must contain the previous main commit.
 
 ### Merging
 

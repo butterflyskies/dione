@@ -10,7 +10,7 @@
 //! not that `main` calls it.
 
 use dione::pre_send::{
-    ChannelType, ConstructId, HookDecision, HookName, NoRly, OutboundDestination,
+    ChannelType, ConstructId, HookDecision, HookName, OutboundDestination, bypass,
     production_pipeline,
 };
 use serenity::model::id::ChannelId;
@@ -30,10 +30,7 @@ fn context(text: &str) -> dione::pre_send::HookContext {
 fn the_configured_pipeline_executes_the_status_lint() {
     let pipeline = production_pipeline().expect("pipeline builds");
     let outcome = pipeline
-        .run(
-            &context("\u{26A0}\u{FE0F} blocked on #375"),
-            &NoRly::default(),
-        )
+        .run(&context("\u{26A0}\u{FE0F} blocked on #375"))
         .expect("pipeline runs");
 
     let attributed: Vec<&str> = outcome
@@ -60,10 +57,7 @@ fn observe_mode_carries_findings_on_the_audit_trail_only() {
     // change to `pre_send` and this assertion should be revisited, not deleted.
     let pipeline = production_pipeline().expect("pipeline builds");
     let outcome = pipeline
-        .run(
-            &context("\u{26A0}\u{FE0F} blocked on #375"),
-            &NoRly::default(),
-        )
+        .run(&context("\u{26A0}\u{FE0F} blocked on #375"))
         .expect("pipeline runs");
 
     assert!(
@@ -80,9 +74,7 @@ fn observe_mode_carries_findings_on_the_audit_trail_only() {
 fn the_pipeline_never_halts_or_rewrites_on_a_status_finding() {
     let dirty = "\u{26A0}\u{FE0F} blocked on #375";
     let pipeline = production_pipeline().expect("pipeline builds");
-    let outcome = pipeline
-        .run(&context(dirty), &NoRly::default())
-        .expect("pipeline runs");
+    let outcome = pipeline.run(&context(dirty)).expect("pipeline runs");
 
     assert_eq!(*outcome.decision(), HookDecision::Continue);
     // Byte-identical passthrough on a message that produces findings: the
@@ -94,10 +86,7 @@ fn the_pipeline_never_halts_or_rewrites_on_a_status_finding() {
 fn a_clean_packet_produces_no_attributed_assessments() {
     let pipeline = production_pipeline().expect("pipeline builds");
     let outcome = pipeline
-        .run(
-            &context("\u{25B6}\u{FE0F} **clean item**"),
-            &NoRly::default(),
-        )
+        .run(&context("\u{25B6}\u{FE0F} **clean item**"))
         .expect("pipeline runs");
     // Asserted on the audit trail: `to_construct` is empty in Observe for
     // every message, clean or not, so asserting there would pass regardless.
@@ -109,14 +98,16 @@ fn the_hook_can_be_bypassed_by_name() {
     // The bypass path is what makes an Observe hook safe to ship: a construct
     // that disagrees with a finding is never stuck behind it.
     let pipeline = production_pipeline().expect("pipeline builds");
-    // The pipeline's own API validates that the named hook is installed, so
-    // this exercises the real bypass boundary rather than a hand-built one.
-    let bypass = pipeline
-        .no_rly(&[HookName::parse(STATUS_LINT).expect("valid hook name")])
-        .expect("hook is installed");
-    let outcome = pipeline
-        .run(&context("\u{26A0}\u{FE0F} blocked on #375"), &bypass)
-        .expect("pipeline runs");
+    // `bypass` validates that the named hook is installed, so this exercises
+    // the real bypass boundary rather than a hand-built one.
+    let outcome = bypass(
+        Some(pipeline),
+        &[HookName::parse(STATUS_LINT).expect("valid hook name")],
+    )
+    .expect("hook is installed")
+    .expect("a pipeline runs")
+    .run(&context("\u{26A0}\u{FE0F} blocked on #375"))
+    .expect("pipeline runs");
 
     let categories: Vec<&str> = outcome
         .to_audit()
@@ -146,9 +137,7 @@ fn the_hook_can_be_bypassed_by_name() {
 fn the_shipped_pipeline_reports_an_oversized_status_packet_as_truncated() {
     let text = format!("\u{26A0}\u{FE0F} blocked on #375 {}", "x".repeat(200_000));
     let pipeline = production_pipeline().expect("pipeline builds");
-    let outcome = pipeline
-        .run(&context(&text), &NoRly::default())
-        .expect("pipeline runs");
+    let outcome = pipeline.run(&context(&text)).expect("pipeline runs");
 
     let categories: Vec<&str> = outcome
         .to_audit()
@@ -178,9 +167,7 @@ fn the_shipped_pipeline_ignores_an_indented_example_packet() {
     let text =
         "how to write one:\n\n    \u{25B6}\u{FE0F} **example** PR #375 https://forge.test/375\n";
     let pipeline = production_pipeline().expect("pipeline builds");
-    let outcome = pipeline
-        .run(&context(text), &NoRly::default())
-        .expect("pipeline runs");
+    let outcome = pipeline.run(&context(text)).expect("pipeline runs");
 
     let attributed: Vec<&str> = outcome
         .to_audit()
@@ -203,9 +190,7 @@ fn the_shipped_pipeline_ignores_an_indented_example_packet() {
 fn the_shipped_pipeline_reads_the_item_after_a_quoted_backtick() {
     let text = "> quoted `unclosed\n\u{26A0}\u{FE0F} blocked on #375";
     let pipeline = production_pipeline().expect("pipeline builds");
-    let outcome = pipeline
-        .run(&context(text), &NoRly::default())
-        .expect("pipeline runs");
+    let outcome = pipeline.run(&context(text)).expect("pipeline runs");
 
     let categories: Vec<&str> = outcome
         .to_audit()
@@ -225,9 +210,7 @@ fn the_shipped_pipeline_reads_the_item_after_a_quoted_backtick() {
 fn the_shipped_pipeline_ignores_a_quoted_example() {
     let text = "> \u{25B6}\u{FE0F} **example** PR #375\nplain prose after";
     let pipeline = production_pipeline().expect("pipeline builds");
-    let outcome = pipeline
-        .run(&context(text), &NoRly::default())
-        .expect("pipeline runs");
+    let outcome = pipeline.run(&context(text)).expect("pipeline runs");
 
     let attributed: Vec<&str> = outcome
         .to_audit()

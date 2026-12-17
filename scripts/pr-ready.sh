@@ -19,10 +19,10 @@ if [ -n "$(git status --porcelain)" ]; then
   exit 1
 fi
 
-base_ref=${1:-origin/develop}
-# Release hygiene applies the target branch's rule: origin/develop -> develop.
-base_branch=${base_ref#refs/remotes/}
-base_branch=${base_branch#*/}
+base_ref=${1:-origin/main}
+if [ "$#" = 0 ] && git show-ref --verify --quiet refs/remotes/origin/develop; then
+  base_ref=origin/develop
+fi
 base_commit=$(git rev-parse --verify "${base_ref}^{commit}")
 head_commit=$(git rev-parse --verify HEAD)
 echo "Checking PR head $head_commit against $base_ref ($base_commit)"
@@ -40,7 +40,16 @@ if ! python3 -c 'import sys; print(sys.version); sys.exit(0 if sys.version_info 
   exit 1
 fi
 
-EVENT_NAME=pull_request BASE_BRANCH=$base_branch PR_BASE=$base_commit PR_HEAD=$head_commit \
+# Release hygiene applies main's release rules only to PRs into main. Name the
+# target branch by stripping a configured remote's prefix (`origin/main` is
+# `main`); a local name such as `release/1.0` stays whole.
+target_branch=$base_ref
+for remote in $(git remote); do
+  case "$base_ref" in
+    "$remote"/*) target_branch=${base_ref#"$remote"/}; break ;;
+  esac
+done
+EVENT_NAME=pull_request PR_BASE=$base_commit PR_BASE_REF=$target_branch PR_HEAD=$head_commit \
   sh .forgejo/scripts/release-hygiene.sh
 
 cargo fmt --all -- --check

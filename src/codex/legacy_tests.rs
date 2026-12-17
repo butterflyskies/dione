@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::{
-    delivery::ProviderEventKey,
+    delivery::{Admission, ProviderEventKey},
     durable::{PersistFailure, QueueCodec, QueueSnapshot},
 };
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1027,14 +1027,12 @@ async fn binding_server(
     crate::mcp::server::DioneServer,
     tokio::sync::watch::Receiver<Option<EndpointId>>,
 ) {
-    let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
     let (binding_tx, binding_rx) = tokio::sync::watch::channel(None);
     let server = crate::mcp::server::DioneServer::new(
         crate::state::new_state(),
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.to_owned(),
-        notification_tx,
         crate::tracing_channel::TraceLevelController::noop(),
         crate::harness::HarnessConnection::codex(queue.clone(), binding_tx),
         Arc::new(crate::no_rly::consent::ConsentGate::new(path)),
@@ -1692,8 +1690,11 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("1", "no resident"), teams_key("1"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     let consumer = queue.register_live_consumer().await.unwrap();
@@ -1701,8 +1702,11 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("2", "no thread"), teams_key("2"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     assert_eq!(queue.status().await.queued, 0);
@@ -1716,7 +1720,7 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("3", "routed"), teams_key("3"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let event = consumer
         .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
@@ -1736,8 +1740,11 @@ async fn live_enqueue_requires_exact_resident_and_preserves_failed_route_state()
         queue
             .enqueue_live(message("4", "expired route"), teams_key("4"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     let snapshot = queue.test_snapshot().await;
@@ -1781,7 +1788,7 @@ async fn dispatch_forged_live_label_cannot_admit_or_receive_teams_event() {
         queue
             .enqueue_live(message("1", "for resident"), teams_key("activity-1"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let thread = CodexThreadId::parse(binding_rx.borrow().as_ref().unwrap().as_str()).unwrap();
     let event = resident
@@ -1885,6 +1892,51 @@ async fn dispatch_public_ack_cannot_remove_resident_lease() {
     );
     assert_eq!(queue.status().await.queued, 1);
     assert_eq!(queue.status().await.leased, 1);
+}
+
+#[tokio::test]
+async fn dispatch_trims_padded_codex_ids_at_the_tool_boundary() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = CodexEventQueue::load(
+        &path,
+        crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap();
+    let (server, binding_rx) = binding_server(&path, &queue).await;
+    let consumer = primary_consumer(&queue).await;
+    queue.enqueue(message("1", "hello")).await.unwrap();
+    let padded = format!(" {} ", consumer.as_str());
+
+    let leased = crate::mcp::dispatch::call_tool(
+        &server,
+        "next_event",
+        json!({ "consumer_id": padded, "wait_seconds": 0 }),
+    )
+    .await
+    .unwrap();
+    let token = tool_result(leased)["delivery_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::mcp::dispatch::call_tool(
+        &server,
+        "ack_event",
+        json!({ "consumer_id": padded, "delivery_token": format!("\t{token} ") }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queue.status().await.queued, 0);
+
+    dispatch_binding(&server, " thread-a\n").await.unwrap();
+    assert_eq!(
+        binding_rx.borrow().as_ref().unwrap().as_str(),
+        "thread-a",
+        "the binding stores the trimmed thread id"
+    );
 }
 
 #[tokio::test]
@@ -2175,8 +2227,11 @@ async fn legacy_same_label_pull_record_never_becomes_live_after_reload_or_expiry
         reloaded
             .enqueue_live(message("1", "must reject"), teams_key("activity-1"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ResidentUnavailable(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ResidentUnavailable,
+                ..
+            })
         })
     ));
     assert!(matches!(
@@ -2215,7 +2270,7 @@ async fn legacy_same_label_pull_record_never_becomes_live_after_reload_or_expiry
         recovered
             .enqueue_live(message("2", "for real resident"), teams_key("activity-2"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let event = resident
         .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
@@ -2322,24 +2377,22 @@ async fn live_enqueue_distinguishes_precommit_from_visible_uncertainty_and_wakes
         if committed {
             assert!(matches!(
                 result,
-                Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(
-                    CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
+                Ok(Admission::CommittedDurabilityUncertain(cause))
+                    if matches!(
+                        cause.downcast_ref::<QueueError>(),
+                        Some(QueueError {
                             kind: QueueErrorKind::DurabilityUncertain(_),
                             ..
                         })
-                    }
-                ))
+                    )
             ));
         } else {
             assert!(matches!(
                 result,
-                Err(LiveQueueError {
-                    kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::Io(_),
-                            ..
-                        })
+                Err(CodexQueueError {
+                    kind: CodexQueueErrorKind::Durable(QueueError {
+                        kind: QueueErrorKind::Io(_),
+                        ..
                     })
                 })
             ));
@@ -2353,12 +2406,10 @@ async fn live_enqueue_distinguishes_precommit_from_visible_uncertainty_and_wakes
                 queue
                     .enqueue_live(message("1", "replay while unsynced"), teams_key("1"))
                     .await,
-                Err(LiveQueueError {
-                    kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::PriorSync(_),
-                            ..
-                        })
+                Err(CodexQueueError {
+                    kind: CodexQueueErrorKind::Durable(QueueError {
+                        kind: QueueErrorKind::PriorSync(_),
+                        ..
                     })
                 })
             ));
@@ -2375,14 +2426,14 @@ async fn live_enqueue_distinguishes_precommit_from_visible_uncertainty_and_wakes
                 queue
                     .enqueue_live(message("1", "replay after recovery"), teams_key("1"))
                     .await,
-                Ok(LiveAdmissionOutcome::Duplicate)
+                Ok(Admission::Duplicate)
             ));
         } else {
             assert!(matches!(
                 queue
                     .enqueue_live(message("1", "retry after rollback"), teams_key("1"))
                     .await,
-                Ok(LiveAdmissionOutcome::Committed)
+                Ok(Admission::Committed)
             ));
         }
         let event = consumer
@@ -2431,12 +2482,10 @@ async fn live_enqueue_prior_sync_barrier_rejects_this_event_before_mutation() {
         queue
             .enqueue_live(message("2", "must not insert"), teams_key("2"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                kind: CodexQueueErrorKind::Durable(QueueError {
-                    kind: QueueErrorKind::PriorSync(_),
-                    ..
-                })
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::PriorSync(_),
+                ..
             })
         })
     ));
@@ -2498,12 +2547,10 @@ async fn live_enqueue_reloaded_inbox_clears_barrier_before_admission() {
         reloaded
             .enqueue_live(message("1", "not inserted"), teams_key("1"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                kind: CodexQueueErrorKind::Durable(QueueError {
-                    kind: QueueErrorKind::PriorSync(_),
-                    ..
-                })
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::PriorSync(_),
+                ..
             })
         })
     ));
@@ -2515,7 +2562,7 @@ async fn live_enqueue_reloaded_inbox_clears_barrier_before_admission() {
         reloaded
             .enqueue_live(message("2", "after recovery"), teams_key("2"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let consumer = reloaded.register_live_consumer().await.unwrap();
     let event = consumer
@@ -2549,7 +2596,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         queue
             .enqueue_live(message("1", "original"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     {
         let changed = queue.test_changed();
@@ -2560,7 +2607,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
             queue
                 .enqueue_live(message("1", "replayed with new handle"), key.clone())
                 .await,
-            Ok(LiveAdmissionOutcome::Duplicate)
+            Ok(Admission::Duplicate)
         ));
         assert!(
             tokio::time::timeout(Duration::from_millis(20), notified)
@@ -2584,7 +2631,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         queue
             .enqueue_live(message("1", "replayed pending after restart"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     let leased = consumer
         .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
@@ -2597,7 +2644,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         queue
             .enqueue_live(message("1", "after ack"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     drop(consumer);
     drop(queue);
@@ -2614,7 +2661,7 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
         reloaded
             .enqueue_live(message("1", "after restart"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     assert_eq!(reloaded.status().await.queued, 0);
     for (tenant, bot, conversation, activity) in [
@@ -2633,13 +2680,13 @@ async fn live_enqueue_suppresses_queued_and_acknowledged_replays_across_restart(
             reloaded
                 .enqueue_live(message("1", "other scope"), scoped.clone())
                 .await,
-            Ok(LiveAdmissionOutcome::Committed)
+            Ok(Admission::Committed)
         ));
         assert!(matches!(
             reloaded
                 .enqueue_live(message("1", "same scope"), scoped)
                 .await,
-            Ok(LiveAdmissionOutcome::Duplicate)
+            Ok(Admission::Duplicate)
         ));
     }
     assert_eq!(reloaded.status().await.queued, 4);
@@ -2780,7 +2827,7 @@ async fn live_enqueue_replay_key_validates_identity_and_expires_after_ack_window
         reloaded
             .enqueue_live(message("1", "fresh after expiry"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let snapshot = reloaded.test_snapshot().await;
     assert!(snapshot.acknowledged.is_empty());
@@ -2840,12 +2887,10 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
         queue
             .enqueue_live(message("1", "before sync"), key.clone())
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::Queue(CodexQueueError {
-                kind: CodexQueueErrorKind::Durable(QueueError {
-                    kind: QueueErrorKind::PriorSync(_),
-                    ..
-                })
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::PriorSync(_),
+                ..
             })
         })
     ));
@@ -2854,7 +2899,7 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
         queue
             .enqueue_live(message("1", "after sync"), key.clone())
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     drop(consumer);
     drop(queue);
@@ -2870,7 +2915,7 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
         reloaded
             .enqueue_live(message("1", "after reload"), key)
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
 }
 
@@ -2910,15 +2955,18 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         queue
             .enqueue_live(message("1", "duplicate"), teams_key("activity-0"))
             .await,
-        Ok(LiveAdmissionOutcome::Duplicate)
+        Ok(Admission::Duplicate)
     ));
     let before = std::fs::read(temp_path(&dir).join(INBOX_FILE_NAME)).unwrap();
     assert!(matches!(
         queue
             .enqueue_live(message("2", "new"), teams_key("activity-new"))
             .await,
-        Err(LiveQueueError {
-            kind: LiveQueueErrorKind::ReplayCapacity(_)
+        Err(CodexQueueError {
+            kind: CodexQueueErrorKind::Durable(QueueError {
+                kind: QueueErrorKind::ReplayCapacity,
+                ..
+            })
         })
     ));
     assert_eq!(
@@ -2951,7 +2999,7 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         reloaded
             .enqueue_live(message("2", "after expiry"), teams_key("activity-new"))
             .await,
-        Ok(LiveAdmissionOutcome::Committed)
+        Ok(Admission::Committed)
     ));
     let snapshot = reloaded.test_snapshot().await;
     assert_eq!(

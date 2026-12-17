@@ -97,7 +97,7 @@ async fn opaque_and_unicode_stored_tokens_acknowledge_through_public_parser() {
         let queue = CodexEventQueue::open(&root, scope()).await.unwrap();
         queue
             .acknowledge(
-                &ConsumerId::parse(" codex-consumer-0 ").unwrap(),
+                &ConsumerId::parse("codex-consumer-0").unwrap(),
                 &DeliveryToken::parse(token).unwrap(),
             )
             .await
@@ -232,7 +232,7 @@ async fn dual_legacy_replay_keys_acknowledge_both_families_across_restart() {
             .enqueue_live(json!({"literal":"replayed"}), key)
             .await
             .unwrap(),
-        crate::codex::LiveAdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
     let snapshot = queue.test_snapshot().await;
     assert_eq!(
@@ -414,7 +414,7 @@ async fn retained_resident_replay_precedes_malformed_payload_validation() {
             .enqueue_live(json!({"literal":"retained"}), key.clone())
             .await
             .unwrap(),
-        crate::codex::LiveAdmissionOutcome::Committed
+        crate::delivery::Admission::Committed
     ));
     assert!(matches!(
         queue
@@ -424,8 +424,24 @@ async fn retained_resident_replay_precedes_malformed_payload_validation() {
             )
             .await
             .unwrap(),
-        crate::codex::LiveAdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
+    assert_eq!(queue.status().await.queued, 1);
+}
+
+#[tokio::test]
+async fn retained_discord_replay_precedes_malformed_payload_validation() {
+    let directory = TempDir::new().unwrap();
+    let root = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let queue = CodexEventQueue::open(&root, scope()).await.unwrap();
+    assert!(
+        queue
+            .enqueue(json!({"params":{"meta":{"message_id":"42"}}}))
+            .await
+            .unwrap()
+    );
+    let malformed = json!({"params":{"meta":{"message_id":"42","attention_delivery":"broken"}}});
+    assert!(!queue.enqueue(malformed).await.unwrap());
     assert_eq!(queue.status().await.queued, 1);
 }
 

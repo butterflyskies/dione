@@ -5,13 +5,13 @@ use super::{
     management::{ManagementCtx, MessageAction, MessageCommand, create_thread, mutate_message},
     management_wire,
     reply_tool::ReplyServices,
-    tool_arguments::{ArgumentError, ArgumentErrorKind, parse_id, parse_optional_id},
+    tool_arguments::{ArgumentError, parse_id, parse_optional_id},
 };
 use crate::{
     config::load_config,
     mcp::tool_registry::{
-        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolDefinition, ToolName,
-        ToolNameError,
+        McpTool, RegisteredTool, ToolCallError, ToolCallErrorKind, ToolName, ToolSet, required_str,
+        resident_registrations,
     },
 };
 use futures_util::future::BoxFuture;
@@ -27,14 +27,14 @@ enum ManagementTool {
     Delete,
 }
 
-impl ManagementTool {
-    const ALL: [Self; 4] = [Self::Pin, Self::Unpin, Self::CreateThread, Self::Delete];
-    fn name(self) -> &'static str {
+impl ToolSet for ManagementTool {
+    const ALL: &'static [Self] = &[Self::Pin, Self::Unpin, Self::CreateThread, Self::Delete];
+    fn name(self) -> ToolName {
         match self {
-            Self::Pin => "pin_message",
-            Self::Unpin => "unpin_message",
-            Self::CreateThread => "create_thread",
-            Self::Delete => "delete_message",
+            Self::Pin => const { ToolName::fixed("pin_message") },
+            Self::Unpin => const { ToolName::fixed("unpin_message") },
+            Self::CreateThread => const { ToolName::fixed("create_thread") },
+            Self::Delete => const { ToolName::fixed("delete_message") },
         }
     }
     fn description(self) -> &'static str {
@@ -55,6 +55,9 @@ impl ManagementTool {
             }
         }
     }
+}
+
+impl ManagementTool {
     fn parse(self, args: &Value) -> Result<ManagementRequest<'_>, ArgumentError> {
         let channel = parse_id(args, "channel_id")?.channel();
         let action = match self {
@@ -63,10 +66,7 @@ impl ManagementTool {
             Self::Delete => MessageAction::Delete,
             Self::CreateThread => {
                 let message = parse_optional_id(args, "message_id")?.map(Snowflake::message);
-                let name = args
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or(ArgumentErrorKind::Missing("name"))?;
+                let name = required_str(args, "name")?;
                 return Ok(ManagementRequest::Thread {
                     channel,
                     message,
@@ -97,26 +97,13 @@ struct RegisteredManagementTool {
 }
 
 /// Registers message mutation and thread tools with their resident authority.
-pub(crate) fn registrations(
-    services: Arc<ReplyServices>,
-) -> Result<Vec<RegisteredTool>, ToolNameError> {
-    ManagementTool::ALL
-        .into_iter()
-        .map(|operation| {
-            Ok(RegisteredTool::new(
-                ToolDefinition::new(
-                    ToolName::new(operation.name())?,
-                    operation.description(),
-                    operation.schema(),
-                ),
-                Arc::new(RegisteredManagementTool {
-                    operation,
-                    services: services.clone(),
-                }),
-            )
-            .with_resident_access())
+pub(crate) fn registrations(services: Arc<ReplyServices>) -> Vec<RegisteredTool> {
+    resident_registrations(|operation: ManagementTool| {
+        Arc::new(RegisteredManagementTool {
+            operation,
+            services: services.clone(),
         })
-        .collect()
+    })
 }
 
 impl McpTool for RegisteredManagementTool {
@@ -146,15 +133,4 @@ impl McpTool for RegisteredManagementTool {
             })
         })
     }
-}
-
-/// Returns owner definitions to existing protocol contract fixtures.
-pub(crate) fn definitions() -> impl Iterator<Item = Value> {
-    ManagementTool::ALL.into_iter().map(|operation| {
-        crate::mcp::protocol::tool(
-            operation.name(),
-            operation.description(),
-            operation.schema(),
-        )
-    })
 }

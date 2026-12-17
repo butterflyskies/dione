@@ -7,10 +7,20 @@ use std::{fs, process::Command};
 
 const ORACLE_COMMIT: &str = "4a6f8e4";
 
+/// An archive data directory must be exactly 0700, and a plain temporary
+/// directory follows the umask.
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 #[test]
 fn gaie_archive_corrected_python_v11_fixture_has_semantic_replay_parity() {
     assert_eq!(ORACLE_COMMIT, "4a6f8e4");
-    let temporary = tempfile::tempdir().unwrap();
+    let temporary = private_tempdir();
     let root = Utf8PathBuf::from_path_buf(temporary.path().to_path_buf()).unwrap();
     let corpus = CorpusId::parse("synthetic-test-corpus").unwrap();
     let paths = ArchivePaths::new(root.clone(), &corpus).unwrap();
@@ -19,7 +29,7 @@ fn gaie_archive_corrected_python_v11_fixture_has_semantic_replay_parity() {
         root.join("synthetic-test-corpus.ndjson").as_std_path(),
     )
     .unwrap();
-    let archive = Archive::open(paths, corpus, "2026-07-21T00:00:00Z").unwrap();
+    let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
     let actual = serde_json::to_value(
         build_latest_state(&archive.read_committed().unwrap().events).unwrap(),
     )
@@ -132,11 +142,11 @@ fn gaie_archive_rust_producer_and_writer_match_normalized_oracle_events() {
         &std::collections::HashMap::new(),
     )
     .unwrap();
-    let temporary = tempfile::tempdir().unwrap();
+    let temporary = private_tempdir();
     let root = Utf8PathBuf::from_path_buf(temporary.path().to_path_buf()).unwrap();
     let corpus = CorpusId::parse("fixture").unwrap();
     let paths = ArchivePaths::new(root, &corpus).unwrap();
-    let mut archive = Archive::open(paths, corpus, "2026-01-02T00:00:00Z").unwrap();
+    let mut archive = Archive::open(paths, "2026-01-02T00:00:00Z").unwrap();
     archive
         .append_batch(&events, "3", "2026-01-02T00:00:00Z")
         .unwrap();

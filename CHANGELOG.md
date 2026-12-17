@@ -4,26 +4,227 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
+Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
+`scripts/prepare-release.sh` gives them a version (#1035).
 
 ## [Unreleased]
 
-## [0.89.2]
+### Changed
+
+- Prepare protected `develop` for work PRs with CI and six-lens review
+  (#849). A release PR carries reviewed changes into `main`, where the
+  tag job remains. See CODING_STANDARDS.md for rollout and merge rules.
+
+- Concept-golf refactor (epic #971). Each repeated rule now has one
+  implementation, across 31 areas of the code. Wire formats, `dione-send`
+  output and the Periapsis voice contract are unchanged. Memory and time
+  limits keep their values, except the GAIE request bound and the shutdown
+  drain window listed below. Operators may notice these changes:
+  - **Upgrade note: storage admission is stricter.** The attention, GAIE and
+    Teams stores refuse to open under an ancestor directory that is group- or
+    world-writable without the sticky bit, or that is owned by someone other
+    than root or Dione's user. They refuse a store file whose mode is not
+    0600, or that has more than one hard link. Attention and GAIE still
+    tighten a legacy 0644 file inside a 0700 directory. They used to `chmod`
+    any other file to 0600 and carry on, so a seat the old binary repaired
+    can now refuse to start. Teams had no ancestor check before. GAIE also
+    refuses an existing data directory unless its mode is exactly 0700.
+  - A GAIE request, with its retries, can take about 270 s (5 attempts of
+    up to 30 s, plus Retry-After waits clamped to 30 s). An outer 90 s
+    timeout used to cut it off.
+  - GAIE no longer follows HTTP redirects, attachment CDN downloads
+    included.
+  - On shutdown, the notification flush and the `no_rly` sweeper share one
+    500 ms window. Each used to get its own 500 ms, one after the other.
+  - When one platform's ingress fails, the other platforms keep running.
+    When it was the last live ingress, the process stops so its supervisor
+    restarts it, as before. A failure in shared state, or a failed response
+    write, still stops the process.
+  - A panic in the Claude pump or the Codex worker now stops the process
+    (#1018).
+  - The Codex worker's retry backoff resets on every rebind.
+  - Codex `enqueue` of a malformed payload whose id is already retained
+    returns `false` (a duplicate) instead of a validation error.
+  - An attention store write is skipped when its caller goes away before the
+    write takes the store lane. This covers evaluation, finalize, revalidate
+    and every attention control write.
+  - A guild mute reads its clock when it takes the writer, and a mute that
+    has started finishes even if its caller goes away. A config change that
+    was still waiting when its caller went away is no longer applied.
+  - A guild mute with a TTL of 0 is refused.
+  - Discord presence updates are no longer queued. The `ack_reaction` config
+    key is ignored, and old configs that set it still load.
+  - When a nameplate refetch fails after its TTL, the plain name is shown
+    instead of the stale nameplate file.
+  - Message search returns hits whose `channel_id` is numeric. A malformed
+    hit is logged with its channel id and parse error, and skipped, even
+    when its channel is gated out.
+  - Stored access-request previews are cut at 100 characters, as documented,
+    not 100 bytes (#1008).
+  - A permission prompt to an admin whose id is 0 is skipped with a warning.
+    It used to attempt the DM and log the failure.
+  - Deadline and shutdown flushes read `tz` and the evidence flag from the
+    current config, so a flush after a reload uses the reloaded values.
+  - Bell evaluation logs one line with `status=` and `bell_count`, where it
+    used `outcome=`. Partial results log at warn.
+  - The `claim_handles` and `citation_handles` tool descriptions drop "and
+    124 aggregate marker bytes". The 4-handle limit already keeps markers
+    within 124 bytes.
+  - Traces share the notification event bus and are dropped when it is full.
+    They used to have their own 256-event channel.
+  - GAIE refuses an empty committed batch, and a corrupt checkpoint fails as
+    `Integrity` instead of `Json`.
+  - Prepared Rook payloads use codec v2.
+  - Ignore-parent tier 2 no longer trusts a webhook parent whose PluralKit
+    lookup failed (half of #1010).
+  - The Teams edge uses one HTTP client that never follows redirects, so a
+    307 or 308 from the token endpoint can't resend the client secret
+    (#1028). The resident Teams handler now logs a clock before the Unix
+    epoch before it answers 500, and `teams_edge_probe` now logs each
+    rejected request as `Teams ingress rejected`.
+
+### Removed
+
+- `gaie_archive reconcile`. The subcommand now fails at argument parsing.
+- GAIE's outer 90 s request timeout and `DiscordArchiveError::RequestTimeout`.
+- The `.pre-repair-*.bak` copy GAIE kept when it repaired a torn events
+  file.
+- Public Rust API. Dione's library surface has no external consumers and is
+  not a compatibility promise. No `Cargo.toml` outside Dione's own checkouts
+  depends on the crate. Removed or narrowed:
+  - modules `principal_policy`, `discord::scheduling`, and `delivery_buffer`
+    (now crate-private);
+  - `pre_send::{NoRly, FeedbackSink, AuditSink, SinkError,
+    SinkFailurePolicy, with_sinks}` and
+    `no_rly::{OutboundJudge, AlwaysClear, JOURNAL_MAX_MESSAGE_LEN}`;
+  - `gate::OutboundGate::check_channel*`,
+    `contradictionary::{evaluate_block, BlockOutcome}` and
+    `bell_rings::{evaluate_message, BellOutcome, BellStatus}`;
+    `BellProvider` gains a required `connect`;
+  - `rook::{ActorKey, ConversationKey, MessageKey, WorkspaceKey, EventKey}`;
+  - `gaie::BackfillReport`, and `Archive::open` and `run_backfill` no longer
+    take a `CorpusId`;
+  - `StartupErrorKind::TeamsHttp`, `ReplyStoreErrorKind::OffloadClosed`,
+    `PronounCache` and `ServerConstructionErrorKind::Definition`;
+  - the Teams error kinds are crate-private, and `ProbeError.kind` and
+    `ReplyStoreError.kind` are no longer public;
+  - `teams::BotTokenProvider`, the public `teams::ClientSecretTokenProvider`
+    and the type parameter on `TeamsEdge`. `teams::messages_router`,
+    `read_request`, `reject` and `AdmissionPolicy::msteams` are added.
+
+### Fixed
+
+- Slack: with a delivery delay set, a DM is one conversation, as
+  `docs/slack.md` says. Its top-level and threaded messages share one window,
+  keyed by the DM channel. Before, each top-level DM message opened a window
+  of its own, so two quick DMs reached the host apart. Channel threads are
+  unchanged (#1029).
+- Dione exits non-zero when an internal failure stopped it: a failed owned
+  worker or notification loop, the last live platform ingress, a resident
+  control server that can't run, or a stdin read error in a mode where stdin
+  ending stops the process (Codex with resident control detaches instead and
+  keeps running). A service unit with `Restart=on-failure` now restarts it.
+  SIGINT, SIGTERM and the MCP client closing stdin still exit 0. Before, every
+  stop exited 0 and the failure showed only in the log (#1023).
+
+## [0.92.2]
+
+### Fixed
+
+- Periapsis: a `heard` the inbox already holds (same body, conversation and
+  turn) is answered `state away` and `done` at once. The voice contract never
+  resends a turn, so only a misbehaving bridge produces this, and Dione now
+  logs it as a warning. Before, the inbox stored nothing new, so the seat
+  never saw the fresh reply handle and the person waited a whole turn
+  timeout. The wire contract is unchanged (#1030).
+
+## [0.92.1]
 
 ### Changed
 
-- Work PRs now target a protected `develop` branch, and one release PR carries
-  `develop` to `main` and sets the version (#849). Forgejo CI and the
-  six-lens receipt status run on PRs into `develop` and on pushes to it. The
-  release tag stays on `main` pushes only.
-- Release hygiene reads the target branch from `BASE_BRANCH`. When `src/`
-  changes, a PR or push into `develop` must change the `## [Unreleased]`
-  section of `CHANGELOG.md` and must not lower the version. It needs no
-  version bump. PRs into `main` and other branches keep the version-bump rule.
-  `scripts/pr-ready.sh` defaults to `origin/develop` and passes the base
-  branch through.
-- `CODING_STANDARDS.md` records the release PR, the merge rule for `develop`,
-  how a blocking review finding must show its failure path, and the
-  migration rule for changes that break a persisted format.
+- claim-once no longer tells the losing seat "no reply needed" (#968). The
+  `done` push and the busy error now say: don't repeat that answer, add
+  anything new by replying to the winner's reply, and if the message invites
+  the room, send your own voice without `reply_to`. The oh-my-pi event
+  preamble drops "reply when appropriate" for the same rule: answers that want
+  one reply are deduplicated; ordinary conversation is company.
+
+## [0.92.0]
+
+### Added
+
+- Periapsis voice endpoint (#928, step 1). `PERIAPSIS_BODY_TOKEN` enables a
+  WebSocket listener on `PERIAPSIS_LISTEN_ADDR` (default `127.0.0.1:3979`)
+  that speaks for the one body named in `[periapsis] body`, under the voice
+  endpoint contract's protocol 1. Each `heard` becomes a resident inbox event
+  with a single-use reply handle; the new resident tool `periapsis_say`
+  answers it once, and Dione sends `say`, `done` and `state idle`. A turn the
+  seat does not answer within `turn_timeout_secs` (default 60) speaks
+  `timeout_notice`, if set, and ends. `played` and `interrupt` become inbox
+  events too; every voice event carries `source: voice` and `private: true`.
+  Turn state lives in the connection's task, so a drop or restart ends the
+  turn. A queue holding a Periapsis event cannot be read by an older Dione.
+  Startup refuses `PERIAPSIS_BODY_TOKEN` in `--mode oh-my-pi` until the
+  extension can consume voice events (#929).
+- Periapsis bounds: `heard.text` and the `spoken` of `played` and `interrupt`
+  are capped at the inbox content limit, `MAX_CONTENT_BYTES` (262,144 bytes).
+  A longer frame is refused whole with `error bad_frame`, never truncated, and
+  an open turn stays open. `[periapsis] timeout_notice` is capped at 1,024
+  bytes when the config loads. Conversation ids must be canonical lowercase
+  hyphenated UUIDs; any other spelling is `bad_frame`.
+
+## [0.91.1]
+
+### Security
+
+- Update `serde_json` to 1.0.157 to address RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650.
+
+## [0.91.0]
+
+### Changed
+
+- Discord and Slack hold, release and rephrase replies and write their diary
+  records through one platform-independent owner in `no_rly` (#833). One rule
+  decides what a send records: a complete send writes every record, a partial
+  send that a held handle resumes writes nothing until the rest lands, and a
+  partial send that nothing resumes writes only its `auto` records. A Slack
+  held reply that a clean `auto` rewrite posts in part now records those
+  `auto` records when the rest lands, as Discord does. A Slack direct reply
+  that is rewritten and then held now keeps its `auto` diary records, as
+  Discord's does; before, they were lost. The log line for a held reply no
+  longer names the Discord channel.
+- Breaking library API: `dione::no_rly::delivery::PostedMessages` is generic
+  over the message ID, defaulting to Discord's `MessageId`, so existing uses
+  compile unchanged. `DeliveryProgress::Slack` now carries
+  `Box<PostedMessages<SlackTs>>` in place of `Vec<SlackTs>`, so a partly
+  posted Slack reply always names its first chunk.
+- No Slack code remains under `src/discord` (#843). Access requests, which
+  Discord and Slack share, move from `discord::access` to a crate-level
+  `access` module, and the `no_rly` and `rephrase` results for held replies
+  move to `no_rly`. Behaviour and tool output are unchanged.
+
+## [0.90.1]
+
+### Fixed
+
+- The Oh My Pi extension shows a delivery pause again after delivery has
+  recovered (#841). It used to show each status message only once for the
+  bridge's lifetime, so a second pause was silent. When delivery binds or
+  recovers after a pause or wait, the extension now shows "Dione delivery
+  resumed."
+
+## [0.89.1]
+
+### Fixed
+
+- The Oh My Pi extension no longer reports "delivery paused" at OMP startup
+  before anything has failed (#838). Interactive OMP starts MCP servers after
+  `session_start`, so the bridge now retries quietly for 30 seconds while the
+  Dione control socket is absent or refuses connections, then reports the
+  pause. A session whose transcript OMP has not yet saved shows a wait message
+  instead of a pause. Status messages name Dione rather than Teams for every
+  resident provider.
 
 ## [0.89.0]
 

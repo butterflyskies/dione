@@ -1,378 +1,64 @@
-use std::{io, path::Path};
+//! Rook's recipient store: one owned 0700 directory per recipient that holds a
+//! single snapshot, kept through the shared private-directory module.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Private-storage failure classification, including whether replacement became visible.
-pub enum StorageErrorKind {
-    /// Snapshot replacement failed before rename; the previous snapshot remains authoritative.
-    BeforeCommit,
-    /// Replacement is visible, but directory synchronization must succeed before granting authority.
-    VisibleDurabilityUncertain,
-    /// Another owner holds the recipient's process lock.
-    Locked,
-    /// Ownership, permissions, links, or object types violate private-storage requirements.
-    UnsafeLayout,
-    /// This platform cannot provide the required descriptor-relative storage guarantees.
-    Unsupported,
-    /// The snapshot exceeds the caller's bounded read limit.
-    TooLarge,
-    /// An underlying filesystem operation failed outside snapshot replacement.
-    Io,
+#[cfg(test)]
+pub(crate) use crate::private_dir::PersistFailure as Failure;
+use crate::private_dir::{Legacy, PrivateDir};
+pub use crate::private_dir::{StorageError, StorageErrorKind};
+use std::{fs::File, path::Path};
+
+const SNAPSHOT: &str = "snapshot.json";
+const TEMPORARY: &str = "snapshot.tmp";
+const LOCK: &str = "owner.lock";
+
+pub(crate) struct PrivateStore {
+    directory: PrivateDir,
+    _lock: File,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Rook private storage failed: {kind:?}")]
-/// Storage refusal with a typed classification and optional underlying I/O cause.
-pub struct StorageError {
-    /// Classification used to distinguish refusal from visible durability uncertainty.
-    pub kind: StorageErrorKind,
-    #[source]
-    source: Option<io::Error>,
-}
-
-impl StorageError {
-    fn new(kind: StorageErrorKind) -> Self {
-        Self { kind, source: None }
-    }
-    fn io(kind: StorageErrorKind, source: io::Error) -> Self {
-        Self {
-            kind,
-            source: Some(source),
-        }
-    }
-}
-
-#[cfg(all(unix, test))]
-pub(crate) use unix::Failure;
-#[cfg(unix)]
-pub(crate) use unix::PrivateStore;
-
-#[cfg(not(unix))]
-pub(crate) struct PrivateStore;
-
-#[cfg(not(unix))]
 impl PrivateStore {
-    pub(crate) fn open(_root: &Path, _recipient: &str) -> Result<Self, StorageError> {
-        Err(StorageError::new(StorageErrorKind::Unsupported))
-    }
-    pub(crate) fn read(&self, _max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
-        Err(StorageError::new(StorageErrorKind::Unsupported))
-    }
-    pub(crate) fn write(&mut self, _bytes: &[u8]) -> Result<(), StorageError> {
-        Err(StorageError::new(StorageErrorKind::Unsupported))
-    }
-    pub(crate) fn sync_pending(&mut self) -> Result<(), StorageError> {
-        Err(StorageError::new(StorageErrorKind::Unsupported))
-    }
-}
-
-#[cfg(unix)]
-mod unix {
-    use super::{Path, StorageError, StorageErrorKind};
-    use crate::atomic_snapshot::{self, ReplaceError};
-    use fs2::FileExt;
-    use std::{
-        ffi::{CStr, CString},
-        fs::{File, Metadata},
-        io::{self, Read},
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::{ffi::OsStrExt, fs::MetadataExt},
-        },
-        path::Component,
-    };
-
-    const SNAPSHOT: &CStr = c"snapshot.json";
-    const TEMPORARY: &CStr = c"snapshot.tmp";
-    const LOCK: &CStr = c"owner.lock";
-
-    pub(crate) struct PrivateStore {
-        directory: File,
-        _lock: File,
-        pending_sync: bool,
-        #[cfg(test)]
-        failure: Option<Failure>,
-    }
-
-    #[cfg(test)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum Failure {
-        BeforeRename,
-        AfterRename,
-    }
-
-    impl PrivateStore {
-        pub(crate) fn open(root: &Path, recipient: &str) -> Result<Self, StorageError> {
-            if recipient.is_empty()
-                || recipient.len() > 128
-                || !recipient
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            {
-                return Err(StorageError::new(StorageErrorKind::UnsafeLayout));
-            }
-            let root = open_root(root)?;
-            let name = CString::new(recipient)
-                .map_err(|_| StorageError::new(StorageErrorKind::UnsafeLayout))?;
-            // SAFETY: root is a live directory descriptor and name is NUL terminated.
-            let created = unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) };
-            if created != 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::AlreadyExists {
-                    return Err(storage_io(error));
-                }
-            }
-            let directory = open_at(&root, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-            let metadata = directory.metadata().map_err(storage_io)?;
-            if !metadata.is_dir()
-                || metadata.uid() != effective_uid()
-                || metadata.mode() & 0o7777 != 0o700
-            {
-                return Err(StorageError::new(StorageErrorKind::UnsafeLayout));
-            }
-            let lock = match open_at(
-                &directory,
-                LOCK,
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o600,
-            ) {
-                Ok(file) => file,
-                Err(error)
-                    if error
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| source.kind() == io::ErrorKind::AlreadyExists) =>
-                {
-                    open_at(&directory, LOCK, libc::O_RDWR, 0)?
-                }
-                Err(error) => return Err(error),
-            };
-            validate_file(&lock.metadata().map_err(storage_io)?)?;
-            lock.try_lock_exclusive().map_err(|error| {
-                StorageError::io(
-                    if error.kind() == io::ErrorKind::WouldBlock {
-                        StorageErrorKind::Locked
-                    } else {
-                        StorageErrorKind::Io
-                    },
-                    error,
-                )
-            })?;
-            if let Some(stale) = existing_file(&directory, TEMPORARY)? {
-                drop(stale);
-                unlink(&directory, TEMPORARY).map_err(storage_io)?;
-            }
-            existing_file(&directory, SNAPSHOT)?;
-            root.sync_all().map_err(storage_io)?;
-            let mut store = Self {
-                directory,
-                _lock: lock,
-                pending_sync: true,
-                #[cfg(test)]
-                failure: None,
-            };
-            store.sync_pending()?;
-            Ok(store)
-        }
-
-        pub(crate) fn read(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
-            let Some(file) = existing_file(&self.directory, SNAPSHOT)? else {
-                return Ok(None);
-            };
-            let limit = u64::try_from(max_bytes)
-                .ok()
-                .and_then(|limit| limit.checked_add(1))
-                .ok_or_else(|| StorageError::new(StorageErrorKind::TooLarge))?;
-            let mut bytes = Vec::new();
-            file.take(limit)
-                .read_to_end(&mut bytes)
-                .map_err(storage_io)?;
-            if bytes.len() > max_bytes {
-                return Err(StorageError::new(StorageErrorKind::TooLarge));
-            }
-            Ok(Some(bytes))
-        }
-
-        pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
-            self.sync_pending()?;
-            existing_file(&self.directory, SNAPSHOT)?;
-            let mut temporary = open_at(
-                &self.directory,
-                TEMPORARY,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-                0o600,
-            )?;
-            validate_file(&temporary.metadata().map_err(storage_io)?)?;
-            let directory = &self.directory;
-            let result = atomic_snapshot::replace(
-                &mut temporary,
-                bytes,
-                |error| error,
-                || {
-                    #[cfg(test)]
-                    if self.failure == Some(Failure::BeforeRename) {
-                        return Err(io::Error::other("injected before rename"));
-                    }
-                    // SAFETY: both names are NUL terminated and directory remains open for this call.
-                    if unsafe {
-                        libc::renameat(
-                            directory.as_raw_fd(),
-                            TEMPORARY.as_ptr(),
-                            directory.as_raw_fd(),
-                            SNAPSHOT.as_ptr(),
-                        )
-                    } != 0
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                },
-                || {
-                    #[cfg(test)]
-                    if self.failure == Some(Failure::AfterRename) {
-                        return Err(io::Error::other("injected after rename"));
-                    }
-                    directory.sync_all()
-                },
-            );
-            match result {
-                Ok(()) => Ok(()),
-                Err(ReplaceError::BeforeCommit(error)) => {
-                    unlink(directory, TEMPORARY).map_err(storage_io)?;
-                    Err(StorageError::io(StorageErrorKind::BeforeCommit, error))
-                }
-                Err(ReplaceError::VisibleDurabilityUncertain(error)) => {
-                    self.pending_sync = true;
-                    Err(StorageError::io(
-                        StorageErrorKind::VisibleDurabilityUncertain,
-                        error,
-                    ))
-                }
-            }
-        }
-
-        pub(crate) fn sync_pending(&mut self) -> Result<(), StorageError> {
-            if self.pending_sync {
-                #[cfg(test)]
-                if self.failure == Some(Failure::AfterRename) {
-                    return Err(StorageError::io(
-                        StorageErrorKind::VisibleDurabilityUncertain,
-                        io::Error::other("injected directory sync"),
-                    ));
-                }
-                self.directory.sync_all().map_err(|error| {
-                    StorageError::io(StorageErrorKind::VisibleDurabilityUncertain, error)
-                })?;
-                self.pending_sync = false;
-            }
-            Ok(())
-        }
-
-        #[cfg(test)]
-        pub(crate) fn fail_at(&mut self, failure: Option<Failure>) {
-            self.failure = failure;
-        }
-    }
-
-    fn effective_uid() -> u32 {
-        // SAFETY: geteuid has no arguments or memory preconditions.
-        unsafe { libc::geteuid() }
-    }
-
-    fn storage_io(error: io::Error) -> StorageError {
-        StorageError::io(StorageErrorKind::Io, error)
-    }
-
-    fn open_at(
-        parent: &File,
-        name: &CStr,
-        flags: i32,
-        mode: libc::mode_t,
-    ) -> Result<File, StorageError> {
-        // SAFETY: parent is live, name is NUL terminated, and mode is supplied for O_CREAT.
-        let descriptor = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                mode,
-            )
-        };
-        if descriptor < 0 {
-            let error = io::Error::last_os_error();
-            let kind = if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-                StorageErrorKind::UnsafeLayout
-            } else {
-                StorageErrorKind::Io
-            };
-            return Err(StorageError::io(kind, error));
-        }
-        // SAFETY: openat returned a new owned descriptor, transferred exactly once.
-        Ok(unsafe { File::from_raw_fd(descriptor) })
-    }
-
-    fn open_root(root: &Path) -> Result<File, StorageError> {
-        let absolute = if root.is_absolute() {
-            root.to_owned()
-        } else {
-            std::env::current_dir().map_err(storage_io)?.join(root)
-        };
-        let mut directory = File::open("/").map_err(storage_io)?;
-        for component in absolute.components() {
-            match component {
-                Component::RootDir => continue,
-                Component::Normal(name) => {
-                    let name = CString::new(name.as_bytes())
-                        .map_err(|_| StorageError::new(StorageErrorKind::UnsafeLayout))?;
-                    directory = open_at(&directory, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-                    let metadata = directory.metadata().map_err(storage_io)?;
-                    let trusted_owner = metadata.uid() == 0 || metadata.uid() == effective_uid();
-                    let replaceable =
-                        metadata.mode() & 0o022 != 0 && metadata.mode() & libc::S_ISVTX == 0;
-                    if !trusted_owner || replaceable {
-                        return Err(StorageError::new(StorageErrorKind::UnsafeLayout));
-                    }
-                }
-                _ => return Err(StorageError::new(StorageErrorKind::UnsafeLayout)),
-            }
-        }
-        Ok(directory)
-    }
-
-    fn validate_file(metadata: &Metadata) -> Result<(), StorageError> {
-        if !metadata.is_file()
-            || metadata.uid() != effective_uid()
-            || metadata.mode() & 0o7777 != 0o600
-            || metadata.nlink() != 1
+    pub(crate) fn open(root: &Path, recipient: &str) -> Result<Self, StorageError> {
+        if recipient.is_empty()
+            || recipient.len() > 128
+            || !recipient
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         {
             return Err(StorageError::new(StorageErrorKind::UnsafeLayout));
         }
-        Ok(())
+        let root = PrivateDir::open(root)?;
+        let directory = root.owned_child(recipient)?;
+        let lock = directory.lock(LOCK, Legacy::Refuse)?;
+        directory.remove_stale(TEMPORARY, Legacy::Refuse)?;
+        directory.existing(SNAPSHOT, Legacy::Refuse)?;
+        root.sync_now()?;
+        let mut store = Self {
+            directory,
+            _lock: lock,
+        };
+        store.directory.mark_sync_pending();
+        store.sync_pending()?;
+        Ok(store)
     }
 
-    fn existing_file(directory: &File, name: &CStr) -> Result<Option<File>, StorageError> {
-        match open_at(directory, name, libc::O_RDONLY, 0) {
-            Ok(file) => {
-                validate_file(&file.metadata().map_err(storage_io)?)?;
-                Ok(Some(file))
-            }
-            Err(error)
-                if error
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| source.kind() == io::ErrorKind::NotFound) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
+    pub(crate) fn read(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
+        self.directory.read(SNAPSHOT, Legacy::Refuse, max_bytes)
     }
 
-    fn unlink(directory: &File, name: &CStr) -> io::Result<()> {
-        // SAFETY: directory remains live and name is NUL terminated.
-        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.directory.sync_pending()?;
+        self.directory.existing(SNAPSHOT, Legacy::Refuse)?;
+        let temporary = self.directory.create_new(TEMPORARY)?;
+        self.directory.commit(temporary, TEMPORARY, SNAPSHOT, bytes)
+    }
+
+    pub(crate) fn sync_pending(&mut self) -> Result<(), StorageError> {
+        self.directory.sync_pending()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_at(&mut self, failure: Option<Failure>) {
+        self.directory.failure = failure;
     }
 }
 
@@ -452,10 +138,6 @@ mod tests {
         let root = TempDir::new().unwrap();
         let mut store = PrivateStore::open(root.path(), "recipient").unwrap();
         store.write(b"old").unwrap();
-        let probe_path = root.path().join("partial-probe");
-        let mut probe = fs::File::create(&probe_path).unwrap();
-        let old_path = root.path().join("probe-snapshot");
-        fs::write(&old_path, b"old").unwrap();
         let mut original = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -478,34 +160,10 @@ mod tests {
         // SAFETY: limited is a valid rlimit; the hard limit is unchanged.
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limited) }, 0);
 
-        let renamed = std::cell::Cell::new(false);
-        let synced = std::cell::Cell::new(false);
         let bytes = [b'n'; 512];
-        let result = crate::atomic_snapshot::replace(
-            &mut probe,
-            &bytes,
-            |error| error,
-            || {
-                renamed.set(true);
-                fs::rename(&probe_path, &old_path)
-            },
-            || {
-                synced.set(true);
-                fs::File::open(root.path())?.sync_all()
-            },
-        );
-        let Err(crate::atomic_snapshot::ReplaceError::BeforeCommit(error)) = result else {
-            panic!("expected partial regular-file write failure");
-        };
-        assert_eq!(error.raw_os_error(), Some(libc::EFBIG));
-        assert_eq!(fs::read(&probe_path).unwrap(), bytes[..256]);
-        assert!(!renamed.get());
-        assert!(!synced.get());
-        assert_eq!(fs::read(&old_path).unwrap(), b"old");
-
         let error = store.write(&bytes).unwrap_err();
         assert_eq!(error.kind, StorageErrorKind::BeforeCommit);
-        assert_eq!(error.source.unwrap().raw_os_error(), Some(libc::EFBIG));
+        assert_eq!(error.into_io().raw_os_error(), Some(libc::EFBIG));
         assert!(!root.path().join("recipient/snapshot.tmp").exists());
         assert_eq!(store.read(512).unwrap(), Some(b"old".to_vec()));
         drop(store);

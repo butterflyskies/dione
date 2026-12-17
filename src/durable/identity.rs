@@ -26,6 +26,12 @@ pub enum IdentityErrorKind {
     Endpoint,
 }
 
+/// A decimal the owner wrote: no sign, no leading zero.
+fn canonical_number(text: &str) -> Option<u64> {
+    let value = text.parse::<u64>().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
 /// Monotonic event identity; zero is a valid historical value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -51,18 +57,9 @@ impl fmt::Display for EventId {
 #[serde(transparent)]
 pub struct ConsumerId(String);
 impl ConsumerId {
-    /// Parses an external consumer argument with historical trim semantics.
+    /// Validates exact bytes without changing their spelling.
     pub fn parse(value: &str) -> Result<Self, IdentityError> {
-        Self::from_stored(value.trim())
-    }
-    /// Validates stored bytes without changing their spelling.
-    pub fn from_stored(value: &str) -> Result<Self, IdentityError> {
-        if value.is_empty()
-            || value.len() > 128
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if !crate::core::ascii_id(value, Some(128)) {
             return Err(IdentityError {
                 kind: IdentityErrorKind::Consumer,
             });
@@ -73,6 +70,10 @@ impl ConsumerId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// The generation of an identity generated as `{prefix}{generation}`.
+    pub(crate) fn generation(&self, prefix: &str) -> Option<u64> {
+        self.0.strip_prefix(prefix).and_then(canonical_number)
+    }
 }
 impl fmt::Display for ConsumerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -81,7 +82,7 @@ impl fmt::Display for ConsumerId {
 }
 impl<'de> Deserialize<'de> for ConsumerId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_stored(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 impl FromStr for ConsumerId {
@@ -96,12 +97,8 @@ impl FromStr for ConsumerId {
 #[serde(transparent)]
 pub struct DeliveryToken(String);
 impl DeliveryToken {
-    /// Parses an external acknowledgement argument with historical trim semantics.
-    pub fn parse(value: &str) -> Result<Self, IdentityError> {
-        Self::from_stored(value.trim())
-    }
     /// Accepts exact bounded opaque tokens, including internal whitespace and Unicode.
-    pub fn from_stored(value: &str) -> Result<Self, IdentityError> {
+    pub fn parse(value: &str) -> Result<Self, IdentityError> {
         if value.is_empty() || value.len() > 128 || value.trim() != value {
             return Err(IdentityError {
                 kind: IdentityErrorKind::Token,
@@ -116,6 +113,12 @@ impl DeliveryToken {
     pub(super) fn generated(event: EventId, generation: u64) -> Self {
         Self(format!("dione-{event}-{generation}"))
     }
+    /// The lease generation of a token generated as `dione-{event}-{generation}`.
+    pub(crate) fn generation(&self) -> Option<u64> {
+        let (event, generation) = self.0.strip_prefix("dione-")?.split_once('-')?;
+        canonical_number(event)?;
+        canonical_number(generation)
+    }
 }
 impl fmt::Display for DeliveryToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -124,7 +127,7 @@ impl fmt::Display for DeliveryToken {
 }
 impl<'de> Deserialize<'de> for DeliveryToken {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_stored(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 

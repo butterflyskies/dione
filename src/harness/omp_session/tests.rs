@@ -66,7 +66,7 @@ async fn lease(queue: &Inbox) -> DeliveryToken {
 async fn paused_admission(
     admission: OmpAdmission,
 ) -> (
-    JoinHandle<Result<AdmissionOutcome, OmpSessionError>>,
+    JoinHandle<Result<Admission, OmpSessionError>>,
     oneshot::Sender<()>,
 ) {
     let (controls, received) = oneshot::channel();
@@ -130,12 +130,12 @@ async fn duplicate_survives_disconnect_and_restart_without_admitting_fresh_event
     ready(&control, "saved-one").await;
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     control.disconnect(None).await.unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Duplicate
+        Admission::Duplicate
     ));
     assert!(matches!(
         admission.enqueue(event("two")).await.unwrap_err().kind,
@@ -150,7 +150,7 @@ async fn duplicate_survives_disconnect_and_restart_without_admitting_fresh_event
     );
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Duplicate
+        Admission::Duplicate
     ));
     assert!(matches!(
         admission.enqueue(event("two")).await.unwrap_err().kind,
@@ -180,7 +180,7 @@ async fn continuously_ready_commands_do_not_starve_delivery_or_shutdown() {
     release.send(()).unwrap();
     assert!(matches!(
         admitting.await.unwrap().unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     timeout(Duration::from_secs(5), async {
         while handled.load(Ordering::Relaxed) <= COMMAND_CAPACITY {
@@ -266,7 +266,7 @@ async fn cancelled_bind_publishes_authoritative_state_before_following_admission
     release.send(()).unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     assert_eq!(
         queue.test_snapshot().await.entries[0]
@@ -339,7 +339,7 @@ async fn another_session_cannot_receive_old_backlog_but_global_duplicate_is_reta
         .unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Duplicate
+        Admission::Duplicate
     ));
     let before = queue.test_snapshot().await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -397,7 +397,7 @@ async fn uncertain_rebind_revokes_admission_until_explicit_rebind() {
         .unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     running.shutdown().await.unwrap();
 }
@@ -458,7 +458,7 @@ async fn pump_uncertainty_makes_later_rebind_report_prior_sync() {
         "pump uncertainty must revoke fresh admission: {error:?}"
     );
     recovery.unwrap();
-    assert!(matches!(accepted.unwrap(), AdmissionOutcome::Committed));
+    assert!(matches!(accepted.unwrap(), Admission::Committed));
 }
 
 #[tokio::test]
@@ -480,7 +480,7 @@ async fn shutdown_drains_accepted_admission_before_releasing_lock() {
     release.send(()).unwrap();
     assert!(matches!(
         request.await.unwrap().unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     shutdown.await.unwrap().unwrap();
     assert_eq!(queue.test_snapshot().await.entries.len(), 1);
@@ -515,7 +515,7 @@ async fn lost_durable_bind_response_revokes_binding_and_explicit_bind_recovers()
         .unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     running.shutdown().await.unwrap();
 }
@@ -541,7 +541,7 @@ async fn failed_precommit_rebind_keeps_previous_session_binding() {
     queue.test_set_persist_failure(None).await;
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     assert_eq!(
         queue.test_snapshot().await.entries[0]
@@ -577,7 +577,7 @@ async fn expired_lease_is_rejected_and_resident_renews_after_long_idle() {
     assert_eq!(queue.test_snapshot().await.entries.len(), 1);
     assert!(matches!(
         admission.enqueue(event("two")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     running.shutdown().await.unwrap();
 }
@@ -688,7 +688,7 @@ async fn fenced_recovery_survives_actual_renewal_uncertainty_and_retries_its_rec
     );
     assert!(matches!(
         admission.enqueue(event("recovered")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     let token = lease(&queue).await;
     assert!(matches!(
@@ -926,9 +926,25 @@ fn entry(event: InboxEvent) -> crate::durable::state::Entry<InboxEvent, Provider
 
 #[test]
 fn every_platform_event_persists_and_renders_its_pinned_omp_frame() {
-    for platform in ["slack", "slack-dm", "teams"] {
+    for (source, platform) in [
+        ("slack", "slack"),
+        ("slack-dm", "slack-dm"),
+        ("teams", "teams"),
+        ("periapsis", "periapsis-heard"),
+        ("periapsis-played", "periapsis-played"),
+        ("periapsis-interrupted", "periapsis-interrupted"),
+        ("periapsis-played-timed-out", "periapsis-played-timed-out"),
+        (
+            "periapsis-played-timed-out-empty-notice",
+            "periapsis-played-timed-out-empty-notice",
+        ),
+        (
+            "periapsis-interrupted-timed-out",
+            "periapsis-interrupted-timed-out",
+        ),
+    ] {
         let event: InboxEvent =
-            serde_json::from_value(fixture(&format!("{platform}-event.json"))).unwrap();
+            serde_json::from_value(fixture(&format!("{source}-event.json"))).unwrap();
         let mut snapshot = crate::durable::QueueSnapshot::default();
         snapshot.entries.push_back(entry(event.clone()));
         let bytes = OmpCodec::new().encode(&snapshot).unwrap();
@@ -936,7 +952,7 @@ fn every_platform_event_persists_and_renders_its_pinned_omp_frame() {
         assert_eq!(stored["version"], 2);
         assert_eq!(
             stored["entries"][0]["event"],
-            fixture(&format!("{platform}-event.json"))
+            fixture(&format!("{source}-event.json"))
         );
         let restored = OmpCodec::new().decode(&bytes).unwrap();
         assert_eq!(restored.entries[0].payload, event);
@@ -1080,28 +1096,6 @@ async fn every_omp_admission_result_keeps_its_kind_and_cause() {
     let io = || std::io::Error::other("cause");
     let queue = |kind| -> OmpSessionError { QueueError::new("admit", kind).into() };
 
-    assert!(matches!(
-        admission(Ok(AdmissionOutcome::Committed)),
-        Ok(Admission::Committed)
-    ));
-    assert!(matches!(
-        admission(Ok(AdmissionOutcome::Duplicate)),
-        Ok(Admission::Duplicate)
-    ));
-    let Ok(Admission::CommittedDurabilityUncertain(cause)) =
-        admission(Ok(AdmissionOutcome::CommittedDurabilityUncertain(
-            QueueError::new("admit", QueueErrorKind::DurabilityUncertain(io())),
-        )))
-    else {
-        panic!("a visible commit stays a commit")
-    };
-    assert!(cause.downcast_ref::<QueueError>().is_some());
-    let Ok(Admission::CompletionUnknown(cause)) =
-        admission(Ok(AdmissionOutcome::CompletionUnknown(joined().await)))
-    else {
-        panic!("an owned completion that was lost stays unknown")
-    };
-    assert!(cause.downcast_ref::<tokio::task::JoinError>().is_some());
     let Ok(Admission::CompletionUnknown(cause)) =
         admission(Err(OmpSessionErrorKind::CompletionUnknown(lost).into()))
     else {

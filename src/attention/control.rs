@@ -143,9 +143,10 @@ async fn validate_artifact(
             // Rollback must also validate the held-out sources supporting its earlier promotion.
             for record in store.list_records(&recipient) {
                 if record.sources.iter().any(|source| {
-                    artifact.promotion_sources.iter().any(|member| {
-                        member.key == source.key && member.content_hash == source.content_hash
-                    })
+                    artifact
+                        .promotion_sources
+                        .iter()
+                        .any(|member| member.version_key() == source.version_key())
                 }) {
                     ids.push(record.id.clone());
                 }
@@ -174,7 +175,8 @@ where
     }
     runtime
         .with_store(move |store| {
-            // The disk writer, not its cancellable async waiter, owns this permit.
+            // Once the store lane accepts this transaction, the disk writer,
+            // not its cancellable async waiter, owns this permit.
             let _publication = publication;
             operation(store)
         })
@@ -277,14 +279,14 @@ pub async fn execute(
                 .ok_or_else(|| "attention source unavailable".to_owned())?;
             let feedback = Feedback {
                 record_id,
-                annotator: recipient.clone(),
+                annotator: recipient,
                 label,
                 assessed_at_ms: now_ms(),
                 source_versions: record.sources,
             };
             control_write(&runtime, initial.generation(), move |store| {
                 store
-                    .label(&recipient, feedback)
+                    .label(feedback)
                     .map(|_| json!({"recorded": true}))
                     .map_err(|error| error.to_string())
             })
@@ -329,14 +331,7 @@ pub async fn execute(
             control_write(&runtime, initial.generation(), move |store| {
                 encoded(
                     store
-                        .fit(
-                            &recipient,
-                            &recipient,
-                            &record_ids,
-                            compatibility,
-                            options,
-                            now_ms(),
-                        )
+                        .fit(&recipient, &record_ids, compatibility, options, now_ms())
                         .map_err(|error| error.to_string())?,
                 )
             })
@@ -349,7 +344,7 @@ pub async fn execute(
             control_write(&runtime, initial.generation(), move |store| {
                 encoded(
                     store
-                        .open_evaluation(&recipient, &recipient, plan)
+                        .open_evaluation(&recipient, plan)
                         .map_err(|error| error.to_string())?,
                 )
             })
@@ -363,7 +358,7 @@ pub async fn execute(
             control_write(&runtime, initial.generation(), move |store| {
                 encoded(
                     store
-                        .evaluate(&recipient, &recipient, &evaluation_id, &digest, now_ms())
+                        .evaluate(&recipient, &evaluation_id, &digest, now_ms())
                         .map_err(|error| error.to_string())?,
                 )
             })
@@ -379,7 +374,6 @@ pub async fn execute(
                 encoded(
                     store
                         .promote(
-                            &recipient,
                             &recipient,
                             &digest,
                             &evaluation_id,
@@ -397,7 +391,7 @@ pub async fn execute(
             control_write(&runtime, initial.generation(), move |store| {
                 encoded(
                     store
-                        .rollback(&recipient, &recipient, &digest, &compatibility, now_ms())
+                        .rollback(&recipient, &digest, &compatibility, now_ms())
                         .map_err(|error| error.to_string())?,
                 )
             })

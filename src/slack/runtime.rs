@@ -13,8 +13,10 @@ use crate::{
     config::LoadedConfig,
     delivery::{Admission, Inbox},
     discord::chunk_preserving_fences,
+    no_rly::delivery::PostedMessages,
     queue::{AccessQueue, AccessRequest, AccessRequester},
     rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
+    recent_map::RecentMap,
 };
 use camino::Utf8Path;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -50,15 +52,18 @@ const NAME_TTL: Duration = Duration::from_secs(60 * 60);
 /// The longest a display-name lookup may delay an acknowledgement.
 const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// An empty sender-name cache: no count cap, [`NAME_TTL`] per answer.
+fn name_cache() -> std::sync::Mutex<RecentMap<SlackUserId, Option<String>>> {
+    std::sync::Mutex::new(RecentMap::new(None, Some(NAME_TTL)))
+}
+
 /// What Slack recorded for a sent reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackReplyReceipt {
     pub(crate) channel_id: super::SlackChannelId,
     pub(crate) thread_ts: SlackTs,
-    /// The first chunk's timestamp.
-    pub(crate) message_ts: SlackTs,
     /// Every posted chunk's timestamp, in order, the first included.
-    pub(crate) chunk_ts: Vec<SlackTs>,
+    pub(crate) chunk_ts: PostedMessages<SlackTs>,
     /// Set when a later chunk failed after earlier ones posted.
     pub(crate) unsent: Option<SlackUnsent>,
 }
@@ -104,12 +109,17 @@ impl PartialEq for SlackPartialFailure {
 impl Eq for SlackPartialFailure {}
 
 impl SlackReplyReceipt {
+    /// The first chunk's timestamp.
+    pub(crate) fn message_ts(&self) -> SlackTs {
+        self.chunk_ts.first()
+    }
+
     /// The fields `slack_reply`, `no_rly` and `rephrase` report for a send.
     pub(crate) fn to_json(&self) -> Value {
         let mut value = json!({
             "channel_id": self.channel_id,
             "thread_ts": self.thread_ts,
-            "message_ts": self.message_ts,
+            "message_ts": self.message_ts(),
         });
         if self.chunk_ts.len() > 1 || self.unsent.is_some() {
             value["chunk_ts"] = json!(self.chunk_ts);
@@ -132,14 +142,26 @@ pub struct SlackBridge {
     key: SlackReplyKey,
     inbox: Inbox,
     rate_limiter: std::sync::Mutex<RateLimiter>,
-    names: std::sync::Mutex<HashMap<SlackUserId, (Instant, Option<String>)>>,
+    /// `users.info` answers, failed lookups included, reused for [`NAME_TTL`].
+    names: std::sync::Mutex<RecentMap<SlackUserId, Option<String>>>,
     /// Each conversation's open coalescing window: when its held events
     /// reach the host.
-    windows: std::sync::Mutex<HashMap<(super::SlackChannelId, SlackTs), DateTime<Utc>>>,
+    windows: std::sync::Mutex<HashMap<WindowKey, DateTime<Utc>>>,
     threads: Arc<SlackThreads>,
     /// The access-request queue Discord shares.
     access: Arc<tokio::sync::Mutex<AccessQueue>>,
     sends: TaskTracker,
+}
+
+/// A delivery-delay window's conversation: a channel, and a thread root in it
+/// unless the channel is a DM.
+type WindowKey = (super::SlackChannelId, Option<SlackTs>);
+
+/// The conversation whose delivery-delay window holds `message`: a whole DM, else one thread.
+fn window_key(message: &SlackMessage) -> WindowKey {
+    let thread =
+        (message.surface != super::SlackSurface::DirectMessage).then(|| message.thread_ts.clone());
+    (message.channel_id.clone(), thread)
 }
 
 impl SlackBridge {
@@ -175,7 +197,7 @@ impl SlackBridge {
             key,
             inbox,
             rate_limiter,
-            names: std::sync::Mutex::default(),
+            names: name_cache(),
             windows: std::sync::Mutex::default(),
             threads: Arc::new(threads),
             access,
@@ -240,9 +262,9 @@ impl SlackBridge {
             );
             return true;
         }
-        if message.sender_name.is_none() {
-            message.sender_name = self.display_name(&message.user_id).await;
-        }
+        message.sender_name = self
+            .sender_name(&message.user_id, message.sender_name.take())
+            .await;
         let reply_handle = match self
             .key
             .seal(message.destination(), chrono::Utc::now() + REPLY_HANDLE_TTL)
@@ -301,17 +323,13 @@ impl SlackBridge {
             .rate_limiter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if limiter.config_ref() != config.rate_limit_runtime() {
-            limiter.update_config(config.rate_limit_runtime().clone());
-        }
-        let now = Instant::now();
-        let decision = limiter.check_message(
+        let decision = limiter.admit_post(
+            config.rate_limit_runtime(),
             &ParticipantId::new(message.user_id.as_str()),
             &ChannelRef::new(message.channel_id.as_str()),
             &[],
-            now,
+            Instant::now(),
         );
-        limiter.prune_idle(now);
         match decision {
             RateLimitDecision::Allowed { .. } => None,
             RateLimitDecision::Denied { retry_after, .. } => Some(retry_after),
@@ -336,48 +354,40 @@ impl SlackBridge {
         else {
             return;
         };
-        let name = match message
+        let shown = message
             .user_profile
             .as_ref()
-            .and_then(|profile| profile.shown_name())
-        {
-            Some(name) => Some(name),
-            None => self.display_name(&user).await,
-        }
-        .unwrap_or_else(|| user.as_str().to_owned());
-        let text = message.text.clone().unwrap_or_default();
+            .and_then(|profile| profile.shown_name());
+        let name = self
+            .sender_name(&user, shown)
+            .await
+            .unwrap_or_else(|| user.as_str().to_owned());
         let request = AccessRequest {
             user_id: AccessRequester::Slack(user.clone()),
-            username: name.clone(),
-            message_preview: text.clone(),
+            username: name,
+            message_preview: message.text.clone().unwrap_or_default(),
             timestamp: Utc::now(),
         };
-        let notify = {
+        let notice = {
             let mut queue = self.access.lock().await;
-            let added = queue.enqueue(request, config.access_requests.max_pending);
-            let due = added
-                && queue.should_notify_admin(Duration::from_secs(
-                    config.access_requests.notify_cooldown_seconds,
-                ));
-            if due {
-                queue.mark_notified();
-            }
-            due
+            queue
+                .request(
+                    request,
+                    config.access_requests.max_pending,
+                    Duration::from_secs(config.access_requests.notify_cooldown_seconds),
+                )
+                .map(|request| request.admin_notice("*"))
         };
-        tracing::info!(user_id = %user, notify, "Slack DM from an unknown sender queued for access");
-        if !notify {
+        tracing::info!(user_id = %user, notify = notice.is_some(), "Slack DM from an unknown sender queued for access");
+        let Some(notice) = notice else {
             return;
-        }
-        let preview: String = text.chars().take(100).collect();
-        let notice = format!(
-            "*Access request* from `{name}` (<@{user}>)\nPreview: {preview}\nUse the `list_access_requests` MCP tool to review and approve/deny."
-        );
+        };
         for admin in admins {
             let admin = admin.clone();
             let api = self.api.clone();
             let notice = notice.clone();
             self.sends.spawn(async move {
-                if let Err(error) = api.post_direct(&admin, &notice).await {
+                if let Err(error) = api.post_message(admin.as_str(), None, &notice).await {
                     tracing::warn!(%error, admin = %admin, "failed to send a Slack access-request notice");
                 }
             });
@@ -405,13 +415,22 @@ impl SlackBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         windows.retain(|_, closes| *closes > now);
-        let conversation = (message.channel_id.clone(), message.thread_ts.clone());
+        let conversation = window_key(message);
         if let Some(closes) = windows.get(&conversation) {
             return Some(*closes);
         }
         let closes = now.checked_add_signed(delay)?;
         windows.insert(conversation, closes);
         Some(closes)
+    }
+
+    /// The name to show for `user`: the one the event carried, else the
+    /// cached lookup.
+    async fn sender_name(&self, user: &SlackUserId, shown: Option<String>) -> Option<String> {
+        match shown {
+            Some(name) => Some(name),
+            None => self.display_name(user).await,
+        }
     }
 
     /// The sender's display name from `users.info`, cached for an hour. A
@@ -421,9 +440,8 @@ impl SlackBridge {
             .names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(user)
-            .filter(|(at, _)| at.elapsed() < NAME_TTL)
-            .map(|(_, name)| name.clone());
+            .get(user, Instant::now())
+            .cloned();
         if let Some(name) = cached {
             return name;
         }
@@ -441,7 +459,7 @@ impl SlackBridge {
         self.names
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(user.clone(), (Instant::now(), name.clone()));
+            .insert(user.clone(), name.clone(), Instant::now());
         name
     }
 
@@ -492,7 +510,7 @@ impl SlackBridge {
         .into_iter()
         .map(|chunk| chunk.rendered)
         .collect();
-        self.post_chunks(destination, Vec::new(), chunks).await
+        self.post_chunks(destination, None, chunks).await
     }
 
     /// Finishes a reply that posted only `posted`: posts `chunks`, the rendered
@@ -502,14 +520,11 @@ impl SlackBridge {
     pub(crate) async fn resume_reply(
         &self,
         handle: &SlackReplyHandle,
-        posted: Vec<SlackTs>,
+        posted: PostedMessages<SlackTs>,
         chunks: Vec<String>,
     ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
-        if chunks.iter().all(|chunk| chunk.trim().is_empty()) {
-            return Err(SlackRuntimeErrorKind::EmptyReply.into());
-        }
-        let destination = self.authorize(handle)?;
-        self.post_chunks(destination, posted, chunks).await
+        let destination = self.check_reply(handle, &chunks.concat())?;
+        self.post_chunks(destination, Some(posted), chunks).await
     }
 
     /// Posts `chunks` in order after the `posted` ones. Nothing posted yet
@@ -518,45 +533,51 @@ impl SlackBridge {
     async fn post_chunks(
         &self,
         destination: SlackDestination,
-        posted: Vec<SlackTs>,
-        chunks: Vec<String>,
+        posted: Option<PostedMessages<SlackTs>>,
+        mut chunks: Vec<String>,
     ) -> Result<SlackReplyReceipt, SlackRuntimeError> {
         let api = self.api.clone();
         let threads = self.threads.clone();
         let task = self.sends.spawn(async move {
-            let mut chunk_ts = posted;
-            for (index, chunk) in chunks.iter().enumerate() {
-                match api.post_message(&destination, chunk).await {
-                    Ok(ts) => {
-                        if chunk_ts.is_empty() {
-                            remember_thread(&threads, &destination).await;
-                        }
-                        chunk_ts.push(ts);
+            let (channel, thread_ts) = (
+                destination.channel_id.as_str(),
+                Some(&destination.thread_ts),
+            );
+            let mut chunk_ts = match posted {
+                Some(posted) => posted,
+                None => {
+                    if chunks.is_empty() {
+                        return Err(SlackRuntimeError::from(SlackRuntimeErrorKind::EmptyReply));
                     }
-                    Err(error) if chunk_ts.is_empty() => return Err(error.into()),
+                    let first = chunks.remove(0);
+                    let ts = match api.post_message(channel, thread_ts, &first).await {
+                        Ok(ts) => ts,
+                        Err(error) => return Err(SlackRuntimeError::from(error)),
+                    };
+                    remember_thread(&threads, &destination).await;
+                    PostedMessages::new(ts, Vec::new())
+                }
+            };
+            let mut unsent = None;
+            for (index, chunk) in chunks.iter().enumerate() {
+                match api.post_message(channel, thread_ts, chunk).await {
+                    Ok(ts) => chunk_ts.push(ts),
                     Err(error) => {
-                        let unsent = SlackUnsent {
+                        unsent = Some(SlackUnsent {
                             failure: SlackPartialFailure {
                                 error: Arc::new(error),
                             },
                             remaining: chunks[index..].to_vec(),
-                        };
-                        return Ok(SlackReplyReceipt {
-                            channel_id: destination.channel_id,
-                            thread_ts: destination.thread_ts,
-                            message_ts: chunk_ts[0].clone(),
-                            chunk_ts,
-                            unsent: Some(unsent),
                         });
+                        break;
                     }
                 }
             }
             Ok(SlackReplyReceipt {
                 channel_id: destination.channel_id,
                 thread_ts: destination.thread_ts,
-                message_ts: chunk_ts[0].clone(),
                 chunk_ts,
-                unsent: None,
+                unsent,
             })
         });
         task.await

@@ -290,7 +290,7 @@ async fn replies_post_to_the_sealed_thread_and_recheck_policy() {
 
     let handle = reply_handle(&event);
     let receipt = bridge_a.reply(&handle, "on it").await.unwrap();
-    assert_eq!(receipt.message_ts.as_str(), "1700000099.000900");
+    assert_eq!(receipt.message_ts().as_str(), "1700000099.000900");
     assert_eq!(receipt.thread_ts.as_str(), "1600000000.000001");
     assert_eq!(
         slack.posts(),
@@ -354,7 +354,7 @@ async fn plaintext_socket_urls_are_refused_in_production_mode() {
             team_id: "T1".parse().unwrap(),
             bot_user_id: "UBOT".parse().unwrap(),
         },
-        names: std::sync::Mutex::default(),
+        names: name_cache(),
         windows: std::sync::Mutex::default(),
         access: crate::slack::test_support::access_queue(state(&temp)),
         threads: Arc::new(
@@ -673,6 +673,25 @@ async fn a_long_reply_posts_in_chunks_and_reports_what_did_not_post() {
 }
 
 #[tokio::test]
+async fn a_resume_of_only_blank_chunks_is_refused_and_posts_nothing() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let (bridge, handle) = replying_bridge(&slack, state(&temp), "").await;
+    for chunks in [vec![" ".to_owned(), "\n\t".to_owned()], Vec::new()] {
+        let posted = PostedMessages::new("1700000099.000900".parse().unwrap(), Vec::new());
+        assert!(matches!(
+            bridge
+                .resume_reply(&handle, posted, chunks)
+                .await
+                .unwrap_err()
+                .kind,
+            SlackRuntimeErrorKind::EmptyReply
+        ));
+    }
+    assert!(slack.posts().is_empty());
+}
+
+#[tokio::test]
 async fn a_rate_limited_reply_waits_for_retry_after_and_posts_once() {
     let slack = FakeSlack::start().await;
     let temp = tempfile::TempDir::new().unwrap();
@@ -894,6 +913,102 @@ delivery_delay_ms = 0",
     assert_eq!(holds[3], None, "the channel override of 0 delivers at once");
 }
 
+/// A posted message in `channel`, `ts` its own timestamp and `thread` its root.
+fn posted(
+    surface: crate::slack::SlackSurface,
+    channel: &str,
+    ts: &str,
+    thread: &str,
+) -> SlackMessage {
+    SlackMessage {
+        team_id: "T1".parse().unwrap(),
+        channel_id: channel.parse().unwrap(),
+        user_id: "UALLOWED".parse().unwrap(),
+        bot_id: None,
+        external: false,
+        surface,
+        message_ts: ts.parse().unwrap(),
+        thread_ts: thread.parse().unwrap(),
+        revision: SlackRevision::Posted,
+        event_ts: Some(ts.parse().unwrap()),
+        text: "hello".into(),
+        is_admin: false,
+        sender_name: None,
+    }
+}
+
+#[test]
+fn a_dm_channel_is_one_delivery_window_and_a_channel_thread_is_another() {
+    use crate::slack::SlackSurface::{DirectMessage, Mention};
+    let dm = |ts: &str, thread: &str| window_key(&posted(DirectMessage, "D1", ts, thread));
+    let first = dm("1700000001.000100", "1700000001.000100");
+    assert_eq!(
+        dm("1700000002.000100", "1700000002.000100"),
+        first,
+        "top-level DMs share one window"
+    );
+    assert_eq!(
+        dm("1700000003.000100", "1700000001.000100"),
+        first,
+        "a threaded DM reply shares the DM's window"
+    );
+    let channel = |ts: &str, thread: &str| window_key(&posted(Mention, "C1", ts, thread));
+    assert_ne!(
+        channel("1700000001.000100", "1700000001.000100"),
+        channel("1700000002.000100", "1700000002.000100"),
+        "each top-level channel message starts its own thread"
+    );
+    assert_eq!(
+        channel("1700000003.000100", "1600000000.000001"),
+        channel("1700000004.000100", "1600000000.000001"),
+        "replies in one channel thread share its window"
+    );
+}
+
+#[tokio::test]
+async fn delivery_delay_holds_a_dms_top_level_messages_in_one_window() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let config: crate::config::Config = toml::from_str(
+        "[delivery]
+delivery_delay_ms = 60000
+[slack]
+allowed_users = ['UALLOWED']
+direct_message_users = ['UALLOWED']",
+    )
+    .unwrap();
+    let policy = config.slack.policy().unwrap();
+    let (events, mut received) = mpsc::unbounded_channel();
+    let holds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inbox = Inbox::new(RecordingSink {
+        events,
+        outcome: committed,
+        holds: holds.clone(),
+    });
+    let bridge = SlackBridge::connect(
+        slack.api(),
+        SlackPolicySource::fixed_with(policy, config),
+        state(&temp),
+        inbox,
+        crate::slack::test_support::access_queue(state(&temp)),
+    )
+    .await
+    .unwrap();
+    for ts in ["1700000001.000100", "1700000002.000100"] {
+        let mut dm = direct("UALLOWED");
+        dm["ts"] = json!(ts);
+        let event = json!({"type":"event_callback","team_id":"T1","event":dm});
+        assert!(bridge.admit(event, false).await);
+        received.try_recv().unwrap();
+    }
+    let holds = holds.lock().unwrap().clone();
+    assert!(holds[0].is_some(), "a delayed DM holds its events");
+    assert_eq!(
+        holds[1], holds[0],
+        "a DM's top-level messages share one window"
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
     let slack = FakeSlack::start().await;
@@ -947,4 +1062,34 @@ async fn an_unknown_dm_sender_is_queued_and_the_slack_admins_are_told_once() {
             .is_empty()
     );
     assert_eq!(slack.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_non_ascii_slack_dm_is_stored_and_announced_at_100_characters() {
+    let slack = FakeSlack::start().await;
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut queueing = policy();
+    queueing.admins = ["UADMIN".parse().unwrap()].into();
+    let (bridge, _events) = bridge(&slack, state(&temp), queueing, committed).await;
+    let text = "ж".repeat(150);
+    let dm = json!({"type":"event_callback","team_id":"T1","event":{
+        "type":"message","channel_type":"im","user":"USTRANGER","text":text,
+        "ts":"1700000001.000200","channel":"D1"}});
+    assert!(bridge.admit(dm, false).await);
+    bridge.drain_replies().await;
+
+    let cut = "ж".repeat(100);
+    let stored: Vec<_> = crate::queue::AccessQueue::load(state(&temp))
+        .list()
+        .iter()
+        .map(|request| request.message_preview.clone())
+        .collect();
+    assert_eq!(stored, std::slice::from_ref(&cut));
+    assert_eq!(
+        slack.posts(),
+        [(
+            "Bearer xoxb-test".to_owned(),
+            json!({"channel": "UADMIN", "text": format!("*Access request* from `USTRANGER` (<@USTRANGER>)\nPreview: {cut}\nUse the `list_access_requests` MCP tool to review and approve/deny.")})
+        )]
+    );
 }

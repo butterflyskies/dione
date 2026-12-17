@@ -1,24 +1,20 @@
 //! Legacy payload validation and projection over one shared durable owner.
 use super::{
-    AttentionInvalidation, AttentionInvalidationResult, CodexQueueError, CodexThreadId, ConsumerId,
-    ConsumerRegistrationResult, DeliveryToken, HandoffResult, LeasedEvent, LegacyDiscordScope,
-    LiveQueueError, LiveQueueErrorKind, MAX_ATTENTION_DEFER, MAX_CONSUMER_TTL, MAX_LEASE, MAX_WAIT,
-    MIN_ATTENTION_DEFER, QueueStatus,
-    queue_codec::{LegacyPayload, LegacyQueueCodec, LegacyReplayIdentity},
+    AttentionInvalidation, AttentionInvalidationResult, CodexQueueError, CodexQueueErrorKind,
+    CodexThreadId, ConsumerId, ConsumerRegistrationResult, DeliveryToken, HandoffResult,
+    LeasedEvent, LegacyDiscordScope, QueueStatus,
+    queue_codec::{CONSUMER_PREFIX, LegacyPayload, LegacyQueueCodec, LegacyReplayIdentity},
 };
 use crate::{
     delivery::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
-    durable::{
-        self, AdmissionOutcome, DurableQueue, EndpointId, QueueErrorKind, QueueOptions,
-        ResidentHandle,
-    },
+    durable::{self, DurableQueue, EndpointId, QueueErrorKind, QueueOptions, ResidentHandle},
 };
 use camino::Utf8Path;
 use chrono::TimeDelta;
 use futures_util::future::BoxFuture;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -38,19 +34,11 @@ pub(crate) struct CodexResidentHandle {
 pub(crate) struct CodexBindingController {
     inner: durable::BindingController<LegacyPayload, LegacyReplayIdentity>,
 }
-/// Admission facts remain distinct from known rejection and lost completion.
-#[derive(Debug)]
-pub(crate) enum LiveAdmissionOutcome {
-    Committed,
-    CommittedDurabilityUncertain(CodexQueueError),
-    Duplicate,
-    CompletionUnknown(tokio::task::JoinError),
-}
 fn options() -> QueueOptions<LegacyReplayIdentity> {
     QueueOptions {
         file_name: "codex-inbox.json",
         lock_name: "codex-inbox.lock",
-        consumer_prefix: "codex-consumer-",
+        consumer_prefix: CONSUMER_PREFIX,
         resident_label: "dione-live-app-server",
         replay_class: LegacyReplayIdentity::class,
         rolling_limit: 10_000,
@@ -108,17 +96,12 @@ impl CodexEventQueue {
     /// Persists public work; false is a known duplicate, while an error may retain a commit.
     pub async fn enqueue(&self, value: Value) -> Result<bool, CodexQueueError> {
         let scope = self.scope.clone();
+        let replay_key = LegacyReplayIdentity::from_payload(&value);
         self.inner
-            .enqueue_with::<CodexQueueError>(move || {
-                let replay_key = LegacyReplayIdentity::from_payload(&value);
+            .enqueue_with::<CodexQueueError>(replay_key, None, move || {
                 let payload = LegacyPayload::new(value, &scope)?;
                 let deferrable = payload.attention().is_some();
-                Ok(durable::Admission {
-                    payload,
-                    replay_key,
-                    deferrable,
-                    deliver_after: None,
-                })
+                Ok((payload, deferrable))
             })
             .await
     }
@@ -127,7 +110,7 @@ impl CodexEventQueue {
         &self,
         value: Value,
         key: ProviderEventKey,
-    ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
+    ) -> Result<Admission, CodexQueueError> {
         self.enqueue_live_after(value, key, None).await
     }
     /// Like [`Self::enqueue_live`], holding the event from the thread until
@@ -137,11 +120,10 @@ impl CodexEventQueue {
         value: Value,
         key: ProviderEventKey,
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<LiveAdmissionOutcome, LiveQueueError> {
+    ) -> Result<Admission, CodexQueueError> {
         let scope = self.scope.clone();
-        match self
-            .inner
-            .enqueue_resident_with::<LiveQueueError>(
+        self.inner
+            .enqueue_resident_with::<CodexQueueError>(
                 Some(LegacyReplayIdentity::Provider(key)),
                 deliver_after,
                 move || {
@@ -151,17 +133,6 @@ impl CodexEventQueue {
                 },
             )
             .await
-        {
-            Ok(AdmissionOutcome::Committed) => Ok(LiveAdmissionOutcome::Committed),
-            Ok(AdmissionOutcome::Duplicate) => Ok(LiveAdmissionOutcome::Duplicate),
-            Ok(AdmissionOutcome::CommittedDurabilityUncertain(error)) => Ok(
-                LiveAdmissionOutcome::CommittedDurabilityUncertain(error.into()),
-            ),
-            Ok(AdmissionOutcome::CompletionUnknown(error)) => {
-                Ok(LiveAdmissionOutcome::CompletionUnknown(error))
-            }
-            Err(error) => Err(error),
-        }
     }
     /// Leases only work available to this public pull registration.
     pub async fn next_event(
@@ -171,7 +142,7 @@ impl CodexEventQueue {
         lease: Duration,
     ) -> Result<Option<LeasedEvent>, CodexQueueError> {
         self.inner
-            .next_event(consumer, wait.min(MAX_WAIT), lease.min(MAX_LEASE))
+            .next_event(consumer, wait, lease)
             .await
             .map(|event| event.map(leased))
             .map_err(Into::into)
@@ -197,7 +168,7 @@ impl CodexEventQueue {
         claim: bool,
     ) -> Result<ConsumerRegistrationResult, CodexQueueError> {
         self.inner
-            .register_consumer(label, ttl.min(MAX_CONSUMER_TTL), primary, claim)
+            .register_consumer(label, ttl, primary, claim)
             .await
             .map_err(Into::into)
     }
@@ -349,11 +320,7 @@ impl CodexResidentHandle {
         lease: Duration,
     ) -> Result<Option<LeasedEvent>, CodexQueueError> {
         self.inner
-            .next_event(
-                &endpoint(thread.clone())?,
-                wait.min(MAX_WAIT),
-                lease.min(MAX_LEASE),
-            )
+            .next_event(&endpoint(thread.clone())?, wait, lease)
             .await
             .map(|event| event.map(leased))
             .map_err(Into::into)
@@ -367,7 +334,7 @@ impl CodexResidentHandle {
         delay: Duration,
     ) -> Result<(), CodexQueueError> {
         self.inner
-            .defer(token, delay.clamp(MIN_ATTENTION_DEFER, MAX_ATTENTION_DEFER))
+            .defer(token, delay)
             .await
             .map(|_| ())
             .map_err(Into::into)
@@ -416,11 +383,7 @@ impl ResidentInbox for CodexEventQueue {
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> BoxFuture<'_, Result<Admission, InboxError>> {
         Box::pin(async move {
-            let notification = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/claude/channel",
-                "params": { "content": event.content(), "meta": event.meta() },
-            });
+            let notification = crate::harness::frame::channel(event.content(), event.meta());
             admission(
                 self.enqueue_live_after(notification, event.key().clone(), deliver_after)
                     .await,
@@ -429,26 +392,16 @@ impl ResidentInbox for CodexEventQueue {
     }
 }
 
-/// Maps one Codex live admission onto the shared facts, keeping the cause.
-pub(super) fn admission(
-    result: Result<LiveAdmissionOutcome, LiveQueueError>,
-) -> Result<Admission, InboxError> {
-    match result {
-        Ok(LiveAdmissionOutcome::Committed) => Ok(Admission::Committed),
-        Ok(LiveAdmissionOutcome::Duplicate) => Ok(Admission::Duplicate),
-        Ok(LiveAdmissionOutcome::CommittedDurabilityUncertain(error)) => {
-            Ok(Admission::CommittedDurabilityUncertain(Box::new(error)))
-        }
-        Ok(LiveAdmissionOutcome::CompletionUnknown(error)) => {
-            Ok(Admission::CompletionUnknown(Box::new(error)))
-        }
-        Err(error) => {
-            let kind = match &error.kind {
-                LiveQueueErrorKind::ResidentUnavailable(_) => InboxErrorKind::Unavailable,
-                LiveQueueErrorKind::ReplayCapacity(_) => InboxErrorKind::ReplayCapacity,
-                LiveQueueErrorKind::Queue(_) => InboxErrorKind::Storage,
-            };
-            Err(InboxError::new(kind, error))
-        }
-    }
+/// Classifies one Codex live admission refusal, keeping the cause. A queue
+/// refusal takes the shared classification; an adapter refusal is storage.
+fn admission(result: Result<Admission, CodexQueueError>) -> Result<Admission, InboxError> {
+    result.map_err(|error| {
+        let kind = match &error.kind {
+            CodexQueueErrorKind::Durable(queue) => InboxErrorKind::from(&queue.kind),
+            CodexQueueErrorKind::LegacyAttention(_) | CodexQueueErrorKind::InvalidThreadId => {
+                InboxErrorKind::Storage
+            }
+        };
+        InboxError::new(kind, error)
+    })
 }

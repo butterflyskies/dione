@@ -69,6 +69,13 @@ the [resident inbox design](docs/design/resident-inbox.md). Slack reply handles
 are sealed with a state-directory key and carry their destination; see
 [Slack](docs/slack.md).
 
+Optional [Periapsis voice](src/periapsis/runtime.rs) serves one voice body's
+bridge over WebSocket. Each connection's task drives a pure
+[session machine](src/periapsis/session.rs) that owns the open turn in memory:
+a drop or restart ends it. Each `heard` becomes one resident inbox event with a
+single-use reply handle, which `periapsis_say` answers through the current
+connection's task.
+
 Optional Teams ingress uses the [OMP session owner](src/harness/omp_session.rs)
 with a durable inbox and private Unix controls. The
 [Teams extension bridge](extensions/oh-my-pi/teams.ts) binds an exact saved main
@@ -129,16 +136,15 @@ Webhook identity follows a separate path. The
 creator and resolves supported PluralKit identity before the
 [verified-action gate](src/discord/verified_action.rs) admits an action.
 Display names and webhook payload IDs alone are not user authority.
-[principal_policy.rs](src/principal_policy.rs) holds the typed principal policy.
 The [ingress ledger](src/ingress_ledger.rs) retains admitted lifecycle evidence
 for edits, deletes, reply context, and subsequent reads.
 
 Admitted events enter a Tokio channel with capacity 256. The notification task
 in [server.rs](src/mcp/server.rs) applies rate limits and optional attention
-evaluation, then buffers and coalesces ordinary delivery through
-[scheduling.rs](src/discord/scheduling.rs) and [delivery_buffer.rs](src/delivery_buffer.rs).
-[delivery.rs](src/discord/delivery.rs) constructs typed batches, and
-[presentation.rs](src/harness/presentation.rs) projects deliveries for each harness.
+evaluation, then converts each event once through [delivery.rs](src/discord/delivery.rs).
+Controls go to the harness at once. Ordinary events are buffered and coalesced per
+conversation in [delivery_buffer.rs](src/delivery_buffer.rs), and each flush becomes one
+typed batch. [presentation.rs](src/harness/presentation.rs) projects deliveries for each harness.
 The buffer is in memory;
 entering the gateway channel is not a durable inbox commit.
 
@@ -180,7 +186,7 @@ Its continuation hint measures raw Discord result groups before filtering.
 The [Discord search adapter](src/discord/search_wire.rs) preserves argument parsing and
 response formatting, including the separate argument and tool-result errors.
 
-[Discord access requests](src/discord/access.rs) own complete listing, approval,
+[Access requests](src/access.rs) for Discord and Slack own complete listing, approval,
 and denial operations. Private receipts reuse configuration durability to describe
 approval outcomes. Unknown durability retains the pending request for retry.
 Queue persistence remains best effort, so durable configuration does not prove
@@ -212,6 +218,8 @@ mode. Observe records findings without changing or stopping output. Separately,
 the [no_rly consent gate](src/no_rly/consent.rs) can hold rejected message text
 for an explicit release or rephrase. Its pending handles are in memory, while
 resolved outcomes go to the journal. These are different mechanisms.
+[no_rly/outbound.rs](src/no_rly/outbound.rs) is the platform-independent owner
+that Discord and Slack both hold, release, and write diary records through.
 
 [permissions.rs](src/permissions.rs) relays Claude Code permission requests to
 configured Discord admins. Permission button responses are separate from
@@ -285,9 +293,12 @@ describe the repository's code-change checks.
 [startup.rs](src/startup.rs) retains handles for Discord, MCP, Teams ingress,
 Slack Socket Mode, resident control, and mute expiry. The running harness
 session owns the Claude inbox pump, the Codex delivery worker, or the OMP
-session actor. Config watching, trace forwarding, coordination
-forwarding, and access-request pruning also run as background tasks.
-The trace channel is bounded by [tracing_channel.rs](src/tracing_channel.rs).
+session actor. Config watching, coordination forwarding, and access-request
+pruning also run as background tasks. Trace events go straight onto the bounded
+notification event bus ([tracing_channel.rs](src/tracing_channel.rs)) and are
+dropped when it is full. A platform ingress that fails (a Teams or Periapsis
+listener, Slack Socket Mode, or the Discord client) logs its error and leaves
+the other platforms running. A resident control server failure stops the process.
 
 SIGINT, SIGTERM, or internal cancellation starts shutdown. Startup cancels the
 shared token, aborts Discord and mute expiry, joins Teams ingress, Slack
@@ -295,7 +306,7 @@ Socket Mode, resident control, and MCP, then drains accepted Teams and Slack
 replies. The harness session then cancels and joins delivery, including the
 Claude inbox pump, before releasing its retained connection.
 These outer joins have no deadline. MCP separately gives its notification and consent sweep tasks
-500 milliseconds each. The notification task attempts a final buffer flush;
+one shared 500 millisecond window. The notification task attempts a final buffer flush;
 the consent sweeper resolves pending holds as expired.
 
 OMP stdin EOF shuts down the child even when a resident control socket exists.
@@ -303,6 +314,25 @@ Only Codex with resident control detaches stdio on EOF. Shutdown attempts all
 owned drains before returning the first join error. The main runtime then uses
 `shutdown_background` so an uncancellable stdin read does not hold process exit.
 MCP ignores its task timeout results.
+
+The exit status tells a supervisor why Dione stopped. A signal, or a clean
+stdin EOF that stops the process, exits 0. Any other cancellation came from a
+fail-stop path, so `run` returns `StoppedAfterFailure` after the drain and the
+process exits non-zero. Where stdin ending stops the process, a stdin read
+error counts as a failure. Codex with resident control detaches instead, so a
+read error there keeps the process running and its later stop decides the
+status. A clean EOF whose stdio readiness revoke fails is a failure in every
+mode, because the failed revoke cancels the process. The guarantee is "first
+request recorded": a signal counts only if `run`, handling it, sees the
+shutdown token still clear, so a SIGTERM still pending when a worker fails
+counts as the failure's.
+
+During the drain itself, two kinds of failure differ. A join or harness
+session error (a panicked ingress, resident control or MCP task, or a session
+that fails to shut down) propagates out of `run` and exits non-zero whatever
+the stop request was. A failure the drained tasks only log, such as MCP's final
+notification flush, leaves the status as the first request decided it.
+
 Several spawned task handles are not retained by startup. The final
 `dione stopped` log is therefore
 not proof that every task drained, every buffered event reached a consumer,

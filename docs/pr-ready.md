@@ -7,7 +7,7 @@ package from the latter. The application uses Unix APIs, so Windows Rust
 cannot run this gate.
 
 1. Fetch the current base with `git fetch origin develop`. For a release PR,
-   fetch `main` instead.
+   fetch both `main` and `develop`. Until `develop` exists use `origin/main`.
 2. Commit the proposed change. The gate rejects an uncommitted worktree so its
    result identifies one reproducible commit.
 3. Run `sh scripts/pr-ready.sh origin/develop`. For a release PR, run
@@ -37,8 +37,9 @@ The Forgejo `main` and `develop` branch rules must each require every PR job, th
 `lacuna-blinkers` is an official reviewer and may review and approve a PR.
 Require one approval from one of these teams, never from the PR author, and
 allow only `lacuna-blinkers` to merge. The author of a PR cannot review or
-approve it. Once others have reviewed and approved, any member of
-`lacuna-blinkers` may merge, including the author or the reviewer.
+approve it. Membership grants merge access, not blanket permission. The author
+or reviewer may perform the merge if a blinker, subject to the
+[owner approval rules](../CODING_STANDARDS.md#merging).
 Keep blocking on rejected reviews enabled. The six-lens receipt status checks
 the official approval body for a complete receipt, but Forgejo lets repository
 writers publish a status with the same context. The status alone cannot prove

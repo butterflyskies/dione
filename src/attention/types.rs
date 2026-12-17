@@ -179,6 +179,11 @@ impl SourceVersion {
     pub fn matches_text(&self, text: &str) -> bool {
         self.content_hash == content_hash(text)
     }
+
+    /// The exact-version identity: one message key at one content hash.
+    pub fn version_key(&self) -> (SourceKey, &str) {
+        (self.key, self.content_hash.as_str())
+    }
 }
 
 /// Hashes exact UTF-8 content bytes as lowercase SHA-256 hexadecimal.

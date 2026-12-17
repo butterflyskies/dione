@@ -11,12 +11,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PLATFORMS: [&str; 2] = ["src/slack", "src/teams"];
+const PLATFORMS: [&str; 3] = ["src/periapsis", "src/slack", "src/teams"];
 const HOSTS: [&str; 2] = ["src/codex", "src/harness"];
 const EXEMPT: [&str; 1] = ["src/harness/omp_session/codec/v1.rs"];
 /// Imports of a platform module, its types, and the platform variants of the
 /// shared event key.
-const PLATFORM_NAMES: &str = r"\b(slack::|teams::|Slack[A-Z]\w*|Teams[A-Z]\w*|ProviderEventKey::(Slack|Teams|slack|teams)\b)";
+const PLATFORM_NAMES: &str = r"\b(periapsis::|slack::|teams::|Periapsis[A-Z]\w*|Slack[A-Z]\w*|Teams[A-Z]\w*|ProviderEventKey::(Periapsis|Slack|Teams|periapsis|slack|teams)\b)";
 
 fn sources(root: &Path, directory: &str) -> Vec<PathBuf> {
     let mut pending = vec![root.join(directory)];
@@ -66,7 +66,7 @@ fn production(root: &Path, path: &Path) -> Option<String> {
     Some(code)
 }
 
-fn violations(root: &Path, directories: [&str; 2], names: &Regex) -> Vec<String> {
+fn violations(root: &Path, directories: &[&str], names: &Regex) -> Vec<String> {
     directories
         .iter()
         .flat_map(|directory| sources(root, directory))
@@ -85,7 +85,7 @@ fn no_platform_module_names_a_host() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let hosts =
         Regex::new(r"\b(codex::|harness::|omp_session\b|Codex[A-Z]\w*|Omp[A-Z]\w*)").unwrap();
-    let found = violations(root, PLATFORMS, &hosts);
+    let found = violations(root, &PLATFORMS, &hosts);
     assert!(found.is_empty(), "{found:#?}");
 }
 
@@ -93,7 +93,7 @@ fn no_platform_module_names_a_host() {
 fn no_host_module_names_a_platform() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let platforms = Regex::new(PLATFORM_NAMES).unwrap();
-    let found = violations(root, HOSTS, &platforms);
+    let found = violations(root, &HOSTS, &platforms);
     assert!(found.is_empty(), "{found:#?}");
 }
 
