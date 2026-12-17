@@ -87,7 +87,8 @@ fn commit_fixture(root: &Path, message: &str) -> String {
 }
 
 /// Runs release hygiene for a PR into an integration branch, or for a push.
-/// Integration branches keep the version-counter rules; see
+/// Existing integration branches keep their counters (CODING_STANDARDS.md,
+/// "Branches, versions, and releases"). See
 /// [`run_release_hygiene_into_main`] for the release rules on `main` (#1035).
 fn run_release_hygiene(
     root: &Path,
@@ -1884,7 +1885,17 @@ fn release_prs_into_main_move_unreleased_and_feature_prs_leave_the_version() {
             .status
             .success()
     );
+    // Squashing the release into main loses its develop parent. The back-merge
+    // must still distinguish the released entries from newer work.
+    checkout("squashed-release", &main);
+    assert!(
+        git_output(root, &["checkout", &release, "--", "."])
+            .status
+            .success()
+    );
+    let release = commit_fixture(root, "squash release into main");
     update("refs/remotes/origin/main", &release);
+    checkout("back-merge", &newer);
     assert!(
         git_output(
             root,
@@ -1928,6 +1939,16 @@ fn release_prs_into_main_move_unreleased_and_feature_prs_leave_the_version() {
         )
     };
     assert!(push_sync(&sync).status.success());
+
+    // Taking main's copy in a changelog conflict loses the newer entry.
+    assert!(
+        git_output(root, &["checkout", &release, "--", "CHANGELOG.md"])
+            .status
+            .success()
+    );
+    let dropped = commit_fixture(root, "take main changelog");
+    assert!(!into_develop(&newer, &dropped).status.success());
+    assert!(!push_sync(&dropped).status.success());
 
     // The same tree without main ancestry breaks the next release cut.
     checkout("squashed-sync", &newer);

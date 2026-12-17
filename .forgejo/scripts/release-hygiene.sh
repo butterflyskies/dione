@@ -38,7 +38,8 @@ if printf '%s\n' "$changed" | grep -q '^src/'; then
   src_changed=true
 fi
 # A PR names its target; integration branches such as
-# `teams` keep the older counter rules (CODING_STANDARDS "Integration branches").
+# `teams` keep the older counter rules (CODING_STANDARDS.md,
+# "Branches, versions, and releases").
 case "$EVENT_NAME" in
   push) target=${PUSH_REF:-refs/heads/main}; target=${target#refs/heads/} ;;
   *) target="${PR_BASE_REF:?PR_BASE_REF is required for pull_request events}" ;;
@@ -47,12 +48,12 @@ esac
 package_version() {
   git show "$1:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p' | head -1
 }
-# Entry lines of the `## [Unreleased]` section: every non-blank line after that
+# Entry lines of the selected changelog section: every non-blank line after that
 # heading up to the next `## [` heading, other than `###` subheadings, with
 # trailing whitespace dropped so that whitespace alone is never a new entry.
-unreleased_entries() {
-  git show "$1:CHANGELOG.md" 2>/dev/null | awk '
-    /^## \[/ { inside = ($0 == "## [Unreleased]"); next }
+changelog_entries() {
+  git show "$1:CHANGELOG.md" 2>/dev/null | awk -v heading="## [${2:-Unreleased}]" '
+    /^## \[/ { inside = ($0 == heading || (heading != "## [Unreleased]" && index($0, heading " - ") == 1)); next }
     inside && NF && !/^#/ { sub(/[ \t]+$/, ""); print }
   '
 }
@@ -81,8 +82,8 @@ if [ "$new_version" = "$(package_version "$CHANGE_BASE")" ]; then
   fi
   before="$(mktemp)"
   trap 'rm -f "$before"' EXIT
-  unreleased_entries "$CHANGE_BASE" > "$before"
-  if ! unreleased_entries "$AFTER" | grep -vxF -f "$before" | grep -q .; then
+  changelog_entries "$CHANGE_BASE" > "$before"
+  if ! changelog_entries "$AFTER" | grep -vxF -f "$before" | grep -q .; then
     echo "::error::src/ changed in ${CHANGE_BASE}..${AFTER} without a version change, so CHANGELOG.md needs an entry added under '## [Unreleased]'. If you updated from main after a release, check that your entry is still under Unreleased."
     exit 1
   fi
@@ -102,6 +103,16 @@ if [ "$target" = develop ]; then
      [ "$new_version" != "$(package_version "$main")" ] ||
      ! git merge-base --is-ancestor "$main" "$AFTER"; then
     echo "::error::Only a back-merge from main may change develop’s version."
+    exit 1
+  fi
+  # Even a squashed release records what shipped. Anything else on
+  # develop stays under Unreleased after resolving changelog conflicts.
+  kept="$(mktemp)"
+  trap 'rm -f "$kept"' EXIT
+  changelog_entries "$main" "$new_version" > "$kept"
+  changelog_entries "$AFTER" >> "$kept"
+  if changelog_entries "$VERSION_BASE" | grep -vxF -f "$kept" | grep -q .; then
+    echo "::error::Back-merge dropped Unreleased entries from develop."
     exit 1
   fi
 fi
@@ -154,12 +165,12 @@ if [ "$target" = main ]; then
     echo "::error::A release keeps exactly one '## [Unreleased]' heading, emptied, above '## [${new_version}]'."
     exit 1
   fi
-  if [ -n "$(unreleased_entries "$AFTER")" ]; then
+  if [ -n "$(changelog_entries "$AFTER")" ]; then
     echo "::error::A release moves every '## [Unreleased]' entry under '## [${new_version}]'; Unreleased still has entries."
     exit 1
   fi
   if { [ "$EVENT_NAME" = pull_request ] || [ "$has_develop" = false ]; } &&
-     [ -z "$(unreleased_entries "$release_base")" ]; then
+     [ -z "$(changelog_entries "$release_base")" ]; then
     echo "::error::Release ${new_version} was cut from an empty '## [Unreleased]' section; there is nothing to release."
     exit 1
   fi
