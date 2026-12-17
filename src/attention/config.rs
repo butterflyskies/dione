@@ -1,7 +1,10 @@
 //! Attention controls are independent of Discord access and provider eligibility.
 
-use super::types::{
-    Compatibility, DEFAULT_MODEL, FEATURE_VERSION, RUBRIC_VERSION, RecipientId, content_hash,
+use super::{
+    provider::{MAX_ANTECEDENTS, MAX_BRIEF_BYTES, MAX_MODEL_BYTES, MAX_SEGMENT_BYTES},
+    types::{
+        Compatibility, DEFAULT_MODEL, FEATURE_VERSION, RUBRIC_VERSION, RecipientId, content_hash,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serenity::model::id::ChannelId;
@@ -136,7 +139,7 @@ impl AttentionConfig {
         {
             return Err("attention recipient must be a nonempty bounded identifier".into());
         }
-        if self.model.trim().is_empty() || self.model.len() > 128 {
+        if self.model.trim().is_empty() || self.model.len() > MAX_MODEL_BYTES {
             return Err("attention model must be an explicit bounded model identity".into());
         }
         if self.api_key_env.is_empty()
@@ -150,8 +153,8 @@ impl AttentionConfig {
         }
         if !(1..=60_000).contains(&self.request_timeout_ms)
             || !(1..=3_600_000).contains(&self.outage_retry_ms)
-            || !(256..=65_536).contains(&self.max_segment_bytes)
-            || self.max_antecedents > 32
+            || !(256..=MAX_SEGMENT_BYTES).contains(&self.max_segment_bytes)
+            || self.max_antecedents > MAX_ANTECEDENTS
             || !(1..=64).contains(&self.max_in_flight)
             || !(1..=30 * 24 * 60 * 60 * 1_000).contains(&self.retention_ms)
             || !(1..=24 * 60 * 60 * 1_000).contains(&self.revalidate_ms)
@@ -163,9 +166,9 @@ impl AttentionConfig {
         if self
             .brief
             .as_ref()
-            .is_some_and(|brief| brief.text.len() > 16_384)
+            .is_some_and(|brief| brief.text.len() > MAX_BRIEF_BYTES)
         {
-            return Err("attention brief exceeds 16384 bytes".into());
+            return Err(format!("attention brief exceeds {MAX_BRIEF_BYTES} bytes"));
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Provider-independent, role-preserving terminal sentex locators.
 
-use super::error::{HandleError, HandleErrorKind, SentexError, SentexErrorKind};
+use super::error::{HandleError, HandleErrorKind};
 use crate::markdown::BlockScanner;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, de};
@@ -11,6 +11,8 @@ const V2_CLAIM_MARKER_PREFIX: &str = "[🔍=v2:claim:";
 const V2_CITATION_MARKER_PREFIX: &str = "[🔍=v2:citation:";
 const CLAIM_MARKER_PREFIX: &str = "[🔍=v3:claim:";
 const CITATION_MARKER_PREFIX: &str = "[🔍=v3:citation:";
+/// Opens every marker; the locator and [`MARKER_SUFFIX`] follow it.
+const MARKER_OPEN: &str = "[🔍=";
 const MARKER_SUFFIX: &str = "]";
 /// Unpadded base64url length of all eight big-endian bytes; v1 and v2 tokens
 /// always have this length, and it bounds a v3 token.
@@ -18,8 +20,6 @@ const FIXED_LOCATOR_TOKEN_LEN: usize = 11;
 
 /// Maximum total number of claim and citation handles accepted on one message.
 pub(crate) const MAX_SENTEX_REFS: usize = 4;
-/// Maximum UTF-8 bytes occupied by the complete appended marker suffix.
-pub(crate) const MAX_SENTEX_MARKER_BYTES: usize = 124;
 
 /// An opaque, nonzero handle naming one Vaelii sentex.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,10 +47,9 @@ impl VaeliiSentexHandle {
         }
         let decoded = URL_SAFE_NO_PAD.decode(token).ok()?;
         let bytes: [u8; 8] = decoded.try_into().ok()?;
+        // The strict decoder rejects padding and nonzero trailing bits, so a
+        // decoded token is already in canonical form.
         let handle = NonZeroU64::new(u64::from_be_bytes(bytes))?;
-        if URL_SAFE_NO_PAD.encode(bytes) != token {
-            return None;
-        }
         Some(Self(handle))
     }
 
@@ -86,12 +85,6 @@ impl VaeliiSentexHandle {
         URL_SAFE_NO_PAD.encode(&bytes[start..])
     }
 
-    /// The length of [`Self::locator_token`] without allocating it.
-    fn locator_token_len(&self) -> usize {
-        let (bytes, start) = self.minimal_bytes();
-        (4 * (bytes.len() - start)).div_ceil(3)
-    }
-
     fn fixed_locator_token(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.0.get().to_be_bytes())
     }
@@ -124,17 +117,6 @@ pub(crate) enum SentexRole {
     Citation,
 }
 
-impl SentexRole {
-    const fn marker_prefix(self, version: EvidenceMarkerVersion) -> &'static str {
-        match (version, self) {
-            (EvidenceMarkerVersion::V2, Self::Claim) => V2_CLAIM_MARKER_PREFIX,
-            (EvidenceMarkerVersion::V2, Self::Citation) => V2_CITATION_MARKER_PREFIX,
-            (EvidenceMarkerVersion::V3, Self::Claim) => CLAIM_MARKER_PREFIX,
-            (EvidenceMarkerVersion::V3, Self::Citation) => CITATION_MARKER_PREFIX,
-        }
-    }
-}
-
 /// Validated, bounded Vaelii handles partitioned by message role.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SentexHandles {
@@ -160,10 +142,6 @@ impl SentexHandles {
 
     pub(crate) fn citations(&self) -> &[VaeliiSentexHandle] {
         &self.citations
-    }
-
-    fn len(&self) -> usize {
-        self.claims.len() + self.citations.len()
     }
 }
 
@@ -227,20 +205,6 @@ impl EvidenceMarkerVersion {
             Self::V3 => LocatorVersion::V3,
         }
     }
-
-    fn token(self, handle: &VaeliiSentexHandle) -> String {
-        match self {
-            Self::V2 => handle.fixed_locator_token(),
-            Self::V3 => handle.locator_token(),
-        }
-    }
-
-    fn token_len(self, handle: &VaeliiSentexHandle) -> usize {
-        match self {
-            Self::V2 => FIXED_LOCATOR_TOKEN_LEN,
-            Self::V3 => handle.locator_token_len(),
-        }
-    }
 }
 
 /// A canonical, versioned, role-bearing locator projected to Dione consumers.
@@ -295,12 +259,9 @@ pub(crate) fn has_terminal_sentex_syntax(content: &str) -> bool {
     if !content.ends_with(MARKER_SUFFIX) {
         return false;
     }
-    let Some((start, _, _, _)) = marker_start(content) else {
+    let Some((start, _, _, _)) = last_marker(content) else {
         return false;
     };
-    if start > 0 && content.as_bytes()[start - 1] != b' ' {
-        return false;
-    }
     let before_final_suffix = &content[start..content.len() - MARKER_SUFFIX.len()];
     if before_final_suffix.contains(MARKER_SUFFIX) {
         return false;
@@ -333,8 +294,7 @@ pub(crate) fn append_markers(
     if handles.is_empty() {
         return content.to_owned();
     }
-    let mut output = String::with_capacity(content.len() + marker_bytes(handles, version));
-    output.push_str(content);
+    let mut output = content.to_owned();
     for (index, (role, handle)) in handles
         .claims()
         .iter()
@@ -350,8 +310,8 @@ pub(crate) fn append_markers(
         if index > 0 || !content.is_empty() {
             output.push(' ');
         }
-        output.push_str(role.marker_prefix(version));
-        output.push_str(&version.token(handle));
+        output.push_str(MARKER_OPEN);
+        output.push_str(SentexLocator::selected(role, handle, version).as_str());
         output.push_str(MARKER_SUFFIX);
     }
     output
@@ -370,12 +330,9 @@ pub(crate) fn parse_sentex_locators(content: &str) -> Vec<SentexLocator> {
         if !candidate.ends_with(MARKER_SUFFIX) {
             break;
         }
-        let Some((start, prefix, role, version)) = marker_start(candidate) else {
+        let Some((start, prefix, role, version)) = last_marker(candidate) else {
             return Vec::new();
         };
-        if start > 0 && candidate.as_bytes()[start - 1] != b' ' {
-            return Vec::new();
-        }
         let token_start = start + prefix.len();
         let token_end = end - MARKER_SUFFIX.len();
         let Some(handle) = version.decode(&content[token_start..token_end]) else {
@@ -397,6 +354,13 @@ pub(crate) fn parse_sentex_locators(content: &str) -> Vec<SentexLocator> {
     }
 
     reversed.into_iter().rev().collect()
+}
+
+/// The last marker in `candidate`, which the caller has checked ends in
+/// [`MARKER_SUFFIX`]: the latest prefix, at the start of the text or after a space.
+fn last_marker(candidate: &str) -> Option<(usize, &'static str, SentexRole, LocatorVersion)> {
+    marker_start(candidate)
+        .filter(|(start, _, _, _)| *start == 0 || candidate.as_bytes()[start - 1] == b' ')
 }
 
 fn marker_start(candidate: &str) -> Option<(usize, &'static str, SentexRole, LocatorVersion)> {
@@ -444,36 +408,4 @@ fn marker_is_in_quote_or_code(content: &str, suffix_start: usize) -> bool {
         scanner.push(line);
     }
     scanner.inside_quote_or_code()
-}
-
-pub(super) fn validate_marker_bytes(
-    handles: &SentexHandles,
-    version: EvidenceMarkerVersion,
-) -> Result<(), SentexError> {
-    let bytes = marker_bytes(handles, version);
-    if bytes > MAX_SENTEX_MARKER_BYTES {
-        return Err(SentexError {
-            kind: SentexErrorKind::MarkerBytes,
-        });
-    }
-    Ok(())
-}
-
-/// Exact UTF-8 bytes [`append_markers`] adds to non-empty content.
-pub(super) fn marker_bytes(handles: &SentexHandles, version: EvidenceMarkerVersion) -> usize {
-    let marker_content: usize = handles
-        .claims()
-        .iter()
-        .map(|handle| (SentexRole::Claim, handle))
-        .chain(
-            handles
-                .citations()
-                .iter()
-                .map(|handle| (SentexRole::Citation, handle)),
-        )
-        .map(|(role, handle)| {
-            role.marker_prefix(version).len() + version.token_len(handle) + MARKER_SUFFIX.len()
-        })
-        .sum();
-    marker_content + handles.len().saturating_sub(1) + usize::from(!handles.is_empty())
 }

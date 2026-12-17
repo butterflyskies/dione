@@ -1,8 +1,9 @@
 //! Shared Discord tool argument parsing at the MCP boundary.
 use crate::{
     config::EvidenceMarkerVersion,
-    discord::ids::Snowflake,
+    discord::ids::{Snowflake, SnowflakeError},
     evidence::{SentexError, SentexHandles, parse_tool_sentex_handles},
+    mcp::tool_registry::MissingArgument,
     pre_send::{HookName, PipelineError},
 };
 use serde_json::{Value, json};
@@ -25,6 +26,8 @@ pub(crate) enum ArgumentErrorKind {
         #[source]
         source: ParseIntError,
     },
+    #[error("invalid {0}: not a valid u64")]
+    EmptyId(&'static str),
     #[error("invalid {0}: expected a numeric or string ID")]
     IdType(&'static str),
     #[error("invalid {0}: must be a nonzero Discord snowflake")]
@@ -55,6 +58,11 @@ impl From<ArgumentErrorKind> for ArgumentError {
         Self { kind }
     }
 }
+impl From<MissingArgument> for ArgumentError {
+    fn from(missing: MissingArgument) -> Self {
+        ArgumentErrorKind::Missing(missing.key).into()
+    }
+}
 impl From<ArgumentError> for String {
     fn from(error: ArgumentError) -> Self {
         error.to_string()
@@ -64,9 +72,8 @@ impl From<ArgumentError> for String {
 pub(crate) fn parse_enabled_sentex_handles(
     args: &Value,
     evidence_markers_enabled: bool,
-    version: EvidenceMarkerVersion,
 ) -> Result<SentexHandles, ArgumentError> {
-    let handles = parse_tool_sentex_handles(args, version).map_err(ArgumentErrorKind::Evidence)?;
+    let handles = parse_tool_sentex_handles(args).map_err(ArgumentErrorKind::Evidence)?;
     if evidence_markers_enabled {
         return Ok(handles);
     }
@@ -76,45 +83,35 @@ pub(crate) fn parse_enabled_sentex_handles(
     Ok(SentexHandles::empty())
 }
 
-fn snowflake(id: u64, field: &'static str) -> Result<Snowflake, ArgumentError> {
-    Snowflake::new(id).ok_or_else(|| ArgumentErrorKind::ZeroId(field).into())
-}
-fn decimal_id(value: &str, field: &'static str) -> Result<Snowflake, ArgumentError> {
-    snowflake(
-        value
-            .parse::<u64>()
-            .map_err(|source| ArgumentErrorKind::InvalidId { field, source })?,
-        field,
-    )
-}
+/// A required ID: absent is `Missing`, and a value of another type is `IdType`.
 pub(crate) fn parse_id(args: &Value, key: &'static str) -> Result<Snowflake, ArgumentError> {
-    if let Some(id) = args.get(key).and_then(Value::as_u64) {
-        return snowflake(id, key);
-    }
-    if let Some(id) = args.get(key).and_then(Value::as_str) {
-        return decimal_id(id, key);
-    }
-    Err(if args.get(key).is_some() {
-        ArgumentErrorKind::IdType(key)
-    } else {
-        ArgumentErrorKind::Missing(key)
-    }
-    .into())
+    let value = args.get(key).ok_or(ArgumentErrorKind::Missing(key))?;
+    Snowflake::from_json(value).map_err(|error| {
+        match error {
+            SnowflakeError::Null | SnowflakeError::Type => ArgumentErrorKind::IdType(key),
+            SnowflakeError::Empty => ArgumentErrorKind::EmptyId(key),
+            SnowflakeError::Decimal(source) => ArgumentErrorKind::InvalidId { field: key, source },
+            SnowflakeError::Zero => ArgumentErrorKind::ZeroId(key),
+        }
+        .into()
+    })
 }
+/// A lenient optional ID: absent, `null`, another type and `""` all read as `None`.
 pub(crate) fn parse_optional_id(
     args: &Value,
     key: &'static str,
 ) -> Result<Option<Snowflake>, ArgumentError> {
-    if let Some(id) = args.get(key).and_then(Value::as_u64) {
-        return snowflake(id, key).map(Some);
-    }
-    if let Some(id) = args.get(key).and_then(Value::as_str) {
-        if id.is_empty() {
-            return Ok(None);
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    match Snowflake::from_json(value) {
+        Ok(id) => Ok(Some(id)),
+        Err(SnowflakeError::Null | SnowflakeError::Type | SnowflakeError::Empty) => Ok(None),
+        Err(SnowflakeError::Decimal(source)) => {
+            Err(ArgumentErrorKind::InvalidId { field: key, source }.into())
         }
-        return decimal_id(id, key).map(Some);
+        Err(SnowflakeError::Zero) => Err(ArgumentErrorKind::ZeroId(key).into()),
     }
-    Ok(None)
 }
 pub(crate) fn parse_optional_bool(
     args: &Value,
@@ -142,10 +139,22 @@ pub(crate) fn parse_hook_overrides(args: &Value) -> Result<Vec<HookName>, Argume
         .collect()
 }
 
-pub(crate) fn sentex_handles_schema(
-    role_description: &str,
+/// Adds `claim_handles` and `citation_handles` to a send schema while evidence markers are enabled.
+pub(crate) fn with_evidence_handles(
+    mut schema: Value,
+    enabled: bool,
     version: EvidenceMarkerVersion,
 ) -> Value {
+    if enabled {
+        schema["properties"]["claim_handles"] =
+            sentex_handles_schema("Claims asserted by this message", version);
+        schema["properties"]["citation_handles"] =
+            sentex_handles_schema("Claims cited as support or context", version);
+    }
+    schema
+}
+
+fn sentex_handles_schema(role_description: &str, version: EvidenceMarkerVersion) -> Value {
     json!({
         "type": "array",
         "maxItems": crate::evidence::MAX_SENTEX_REFS,
@@ -155,10 +164,9 @@ pub(crate) fn sentex_handles_schema(
             "maxLength": 20
         },
         "description": format!(
-            "{role_description}. Canonical positive decimal u64 strings naming opaque Vaelii sentex handles; JSON numbers are rejected to avoid precision loss. Dione transports the role and handle in terminal {}. At most {} claim and citation handles combined and {} aggregate marker bytes. A locator is author-offered metadata, not verification or truth.",
+            "{role_description}. Canonical positive decimal u64 strings naming opaque Vaelii sentex handles; JSON numbers are rejected to avoid precision loss. Dione transports the role and handle in terminal {}. At most {} claim and citation handles combined. A locator is author-offered metadata, not verification or truth.",
             version.grammar_description(),
             crate::evidence::MAX_SENTEX_REFS,
-            crate::evidence::MAX_SENTEX_MARKER_BYTES,
         )
     })
 }

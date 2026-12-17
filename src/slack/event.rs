@@ -76,32 +76,54 @@ struct Sender<'a> {
 }
 
 impl SlackPolicy {
-    /// Applies Discord's sender rules. A channel's `allow_from`, when set,
-    /// decides on its own. Without one, the channel admits every person from
-    /// the installing workspace, and a bot or an external sender only when
-    /// `allowed_users` or `admins` lists it. A DM is admitted only from the
-    /// DM user.
-    fn admits_sender(
+    /// Applies Discord's sender rules, in order: the ignore list, the
+    /// external-sender rule, the channel list, then the sender lists. A
+    /// channel's `allow_from`, when set, decides on its own. Without one, the
+    /// channel admits every person from the installing workspace, and a bot or
+    /// an external sender only when `allowed_users` or `admins` lists it. A DM
+    /// is admitted only from the DM user. `posted` says the message is a new
+    /// post rather than an edit or delete, which decides whether a refused DM
+    /// asks for access.
+    fn admit(
         &self,
         sender: Sender<'_>,
         surface: SlackSurface,
         channel: &SlackChannelId,
-    ) -> bool {
-        if self.ignore_from.contains(sender.user)
-            || (sender.external && self.external_users == SlackExternalUsers::Deny)
-        {
-            return false;
+        posted: bool,
+    ) -> Result<(), Skip> {
+        if self.ignore_from.contains(sender.user) {
+            return Err(Skip::IgnoredSender);
         }
-        match surface {
-            SlackSurface::Mention => match self.channel_allow_from.get(channel) {
-                Some(senders) => senders.contains(sender.user),
-                None => {
-                    !(sender.bot || sender.external)
-                        || self.allowed_users.contains(sender.user)
-                        || self.admins.contains(sender.user)
+        if sender.external && self.external_users == SlackExternalUsers::Deny {
+            return Err(Skip::ExternalSender);
+        }
+        let admitted = match surface {
+            SlackSurface::Mention => {
+                if !self.allowed_channels.contains(channel) {
+                    return Err(Skip::UnlistedChannel);
                 }
-            },
+                match self.channel_allow_from.get(channel) {
+                    Some(senders) => senders.contains(sender.user),
+                    None => {
+                        !(sender.bot || sender.external)
+                            || self.allowed_users.contains(sender.user)
+                            || self.admins.contains(sender.user)
+                    }
+                }
+            }
             SlackSurface::DirectMessage => self.direct_message_user.as_ref() == Some(sender.user),
+        };
+        if admitted {
+            Ok(())
+        } else if sender.bot {
+            Err(Skip::BotMessage)
+        } else if surface == SlackSurface::DirectMessage
+            && posted
+            && self.dm_policy == DmPolicy::Queue
+        {
+            Err(Skip::AccessRequested)
+        } else {
+            Err(Skip::UnknownSender)
         }
     }
 
@@ -112,11 +134,8 @@ impl SlackPolicy {
             bot: destination.recipient_bot.is_some(),
             external: destination.recipient_external,
         };
-        self.admits_sender(sender, destination.surface, &destination.channel_id)
-            && match destination.surface {
-                SlackSurface::Mention => self.allowed_channels.contains(&destination.channel_id),
-                SlackSurface::DirectMessage => true,
-            }
+        self.admit(sender, destination.surface, &destination.channel_id, false)
+            .is_ok()
     }
 
     fn matches_pattern(&self, message: &WireMessage) -> bool {
@@ -318,8 +337,9 @@ pub(crate) fn classify(
     if team_id != installation.team_id {
         return Err(Skip::OtherWorkspace);
     }
-    let external = policy.external_users == SlackExternalUsers::AllowListed;
-    if callback.is_ext_shared_channel == Some(true) && !external {
+    if callback.is_ext_shared_channel == Some(true)
+        && policy.external_users == SlackExternalUsers::Deny
+    {
         return Err(Skip::SharedChannel);
     }
     let event = &callback.event;
@@ -419,41 +439,26 @@ pub(crate) fn classify(
     if user_id == installation.bot_user_id {
         return Err(Skip::OwnMessage);
     }
-    if policy.ignore_from.contains(&user_id) {
-        return Err(Skip::IgnoredSender);
-    }
     let sender_external = [&message.user_team, &message.source_team]
         .into_iter()
         .flatten()
         .any(|team| team != installation.team_id.as_str());
-    if sender_external && !external {
-        return Err(Skip::ExternalSender);
-    }
-    let surface = if direct {
-        SlackSurface::DirectMessage
-    } else {
-        if !policy.allowed_channels.contains(&channel_id) {
-            return Err(Skip::UnlistedChannel);
-        }
-        SlackSurface::Mention
-    };
     let sender = Sender {
         user: &user_id,
         bot: bot_id.is_some(),
         external: sender_external,
     };
-    if !policy.admits_sender(sender, surface, &channel_id) {
-        return Err(if bot_id.is_some() {
-            Skip::BotMessage
-        } else if surface == SlackSurface::DirectMessage
-            && revision == SlackRevision::Posted
-            && policy.dm_policy == DmPolicy::Queue
-        {
-            Skip::AccessRequested
-        } else {
-            Skip::UnknownSender
-        });
-    }
+    let surface = if direct {
+        SlackSurface::DirectMessage
+    } else {
+        SlackSurface::Mention
+    };
+    policy.admit(
+        sender,
+        surface,
+        &channel_id,
+        revision == SlackRevision::Posted,
+    )?;
     if text.len() > MAX_CONTENT_BYTES {
         return Err(Skip::Oversize);
     }

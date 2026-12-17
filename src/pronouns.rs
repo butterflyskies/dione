@@ -1,7 +1,5 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use crate::recent_map::RecentMap;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 /// Documented PronounDB v2 English pronoun sets.
@@ -33,51 +31,11 @@ fn sets_to_display(sets: &[String]) -> Option<String> {
     Some(parts.join(" or "))
 }
 
-struct CacheEntry {
-    pronouns: Option<String>,
-    fetched_at: Instant,
-}
-
-/// Thread-safe pronoun cache with TTL-based expiry.
-pub struct PronounCache {
-    entries: RwLock<HashMap<u64, CacheEntry>>,
-    ttl: Duration,
-}
-
-impl PronounCache {
-    pub fn new(ttl: Duration) -> Self {
-        Self {
-            entries: RwLock::new(HashMap::new()),
-            ttl,
-        }
-    }
-
-    pub async fn get(&self, user_id: u64) -> Option<Option<String>> {
-        let entries = self.entries.read().await;
-        let entry = entries.get(&user_id)?;
-        if entry.fetched_at.elapsed() < self.ttl {
-            Some(entry.pronouns.clone())
-        } else {
-            None
-        }
-    }
-
-    pub async fn insert(&self, user_id: u64, pronouns: Option<String>) {
-        let mut entries = self.entries.write().await;
-        entries.insert(
-            user_id,
-            CacheEntry {
-                pronouns,
-                fetched_at: Instant::now(),
-            },
-        );
-    }
-}
-
 /// PronounDB v2 API adapter.
 pub struct PronounProvider {
     client: reqwest::Client,
-    cache: PronounCache,
+    /// Answers per user, "none" included, reused for the cache TTL.
+    cache: RwLock<RecentMap<u64, Option<String>>>,
     deadline: Duration,
 }
 
@@ -91,7 +49,7 @@ impl PronounProvider {
             .expect("failed to build reqwest client");
         Self {
             client,
-            cache: PronounCache::new(cache_ttl),
+            cache: RwLock::new(RecentMap::new(None, Some(cache_ttl))),
             deadline: Duration::from_millis(deadline_ms),
         }
     }
@@ -99,12 +57,15 @@ impl PronounProvider {
     /// Look up pronouns for a single Discord user ID.
     /// Returns `None` if not found, not configured, provider error, or timeout.
     pub async fn lookup(&self, user_id: u64) -> Option<String> {
-        if let Some(cached) = self.cache.get(user_id).await {
-            return cached;
+        if let Some(cached) = self.cache.write().await.get(&user_id, Instant::now()) {
+            return cached.clone();
         }
 
         let result = self.fetch_from_api(user_id).await;
-        self.cache.insert(user_id, result.clone()).await;
+        self.cache
+            .write()
+            .await
+            .insert(user_id, result.clone(), Instant::now());
         result
     }
 
@@ -241,28 +202,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_miss_returns_none() {
-        let cache = PronounCache::new(Duration::from_secs(300));
-        assert!(cache.get(12345).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_cache_hit_returns_stored_value() {
-        let cache = PronounCache::new(Duration::from_secs(300));
-        cache.insert(12345, Some("she/her".to_string())).await;
-        let result = cache.get(12345).await;
-        assert_eq!(result, Some(Some("she/her".to_string())));
-    }
-
-    #[tokio::test]
-    async fn test_cache_stores_none_for_missing_pronouns() {
-        let cache = PronounCache::new(Duration::from_secs(300));
-        cache.insert(12345, None).await;
-        let result = cache.get(12345).await;
-        assert_eq!(result, Some(None));
-    }
-
-    #[tokio::test]
     async fn test_service_skips_excluded_users() {
         let mut excluded = std::collections::HashSet::new();
         excluded.insert(12345u64);
@@ -291,8 +230,9 @@ mod tests {
         service
             .provider
             .cache
-            .insert(42, Some("she/her".to_owned()))
-            .await;
+            .write()
+            .await
+            .insert(42, Some("she/her".to_owned()), Instant::now());
         assert_eq!(
             service.resolve_display_name(42, "Carol (xe/it)").await,
             "Carol (xe/it)"

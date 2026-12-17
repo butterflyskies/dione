@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     core::{MessageRef, delivery::Delivery},
-    harness::{HarnessDelivery, HarnessError},
+    harness::HarnessError,
     mcp::harness_wire::HarnessProtocol,
 };
 use futures_util::future::BoxFuture;
@@ -31,7 +31,7 @@ struct ThirdAdapter {
     received: Arc<StdMutex<Vec<Received>>>,
     changed: Arc<tokio::sync::Notify>,
 }
-impl HarnessDelivery for ThirdAdapter {
+impl HarnessProtocol for ThirdAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         AttentionPolicy::Direct
     }
@@ -55,13 +55,15 @@ impl HarnessDelivery for ThirdAdapter {
             Ok(())
         })
     }
-}
-impl HarnessProtocol for ThirdAdapter {
     fn capabilities(&self) -> Value {
         json!({"tools": {}, "experimental": {"third/inbound": {}}})
     }
-    fn tools(&self) -> Vec<Value> {
-        vec![json!({"name": "third_echo", "inputSchema": {"type": "object"}})]
+    fn tools(&self) -> Vec<crate::mcp::tool_registry::ToolDefinition> {
+        vec![crate::mcp::tool_registry::ToolDefinition::new(
+            const { crate::mcp::tool_registry::ToolName::fixed("third_echo") },
+            "Echo a message",
+            json!({"type": "object"}),
+        )]
     }
     fn resident_control(&self) -> bool {
         false
@@ -96,7 +98,6 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.clone(),
-        mpsc::channel(1).0,
         TraceLevelController::noop(),
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
@@ -130,7 +131,9 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
             .unwrap()
             .iter()
             .find(|tool| tool["name"] == "third_echo"),
-        Some(&json!({"name": "third_echo", "inputSchema": {"type": "object"}}))
+        Some(
+            &json!({"name": "third_echo", "description": "Echo a message", "inputSchema": {"type": "object"}})
+        )
     );
     assert_eq!(
         dispatch(
@@ -178,18 +181,18 @@ async fn third_adapter_routes_notifications_invalidation_and_protocol() {
         "resident control is unavailable for this harness"
     );
     for (request_id, granted) in [("first", true), ("second", false)] {
-        deliver_flushed(
-            &connection,
-            &authority_module,
-            vec![NotificationEvent::PermissionResponse {
+        forward_ordinary(
+            NotificationEvent::PermissionResponse {
                 request_id: request_id.into(),
                 granted,
-            }],
-            None,
-            false,
+            },
+            &authority_module,
+            &crate::config::LoadedConfig::from_raw(crate::config::Config::default()),
+            &mut DeliveryBuffer::new(),
+            &Arc::new(BellEvaluator::new()),
+            &connection,
         )
         .await
-        .into_result()
         .unwrap();
         if granted {
             connection
@@ -238,7 +241,6 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
             Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
             Arc::new(serenity::http::Http::new("fake")),
             path.clone(),
-            mpsc::channel(1).0,
             TraceLevelController::noop(),
             connection,
             Arc::new(ConsentGate::new(&path)),
@@ -301,7 +303,6 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
     tokio::time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
     completed.expect("notification loop delivered the delete");
     assert_eq!(
@@ -331,7 +332,6 @@ async fn oh_my_pi_ordinary_mcp_tools_remain_available() {
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.clone(),
-        mpsc::channel(1).0,
         TraceLevelController::noop(),
         connection.clone(),
         Arc::new(ConsentGate::new(&path)),
@@ -426,20 +426,26 @@ async fn third_adapter_retains_opaque_scoped_records_and_unprojected_observation
                     ),
                     crate::core::MessageId::opaque("20").unwrap(),
                 ),
-                crate::core::events::ObservedAuthor::new(
+                crate::core::context::SenderObservation::new(
                     crate::core::ActorRef::new(module, crate::core::ActorId::opaque("30").unwrap()),
                     "same display".into(),
-                    crate::core::events::AuthorOrigin::VerifiedWebhook,
+                    crate::core::Availability::Unavailable(
+                        crate::core::UnavailableReason::NotReported,
+                    ),
+                    crate::core::Availability::Unavailable(
+                        crate::core::UnavailableReason::NotResolved,
+                    ),
                 ),
                 text.into(),
-                crate::core::events::Targeting::ReplyToConstruct,
                 crate::timestamp::Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             )
             .with_attachments(
-                vec![crate::core::events::ObservedAttachment::new(
+                vec![crate::core::AttachmentSummary::new(
                     "empty.bin".into(),
-                    None,
-                    crate::core::events::ByteSize::new(0),
+                    crate::core::Availability::Unavailable(
+                        crate::core::UnavailableReason::NotReported,
+                    ),
+                    0,
                 )],
                 true,
             ),
@@ -471,18 +477,122 @@ async fn third_adapter_retains_opaque_scoped_records_and_unprojected_observation
         };
         assert_eq!(message.source().local().as_opaque(), Some("20"));
         assert!(message.source().local().as_numeric().is_none());
-        assert_eq!(message.author().actor().local().as_opaque(), Some("30"));
-        assert_eq!(
-            message.author().origin(),
-            crate::core::events::AuthorOrigin::VerifiedWebhook
-        );
-        assert_eq!(
-            message.targeting(),
-            crate::core::events::Targeting::ReplyToConstruct
-        );
+        assert_eq!(message.author().reference().local().as_opaque(), Some("30"));
         assert_eq!(message.content().text(), expected_text);
         assert!(message.is_voice());
-        assert_eq!(message.attachments()[0].size().get(), 0);
-        assert_eq!(message.attachments()[0].media_type(), None);
+        assert_eq!(message.attachments()[0].size_bytes(), 0);
+        assert_eq!(message.attachments()[0].media_type().known(), None);
     }
+}
+
+/// A deadline flush presents its events with the configuration current at
+/// the flush, so a reload between buffering and the deadline applies.
+#[test]
+fn deadline_flush_uses_the_timezone_reloaded_after_buffering() {
+    let _configuration = crate::config::config_cache_guard();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+            let publish = |timezone: &str| {
+                let path = path.clone();
+                let text = format!("{timezone}[delivery]\ndelivery_delay_ms = 3000\n");
+                async move {
+                    std::fs::write(path.join("config.toml"), text).unwrap();
+                    let (_, warning) = crate::config::ConfigRuntime::new(path).reload().await;
+                    assert!(warning.is_none(), "{warning:?}");
+                }
+            };
+            publish("").await;
+            let received = Arc::new(StdMutex::new(Vec::new()));
+            let changed = Arc::new(tokio::sync::Notify::new());
+            let connection = HarnessConnection::from_adapter(
+                ThirdAdapter {
+                    received: received.clone(),
+                    changed: changed.clone(),
+                },
+                ProtocolOutput::new(tokio::io::sink()),
+            );
+            let server = Arc::new(
+                DioneServer::new(
+                    crate::state::new_state(),
+                    Arc::new(Mutex::new(crate::queue::AccessQueue::load(&path))),
+                    Arc::new(serenity::http::Http::new("fake")),
+                    path.clone(),
+                    TraceLevelController::noop(),
+                    connection,
+                    Arc::new(ConsentGate::new(&path)),
+                    Arc::new(crate::ingress_ledger::IngressLedger::new()),
+                    crate::harness::test_support::module(),
+                    None,
+                )
+                .await
+                .expect("Discord reply registration"),
+            );
+            let (events, receiver) = mpsc::channel(4);
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(run_with_input(
+                server,
+                receiver,
+                cancel.clone(),
+                StdioExitPolicy::DetachUntilCancellation,
+                tokio::io::empty(),
+            ));
+            let wait_for = |count: usize| {
+                let received = received.clone();
+                let changed = changed.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while received.lock().unwrap().len() < count {
+                            changed.notified().await;
+                        }
+                    })
+                    .await
+                    .expect("notification loop delivered");
+                }
+            };
+            for id in [20, 21] {
+                let NotificationEvent::Message(mut message) =
+                    super::tests::evidence_message_event(0)
+                else {
+                    unreachable!("evidence_message_event builds a message")
+                };
+                message.chat_id = ChannelId::new(10);
+                message.message_id = MessageId::new(id);
+                message.content = format!("buffered {id}");
+                events
+                    .send(NotificationEvent::Message(message))
+                    .await
+                    .unwrap();
+            }
+            // The control goes out at once, after the loop has buffered both
+            // messages under the first configuration.
+            events
+                .send(NotificationEvent::Trace {
+                    level: tracing::Level::INFO,
+                    target: "fixture".into(),
+                    message: "buffered".into(),
+                    fields: Vec::new(),
+                })
+                .await
+                .unwrap();
+            wait_for(1).await;
+            publish("timezone = \"America/Los_Angeles\"\n").await;
+            wait_for(2).await;
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let flushed = received.lock().unwrap()[1].snapshot();
+            let content = flushed["params"]["content"].as_str().unwrap();
+            assert!(
+                content.contains("tz=America/Los_Angeles"),
+                "flush must present the reloaded timezone: {content}"
+            );
+            assert!(content.contains("buffered 20") && content.contains("buffered 21"));
+        });
 }

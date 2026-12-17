@@ -1,11 +1,10 @@
 mod publication;
 
 use super::{
-    model::*,
-    observation::{EventKey, RetainedObservation},
-    private_dir::StorageErrorKind,
-    store::Disk,
+    model::*, observation::RetainedObservation, private_dir::StorageErrorKind, store::Disk,
 };
+pub use crate::clock::Clock;
+use crate::core::SourceEventIdentity;
 use chrono::{DateTime, Utc};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -60,12 +59,9 @@ fn binding_progress<'a>(
                     BindingProgress::Exhausted
                 }
                 WakeState::Pending { due } | WakeState::Retry { due, .. } => {
-                    match subscription.binding {
-                        BindingState::Verified {
-                            generation,
-                            refresh_before,
-                        } if refresh_before > now => BindingProgress::Usable { generation, due },
-                        _ => BindingProgress::Refreshable,
+                    match subscription.binding.lease(now) {
+                        Some(generation) => BindingProgress::Usable { generation, due },
+                        None => BindingProgress::Refreshable,
                     }
                 }
             };
@@ -76,11 +72,17 @@ fn binding_progress<'a>(
     progress
 }
 
-/// Clock supplied by the resident application; persisted time never moves backward.
-pub trait Clock: Send + Sync + 'static {
-    /// Read current wall time; the owner clamps it to the retained high-water mark.
-    fn now(&self) -> DateTime<Utc>;
+/// Checks access within the network bound; a check that does not finish is `Unavailable`.
+async fn bounded_access(
+    authorizer: &dyn Authorizer,
+    recipient: &RecipientId,
+    observation: &RetainedObservation,
+) -> AccessDecision {
+    tokio::time::timeout(NETWORK_TIMEOUT, authorizer.check(recipient, observation))
+        .await
+        .unwrap_or(AccessDecision::Unavailable)
 }
+
 /// Current provider and recipient access, independent of retained message content.
 pub trait Authorizer: Send + Sync + 'static {
     /// Verify this recipient's current access using authoritative provider identity and policy.
@@ -138,7 +140,7 @@ pub enum RequiredAction {
 /// Inspectable event progress without message content or usable claim capabilities.
 pub struct EventStatus {
     /// Stable source occurrence identity.
-    pub event: EventKey,
+    pub event: SourceEventIdentity,
     /// Current shared handling state across matching subscriptions.
     pub disposition: EventDisposition,
     /// Current replay cycle identity.
@@ -168,21 +170,21 @@ pub struct RecipientStatus {
 enum Command {
     Admit(Box<RetainedObservation>),
     Publication(Box<publication::PublicationCommand>),
-    Claim(AuthenticatedRecipient, EventKey, RequestId),
+    Claim(AuthenticatedRecipient, SourceEventIdentity, RequestId),
     Settle(
         AuthenticatedRecipient,
-        EventKey,
+        SourceEventIdentity,
         GrantToken,
         RequestId,
         Settlement,
     ),
-    Replay(AuthorizedOperator, EventKey, RequestId),
+    Replay(AuthorizedOperator, SourceEventIdentity, RequestId),
     Configure(AuthorizedOperator, Vec<Subscription>),
     Limits(AuthorizedOperator, Limits),
     Status(AuthenticatedRecipient),
     ContextPermit(
         AuthenticatedRecipient,
-        EventKey,
+        SourceEventIdentity,
         Option<AuthorizationRevision>,
     ),
     Tick,
@@ -239,7 +241,7 @@ impl RookHandle {
     pub(super) async fn context_permit(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
         revision: Option<AuthorizationRevision>,
     ) -> Result<super::context::ReadPermit, OwnerError> {
         match self
@@ -255,12 +257,7 @@ impl RookHandle {
         recipient: &AuthenticatedRecipient,
         observation: &RetainedObservation,
     ) -> AccessDecision {
-        tokio::time::timeout(
-            NETWORK_TIMEOUT,
-            self.read_authorizer.check(recipient.id(), observation),
-        )
-        .await
-        .unwrap_or(AccessDecision::Unavailable)
+        bounded_access(&*self.read_authorizer, recipient.id(), observation).await
     }
     /// Admit a verified source observation under current policy in one snapshot.
     pub async fn admit(&self, event: RetainedObservation) -> Result<AdmissionOutcome, OwnerError> {
@@ -273,7 +270,7 @@ impl RookHandle {
     pub async fn claim(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
         id: RequestId,
     ) -> Result<ClaimOutcome, OwnerError> {
         match self.request(Command::Claim(recipient, event, id)).await? {
@@ -285,7 +282,7 @@ impl RookHandle {
     pub async fn settle(
         &self,
         recipient: AuthenticatedRecipient,
-        event: EventKey,
+        event: SourceEventIdentity,
         token: GrantToken,
         id: RequestId,
         kind: Settlement,
@@ -298,7 +295,7 @@ impl RookHandle {
     pub async fn replay(
         &self,
         operator: AuthorizedOperator,
-        event: EventKey,
+        event: SourceEventIdentity,
         id: RequestId,
     ) -> Result<ReplayOutcome, OwnerError> {
         match self.request(Command::Replay(operator, event, id)).await? {
@@ -576,20 +573,24 @@ struct Owner {
     sends: JoinSet<Completion>,
     publication_provider: Option<Arc<dyn super::publication::PublicationProvider>>,
     publication_tasks: JoinSet<publication::PublicationTaskResult>,
-    publication_followups: BTreeMap<EventKey, oneshot::Sender<()>>,
+    publication_followups: BTreeMap<SourceEventIdentity, oneshot::Sender<()>>,
     publication_bookkeeping: JoinSet<()>,
-    publication_active: BTreeSet<EventKey>,
+    publication_active: BTreeSet<SourceEventIdentity>,
     publication_completions: VecDeque<publication::PendingPublicationCompletion>,
     undispatched: Option<WakeRequest>,
     retry_completions: VecDeque<Completion>,
     cursor: usize,
-    capacity_blocked: BTreeSet<EventKey>,
+    capacity_blocked: BTreeSet<SourceEventIdentity>,
     recovery_capacity_blocked: bool,
-    active_event: Option<EventKey>,
+    active_event: Option<SourceEventIdentity>,
     recovering: bool,
 }
 impl Owner {
-    fn record_capacity_block(&mut self) {
+    /// Records a capacity block for the active event, or for recovery when none is active.
+    fn note_capacity(&mut self, error: &OwnerError) {
+        if !matches!(error.kind, OwnerErrorKind::Capacity) {
+            return;
+        }
         if let Some(event) = &self.active_event {
             self.capacity_blocked.insert(event.clone());
         } else {
@@ -606,11 +607,7 @@ impl Owner {
     }
     async fn commit(&mut self, next: RecipientState) -> Result<(), OwnerError> {
         self.sync().await?;
-        next.validate()?;
-        let bytes = serde_json::to_vec(&next).map_err(|_| OwnerError::invalid())?;
-        if bytes.len().saturating_add(next.publication_headroom()) > next.limits.snapshot_bytes {
-            return Err(OwnerError::new(OwnerErrorKind::Capacity));
-        }
+        let bytes = next.checked_bytes()?;
         match self.disk.write(bytes).await {
             Ok(()) => {
                 self.state = next;
@@ -633,7 +630,7 @@ impl Owner {
             Err(OwnerError::new(OwnerErrorKind::Denied))
         }
     }
-    fn event_index(&self, key: &EventKey) -> Result<usize, OwnerError> {
+    fn event_index(&self, key: &SourceEventIdentity) -> Result<usize, OwnerError> {
         self.state
             .events
             .iter()
@@ -641,12 +638,7 @@ impl Owner {
             .ok_or_else(|| OwnerError::new(OwnerErrorKind::UnknownEvent))
     }
     async fn access(&self, observation: &RetainedObservation) -> AccessDecision {
-        tokio::time::timeout(
-            NETWORK_TIMEOUT,
-            self.authorizer.check(&self.state.recipient, observation),
-        )
-        .await
-        .unwrap_or(AccessDecision::Unavailable)
+        bounded_access(&*self.authorizer, &self.state.recipient, observation).await
     }
     fn eligible(&self, event: &RetainedObservation) -> bool {
         self.state.subscriptions.iter().any(|s| s.admits(event))
@@ -703,7 +695,7 @@ impl Owner {
                     match completion {
                         Some(Ok(completion)) => if let Err(error) = self.complete(completion.clone()).await {
                             if matches!(&error.kind, OwnerErrorKind::Storage(_) | OwnerErrorKind::Capacity) {
-                                if matches!(error.kind, OwnerErrorKind::Capacity) { self.record_capacity_block(); }
+                                self.note_capacity(&error);
                                 self.retry_completions.push_back(completion);
                             }
                             else { result = Err(error); break; }
@@ -715,8 +707,8 @@ impl Owner {
                 _ = interval.tick(), if !stopping => {
                     if let Err(error) = self.drive().await {
                         // An uncertain snapshot remains recoverable through status and the next sync.
-                        if matches!(error.kind, OwnerErrorKind::Capacity) { self.record_capacity_block(); }
-                        else if !matches!(&error.kind, OwnerErrorKind::Storage(_)) { result = Err(error); break; }
+                        self.note_capacity(&error);
+                        if !matches!(&error.kind, OwnerErrorKind::Capacity | OwnerErrorKind::Storage(_)) { result = Err(error); break; }
                     }
                 }
             }
@@ -873,9 +865,7 @@ impl Owner {
             }
             Command::Tick => {
                 if let Err(error) = self.drive().await {
-                    if matches!(error.kind, OwnerErrorKind::Capacity) {
-                        self.record_capacity_block();
-                    }
+                    self.note_capacity(&error);
                     return Err(error);
                 }
                 Ok(Response::Done)
@@ -941,7 +931,11 @@ impl Owner {
         self.commit(next).await?;
         Ok(AdmissionOutcome::Inserted(count))
     }
-    async fn claim(&mut self, key: EventKey, id: RequestId) -> Result<ClaimOutcome, OwnerError> {
+    async fn claim(
+        &mut self,
+        key: SourceEventIdentity,
+        id: RequestId,
+    ) -> Result<ClaimOutcome, OwnerError> {
         let index = self.event_index(&key)?;
         self.require_access(&self.state.events[index].observation)
             .await?;
@@ -967,20 +961,16 @@ impl Owner {
                 _ => ClaimOutcome::RecoveryRequired,
             });
         }
-        let unavailable = match &self.state.events[index].handling {
-            Handling::Claimed { grant, .. } => Some(if grant.expires_at > now {
-                ClaimOutcome::Busy {
-                    expires_at: grant.expires_at,
-                }
-            } else {
-                ClaimOutcome::RecoveryRequired
+        let event = &self.state.events[index];
+        let unavailable = match &event.handling {
+            Handling::Claimed { grant, .. } if grant.expires_at > now => Some(ClaimOutcome::Busy {
+                expires_at: grant.expires_at,
             }),
             Handling::Settled { kind, .. } => Some(ClaimOutcome::Settled(kind.clone())),
             Handling::Parked { .. } => Some(ClaimOutcome::RecoveryRequired),
-            Handling::Unclaimed => self.state.events[index]
-                .accepted_deadline
-                .is_some_and(|due| due <= now)
-                .then_some(ClaimOutcome::RecoveryRequired),
+            Handling::Claimed { .. } | Handling::Unclaimed => {
+                event.lapsed(now).map(|_| ClaimOutcome::RecoveryRequired)
+            }
         };
         if let Some(outcome) = unavailable {
             let mut next = self.state.clone();
@@ -1017,7 +1007,7 @@ impl Owner {
     }
     async fn settle(
         &mut self,
-        key: EventKey,
+        key: SourceEventIdentity,
         token: GrantToken,
         id: RequestId,
         kind: Settlement,
@@ -1051,15 +1041,12 @@ impl Owner {
             }
             return Err(OwnerError::new(OwnerErrorKind::RequestConflict));
         }
-        let Handling::Claimed { grant, .. } = &self.state.events[index].handling else {
+        let Some(grant) = self.state.events[index]
+            .live_grant(self.state.revision, now)
+            .filter(|grant| grant.token == token)
+        else {
             return Err(OwnerError::new(OwnerErrorKind::InvalidClaim));
         };
-        if grant.token != token
-            || grant.expires_at <= now
-            || grant.authorization_revision != self.state.revision
-        {
-            return Err(OwnerError::new(OwnerErrorKind::InvalidClaim));
-        }
         let generation = grant.generation;
         let mut next = self.state.clone();
         next.high_water = now;
@@ -1076,7 +1063,11 @@ impl Owner {
         }
         self.commit(next).await
     }
-    async fn replay(&mut self, key: EventKey, id: RequestId) -> Result<ReplayOutcome, OwnerError> {
+    async fn replay(
+        &mut self,
+        key: SourceEventIdentity,
+        id: RequestId,
+    ) -> Result<ReplayOutcome, OwnerError> {
         let index = self.event_index(&key)?;
         self.require_access(&self.state.events[index].observation)
             .await?;
@@ -1097,16 +1088,7 @@ impl Owner {
         let mut next = self.state.clone();
         next.high_water = now;
         let event = &mut next.events[index];
-        event.history.push(RecoveryHistory {
-            cycle: event.cycle,
-            round: event.round,
-            reason: ParkReason::DeliveryAttemptsExhausted,
-            attempts: event
-                .links
-                .iter()
-                .map(|l| (l.subscription.clone(), l.attempts))
-                .collect(),
-        });
+        event.close_round(ParkReason::DeliveryAttemptsExhausted);
         event.cycle = increment(event.cycle)?;
         event.recovery_generation = event.recovery_generation.checked_next()?;
         event.round = 0;
@@ -1167,8 +1149,13 @@ impl Owner {
                     }
                 }
             }
-            if event.recovery_binding.as_ref().is_some_and(|id| !next.subscriptions.iter().any(|s| &s.id == id && s.admits(&event.observation)
-                && matches!(s.binding, BindingState::Verified { refresh_before, .. } if refresh_before > now))) { event.recovery_binding = None; }
+            if event.recovery_binding.as_ref().is_some_and(|id| {
+                !next.subscriptions.iter().any(|s| {
+                    &s.id == id && s.admits(&event.observation) && s.binding.lease(now).is_some()
+                })
+            }) {
+                event.recovery_binding = None;
+            }
             for subscription in &next.subscriptions {
                 if subscription.admits(&event.observation)
                     && !event
@@ -1195,13 +1182,13 @@ impl Owner {
         let mut next = self.state.clone();
         next.high_water = now;
         let event = &mut next.events[index];
-        if event.recovery_generation != completion.request.recovery_generation
-            || matches!(event.handling, Handling::Settled { .. })
-        {
+        // `settle` bumps the recovery generation, and `configure` moves every
+        // dispatch its policy or binding change affects out of `Dispatching`, so
+        // these two fences also refuse a settled event, a changed binding and an
+        // old authorization revision.
+        if event.recovery_generation != completion.request.recovery_generation {
             return Ok(());
         }
-        if !next.subscriptions.iter().any(|s| s.id == completion.request.subscription && s.admits(&event.observation)
-            && matches!(s.binding, BindingState::Verified { generation, .. } if generation == completion.request.binding_generation)) { return Ok(()); }
         let Some(link) = event
             .links
             .iter_mut()
@@ -1209,7 +1196,7 @@ impl Owner {
         else {
             return Ok(());
         };
-        if !matches!(&link.wake, WakeState::Dispatching { attempt, generation, authorization_revision } if attempt == &completion.request.attempt && *generation == completion.request.binding_generation && *authorization_revision == next.revision)
+        if !matches!(&link.wake, WakeState::Dispatching { attempt, generation, .. } if attempt == &completion.request.attempt && *generation == completion.request.binding_generation)
         {
             return Ok(());
         }
@@ -1220,17 +1207,11 @@ impl Owner {
                     event.accepted_deadline = Some(deadline(now, next.limits.claim_wait_seconds)?);
                 }
             }
-            CallbackOutcome::Failed(failure) => {
-                link.last_failure = Some(failure.clone());
-                link.wake = if link.attempts >= next.limits.attempts_per_binding {
-                    WakeState::Exhausted { failure }
-                } else {
-                    WakeState::Retry {
-                        due: deadline(now, next.limits.retry_seconds)?,
-                        failure,
-                    }
-                };
-            }
+            CallbackOutcome::Failed(failure) => link.retry_after_interruption(
+                failure,
+                deadline(now, next.limits.retry_seconds)?,
+                next.limits.attempts_per_binding,
+            ),
         }
         self.commit(next).await
     }
@@ -1313,33 +1294,11 @@ impl Owner {
                 continue;
             }
             self.active_event = Some(self.state.events[index].observation.key().clone());
-            let reason = match &self.state.events[index].handling {
-                Handling::Claimed { grant, .. } if grant.expires_at <= now => {
-                    Some(ParkReason::ClaimExpired)
-                }
-                Handling::Unclaimed
-                    if self.state.events[index]
-                        .accepted_deadline
-                        .is_some_and(|due| due <= now) =>
-                {
-                    Some(ParkReason::ClaimNotStarted)
-                }
-                _ => None,
-            };
-            if let Some(reason) = reason {
+            if let Some(reason) = self.state.events[index].lapsed(now) {
                 let mut next = self.state.clone();
                 next.high_water = now;
                 let event = &mut next.events[index];
-                event.history.push(RecoveryHistory {
-                    cycle: event.cycle,
-                    round: event.round,
-                    reason: reason.clone(),
-                    attempts: event
-                        .links
-                        .iter()
-                        .map(|l| (l.subscription.clone(), l.attempts))
-                        .collect(),
-                });
+                event.close_round(reason.clone());
                 event.recovery_generation = event.recovery_generation.checked_next()?;
                 event.accepted_deadline = None;
                 event.recovery_binding = None;

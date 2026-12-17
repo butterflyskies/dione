@@ -1,6 +1,7 @@
 //! The Slack Web API methods Dione calls, with bot and app tokens kept secret.
 
 use super::{SlackInstallation, SlackTeamId, SlackTs, SlackUserId, event::SlackDestination};
+use crate::http_bounds::bounded_client_builder;
 use reqwest::{StatusCode, header::RETRY_AFTER};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -96,11 +97,8 @@ impl SlackApi {
         app_token: SecretString,
         bot_token: SecretString,
     ) -> Result<Self, SlackApiError> {
-        let http = reqwest::Client::builder()
-            .use_rustls_tls()
+        let http = bounded_client_builder(Duration::from_secs(15))
             .https_only(!endpoints.allow_plaintext)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
             .build()
             .map_err(|source| SlackApiError {
                 method: "client",
@@ -144,32 +142,18 @@ impl SlackApi {
         })
     }
 
+    /// Posts `text` to `channel`, in the thread `thread_ts` when given. A
+    /// user id as `channel` posts to the bot's DM with that user.
     pub(crate) async fn post_message(
         &self,
-        destination: &SlackDestination,
+        channel: &str,
+        thread_ts: Option<&SlackTs>,
         text: &str,
     ) -> Result<SlackTs, SlackApiError> {
-        let body = json!({
-            "channel": destination.channel_id,
-            "thread_ts": destination.thread_ts,
-            "text": text,
-        });
-        let response: PostMessage = self
-            .send("chat.postMessage", &self.bot_token, |request| {
-                request.json(&body)
-            })
-            .await?;
-        Ok(response.ts)
-    }
-
-    /// Posts `text` to the bot's DM with `user`, as an access-request
-    /// notice to an admin.
-    pub(crate) async fn post_direct(
-        &self,
-        user: &SlackUserId,
-        text: &str,
-    ) -> Result<SlackTs, SlackApiError> {
-        let body = json!({ "channel": user, "text": text });
+        let body = match thread_ts {
+            Some(thread_ts) => json!({ "channel": channel, "thread_ts": thread_ts, "text": text }),
+            None => json!({ "channel": channel, "text": text }),
+        };
         let response: PostMessage = self
             .send("chat.postMessage", &self.bot_token, |request| {
                 request.json(&body)

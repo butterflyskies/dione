@@ -226,7 +226,6 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
     let dir = TempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
     let state = root.join("state");
-    let moved = root.join("moved");
     let session = HarnessSession::codex(
         &state,
         CodexSessionOptions::new(
@@ -240,31 +239,40 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
     )
     .await
     .unwrap();
+    let PreparedLifecycle::Codex(codex) = &session.lifecycle else {
+        panic!("prepared a Codex session");
+    };
+    let queue = codex.codex_admission();
     let process = CancellationToken::new();
     let running = session
         .start(&DeliveryConfig::default(), Arc::new(Guard), process.clone())
         .await
         .unwrap();
-    std::fs::rename(&state, &moved).unwrap();
-    std::fs::write(&state, b"prevent queue persistence").unwrap();
+    // The inbox is written through its pinned directory, so a renamed state
+    // path no longer stops persistence; inject the failure instead.
+    queue
+        .test_set_persist_failure(Some(crate::durable::PersistFailure::BeforeWrite))
+        .await;
+    // The session's own handles alone must keep the lock.
+    drop(queue);
     timeout(Duration::from_secs(5), process.cancelled())
         .await
         .expect("worker failure requests process shutdown");
     assert!(
         crate::codex::CodexEventQueue::load(
-            &moved,
+            &state,
             crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap()
             ))
         )
         .is_err(),
-        "running session retains moved inbox lock after worker exit"
+        "running session retains the inbox lock after worker exit"
     );
     running.shutdown().await.unwrap();
     assert!(
         crate::codex::CodexEventQueue::load(
-            &moved,
+            &state,
             crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap()

@@ -8,6 +8,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{
     client_async,
@@ -40,6 +41,18 @@ fn committed() -> Result<Admission, InboxError> {
 
 fn no_seat() -> Result<Admission, InboxError> {
     Err(InboxError::new(InboxErrorKind::Unavailable, "no seat"))
+}
+
+/// Commits the first admission and reports every later one as a duplicate,
+/// as the inbox does for a resent `heard` with the same key. Only
+/// `a_resent_heard_the_inbox_already_holds_is_answered_away_and_done` uses it.
+fn committed_then_duplicate() -> Result<Admission, InboxError> {
+    static ADMITTED: AtomicBool = AtomicBool::new(false);
+    if ADMITTED.swap(true, Ordering::SeqCst) {
+        Ok(Admission::Duplicate)
+    } else {
+        Ok(Admission::Committed)
+    }
 }
 
 fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSettings {
@@ -454,6 +467,26 @@ async fn a_heard_no_seat_takes_is_answered_away_and_done() {
     let handle = handle_of(&endpoint.next_event().await);
     assert_eq!(next_frame(&mut socket).await, state("away", 1));
     assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_eq!(
+        endpoint.voice.say(&handle, "late").await,
+        Err(SayRefusal::TurnClosed)
+    );
+    endpoint.stop().await;
+}
+
+#[tokio::test]
+async fn a_resent_heard_the_inbox_already_holds_is_answered_away_and_done() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed_then_duplicate).await;
+    let mut older = endpoint.ready().await;
+    send_frame(&mut older, heard(1)).await;
+    endpoint.next_event().await;
+    assert_eq!(next_frame(&mut older).await, state("thinking", 1));
+    let mut newer = endpoint.ready().await;
+    assert_closed(&mut older).await;
+    send_frame(&mut newer, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut newer).await, state("away", 1));
+    assert_eq!(next_frame(&mut newer).await, done(1));
     assert_eq!(
         endpoint.voice.say(&handle, "late").await,
         Err(SayRefusal::TurnClosed)

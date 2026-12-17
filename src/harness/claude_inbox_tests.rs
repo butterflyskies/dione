@@ -1,7 +1,7 @@
 //! A fake Claude Code client reads the stdout side of the inbox's writer.
 use super::*;
 use crate::{
-    delivery::InboxMeta,
+    delivery::{InboxMeta, MetaValue},
     durable::{PersistFailure, QueueErrorKind},
     harness::{CodexSessionOptions, HarnessSelection, HarnessSessionErrorKind},
 };
@@ -170,7 +170,7 @@ async fn restart_replays_a_written_but_unacknowledged_event_first() {
     // The dead process leased and wrote `written`, then died before settling it.
     let leased = crashed
         .resident
-        .next_event(&crashed.endpoint, Duration::ZERO, LEASE_DURATION)
+        .next_event(&crashed.endpoint, Duration::ZERO, RESIDENT_LEASE)
         .await
         .unwrap()
         .unwrap();

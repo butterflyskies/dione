@@ -1,3 +1,4 @@
+use crate::recent_map::RecentMap;
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -26,17 +27,12 @@ struct NameplatesFile {
     nameplates: HashMap<String, Nameplate>,
 }
 
-struct CachedNameplates {
-    entries: HashMap<u64, Nameplate>,
-    fetched_at: Instant,
-}
-
 /// Provides construct nameplate data from the construct-nameplates repo.
 pub struct NameplateProvider {
     client: reqwest::Client,
-    cache: RwLock<Option<CachedNameplates>>,
+    /// The whole nameplate file in one slot, refetched after the cache TTL.
+    cache: RwLock<RecentMap<(), HashMap<u64, Nameplate>>>,
     url: String,
-    ttl: Duration,
     deadline: Duration,
 }
 
@@ -64,42 +60,21 @@ impl NameplateProvider {
             .expect("failed to build reqwest client for nameplates");
         Self {
             client,
-            cache: RwLock::new(None),
+            cache: RwLock::new(RecentMap::new(Some(1), Some(cache_ttl))),
             url: url.to_string(),
-            ttl: cache_ttl,
             deadline: Duration::from_millis(deadline_ms),
         }
     }
 
     async fn get_or_fetch(&self, user_id: u64) -> Option<Nameplate> {
-        {
-            let cache = self.cache.read().await;
-            if let Some(ref cached) = *cache
-                && cached.fetched_at.elapsed() < self.ttl
-            {
-                return cached.entries.get(&user_id).cloned();
-            }
+        if let Some(entries) = self.cache.write().await.get(&(), Instant::now()) {
+            return entries.get(&user_id).cloned();
         }
 
-        match self.fetch_nameplates().await {
-            Some(entries) => {
-                let result = entries.get(&user_id).cloned();
-                let mut cache = self.cache.write().await;
-                *cache = Some(CachedNameplates {
-                    entries,
-                    fetched_at: Instant::now(),
-                });
-                result
-            }
-            None => {
-                // Serve stale on fetch failure rather than returning None.
-                let cache = self.cache.read().await;
-                if let Some(ref cached) = *cache {
-                    return cached.entries.get(&user_id).cloned();
-                }
-                None
-            }
-        }
+        let entries = self.fetch_nameplates().await?;
+        let result = entries.get(&user_id).cloned();
+        self.cache.write().await.insert((), entries, Instant::now());
+        result
     }
 
     async fn fetch_nameplates(&self) -> Option<HashMap<u64, Nameplate>> {
@@ -299,13 +274,12 @@ nameplates:
     async fn test_service_no_nameplate_returns_original() {
         let service =
             NameplateService::new(DEFAULT_NAMEPLATES_URL, 100, Duration::from_secs(3600), &[]);
-        {
-            let mut cache = service.provider.cache.write().await;
-            *cache = Some(CachedNameplates {
-                entries: HashMap::new(),
-                fetched_at: Instant::now(),
-            });
-        }
+        service
+            .provider
+            .cache
+            .write()
+            .await
+            .insert((), HashMap::new(), Instant::now());
         let result = service.resolve_display_name(99999, "Unknown").await;
         assert_eq!(result, "Unknown");
     }
@@ -323,13 +297,12 @@ nameplates:
                 bio: None,
             },
         );
-        {
-            let mut cache = service.provider.cache.write().await;
-            *cache = Some(CachedNameplates {
-                entries,
-                fetched_at: Instant::now(),
-            });
-        }
+        service
+            .provider
+            .cache
+            .write()
+            .await
+            .insert((), entries, Instant::now());
         let result = service.resolve_display_name(42, "Alice").await;
         assert_eq!(result, "Alice (she/her)");
     }
@@ -347,13 +320,12 @@ nameplates:
                 bio: None,
             },
         );
-        {
-            let mut cache = service.provider.cache.write().await;
-            *cache = Some(CachedNameplates {
-                entries,
-                fetched_at: Instant::now(),
-            });
-        }
+        service
+            .provider
+            .cache
+            .write()
+            .await
+            .insert((), entries, Instant::now());
         let result = service.resolve_display_name(42, "Test").await;
         assert_eq!(result, "Test (she/her or they/them)");
     }
@@ -371,13 +343,12 @@ nameplates:
                 bio: None,
             },
         );
-        {
-            let mut cache = service.provider.cache.write().await;
-            *cache = Some(CachedNameplates {
-                entries,
-                fetched_at: Instant::now(),
-            });
-        }
+        service
+            .provider
+            .cache
+            .write()
+            .await
+            .insert((), entries, Instant::now());
         let result = service.resolve_display_name(42, "NoPro").await;
         assert_eq!(result, "NoPro");
     }
@@ -406,10 +377,12 @@ nameplates:
                 bio: None,
             },
         )]);
-        *service.provider.cache.write().await = Some(CachedNameplates {
-            entries,
-            fetched_at: Instant::now(),
-        });
+        service
+            .provider
+            .cache
+            .write()
+            .await
+            .insert((), entries, Instant::now());
         assert_eq!(
             service.resolve_display_name(42, "Carol (xe/it)").await,
             "Carol (xe/it)"

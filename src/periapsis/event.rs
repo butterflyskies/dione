@@ -53,17 +53,22 @@ fn base_meta(
     conversation: &super::ConversationId,
     turn: super::TurnNumber,
     at: DateTime<Utc>,
+    reply_handle: Option<&ReplyHandle>,
 ) -> Result<InboxMeta, InboxEventError> {
-    InboxMeta::new([
-        ("provider", MetaValue::from("periapsis")),
-        ("kind", kind.into()),
+    let mut meta = InboxMeta::platform(
+        "periapsis",
+        at.to_rfc3339(),
+        reply_handle.map(ReplyHandle::as_str),
+    )?;
+    meta.extend([
+        ("kind", MetaValue::from(kind)),
         ("body", body.as_str().into()),
         ("conversation_id", conversation.as_str().into()),
         ("turn", turn.to_string().into()),
-        ("timestamp", at.to_rfc3339().into()),
         ("source", "voice".into()),
         ("private", true.into()),
-    ])
+    ])?;
+    Ok(meta)
 }
 
 /// The event that opens a turn. It carries the turn's reply handle and the
@@ -74,8 +79,14 @@ pub(crate) fn heard_event(
     handle: &ReplyHandle,
     expires_at: DateTime<Utc>,
 ) -> Result<InboxEvent, InboxEventError> {
-    let mut meta = base_meta(body, "heard", &heard.conversation, heard.turn, heard.at)?;
-    meta.insert("reply_handle", handle.as_str())?;
+    let mut meta = base_meta(
+        body,
+        "heard",
+        &heard.conversation,
+        heard.turn,
+        heard.at,
+        Some(handle),
+    )?;
     meta.insert("expires_at", expires_at.to_rfc3339())?;
     InboxEvent::new(
         ProviderEventKey::Periapsis {
@@ -106,6 +117,7 @@ pub(crate) fn closing_event(
         &closing.conversation,
         closing.turn,
         closing.at,
+        None,
     )?;
     let content = match ending {
         TurnEnding::InTime => closing.spoken,

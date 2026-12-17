@@ -364,7 +364,7 @@ fn unavailable_final_guard_retries_committed_fifo_without_replay_or_source_leaka
         release.send(()).unwrap();
         held.await.unwrap();
 
-        let context = crate::discord::verified_action::LifecycleContext::Guild(
+        let context = crate::discord::verified_action::EventContext::Guild(
             serenity::model::id::GuildId::new(500),
         );
         assert!(matches!(
@@ -442,7 +442,7 @@ fn duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt(
         };
         let edit_text = "current lifecycle version two";
         fixture.network.insert(channel, id, edit_text, None);
-        let context = crate::discord::verified_action::LifecycleContext::Guild(
+        let context = crate::discord::verified_action::EventContext::Guild(
             serenity::model::id::GuildId::new(500),
         );
         assert!(matches!(
@@ -487,6 +487,7 @@ fn duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt(
                 thread_parent_id: None,
                 reply_to_message_id: None,
             },
+            fixture.attention.authority_module(),
             &config,
             &mut fixture.buffer,
             &fixture.bells,
@@ -532,6 +533,7 @@ fn duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt(
                 message_id: source.message_id,
                 thread_parent_id: None,
             },
+            fixture.attention.authority_module(),
             &crate::config::load_config(&fixture.path),
             &mut fixture.buffer,
             &fixture.bells,
@@ -1564,7 +1566,7 @@ fn known_deleted_parent_is_withheld_at_provider_capture_even_if_source_http_is_s
             .insert(channel, parent_id, deleted_text, None);
         let parent = fixture.event(channel, parent_id).await;
         assert_eq!(parent.content, deleted_text);
-        let context = crate::discord::verified_action::LifecycleContext::Guild(
+        let context = crate::discord::verified_action::EventContext::Guild(
             serenity::model::id::GuildId::new(500),
         );
         assert!(matches!(
@@ -1892,7 +1894,7 @@ fn deleted_deferred_source_is_absent_from_serialized_denial_and_sink_transcript(
         assert_eq!(deferred.delivery, DeliveryState::Deferred);
 
         let source = deferred.sources[0].key;
-        let context = crate::discord::verified_action::LifecycleContext::Guild(
+        let context = crate::discord::verified_action::EventContext::Guild(
             serenity::model::id::GuildId::new(500),
         );
         assert!(matches!(
@@ -1931,6 +1933,7 @@ fn deleted_deferred_source_is_absent_from_serialized_denial_and_sink_transcript(
                 message_id: source.message_id,
                 thread_parent_id: None,
             },
+            fixture.attention.authority_module(),
             &crate::config::load_config(&fixture.path),
             &mut fixture.buffer,
             &fixture.bells,
@@ -2143,16 +2146,13 @@ fn accepted_live_turn_is_not_replayed_after_real_receipt_write_failure() {
                             .to_owned(),
                     );
                     if turns.len() == 1 {
-                        std::fs::rename(
-                            state_dir.join("attention"),
-                            state_dir.join("attention-retained"),
-                        )
-                        .unwrap();
-                        std::fs::write(
-                            state_dir.join("attention"),
-                            b"receipt path is not a directory",
-                        )
-                        .unwrap();
+                        // The store writes through its pinned directory, so the
+                        // failure must sit inside it: the rename target becomes
+                        // a directory.
+                        let store = state_dir.join("attention/records.json");
+                        std::fs::rename(&store, state_dir.join("attention/records-retained.json"))
+                            .unwrap();
+                        std::fs::create_dir(&store).unwrap();
                     }
                 }
                 let result = if request["method"] == "thread/read" {
@@ -2208,7 +2208,7 @@ fn accepted_live_turn_is_not_replayed_after_real_receipt_write_failure() {
             receipts,
             [ObservedReceipt {
                 outcome: crate::attention::delivery::AttentionDeliveryReceipt::Accepted,
-                failure: Some(std::io::ErrorKind::NotADirectory),
+                failure: Some(std::io::ErrorKind::IsADirectory),
             }]
         );
         assert_eq!(

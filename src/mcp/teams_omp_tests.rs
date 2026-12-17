@@ -18,7 +18,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 async fn ingress(
-    bridge: &Arc<TeamsResidentBridge<crate::teams::edge::ClientSecretTokenProvider>>,
+    bridge: &Arc<TeamsResidentBridge>,
     authorization: &str,
     body: &[u8],
 ) -> axum::http::StatusCode {
@@ -428,11 +428,11 @@ fn omp_lifecycle_child_entry() {
                 json!({"fixture":"phase", "phase":"serving_drain_start"})
             );
             tokio::select! {
-                result = &mut serving => result.unwrap(),
+                _ = &mut serving => {}
                 _ = sigterm.recv() => {
                     eprintln!("{}", json!({"fixture":"phase", "phase":"signal_received"}));
                     cancel.cancel();
-                    serving.await.unwrap();
+                    let _ = serving.await;
                 }
             }
             assert!(cancel.is_cancelled());

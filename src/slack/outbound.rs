@@ -15,11 +15,11 @@ use crate::{
     config::LoadedConfig,
     contradictionary::AutoRewrite,
     no_rly::{
-        BounceTicket, ConsentGate, OutboundJudge, SlackReplyRequest, Verdict,
+        BounceTicket, ConsentGate, SlackReplyRequest, Verdict,
         delivery::DeliveryCause,
         outbound::{Consent, Landed, due},
     },
-    pre_send::{ChannelType, HookContext, HookDecision, HookName, PipelineError},
+    pre_send::{self, ChannelType, Decided, HookContext, HookName, PipelineError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use std::sync::Arc;
@@ -140,7 +140,9 @@ impl SlackOutbound {
             None => Landed::All,
             Some(_) => Landed::PartAbandoned,
         };
-        consent.record(&due(consent.owed(&pending, &content), landed));
+        consent
+            .record(due(consent.owed(&pending, &content), landed))
+            .await;
         Ok(SlackReplyReport {
             outcome: SlackReplyOutcome::Sent(receipt),
             auto_rewrites,
@@ -182,60 +184,47 @@ impl<'a> SlackHeld<'a> {
             None => Landed::All,
             Some(_) => Landed::PartHeld,
         };
-        self.consent.record(&due(
-            self.consent
-                .owed(&request.pending_diary_records, &request.content),
-            landed,
-        ));
+        self.consent
+            .record(due(
+                self.consent
+                    .owed(&request.pending_diary_records, &request.content),
+                landed,
+            ))
+            .await;
         Ok(receipt)
     }
 }
 
 /// Runs the installed pre-send pipeline when `[pre_send]` enables it. Returns
-/// the rewritten text, if a hook rewrote it.
+/// the hooked text, or `None` when no pipeline runs.
 async fn run_pre_send(
     config: &LoadedConfig,
     context: HookContext,
     no_rly_hooks: &[HookName],
 ) -> Result<Option<String>, SlackOutboundError> {
-    let Some(pipeline) = config
-        .pre_send
-        .enabled
-        .then(crate::pre_send::installed_pipeline)
-        .flatten()
+    let Some(pipeline) = pre_send::bypass(pre_send::pipeline_for(config), no_rly_hooks).map_err(
+        |error| match error {
+            PipelineError::HooksNotRegistered => SlackOutboundError::HooksNotRegistered,
+            error => SlackOutboundError::Pipeline(error),
+        },
+    )?
     else {
-        if !no_rly_hooks.is_empty() {
-            return Err(SlackOutboundError::HooksNotRegistered);
-        }
         return Ok(None);
     };
-    let no_rly = pipeline
-        .no_rly(no_rly_hooks)
-        .map_err(SlackOutboundError::Pipeline)?;
-    let outcome = tokio::task::spawn_blocking(move || pipeline.run(&context, &no_rly))
+    let decided = tokio::task::spawn_blocking(move || pipeline.decide(&context))
         .await
         .map_err(SlackOutboundError::PipelineTask)?
         .map_err(SlackOutboundError::Pipeline)?;
-    for failure in outcome.sink_failures() {
-        tracing::warn!(
-            sink = failure.sink().as_str(),
-            error = failure.detail(),
-            "pre-send assessment sink degraded"
-        );
-    }
-    match outcome.decision() {
-        HookDecision::Halt { reason } => Err(SlackOutboundError::HookHalted {
-            reason: reason.clone(),
-            feedback: outcome
-                .to_construct()
-                .as_slice()
-                .iter()
-                .map(|assessment| assessment.detail().to_owned())
-                .collect(),
-        }),
-        HookDecision::Redirect { .. } => Err(SlackOutboundError::RedirectUnsupported),
-        HookDecision::Continue | HookDecision::Rewrite { .. } => {
-            Ok(outcome.final_text().map(str::to_owned))
+    match decided {
+        Decided::Halted { reason, feedback } => {
+            Err(SlackOutboundError::HookHalted { reason, feedback })
         }
+        Decided::Send {
+            redirect: Some(_), ..
+        } => Err(SlackOutboundError::RedirectUnsupported),
+        Decided::Send {
+            text,
+            redirect: None,
+        } => Ok(Some(text)),
     }
 }

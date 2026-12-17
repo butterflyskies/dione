@@ -44,6 +44,12 @@ pub(crate) fn bounce_json(ticket: &BounceTicket) -> Value {
     })
 }
 
+/// A pre-send hook's halt: its reason, and the construct feedback even when
+/// empty. Discord and Slack replies report a halt in this one shape.
+pub(crate) fn hook_halted_json(reason: &str, feedback: &[String]) -> Value {
+    json!({"error": reason, "pre_send_feedback": feedback})
+}
+
 fn receipt(delivery: DeliveryReceipt) -> Value {
     let mut value = json!({"ok": true, "message_ids": delivery.message_ids.iter().map(|id| id.get()).collect::<Vec<_>>()});
     for (role, key) in [
@@ -67,9 +73,7 @@ pub(crate) fn error(error: MessagingError) -> Value {
     let mut value = match error.kind {
         MessagingErrorKind::Target(target) => target_error(target),
         MessagingErrorKind::Handle(handle) => rejected_handle_json(handle),
-        MessagingErrorKind::HookHalted { reason, feedback } => {
-            json!({"error": reason, "pre_send_feedback": feedback})
-        }
+        MessagingErrorKind::HookHalted { reason, feedback } => hook_halted_json(&reason, &feedback),
         cause @ (MessagingErrorKind::OutboundDenied(_)
         | MessagingErrorKind::Pipeline(_)
         | MessagingErrorKind::PipelineTask(_)
@@ -470,7 +474,7 @@ mod tests {
 
     #[test]
     fn target_operation_spellings_and_mismatch_fields_are_literal() {
-        use crate::{discord::messaging::TargetOperation, ingress_ledger::ChannelRef};
+        use crate::{discord::messaging::TargetOperation, rate_limiter::ChannelRef};
         for (operation, spelling) in [
             (TargetOperation::ReplyTo, "reply_to"),
             (TargetOperation::React, "react"),
@@ -482,8 +486,8 @@ mod tests {
         ] {
             let rendered = target_error(TargetError::ChannelMismatch {
                 message: MessageId::new(7),
-                admitted: ChannelRef::new(42),
-                claimed: ChannelRef::new(43),
+                admitted: ChannelRef::new("42"),
+                claimed: ChannelRef::new("43"),
                 operation,
             });
             assert_eq!(

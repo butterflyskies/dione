@@ -474,15 +474,14 @@ personal chats included, into one context. #807 does not change Teams.
 
 Recommendation: not now. Revisit after #794 ships.
 
-Discord already reaches all three hosts through one trait, `HarnessDelivery`
-(`src/harness/connection.rs:59-63`), which `claude.rs:56`, `codex.rs:38`, and
-`oh_my_pi.rs:112` implement, so it is not one integration per platform and
-host pair today.
+Discord already reaches all three hosts through one trait, `HarnessProtocol`
+(`src/mcp/harness_wire.rs`), which `claude.rs`, `codex.rs`, and `oh_my_pi.rs`
+implement, so it is not one integration per platform and host pair today.
 
 Discord's Claude path writes straight to stdout through `ClaudeAdapter`
 (`src/harness/claude.rs:56-78`). Before that, the in-memory scheduler batches
-events (`src/discord/scheduling.rs:121-130`), and `deliver_flushed` sends them
-(`src/mcp/server.rs:1103-1150`). That path carries four things the envelope
+events (`src/delivery_buffer.rs`, `DeliveryBuffer`), and `deliver_flushed` sends them
+(`src/mcp/server.rs:1067-1106`). That path carries four things the envelope
 has no slot for: batching, attention policy, edits, and permission relay. On
 Codex, Discord uses the legacy public queue with
 attention descriptors (`src/codex/queue.rs:106-120`), not the resident route.

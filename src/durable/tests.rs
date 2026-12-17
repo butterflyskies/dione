@@ -564,7 +564,7 @@ async fn resident_capability_and_opaque_destination_survive_disk_reopen() {
             .enqueue_resident(admission(WorkKey::Reservation(9)))
             .await
             .unwrap(),
-        AdmissionOutcome::Committed
+        crate::delivery::Admission::Committed
     ));
     let copied = resident.consumer_id().clone();
     assert!(matches!(
@@ -955,7 +955,7 @@ async fn pull_and_resident_consumer_max_and_nonallocating_resident_refresh() {
             .enqueue_resident(admission(WorkKey::Reservation(1)))
             .await
             .unwrap(),
-        AdmissionOutcome::Committed
+        crate::delivery::Admission::Committed
     ));
     let before = bytes(&resident_dir);
     assert!(matches!(
@@ -963,7 +963,7 @@ async fn pull_and_resident_consumer_max_and_nonallocating_resident_refresh() {
             .enqueue_resident(admission(WorkKey::Reservation(1)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
     assert!(matches!(
         resident_queue
@@ -1045,11 +1045,11 @@ async fn previsibility_failure_restores_counter_and_visible_uncertainty_retains_
 #[tokio::test]
 async fn opaque_stored_token_acknowledges_exactly_and_invalid_nested_id_rejects_unchanged() {
     let dir = TempDir::new().unwrap();
-    let consumer = ConsumerId::from_stored("legacy-worker").unwrap();
+    let consumer = ConsumerId::parse("legacy-worker").unwrap();
     let mut job = entry(0, vec![WorkKey::Batch(5)]);
     job.consumer_id = Some(consumer.clone());
     job.lease = Some(Lease {
-        token: DeliveryToken::from_stored("historical token Δ").unwrap(),
+        token: DeliveryToken::parse("historical token Δ").unwrap(),
         consumer_id: Some(consumer.clone()),
         expires_at: now() + chrono::Duration::minutes(1),
     });
@@ -1195,8 +1195,8 @@ async fn subsecond_registration_and_lease_preserve_fractional_expiry() {
 #[tokio::test]
 async fn stored_ttl_renewal_is_bounded_and_handoff_only_touches_destination() {
     let dir = TempDir::new().unwrap();
-    let source = ConsumerId::from_stored("source").unwrap();
-    let destination = ConsumerId::from_stored("destination").unwrap();
+    let source = ConsumerId::parse("source").unwrap();
+    let destination = ConsumerId::parse("destination").unwrap();
     let original_expiry = now() + chrono::Duration::hours(1);
     seed(
         &dir,
@@ -1318,7 +1318,7 @@ async fn checked_resident_ack_rejects_wrong_endpoint_and_expiry_without_losing_w
             .enqueue_resident(admission(WorkKey::Reservation(901)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
 }
 
@@ -1645,7 +1645,7 @@ async fn checked_resident_ack_preserves_storage_errors_and_cancelled_completion(
             .enqueue_resident(admission(WorkKey::Reservation(910)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
     queue
         .enqueue_resident(admission(WorkKey::Reservation(911)))
@@ -1676,7 +1676,7 @@ async fn checked_resident_ack_preserves_storage_errors_and_cancelled_completion(
             .enqueue_resident(admission(WorkKey::Reservation(911)))
             .await
             .unwrap(),
-        AdmissionOutcome::Duplicate
+        crate::delivery::Admission::Duplicate
     ));
 }
 

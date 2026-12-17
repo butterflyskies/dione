@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,12 @@ impl ChannelRef {
     }
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl fmt::Display for ChannelRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -126,7 +133,6 @@ pub struct TokenBucket {
     pub state: BucketState,
     pub remaining: u32,
     config: ScopeConfig,
-    delivered_this_window: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,7 +154,6 @@ impl TokenBucket {
             state: BucketState::Idle,
             remaining: config.max_tokens,
             config,
-            delivered_this_window: 0,
         }
     }
 
@@ -164,7 +169,6 @@ impl TokenBucket {
         match &self.state {
             BucketState::Idle => {
                 self.remaining -= 1;
-                self.delivered_this_window = 1;
                 let window_expires = now + self.config.window;
                 let new_state = if self.remaining > 0 {
                     BucketState::Active { window_expires }
@@ -182,7 +186,6 @@ impl TokenBucket {
             BucketState::Active { window_expires } => {
                 let window_expires = *window_expires;
                 self.remaining -= 1;
-                self.delivered_this_window += 1;
                 if self.remaining > 0 {
                     // Stay Active
                 } else {
@@ -214,7 +217,6 @@ impl TokenBucket {
                 BucketState::Active { window_expires } if now >= *window_expires => {
                     self.state = BucketState::Idle;
                     self.remaining = self.config.max_tokens;
-                    self.delivered_this_window = 0;
                 }
                 BucketState::Exhausted { cooldown_expires } => {
                     // EnterCooldown: Exhausted -> Cooldown (immediate in real time)
@@ -225,15 +227,10 @@ impl TokenBucket {
                 BucketState::Cooldown { expires } if now >= *expires => {
                     self.state = BucketState::Idle;
                     self.remaining = self.config.max_tokens;
-                    self.delivered_this_window = 0;
                 }
                 _ => break,
             }
         }
-    }
-
-    pub fn delivered_this_window(&self) -> u32 {
-        self.delivered_this_window
     }
 
     /// Returns a reference to the bucket's [`ScopeConfig`], for comparison
@@ -265,16 +262,34 @@ impl RateLimiter {
         }
     }
 
-    /// Returns a reference to the current config for comparison.
-    pub fn config_ref(&self) -> &RateLimitConfig {
-        &self.config
-    }
-
     /// Replace the stored config. Existing buckets are preserved — they will
     /// be reconfigured on their next `check_message` call when the resolved
     /// config differs from the bucket's stored config.
     pub fn update_config(&mut self, config: RateLimitConfig) {
         self.config = config;
+    }
+
+    /// Applies `[rate_limit]` to one new post: adopts `config` when it
+    /// changed, checks the post's bucket, then prunes idle buckets.
+    ///
+    /// A changed config applies from this post. A bucket keeps its state
+    /// while its resolved scope is unchanged and restarts with full tokens
+    /// when that scope changes.
+    pub fn admit_post(
+        &mut self,
+        config: &RateLimitConfig,
+        sender: &ParticipantId,
+        channel: &ChannelRef,
+        classes: &[SenderClass],
+        now: Instant,
+    ) -> RateLimitDecision {
+        if *config != self.config {
+            tracing::info!("rate limiter config changed, applying");
+            self.update_config(config.clone());
+        }
+        let decision = self.check_message(sender, channel, classes, now);
+        self.prune_idle(now);
+        decision
     }
 
     pub fn check_message(
@@ -319,8 +334,7 @@ impl RateLimiter {
     /// them bounds the HashMap size to the number of *actively rate-limited*
     /// participants rather than every participant ever seen.
     ///
-    /// Callers should invoke this periodically (e.g. every N events or on a
-    /// timer) from the event loop.
+    /// [`RateLimiter::admit_post`] runs this after every check.
     pub fn prune_idle(&mut self, now: Instant) -> usize {
         // Advance time on every bucket first so stale Active/Cooldown buckets
         // that have timed out get settled to Idle before we check.
@@ -355,6 +369,14 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_ref_preserves_and_displays_the_channel_id() {
+        let channel = ChannelRef::new(serenity::model::id::ChannelId::new(42).to_string());
+
+        assert_eq!(channel.as_str(), "42");
+        assert_eq!(channel.to_string(), "42");
+    }
 
     fn default_scope(tokens: u32) -> ScopeConfig {
         ScopeConfig {
@@ -1049,14 +1071,25 @@ mod proptests {
         fn delivered_bound(actions in actions_strategy()) {
             let max_tokens = 5u32;
             let mut harness = TestHarness::new(max_tokens);
+            // The TLA+ model's `delivered`: allowed posts per bucket window,
+            // where one window is the set of `Allowed` decisions that share
+            // a `window_resets`.
+            let mut delivered: HashMap<(usize, usize, Instant), u32> = HashMap::new();
             for action in &actions {
-                harness.apply(action);
-
-                // Use the bucket's own delivered counter — it resets with the window/cooldown
-                // transitions, matching the TLA+ model's `delivered` variable.
-                for bucket in harness.limiter.buckets.values() {
-                    prop_assert!(bucket.delivered_this_window() <= max_tokens,
-                        "delivered {} exceeds max_tokens {}", bucket.delivered_this_window(), max_tokens);
+                if let Action::SendMessage { sender_idx, channel_idx } = action {
+                    let sender = harness.senders[*sender_idx].clone();
+                    let channel = harness.channels[*channel_idx].clone();
+                    let decision = harness.limiter.check_message(&sender, &channel, &[], harness.now);
+                    if let RateLimitDecision::Allowed { window_resets, .. } = decision {
+                        let count = delivered
+                            .entry((*sender_idx, *channel_idx, window_resets))
+                            .or_default();
+                        *count += 1;
+                        prop_assert!(*count <= max_tokens,
+                            "delivered {} exceeds max_tokens {}", count, max_tokens);
+                    }
+                } else {
+                    harness.apply(action);
                 }
             }
         }

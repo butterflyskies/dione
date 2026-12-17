@@ -1,8 +1,12 @@
 //! Principal-bound publication tools. Authentication never comes from tool arguments.
 
 use super::{
-    AuthenticatedRecipient, ClaimGrant, EventKey, OwnerError, PublicationError,
-    PublicationErrorKind, RookHandle, TextPublication,
+    AuthenticatedRecipient, ClaimGrant, OwnerError, PublicationError, PublicationErrorKind,
+    RookHandle, TextPublication,
+};
+use crate::{
+    core::SourceEventIdentity,
+    mcp::tool_registry::{ToolDefinition, ToolName},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +20,7 @@ struct PublishArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusArguments {
-    event: EventKey,
+    event: SourceEventIdentity,
 }
 
 /// A narrow text-publication dispatcher bound to one authenticated connection.
@@ -34,12 +38,12 @@ impl PublicationTools {
     /// Advertise exact text publication and status under the installed adapter's limits.
     pub fn definitions(&self) -> Vec<Value> {
         let capabilities = self.owner.publication_capabilities();
-        let mut definitions = vec![json!({
-            "name":"rook_publication_status",
-            "description":"Inspect the retained default-reply slot. Unknown requires investigation and never permits resend.",
-            "inputSchema":{"type":"object","additionalProperties":false,"required":["event"],
-                "properties":{"event":{"$ref":"#/$defs/event"}},"$defs":super::tools::identity_definitions()}
-        })];
+        let mut definitions = vec![json!(ToolDefinition::new(
+            const { ToolName::fixed("rook_publication_status") },
+            "Inspect the retained default-reply slot. Unknown requires investigation and never permits resend.",
+            json!({"type":"object","additionalProperties":false,"required":["event"],
+                "properties":{"event":{"$ref":"#/$defs/event"}},"$defs":super::tools::identity_definitions()}),
+        ))];
         if capabilities.text {
             let mut defs = super::tools::identity_definitions();
             defs["target"] = json!({"oneOf":[
@@ -53,17 +57,17 @@ impl PublicationTools {
             defs["grant"] = json!({"type":"object","additionalProperties":false,"required":["token","generation","authorization_revision","expires_at"],"properties":{
                 "token":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"generation":{"type":"integer","minimum":0},"authorization_revision":{"type":"integer","minimum":0},"expires_at":{"type":"string","format":"date-time"}
             }});
-            definitions.push(json!({
-                "name":"rook_publish_text",
-                "description":"Reserve one text message in the event's default-reply slot. Retrying a matching key or request returns the same slot. Mentions are explicit and attachments are unsupported.",
-                "inputSchema":{"type":"object","additionalProperties":false,"required":["grant","request"],"properties":{
+            definitions.push(json!(ToolDefinition::new(
+                const { ToolName::fixed("rook_publish_text") },
+                "Reserve one text message in the event's default-reply slot. Retrying a matching key or request returns the same slot. Mentions are explicit and attachments are unsupported.",
+                json!({"type":"object","additionalProperties":false,"required":["grant","request"],"properties":{
                     "grant":{"$ref":"#/$defs/grant"},
                     "request":{"type":"object","additionalProperties":false,"required":["event","key","target","text"],"properties":{
                         "event":{"$ref":"#/$defs/event"},"key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[!-~]+$"},"target":{"$ref":"#/$defs/target"},
                         "text":{"type":"string","minLength":1,"maxLength":capabilities.max_text_bytes.min(32768),"description":"UTF-8 bytes are additionally limited; native prepared single-message limits also apply."},"mentions":{"$ref":"#/$defs/mentions"}
                     }}
-                },"$defs":defs}
-            }));
+                },"$defs":defs}),
+            )));
         }
         definitions
     }

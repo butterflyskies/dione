@@ -76,9 +76,6 @@ pub enum StartupErrorKind {
     /// The mute store's existing loader returned a failure.
     #[error("failed to load guild mute store")]
     Mute(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// Global mute state was unavailable after initialization.
-    #[error("mute store unavailable after initialization")]
-    MuteUnavailable,
     /// No Discord token was configured.
     #[error("no Discord bot token found; set DISCORD_BOT_TOKEN or token in config.toml")]
     DiscordToken,
@@ -112,9 +109,6 @@ pub enum StartupErrorKind {
     /// The Teams listener address was invalid.
     #[error("TEAMS_LISTEN_ADDR is invalid")]
     TeamsListen(#[source] AddrParseError),
-    /// The restricted Teams HTTP client could not be built.
-    #[error("failed to build Teams HTTP client")]
-    TeamsHttp(#[source] reqwest::Error),
     /// Teams authentication or admission configuration was invalid.
     #[error(transparent)]
     TeamsEdge(TeamsEdgeError),
@@ -172,6 +166,10 @@ pub enum StartupErrorKind {
     /// The MCP task failed to join.
     #[error("MCP server task panicked during drain")]
     McpDrain(#[source] JoinError),
+    /// A fail-stop path cancelled the process; the drain completed and the
+    /// cause is in the log. Returned so the process exits non-zero.
+    #[error("dione stopped after an internal failure")]
+    StoppedAfterFailure,
     /// The attention command file could not be opened.
     #[error("failed to open attention command")]
     AttentionOpen(#[source] io::Error),
