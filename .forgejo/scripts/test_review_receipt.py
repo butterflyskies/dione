@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 import io
 import json
 import os
@@ -140,6 +140,49 @@ def run_event(event: object, name: str) -> int:
                "FORGEJO_EVENT_NAME": name}
         with patch.dict(os.environ, env, clear=True), patch.object(review_receipt, "review_token", return_value="fake"):
             return review_receipt.main()
+
+
+def dispatch_api(pr_reads: list[object], posted: list[tuple[str, StatusPayload]],
+                 status_error: Exception | None = None) -> Callable[..., object]:
+    """Serve PR #1 from pr_reads, raising any exception entry, with one current approval."""
+    reads = iter(pr_reads)
+
+    def fake_api(_opener: OpenerDirector, _base_url: str, _token: str, path: str,
+                 payload: StatusPayload | None = None, with_total: bool = False) -> object:
+        if payload is not None:
+            posted.append((path, payload))
+            if status_error is not None and payload["state"] == "error":
+                raise status_error
+            return payload
+        if path == "repos/lacuna/dione/pulls/1":
+            read = next(reads)
+            if isinstance(read, Exception):
+                raise read
+            return read
+        if path == "repos/lacuna/dione/pulls/1/reviews?limit=50&page=1":
+            return [review()], 1
+        if path == "repos/lacuna/dione/pulls/1/reviews?limit=50&page=2":
+            return [], 1
+        raise AssertionError(f"unexpected API path: {path}")
+
+    return fake_api
+
+
+def run_with_api(api: Callable[..., object], name: str = "workflow_dispatch", event: object = None,
+                 token_error: Exception | None = None) -> tuple[int, str]:
+    """Run main() for PR #1 against a fake API, returning its exit code and stdout."""
+    stdout = io.StringIO()
+    with tempfile.TemporaryDirectory() as directory:
+        event_path = Path(directory) / "event.json"
+        event_path.write_text(json.dumps({"inputs": {"pr": "1"}} if event is None else event), encoding="utf-8")
+        env = {"FORGEJO_API_URL": review_receipt.PUBLIC_API, "FORGEJO_REPOSITORY": "lacuna/dione",
+               "FORGEJO_EVENT_PATH": str(event_path), "FORGEJO_EVENT_NAME": name}
+        token = (patch.object(review_receipt, "review_token", side_effect=token_error) if token_error
+                 else patch.object(review_receipt, "review_token", return_value="fake"))
+        with (patch.dict(os.environ, env, clear=True), token,
+              patch.object(review_receipt, "api_request", side_effect=api), redirect_stdout(stdout)):
+            code = review_receipt.main()
+    return code, stdout.getvalue()
 
 
 class ReceiptTests(unittest.TestCase):
@@ -839,7 +882,6 @@ class ReceiptTests(unittest.TestCase):
     def test_main_push_continues_after_one_pr_moves(self) -> None:
         workflow = (Path(__file__).parent.parent / "workflows" / "review-receipt.yml").read_text(encoding="utf-8")
         self.assertIn("FORGEJO_EVENT_NAME: ${{ forgejo.event_name }}", workflow)
-        self.assertNotIn("  workflow_dispatch:", workflow)
         with tempfile.TemporaryDirectory() as directory:
             event_path = Path(directory) / "event.json"
             event_path.write_text(json.dumps({"ref": "refs/heads/main"}), encoding="utf-8")
@@ -1026,6 +1068,159 @@ class ReceiptTests(unittest.TestCase):
                     run_event({"issue": {"number": 1, "pull_request": marker}}, "issue_comment")
                 request.assert_not_called()
 
+    def test_dispatch_routes_only_a_strict_pr_number_input(self) -> None:
+        for raw, number in (("1", 1), ("1034", 1034), ("9999999999", 9_999_999_999)):
+            with self.subTest(raw=raw), patch.object(review_receipt, "check_pr", return_value=0) as check:
+                self.assertEqual(0, run_event({"inputs": {"pr": raw}}, "workflow_dispatch"))
+                self.assertEqual(number, check.call_args.args[4])
+                self.assertEqual(review_receipt.PullEvent(number), check.call_args.args[5])
+        # Other inputs and PR-shaped fields are never read from a dispatch.
+        noisy = {"inputs": {"pr": "7", "head": "c" * 40, "base": "d" * 40}, "number": 9,
+                 "issue": {"number": 9}, "pull_request": {"number": 9, "base": {"ref": "other"}}}
+        with patch.object(review_receipt, "check_pr", return_value=0) as check:
+            self.assertEqual(0, run_event(noisy, "workflow_dispatch"))
+            self.assertEqual(review_receipt.PullEvent(7), check.call_args.args[5])
+
+    def test_dispatch_rejects_malformed_pr_input_before_authentication(self) -> None:
+        values: tuple[object, ...] = (
+            "", "0", "00", "01", "-1", "+1", "1.0", "1e3", "0x1", "1a", " 1", "1 ", "1\n",
+            "\u0661", "12345678901", 1, 0, True, None, [], {},
+        )
+        events: list[object] = [{"inputs": {"pr": value}} for value in values]
+        events += [None, [], {}, {"inputs": None}, {"inputs": []}, {"inputs": "pr=1"}, {"inputs": {}},
+                   {"number": 1}, {"issue": {"number": 1}}, {"inputs": {"PR": "1"}}]
+        with tempfile.TemporaryDirectory() as directory:
+            event_path = Path(directory) / "event.json"
+            env = {"FORGEJO_API_URL": review_receipt.PUBLIC_API, "FORGEJO_REPOSITORY": "lacuna/dione",
+                   "FORGEJO_EVENT_PATH": str(event_path), "FORGEJO_EVENT_NAME": "workflow_dispatch"}
+            for event in events:
+                event_path.write_text(json.dumps(event), encoding="utf-8")
+                with (
+                    self.subTest(event=event),
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(review_receipt, "review_token", side_effect=AssertionError("unexpected authentication")) as authentication,
+                    patch.object(review_receipt, "api_request", side_effect=AssertionError("unexpected API request")),
+                    patch.object(review_receipt, "check_pr") as check,
+                ):
+                    with self.assertRaisesRegex(ValueError, r"^event(\.inputs(\.pr)?)? must be "):
+                        review_receipt.main()
+                    authentication.assert_not_called()
+                    check.assert_not_called()
+
+    def test_dispatch_posts_status_for_the_api_head_not_the_event(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            event_path = Path(directory) / "event.json"
+            event_path.write_text(json.dumps({"inputs": {"pr": "1", "head": "c" * 40}}), encoding="utf-8")
+            env = {
+                "REVIEW_AUDIENCE": "review-audience",
+                "FORGEJO_API_URL": f"{review_receipt.INTERNAL_SERVICE}/api/v1",
+                "FORGEJO_REPOSITORY": "lacuna/dione",
+                "FORGEJO_EVENT_PATH": str(event_path),
+                "FORGEJO_EVENT_NAME": "workflow_dispatch",
+            }
+            for reviews, expected_state in (([review()], "success"), ([review(state="REQUEST_CHANGES")], "failure")):
+                posted: list[StatusPayload] = []
+
+                def fake_api(_opener: OpenerDirector, _base_url: str, _token: str, path: str,
+                             payload: StatusPayload | None = None, with_total: bool = False) -> object:
+                    if path == "repos/lacuna/dione/pulls/1":
+                        return pr()
+                    if path == "repos/lacuna/dione/pulls/1/reviews?limit=50&page=1":
+                        return reviews, len(reviews)
+                    if path == "repos/lacuna/dione/pulls/1/reviews?limit=50&page=2":
+                        return [], len(reviews)
+                    if path == f"repos/lacuna/dione/statuses/{HEAD}" and payload is not None:
+                        posted.append(payload)
+                        return payload
+                    self.fail(f"unexpected API path: {path}")
+
+                with (
+                    self.subTest(expected_state=expected_state),
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(review_receipt, "review_token", return_value="test-token") as authentication,
+                    patch.object(review_receipt, "api_request", side_effect=fake_api),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(0, review_receipt.main())
+                    authentication.assert_called_once()
+                self.assertEqual(["pending", expected_state], [status["state"] for status in posted])
+                self.assertTrue(all(status["context"] == "Dione review / Six lenses" for status in posted))
+
+    def test_dispatch_error_after_head_is_known_marks_that_head_not_main(self) -> None:
+        # A dispatched run's job status lands on main's commit, so its errors
+        # go to the PR head and the job exits 0.
+        unavailable = HTTPError("url", 503, "unavailable", Message(), None)
+        self.addCleanup(unavailable.close)
+        moved = pr()
+        moved["head"] = {"sha": "c" * 40}
+        cases: tuple[tuple[str, list[object], Exception | None, str], ...] = (
+            ("re-read fails", [pr(), unavailable], None, "HTTP Error 503: unavailable"),
+            ("PR moves", [pr(), moved], None, "PR moved during receipt check"),
+            ("error status write fails", [pr(), unavailable], ValueError("status refused"), "HTTP Error 503: unavailable"),
+        )
+        for label, reads, status_error, reason in cases:
+            posted: list[tuple[str, StatusPayload]] = []
+            with self.subTest(label):
+                code, stdout = run_with_api(dispatch_api(reads, posted, status_error))
+                self.assertEqual(0, code)
+                self.assertIn(f"::error::Receipt check for PR #1 failed: {reason}\n", stdout)
+                self.assertEqual([f"repos/lacuna/dione/statuses/{HEAD}"] * 2, [path for path, _ in posted])
+                self.assertEqual(["pending", "error"], [status["state"] for _, status in posted])
+                error = posted[1][1]
+                self.assertEqual("Dione review / Six lenses", error["context"])
+                self.assertEqual(pr()["html_url"], error["target_url"])
+                self.assertTrue(error["description"].startswith("Rerun with a PR comment. Check errored: "))
+                self.assertLessEqual(len(error["description"]), 140)
+                if status_error is None:
+                    self.assertIn(f"Dione review / Six lenses: error on {HEAD}\n", stdout)
+                else:
+                    self.assertIn(f"::error::Could not mark {HEAD} as errored: status refused\n", stdout)
+        # The same failure on any other event still fails the job as before.
+        posted = []
+        with self.assertRaises(HTTPError):
+            run_with_api(dispatch_api([pr(), unavailable], posted), "pull_request_target", {"number": 1})
+        self.assertEqual(["pending"], [status["state"] for _, status in posted])
+
+    def test_dispatch_error_before_head_is_known_posts_no_status(self) -> None:
+        missing = HTTPError("url", 404, "missing", Message(), None)
+        unavailable = HTTPError("url", 503, "unavailable", Message(), None)
+        for response in (missing, unavailable):
+            self.addCleanup(response.close)
+        malformed = pr()
+        malformed["head"] = {"sha": "not-a-commit"}
+        cases: tuple[tuple[str, list[object], Exception | None, str], ...] = (
+            ("missing PR", [missing], None, "HTTP Error 404: missing"),
+            ("PR read fails", [unavailable], None, "HTTP Error 503: unavailable"),
+            ("malformed head", [malformed], None, "PR head or base is not a commit SHA"),
+            ("no integration token", [], ValueError("Forgejo OIDC request returned no JWT"),
+             "Forgejo OIDC request returned no JWT"),
+        )
+        for label, reads, token_error, reason in cases:
+            posted: list[tuple[str, StatusPayload]] = []
+            with self.subTest(label):
+                code, stdout = run_with_api(dispatch_api(reads, posted), token_error=token_error)
+                self.assertEqual(0, code)
+                self.assertIn(f"::error::Receipt check for PR #1 failed: {reason}\n", stdout)
+                self.assertIn("PR #1 head is unknown, so no status was posted", stdout)
+                self.assertEqual([], posted)
+        # A missing PR on another event still fails the job as before.
+        with self.assertRaises(HTTPError):
+            run_with_api(dispatch_api([missing], []), "pull_request_target", {"number": 1})
+
+    def test_dispatch_error_annotation_cannot_start_another_command(self) -> None:
+        self.assertEqual("::error::a%0A::add-mask::b%0Dc%25", review_receipt.annotation("error", "a\n::add-mask::b\rc%"))
+
+    def test_dispatch_inputs_do_not_change_other_events(self) -> None:
+        for name, event in (("pull_request_target", {"number": 2, "inputs": {"pr": "5"}}),
+                            ("issue_comment", {"issue": {"number": 2, "pull_request": {}}, "inputs": {"pr": "5"}})):
+            with self.subTest(name=name), patch.object(review_receipt, "check_pr", return_value=0) as check:
+                self.assertEqual(0, run_event(event, name))
+                self.assertEqual(2, check.call_args.args[4])
+        self.assertEqual(review_receipt.PushEvent("refs/heads/main"),
+                         review_receipt.parse_event({"ref": "refs/heads/main", "inputs": {"pr": "5"}}, "push"))
+        self.assertFalse(review_receipt.targets_other_branch(
+            {"pull_request": {"base": {"ref": "other"}}}, "workflow_dispatch"))
+
     def test_push_continues_after_malformed_item_but_rejects_global_list_damage(self) -> None:
         for malformed in ({"id": 1, "number": "secret", "base": {"ref": "main"}},
                           {"id": 1, "number": 1, "base": None}):
@@ -1156,8 +1351,16 @@ class ReceiptTests(unittest.TestCase):
                 "    types: [opened, synchronize, reopened, edited]",
                 "  issue_comment:",
                 "    types: [created, edited, deleted]",
+                "  workflow_dispatch:",
+                "    inputs:",
+                "      pr: {description: PR number to re-check, type: string, required: true}",
             )),
             events,
+        )
+        self.assertIn(
+            "  group: dione-six-lens-${{ forgejo.repository }}-${{ forgejo.event.number"
+            " || forgejo.event.issue.number || forgejo.event.inputs.pr || forgejo.ref }}\n",
+            workflow,
         )
         self.assertEqual(
             ["- uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4"],
@@ -1176,6 +1379,7 @@ class ReceiptTests(unittest.TestCase):
             "  push:\n    branches: [main]",
             "  pull_request_target:\n    branches: [main, develop]\n    types: [opened, synchronize, reopened, edited]",
             "  issue_comment:\n    types: [created, edited, deleted]",
+            "  workflow_dispatch:\n    inputs:\n      pr: {description: PR number to re-check, type: string, required: true}",
             "    enable-openid-connect: true",
             "          ref: main",
             "          persist-credentials: false",

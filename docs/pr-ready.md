@@ -33,8 +33,16 @@ environment may differ from the local worktree.
 The Forgejo `main` and `develop` branch rules must each require every PR job, the
 `Forgejo Linux CI / Required checks (pull_request)` aggregate, and the
 `Dione review / Six lenses` receipt status once that trusted workflow is on
-`main`. Any member of `lacuna-constructs`, `friends-of-lacuna`, or
-`lacuna-blinkers` is an official reviewer and may review and approve a PR.
+`main`. Require that status, which the checker writes on the PR head, not the
+job status Forgejo names after each triggering event, such as
+`Dione review receipt / Six lenses (pull_request_target)`. A dispatched run
+posts its job status on `main`'s commit, and a run that the concurrency group
+cancels leaves its job status failed until the same event recurs. So that a
+checker error about one PR cannot turn `main` red, a dispatched run logs the
+error, marks `Dione review / Six lenses` as `error` on the PR head if it has
+read that head, and exits successfully. Any member
+of `lacuna-constructs`, `friends-of-lacuna`, or `lacuna-blinkers` is an
+official reviewer and may review and approve a PR.
 Require one approval from one of these teams, never from the PR author, and
 allow only `lacuna-blinkers` to merge. The author of a PR cannot review or
 approve it. Membership grants merge access, not blanket permission. The author
@@ -87,7 +95,12 @@ validate its TLS certificate.
    and `refs/heads/develop`.
    Leave Event unselected: Forgejo 16.0.3 does not offer `issue_comment` in
    this form, and an empty selection permits a PR comment to refresh the
-   receipt status after an approval review is submitted.
+   receipt status after an approval review is submitted. It also permits the
+   `workflow_dispatch` run that `review-nudge.yml` starts at `main` when a
+   review is submitted. The nudge job's automatic token acts as Forgejo's
+   Actions user, so any rule on the triggering user must allow that account.
+   If a rule refuses that account, the dispatched run logs the error and posts
+   no status.
 3. Select **Specific repositories**, add only `lacuna/dione`, and grant
    `read:issue` and `write:repository` API scopes. The job reads Forgejo's
    `official` PR review flag, which reflects whether an approval counts under
@@ -99,7 +112,8 @@ validate its TLS certificate.
    organization variable with the same name overrides it.
 5. After the workflow reaches `main`, use a disposable PR to verify that a
    qualifying approval from each of the three teams with a receipt in its review
-   body produces a success status after a PR comment refresh. Confirm that
+   body produces a success status once the review is submitted, without a
+   PR comment. Confirm that
    Forgejo refuses the PR author's own approval. An outsider's approval, a
    receipt in a PR comment instead of an official review, an official request
    for changes, and a missing or stale receipt must produce a failure status. Check that an
@@ -133,8 +147,11 @@ the official review, rather than to an issue comment another repository writer
 could edit. Each lens needs specific evidence or a reason it does not apply;
 the explanation after `pass -` or `n/a -` must have at least eight characters.
 The `Head` and `Base` fields are the full commit IDs reviewed. Replace every
-placeholder and paste the lines without the Markdown fence. Then post a PR
-comment to refresh the status; the comment's text is not used as the receipt.
+placeholder and paste the lines without the Markdown fence. Submitting the
+review refreshes the status once the PR branch contains `review-nudge.yml`.
+On an older branch, or if the nudge run warns that it could not dispatch the
+check, post a PR comment to refresh the status; the comment's text is not used
+as the receipt.
 
 ```text
 DIONE-SIX-LENS-RECEIPT v1
@@ -164,25 +181,34 @@ the `Dione review / Six lenses` commit status. It checks the receipt's structure
 and commit IDs; it does not perform the six-lens review or judge the evidence.
 A new head or base needs a new approval review with a new receipt body. Each
 refresh first marks the current head pending; failed review reads leave that
-required context pending instead of preserving an
-earlier success. After writing success, the checker reads the PR and review
-state again and retries a pending status if either changed during the write.
+required context pending, or `error` after a review-triggered refresh, instead
+of preserving an earlier success. After writing success, the checker reads the
+PR and review state again and retries a pending status if either changed during
+the write.
 If Forgejo cannot issue a token, read the PR, or accept any status write, an
 earlier success can remain visible. A failed receipt workflow on a `main` push
 means open PR statuses need a fresh check before merge; the blinker must check
 the live review state and workflow run. Forgejo's review-list total also counts
 drafts hidden from the integration, so the checker cannot independently inspect
 those omitted records. The status
-refreshes when the PR or any PR comment changes and when
-`main` advances. A push to `develop` does not refresh PRs into `develop`.
+refreshes when the PR or any PR comment changes, when a review is submitted,
+and when `main` advances. A push to `develop` does not refresh PRs into `develop`.
 Instead, `block_on_outdated_branch` holds those PRs until their branch is updated, and
 the update starts a new check. [Forgejo v16's review notifier][forgejo-review-notifier]
 addresses the reviewed commit, and [workflow selection][forgejo-workflow-selection]
-does not move this event to the default branch. This privileged status workflow
-cannot safely use the review event
-to refresh after a review alone. A later rejected review may leave the earlier
-receipt status green until the next comment or push. The `main` branch rule's
-**block rejected reviews** setting is the merge authority for that transition;
+does not move this event to the default branch, so this privileged status
+workflow does not listen for the review event itself. Instead
+`review-nudge.yml`, which Forgejo loads from the PR head and which requests no
+integration token, uses its automatic token to dispatch `review-receipt.yml`
+at `main` with only the PR number. The checker validates that number and reads the PR, head, base and
+reviews from the API as it does for any PR event. A PR that changes or removes
+its copy of the nudge can only delay a refresh or request extra ones. If
+Forgejo refuses or fails the dispatch, for example for a fork PR's read-only
+token, the nudge logs a warning and succeeds without a failed check on the PR,
+and the status stays as it was until the next comment, review or push. Dismissing
+a review fires no event, so an earlier receipt status may stay green until the
+next comment, review or push. The `main` branch rule's
+**block rejected reviews** setting is the merge authority for rejected reviews;
 the merger must check the live review state. A reviewer can post a PR comment
 after changing a review to refresh the status. Because `Base` is
 the current tip of the PR's base branch, every merge into that branch makes
