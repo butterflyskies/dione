@@ -170,5 +170,12 @@ mod tests {
         let reloaded = SlackThreads::load(dir).await.unwrap();
         assert!(!reloaded.contains(&thread("2.1")));
         assert!(reloaded.contains(&thread("1.1")));
+
+        // Retrying the same thread once the write can succeed must reach
+        // disk, not be skipped as a duplicate of what memory already holds.
+        std::fs::remove_dir(dir.join("slack-threads.json.tmp")).unwrap();
+        threads.record(thread("2.1")).await.unwrap();
+        let reloaded = SlackThreads::load(dir).await.unwrap();
+        assert!(reloaded.contains(&thread("2.1")), "the retry was swallowed");
     }
 }
