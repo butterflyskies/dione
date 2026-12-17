@@ -61,8 +61,9 @@ missing or stale receipt block disposable PRs before removing any older status.
 Keep the legacy `Release Hygiene / Version + changelog accompany source changes`
 workflow until its required branch-rule context has been retired.
 The disposable PR must also prove that the workflow token can read official PR
-reviews and publish a status, and that `main` advancing revokes a stale
-receipt. Keep `block_on_outdated_branch` and stale-approval dismissal enabled.
+reviews and publish a status, and that rebasing the PR revokes a stale receipt.
+Keep `block_on_outdated_branch` and stale-approval dismissal enabled until the
+candidate-merge check from #1038 is a required status.
 Repository files cannot prove the server rule is enabled.
 
 ## Forgejo review status integration
@@ -146,7 +147,9 @@ An independent member of any of the three eligible teams submits a Forgejo
 the official review, rather than to an issue comment another repository writer
 could edit. Each lens needs specific evidence or a reason it does not apply;
 the explanation after `pass -` or `n/a -` must have at least eight characters.
-The `Head` and `Base` fields are the full commit IDs reviewed. Replace every
+The `Head` field is the full reviewed commit ID and `Base` is the PR's merge
+base, which Forgejo's API reports as `merge_base`, not `base.sha` (the base
+branch's current tip). Replace every
 placeholder and paste the lines without the Markdown fence. Submitting the
 review refreshes the status once the PR branch contains `review-nudge.yml`.
 On an older branch, or if the nudge run warns that it could not dispatch the
@@ -210,11 +213,11 @@ a review fires no event, so an earlier receipt status may stay green until the
 next comment, review or push. The `main` branch rule's
 **block rejected reviews** setting is the merge authority for rejected reviews;
 the merger must check the live review state. A reviewer can post a PR comment
-after changing a review to refresh the status. Because `Base` is
-the current tip of the PR's base branch, every merge into that branch makes
-open PR receipts stale; obtain fresh reviews before the next merge. Keep
-`block_on_outdated_branch` enabled so a base update
-cannot be merged before the new status runs. After a reviewer leaves an eligible
+after changing a review to refresh the status. `Base` is the PR's merge base,
+so the base branch advancing leaves a receipt valid and only a rebase or a new
+head makes it stale (#1038). Until a required check tests the PR merged with
+its current base branch, keep `block_on_outdated_branch` enabled so an untested
+combination cannot merge. After a reviewer leaves an eligible
 team, dismiss that person's pending approvals and refresh affected PR statuses
 with a new comment before another merge. The `lacuna-blinkers` merger confirms
 the reviewer is still authorized and all required approvals and checks cover
