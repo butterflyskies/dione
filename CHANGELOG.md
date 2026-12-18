@@ -134,6 +134,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   closing the descriptor. A child process another thread was starting at
   that moment shares the lock until its `exec`, so a store reopened at once
   could fail as locked (#865).
+- Slack: a failed write of the record of threads Dione has posted in no longer
+  leaves the thread recorded in memory only. Memory changes after the record
+  file is renamed into place, so until a restart Dione no longer treats a
+  thread as recorded that disk doesn't have (#1002).
 
 ## [0.92.2]
 

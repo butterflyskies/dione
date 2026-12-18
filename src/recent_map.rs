@@ -9,6 +9,7 @@ use std::{
 /// A map in insertion order. A re-insert counts as newest. Above the
 /// capacity the oldest entry is evicted, and with a TTL every access first
 /// removes expired entries from the old end. The caller passes `now`.
+#[derive(Clone)]
 pub(crate) struct RecentMap<K, V> {
     entries: HashMap<K, (V, Instant)>,
     order: VecDeque<K>,
