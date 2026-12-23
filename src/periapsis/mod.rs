@@ -25,7 +25,7 @@ pub use identities::{
 pub use runtime::{PeriapsisVoice, SaidTurn};
 pub use session::{SayRefusal, TurnTimeout, TurnTimeoutError};
 pub use settings::{
-    BlankConstructName, ConstructName, MAX_TIMEOUT_NOTICE_BYTES, PeriapsisSettings, TimeoutNotice,
-    TimeoutNoticeError,
+    BlankConstructName, ConstructName, MAX_TIMEOUT_NOTICE_BYTES, PeriapsisConfig,
+    PeriapsisConfigError, PeriapsisSettings, TimeoutNotice, TimeoutNoticeError,
 };
 pub use tools::mcp_tools;
