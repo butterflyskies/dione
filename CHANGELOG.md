@@ -114,6 +114,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
+  as the config template says. Before, it bounded only the recall, so in live
+  mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
+  connect that outlasts the deadline continues in the background for up to
+  5 s. Bells from a provider that was slow to connect can start on a later
+  message instead of the first one (#1012).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
