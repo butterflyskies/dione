@@ -11,6 +11,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- Dione has a plugin interface, and Periapsis is the first plugin behind it
+  (#1080). Configuration, messages and behaviour are unchanged. Rust callers of
+  the library: `StartupErrorKind` replaces its `Periapsis*` variants with
+  `Plugin`, `PluginDrain` and `PluginOmpUnsupported`.
+
 - Prepare protected `develop` for work PRs with CI and six-lens review
   (#849). A release PR carries reviewed changes into `main`, where the
   tag job remains. See CODING_STANDARDS.md for rollout and merge rules.

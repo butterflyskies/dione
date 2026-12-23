@@ -69,6 +69,11 @@ the [resident inbox design](docs/design/resident-inbox.md). Slack reply handles
 are sealed with a state-directory key and carry their destination; see
 [Slack](docs/slack.md).
 
+A plugin is code compiled into Dione: its tools and one background task, built
+over the seat's inbox. [plugins.rs](src/plugins.rs) lists them, and
+[startup.rs](src/startup.rs) loads those their settings turn on. Periapsis is the
+only one.
+
 Optional [Periapsis voice](src/periapsis/runtime.rs) serves one voice body's
 bridge over WebSocket. Each connection's task drives a pure
 [session machine](src/periapsis/session.rs) that owns the open turn in memory:
