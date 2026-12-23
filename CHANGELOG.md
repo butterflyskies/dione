@@ -136,6 +136,17 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   but the seat had no tools until a restart. The error says the call may have
   partly taken effect. The same holds for any other MCP request and for the
   resident control socket, where a panic used to close the connection (#1081).
+- A plugin that crashes or hangs no longer stops the rest of Dione (#1080).
+  Each plugin runs on its own thread, and its inbox writes run outside it, so
+  Discord, Slack and Teams messages still arrive and the seat can still reply.
+  A plugin that panics or takes more than 10 s to load is logged and left out.
+  A plugin tool that takes more than 20 s is answered with an unknown outcome.
+  A reply handle sent to the wrong plugin is refused as invalid arguments and
+  stays usable. Dione now exits when the last live platform panics, as it
+  already did when one failed, and shutdown gives a plugin 20 s to stop.
+  Startup also stops when every plugin fails to load and nothing else is
+  enabled. Rust callers of the library: `StartupErrorKind` has a new
+  `NoPlatformLoaded`.
 - A durable store's owner lane lets go of the store before it frees the
   next turn. Before, an operation whose caller was cancelled could still
   hold the store, and its file lock, for a moment after `drain_owned`

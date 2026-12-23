@@ -1831,7 +1831,7 @@ fn parse_reaction_type(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         config::{ChannelConfig, Config, EvidenceMarkerVersion},
@@ -2674,7 +2674,7 @@ mod tests {
         )
     }
 
-    pub(super) async fn fake_discord_http() -> (
+    pub(crate) async fn fake_discord_http() -> (
         Arc<serenity::http::Http>,
         Arc<std::sync::Mutex<Vec<(String, String)>>>,
         tokio::task::JoinHandle<()>,

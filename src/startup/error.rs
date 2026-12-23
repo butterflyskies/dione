@@ -128,9 +128,13 @@ pub enum StartupErrorKind {
     /// The Slack installation could not be confirmed or its reply key loaded.
     #[error("failed to start Slack")]
     Slack(#[source] SlackRuntimeError),
-    /// An enabled plugin refused to load.
+    /// An enabled plugin refused to load, or its thread did not start.
     #[error(transparent)]
     Plugin(Box<dyn std::error::Error + Send + Sync>),
+    /// Every plugin panicked or hung while loading, and no other platform is
+    /// enabled, so Dione would hear nothing.
+    #[error("no platform is left to hear on: every enabled plugin failed to load")]
+    NoPlatformLoaded,
     /// A plugin's background task failed to join.
     #[error("{plugin} listener task panicked during drain")]
     PluginDrain {
