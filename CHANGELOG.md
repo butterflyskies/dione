@@ -83,6 +83,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
     epoch before it answers 500, and `teams_edge_probe` now logs each
     rejected request as `Teams ingress rejected`.
 
+- Test the Periapsis `OutcomeUnknown` say path: a bridge lost after the
+  `say` frame is written leaves the answer's outcome unknown, and the spent
+  handle is then refused (#1075). No behaviour change.
+
 ### Removed
 
 - `gaie_archive reconcile`. The subcommand now fails at argument parsing.
