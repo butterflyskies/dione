@@ -138,6 +138,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
   thread as recorded that disk doesn't have (#1002).
+- A held Discord reply that resumes after posting only some of its chunks
+  follows `reply_to_mode` for the rest. In `first` mode the resumed chunks are
+  not threaded, and in `all` mode they reply to the reply's first chunk.
+  Before, the first resumed chunk replied to the original message again
+  (#1015).
 
 ## [0.92.2]
 
