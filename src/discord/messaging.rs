@@ -888,16 +888,16 @@ fn claim_winner_display(
 /// Whether the server may hold a claim that failed after reaching `progress`,
 /// so this seat must still report how the reply ended.
 fn claim_may_be_held(progress: ClaimProgress) -> bool {
-    progress == ClaimProgress::Written
+    progress != ClaimProgress::NotSent
 }
 
 /// Claim the right to answer `message_id` before sending. `Err` is the tool
 /// error returned to the construct: when another seat holds the claim, it
 /// names who is ahead. `Ok` lets the send proceed, carrying `true` when this
 /// seat holds a claim it must `done` or `release`. That
-/// includes a fail-open send whose claim reached the server unanswered: the
-/// server may have made this seat the owner, and a `done` it does not
-/// recognise is only refused.
+/// includes a fail-open send whose claim reached, or may have reached, the
+/// server unanswered: the server may have made this seat the owner, and a
+/// `done` or `release` it does not recognise is only refused.
 async fn coordinate_reply(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
@@ -5462,6 +5462,16 @@ mod tests {
         );
         assert!(log.lock().unwrap().done.is_empty());
         server.abort();
+    }
+
+    /// A claim write that timed out or failed part way may still have reached
+    /// the server, so it needs a `done` or `release` like an unanswered claim.
+    /// Only a claim that was never sent needs neither.
+    #[test]
+    fn uncertain_claim_write_may_be_held() {
+        assert!(claim_may_be_held(ClaimProgress::WriteUncertain));
+        assert!(claim_may_be_held(ClaimProgress::Written));
+        assert!(!claim_may_be_held(ClaimProgress::NotSent));
     }
 
     /// With no `pre_send.author_id`, coordination must not silently switch off;

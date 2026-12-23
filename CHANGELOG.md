@@ -138,6 +138,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
   thread as recorded that disk doesn't have (#1002).
+- claim-once: a `reply` whose claim write timed out or failed part way now
+  counts as possibly claimed. Dione reports `done` once the reply posts, or
+  releases the claim if it doesn't. Before, it treated the claim as never
+  sent, so the server could hold it for the whole lease and then promote a
+  second seat to answer the same message (#1014).
 
 ## [0.92.2]
 
