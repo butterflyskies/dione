@@ -69,6 +69,18 @@ async fn an_ingress_that_panicked_does_not_count_as_live() {
 }
 
 #[tokio::test]
+async fn the_last_live_platform_ingress_panicking_stops_the_process() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(1, process.clone());
+    let panicked = ingresses
+        .spawn("Periapsis", panicking_ingress())
+        .await
+        .unwrap_err();
+    assert!(panicked.is_panic());
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
 async fn a_platform_ingress_failure_leaves_the_other_platforms_running() {
     let process = CancellationToken::new();
     let ingresses = PlatformIngresses::new(2, process.clone());

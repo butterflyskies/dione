@@ -583,9 +583,9 @@ async fn join_owned(
     }
 }
 
-/// The platform ingresses still running. A failure stays local while another
-/// platform is live; the failure of the last live one stops the process, so
-/// the supervisor restarts it.
+/// The platform ingresses still running. A failure or panic stays local while
+/// another platform is live; in the last live one it stops the process, so the
+/// supervisor restarts it.
 #[derive(Clone)]
 struct PlatformIngresses {
     live: Arc<AtomicUsize>,
@@ -635,8 +635,11 @@ impl IngressExit {
 
 impl Drop for IngressExit {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.leave();
+        // A panicked last ingress leaves Dione hearing nothing, so it stops
+        // for its supervisor to restart, as a failed one does.
+        if std::thread::panicking() && !self.leave() {
+            tracing::error!("last platform ingress panicked; stopping");
+            self.0.process_shutdown.cancel();
         }
     }
 }
