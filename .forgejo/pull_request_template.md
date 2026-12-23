@@ -1,14 +1,15 @@
 ## Intent
 
 <!-- What this change is for, in one or two sentences. Not how it works. Does every part
-of the diff serve the card's `## Asked for`? Name anything extra, or move it to its own PR. -->
+of the diff serve the card's outcome? Name anything extra, or move it to its own PR. -->
 
 **Door:** `two-way` | `one-way`
 <!--
 `two-way`: cheap to undo. Ship it and change it if it's wrong.
 `one-way`: expensive to undo, or a change of rules: a storage format, a wire or roster
 protocol, a publish or deploy, deleted data, or a rule about who may act or how work
-merges. A human merges a one-way PR. Any human may.
+merges. The repository owner decides these, and every merge into `main`. See "Merging"
+in CODING_STANDARDS.md.
 -->
 
 **Cleanup:** `none` | `needed` | `done`
@@ -48,6 +49,8 @@ Use `Part of #N` when the card needs more work after this PR. -->
 ## Testing
 
 <!--
+The commit ID you checked and the result of `scripts/pr-ready.sh`, or why you did not
+run it (docs/pr-ready.md).
 The commands you ran and what they showed: the CI gates, and a run of the real
 command against a real store or forge where the change allows it. Say what you could
 not verify. Reviewers: push back on an assertion rewritten to match the code it tests
