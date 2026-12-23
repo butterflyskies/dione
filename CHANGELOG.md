@@ -138,6 +138,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
   thread as recorded that disk doesn't have (#1002).
+- A resumed GAIE archive run fetches every message newer than its cursor.
+  Discord doesn't document which messages `after` returns when more than 100
+  are newer. If it returns the oldest, a run used to archive only the first
+  100 per channel or thread and leave the rest for later runs. A resumed run
+  now asks again from the newest message it has until a page is empty, which
+  costs at least one more request for each stream with new messages (#1016).
 
 ## [0.92.2]
 

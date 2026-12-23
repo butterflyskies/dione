@@ -478,6 +478,11 @@ impl FetchedMessage {
     }
 }
 
+/// Fetches every message newer than `original_after`, or the whole history without one.
+///
+/// Discord doesn't document whether `after` selects the oldest or the newest messages past its
+/// cursor. Each walk covers everything between its cursor and the newest message it saw, so
+/// walking again from that message until nothing is newer is complete either way.
 async fn fetch_target_messages(
     client: &DiscordArchiveClient,
     token: &str,
@@ -485,16 +490,48 @@ async fn fetch_target_messages(
     original_after: Option<&str>,
     archive: &Archive,
 ) -> Result<Vec<FetchedMessage>, BackfillRunError> {
-    let lower_bound = original_after
+    let mut messages = Vec::new();
+    let mut after = original_after.map(str::to_owned);
+    // The bounds check refuses every id at or below `after`, so each walk moves it strictly
+    // forward or fails.
+    while let Some(newest) = walk_back_to_cursor(
+        client,
+        token,
+        target,
+        after.as_deref(),
+        archive,
+        &mut messages,
+    )
+    .await?
+    {
+        if after.is_none() {
+            break;
+        }
+        after = Some(newest);
+    }
+    Ok(messages)
+}
+
+/// Requests the page past `after`, then pages back to `after`. Appends the messages newer than
+/// `after` and returns the newest id, or `None` when there are none.
+async fn walk_back_to_cursor(
+    client: &DiscordArchiveClient,
+    token: &str,
+    target: &CaptureTarget,
+    after: Option<&str>,
+    archive: &Archive,
+    messages: &mut Vec<FetchedMessage>,
+) -> Result<Option<String>, BackfillRunError> {
+    let lower_bound = after
         .map(parse_snowflake)
         .transpose()
         .map_err(|_| BackfillRunError::InvalidMessage)?;
     let mut before = None::<String>;
-    let mut messages = Vec::new();
+    let mut newest = None;
     loop {
         let page = if before.is_none() {
             client
-                .observed_message_page(token, target, None, original_after)
+                .observed_message_page(token, target, None, after)
                 .await?
         } else {
             client
@@ -507,13 +544,10 @@ async fn fetch_target_messages(
         let stored = archive.store_origin_evidence(page.exact_bytes())?;
         let parsed = Arc::new(page.into_parsed());
         let page_messages = parsed.as_array().ok_or(BackfillRunError::InvalidMessage)?;
-        let request_after = if before.is_none() {
-            original_after
-        } else {
-            None
-        };
+        let request_after = if before.is_none() { after } else { None };
         validate_message_page_request_bounds(page_messages, before.as_deref(), request_after)?;
-        let (minimum, _) = message_page_bounds(page_messages)?;
+        let (minimum, maximum) = message_page_bounds(page_messages)?;
+        newest.get_or_insert(maximum);
         let minimum_numeric =
             parse_snowflake(&minimum).map_err(|_| BackfillRunError::InvalidMessage)?;
         let reached_bound = lower_bound.is_some_and(|bound| minimum_numeric <= bound);
@@ -542,7 +576,7 @@ async fn fetch_target_messages(
         // minimum always moves the cursor strictly backward.
         before = Some(minimum);
     }
-    Ok(messages)
+    Ok(newest)
 }
 
 fn maximum_message_id(

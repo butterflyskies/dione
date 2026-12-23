@@ -804,12 +804,21 @@ fn redact_attachment_request_error(error: DiscordArchiveError) -> DiscordArchive
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gaie::{
+        Archive, ArchivePaths, BackfillOptions, BackfillRunError, Checkpoint, CorpusId,
+        StreamCheckpoint, run_backfill,
+    };
     use std::{
+        collections::{BTreeMap, BTreeSet, VecDeque},
         fs,
+        ops::RangeInclusive,
         sync::{Arc, Mutex},
     };
     use test_case::test_case;
-    use tokio::task::JoinHandle;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        task::JoinHandle,
+    };
 
     /// A data directory must be exactly 0700, and a plain temporary directory
     /// follows the umask.
@@ -2076,24 +2085,129 @@ mod tests {
         assert!(calls.lock().unwrap()[6].contains("before=101"));
     }
 
-    #[tokio::test]
-    async fn test_incremental_backfill_paginates_backward_over_150_new_messages_exactly_once() {
-        use crate::gaie::{
-            Archive, ArchivePaths, BackfillOptions, Checkpoint, CorpusId, StreamCheckpoint,
-            run_backfill,
-        };
-        use std::{
-            collections::{BTreeMap, BTreeSet},
-            sync::{Arc, Mutex},
-        };
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    const RESUME_CREATED_AT: &str = "2026-07-21T00:00:00Z";
 
-        let temp = private_tempdir();
-        let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
-        let corpus = CorpusId::parse("fixture").unwrap();
-        let paths = ArchivePaths::new(directory, &corpus).unwrap();
-        {
-            let mut archive = Archive::open(paths.clone(), "2026-07-21T00:00:00Z").unwrap();
+    /// Which messages `after` selects when more than a page is newer than it. Discord documents
+    /// the order within a page but not this, so resumed runs must work with both.
+    #[derive(Clone, Copy)]
+    enum AfterSelection {
+        Oldest,
+        Newest,
+    }
+
+    /// Channel 100 as Discord serves it, one page of at most 100 messages per request.
+    struct FakeChannel {
+        after_selection: AfterSelection,
+        message_ids: BTreeSet<u64>,
+        /// Messages posted after each page is served, one batch per page.
+        arrivals: VecDeque<RangeInclusive<u64>>,
+        /// The page request, counted from one, that is refused.
+        refused_page: Option<usize>,
+        pages_requested: usize,
+    }
+
+    impl FakeChannel {
+        fn new(after_selection: AfterSelection, message_ids: RangeInclusive<u64>) -> Self {
+            Self {
+                after_selection,
+                message_ids: message_ids.collect(),
+                arrivals: VecDeque::new(),
+                refused_page: None,
+                pages_requested: 0,
+            }
+        }
+
+        fn respond(&mut self, request: &str) -> Vec<u8> {
+            let target = request.split_whitespace().nth(1).unwrap();
+            let url = reqwest::Url::parse(&format!("http://discord.invalid{target}")).unwrap();
+            if !url.path().ends_with("/messages") {
+                return http_json(
+                    "200 OK",
+                    r#"{"id":"100","guild_id":"10","parent_id":null,"type":0}"#,
+                );
+            }
+            self.pages_requested += 1;
+            if self.refused_page == Some(self.pages_requested) {
+                return http_json("403 Forbidden", "{}");
+            }
+            let cursor = |name: &str| {
+                url.query_pairs()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.parse::<u64>().unwrap())
+            };
+            let mut page: Vec<u64> = match (cursor("before"), cursor("after")) {
+                (Some(_), Some(_)) => panic!("Discord accepts only one of before and after"),
+                (Some(before), None) => self
+                    .message_ids
+                    .range(..before)
+                    .rev()
+                    .take(100)
+                    .copied()
+                    .collect(),
+                (None, Some(after)) => {
+                    let newer = self.message_ids.range(after + 1..);
+                    match self.after_selection {
+                        AfterSelection::Oldest => newer.take(100).copied().collect(),
+                        AfterSelection::Newest => newer.rev().take(100).copied().collect(),
+                    }
+                }
+                (None, None) => self.message_ids.iter().rev().take(100).copied().collect(),
+            };
+            page.sort_unstable_by(|left, right| right.cmp(left));
+            if let Some(batch) = self.arrivals.pop_front() {
+                self.message_ids.extend(batch);
+            }
+            let page: Vec<_> = page
+                .into_iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "id": id.to_string(), "channel_id": "100", "content": id.to_string(),
+                        "author": {"id": "9"}, "attachments": [], "reactions": []
+                    })
+                })
+                .collect();
+            http_json("200 OK", &serde_json::to_string(&page).unwrap())
+        }
+
+        async fn serve(mut self) -> DiscordArchiveClient {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0; 2048];
+                    loop {
+                        let read = stream.read(&mut buffer).await.unwrap();
+                        bytes.extend_from_slice(&buffer[..read]);
+                        if read == 0 || bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let response = self.respond(&String::from_utf8(bytes).unwrap());
+                    stream.write_all(&response).await.unwrap();
+                }
+            });
+            DiscordArchiveClient::with_base_url(
+                reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
+            )
+            .unwrap()
+        }
+    }
+
+    /// An archive whose channel 100 was last read up to message 100.
+    struct ResumedArchive {
+        paths: ArchivePaths,
+        _directory: tempfile::TempDir,
+    }
+
+    impl ResumedArchive {
+        fn new() -> Self {
+            let temp = private_tempdir();
+            let directory = Utf8PathBuf::from_path_buf(temp.path().to_path_buf()).unwrap();
+            let corpus = CorpusId::parse("fixture").unwrap();
+            let paths = ArchivePaths::new(directory, &corpus).unwrap();
+            let mut archive = Archive::open(paths.clone(), RESUME_CREATED_AT).unwrap();
             archive
                 .save_checkpoint(&Checkpoint {
                     version: 2,
@@ -2106,89 +2220,118 @@ mod tests {
                             after_message_id: Some("100".to_owned()),
                         },
                     )]),
-                    updated_at: "2026-07-21T00:00:00Z".to_owned(),
+                    updated_at: RESUME_CREATED_AT.to_owned(),
                 })
                 .unwrap();
+            Self {
+                paths,
+                _directory: temp,
+            }
         }
 
-        let message_page = |ids: Vec<u64>| {
-            serde_json::to_string(
-                &ids.into_iter()
-                    .map(|id| {
-                        serde_json::json!({
-                            "id":id.to_string(), "channel_id":"100", "content":id.to_string(),
-                            "author":{"id":"9"}, "attachments":[], "reactions":[]
-                        })
-                    })
-                    .collect::<Vec<_>>(),
+        async fn run(&self, client: &DiscordArchiveClient) -> Result<usize, BackfillRunError> {
+            run_backfill(
+                client,
+                "secret",
+                BackfillOptions::new("fixture", "10", "100", true),
+                self.paths.clone(),
+                RESUME_CREATED_AT,
             )
-            .unwrap()
-        };
-        let first = message_page((151..=250).rev().collect());
-        let second = message_page((101..=150).rev().collect());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let server_calls = Arc::clone(&calls);
-        let responses = vec![
+            .await
+        }
+
+        /// The archived message ids in archive order, and the stream's cursor.
+        fn contents(&self) -> (Vec<u64>, Option<String>) {
+            let archive = Archive::open(self.paths.clone(), RESUME_CREATED_AT).unwrap();
+            let ids = archive
+                .read_committed()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|event| event.event_kind == EventKind::MessageCreate)
+                .map(|event| event.source.message_id.parse().unwrap())
+                .collect();
+            let checkpoint = archive.load_checkpoint("10", "100").unwrap().unwrap().0;
+            (ids, checkpoint.streams["100"].after_message_id.clone())
+        }
+    }
+
+    #[test_case(AfterSelection::Oldest; "after selects the oldest")]
+    #[test_case(AfterSelection::Newest; "after selects the newest")]
+    #[tokio::test]
+    async fn test_resumed_run_archives_every_new_message_once_in_order(selection: AfterSelection) {
+        let archive = ResumedArchive::new();
+        let client = FakeChannel::new(selection, 1..=350).serve().await;
+
+        assert_eq!(archive.run(&client).await.unwrap(), 250);
+        let expected = ((101..=350).collect::<Vec<u64>>(), Some("350".to_owned()));
+        assert_eq!(archive.contents(), expected);
+
+        assert_eq!(archive.run(&client).await.unwrap(), 0);
+        assert_eq!(archive.contents(), expected);
+    }
+
+    #[test_case(AfterSelection::Oldest; "after selects the oldest")]
+    #[test_case(AfterSelection::Newest; "after selects the newest")]
+    #[tokio::test]
+    async fn test_resumed_run_archives_messages_that_arrive_between_pages(
+        selection: AfterSelection,
+    ) {
+        let archive = ResumedArchive::new();
+        let mut channel = FakeChannel::new(selection, 1..=250);
+        channel.arrivals = VecDeque::from([251..=400, 401..=401]);
+        let client = channel.serve().await;
+
+        assert_eq!(archive.run(&client).await.unwrap(), 301);
+        assert_eq!(
+            archive.contents(),
+            ((101..=401).collect(), Some("401".to_owned()))
+        );
+    }
+
+    #[test_case(AfterSelection::Oldest; "after selects the oldest")]
+    #[test_case(AfterSelection::Newest; "after selects the newest")]
+    #[tokio::test]
+    async fn test_resumed_run_refused_midway_keeps_the_cursor_and_the_next_run_recovers(
+        selection: AfterSelection,
+    ) {
+        let archive = ResumedArchive::new();
+        let mut channel = FakeChannel::new(selection, 1..=350);
+        channel.refused_page = Some(3);
+        let client = channel.serve().await;
+
+        assert!(matches!(
+            archive.run(&client).await.unwrap_err(),
+            BackfillRunError::Discord(DiscordArchiveError::Status)
+        ));
+        assert_eq!(archive.contents(), (Vec::new(), Some("100".to_owned())));
+
+        assert_eq!(archive.run(&client).await.unwrap(), 250);
+        assert_eq!(
+            archive.contents(),
+            ((101..=350).collect(), Some("350".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resumed_run_fails_closed_when_after_makes_no_progress() {
+        let archive = ResumedArchive::new();
+        let repeated = r#"[{"id":"101","channel_id":"100","content":"repeated","author":{"id":"9"},"attachments":[],"reactions":[]}]"#;
+        let (client, _, _server) = scripted_client(vec![
             http_json(
                 "200 OK",
-                r#"{"id":"100","guild_id":"10","parent_id":"50","type":0}"#,
+                r#"{"id":"100","guild_id":"10","parent_id":null,"type":0}"#,
             ),
-            http_json("200 OK", r#"{"threads":[]}"#),
-            http_json("200 OK", r#"{"threads":[],"has_more":false}"#),
-            http_json("200 OK", r#"{"threads":[],"has_more":false}"#),
-            http_json("200 OK", r#"{"threads":[]}"#),
-            http_json("200 OK", &first),
-            http_json("200 OK", &second),
-        ];
-        let server = tokio::spawn(async move {
-            for response in responses {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut bytes = Vec::new();
-                let mut buffer = [0; 2048];
-                loop {
-                    let read = stream.read(&mut buffer).await.unwrap();
-                    bytes.extend_from_slice(&buffer[..read]);
-                    if read == 0 || bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let request = String::from_utf8(bytes).unwrap();
-                server_calls
-                    .lock()
-                    .unwrap()
-                    .push(request.lines().next().unwrap().to_owned());
-                stream.write_all(&response).await.unwrap();
-            }
-        });
-        let client = DiscordArchiveClient::with_base_url(
-            reqwest::Url::parse(&format!("http://{address}/")).unwrap(),
-        )
-        .unwrap();
-        let added = run_backfill(
-            &client,
-            "secret",
-            BackfillOptions::new("fixture", "10", "100", false),
-            paths.clone(),
-            "2026-07-21T00:00:00Z",
-        )
-        .await
-        .unwrap();
-        server.await.unwrap();
+            http_json("200 OK", repeated),
+            http_json("200 OK", repeated),
+        ])
+        .await;
 
-        let archive = Archive::open(paths, "2026-07-21T00:00:00Z").unwrap();
-        let events = archive.read_committed().unwrap().events;
-        let ids: BTreeSet<_> = events
-            .iter()
-            .filter(|event| matches!(event.event_kind, EventKind::MessageCreate))
-            .map(|event| event.source.message_id.parse::<u64>().unwrap())
-            .collect();
-        assert_eq!(added, 150);
-        assert_eq!(ids, (101_u64..=250).collect::<BTreeSet<_>>());
-        let calls = calls.lock().unwrap();
-        assert!(calls[5].contains("after=100"));
-        assert!(calls[6].contains("before=151"));
+        assert!(matches!(
+            archive.run(&client).await.unwrap_err(),
+            BackfillRunError::InvalidMessage
+        ));
+        assert_eq!(archive.contents(), (Vec::new(), Some("100".to_owned())));
     }
 
     #[tokio::test]
