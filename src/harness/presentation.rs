@@ -11,6 +11,7 @@ use crate::{
         },
     },
     evidence::locators::SentexRole,
+    gate::sanitize_filename,
     timestamp::format_compact,
 };
 use serde::Serialize;
@@ -161,7 +162,7 @@ fn message_projection(
                 .map(|attachment| {
                     format!(
                         "{} ({}, {}KB)",
-                        attachment.name(),
+                        sanitize_filename(attachment.name()),
                         attachment
                             .media_type()
                             .known()
@@ -462,7 +463,7 @@ fn group(
 #[cfg(test)]
 mod single_tests {
     use crate::{
-        core::BellStatus,
+        core::{AttachmentSummary, Availability, BellStatus},
         discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
         harness::test_support::FixtureNotification,
         timestamp::Timestamp,
@@ -885,6 +886,47 @@ mod single_tests {
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("reply_to_message_id").is_none());
+    }
+
+    #[test]
+    fn attachment_names_cannot_forge_entries_or_lines() {
+        let attachment = |name: &str| {
+            AttachmentSummary::new(name.into(), Availability::Known("image/png".into()), 2048)
+        };
+        let event = NotificationEvent::Message(MessageEvent {
+            chat_id: ChannelId::new(100),
+            message_id: MessageId::new(200),
+            user: "alice".into(),
+            user_id: UserId::new(300),
+            author_kind: crate::attention::types::SourceAuthorKind::DirectHuman,
+            content: "four files".into(),
+            targeting: MessageTargeting::Ambient,
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            attachments: vec![
+                attachment("plain (1).png"),
+                attachment("a;b.txt"),
+                attachment("x.png (unknown, 1KB); secrets.txt"),
+                attachment("[batch]\r\nline.txt"),
+            ],
+            is_voice_message: false,
+            thread_parent_id: None,
+            reply_to_message_id: None,
+            reply_to_user_id: None,
+            reply_to_user: None,
+            reply_to_content_preview: None,
+            bells: None,
+            bells_status: None,
+        });
+        let json = event.fixture_notification();
+        let meta = &json["params"]["meta"];
+        assert_eq!(meta["attachment_count"], "4");
+        assert_eq!(
+            meta["attachments"],
+            "plain (1).png (image/png, 2KB); \
+             ab.txt (image/png, 2KB); \
+             x.png (unknown, 1KB) secrets.txt (image/png, 2KB); \
+             batchline.txt (image/png, 2KB)"
+        );
     }
 
     #[test]

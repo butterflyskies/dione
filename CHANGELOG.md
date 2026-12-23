@@ -138,6 +138,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
   thread as recorded that disk doesn't have (#1002).
+- An attachment's filename can no longer forge extra attachments or lines in
+  a notification. The `attachments` field now shows each name as
+  `download_attachment` cleans it before saving: without `[`, `]`, `;` or line
+  breaks, and only the part after the last `/`. Before, notifications showed
+  the name exactly as Discord sent it (#983).
 
 ## [0.92.2]
 
