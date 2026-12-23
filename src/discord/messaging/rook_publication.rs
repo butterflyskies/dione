@@ -51,7 +51,12 @@ async fn settle_claim(
         ClaimOutcome::Unavailable {
             progress: ClaimProgress::WriteUncertain,
             ..
-        } => Err(PublicationRejection::CoordinationUncertain),
+        } => {
+            // The server may hold the claim for its whole lease. The refusal stays
+            // uncertain either way, and `release` logs its own failure.
+            coordinator.release(reference).await;
+            Err(PublicationRejection::CoordinationUncertain)
+        }
         ClaimOutcome::Proceed { .. } => Ok(true),
         ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
             Ok(progress == ClaimProgress::Written)
@@ -1123,6 +1128,35 @@ mod tests {
                 assert_eq!(coordinator.count("release"), 1);
                 assert_eq!(coordinator.count("done"), 0);
                 assert!(fixture.requests.lock().unwrap().is_empty());
+            }
+        }
+
+        /// The write may have reached the server, which would hold the claim for
+        /// its whole lease. A real socket won't time out on a line this short, so
+        /// the outcome is built here.
+        #[tokio::test]
+        async fn uncertain_claim_write_is_released_and_stays_uncertain() {
+            for (cleanup_ok, fail_open) in [(true, false), (false, false), (true, true)] {
+                let server = CoordinatorFixture::new(ClaimReply::Proceed, cleanup_ok).await;
+                let coordinator = Coordinator::shared(
+                    CoordinationConfig {
+                        addr: server.address.clone(),
+                        lease_ms: 10_000,
+                        connect_timeout_ms: 1000,
+                        fail_open,
+                    },
+                    Some("50".to_owned()),
+                );
+                let outcome = ClaimOutcome::Unavailable {
+                    reason: "claim write timed out".to_owned(),
+                    progress: ClaimProgress::WriteUncertain,
+                };
+                assert_eq!(
+                    settle_claim(&coordinator, "30", outcome).await,
+                    Err(PublicationRejection::CoordinationUncertain)
+                );
+                assert_eq!(server.count("release"), 1);
+                assert_eq!(server.count("done"), 0);
             }
         }
 

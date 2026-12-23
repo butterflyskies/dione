@@ -138,6 +138,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
   thread as recorded that disk doesn't have (#1002).
+- A Rook reply refused because its claim write may or may not have reached the
+  coordination server now also releases that claim. Before, the server could
+  hold it for the whole lease although this seat was not going to answer (#1078).
 
 ## [0.92.2]
 
