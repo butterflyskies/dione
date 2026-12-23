@@ -423,6 +423,12 @@ Use the [type review checklist](docs/pr-ready.md#review-type-contracts) for evid
 
 ## Positive patterns
 
+- Prefer a method in an `impl` block over a free function when the function
+  works on a type that the crate owns. When several helpers take the same type
+  and read its fields, move them onto that type. If no existing type owns the
+  job, ask whether the function reveals a missing type. If not, leave it free.
+  Do not move an unrelated helper onto the nearest type only to have fewer free
+  functions.
 - `const` slices for rule sets (zero-cost, no allocation).
 - `.contains()` over `.iter().any()` for slice membership.
 - Stripped + LTO release builds for deployment.
