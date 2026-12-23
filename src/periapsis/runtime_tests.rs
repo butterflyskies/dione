@@ -626,3 +626,33 @@ async fn a_bridge_that_stops_reading_cannot_park_a_say_or_shutdown() {
     endpoint.stop().await;
     drop(socket);
 }
+
+/// The bridge drops its socket with no close frame while the turn waits.
+/// The endpoint has not yet read the bridge's FIN when the call arrives, so
+/// its `say` frame is written; the closed peer answers that data with a
+/// reset, and the `done` or `state idle` write after it fails.
+#[tokio::test]
+async fn a_bridge_lost_after_the_say_frame_leaves_the_outcome_unknown() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let mut socket = endpoint.ready().await;
+    send_frame(&mut socket, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
+    drop(socket);
+    assert_eq!(
+        timeout(
+            Duration::from_secs(5),
+            endpoint.voice.say(&handle, "Today I am on the forge.")
+        )
+        .await
+        .unwrap(),
+        Err(SayRefusal::OutcomeUnknown)
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), endpoint.voice.say(&handle, "again"))
+            .await
+            .unwrap(),
+        Err(SayRefusal::NoConnection)
+    );
+    endpoint.stop().await;
+}
