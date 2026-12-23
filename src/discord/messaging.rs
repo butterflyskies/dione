@@ -885,6 +885,12 @@ fn claim_winner_display(
     }
 }
 
+/// Whether the server may hold a claim that failed after reaching `progress`,
+/// so this seat must still report how the reply ended.
+fn claim_may_be_held(progress: ClaimProgress) -> bool {
+    progress == ClaimProgress::Written
+}
+
 /// Claim the right to answer `message_id` before sending. `Err` is the tool
 /// error returned to the construct: when another seat holds the claim, it
 /// names who is ahead. `Ok` lets the send proceed, carrying `true` when this
@@ -911,12 +917,12 @@ async fn coordinate_reply(
                 ?progress,
                 "claim-once unavailable; failing open and replying"
             );
-            Ok(progress == ClaimProgress::Written)
+            Ok(claim_may_be_held(progress))
         }
         ClaimOutcome::Unavailable { reason, progress } => {
             // The refused reply will not go out; do not leave a claim the
             // server may have recorded to run out its lease.
-            if progress == ClaimProgress::Written {
+            if claim_may_be_held(progress) {
                 report_claim(ctx, channel_id, message_id, ClaimReport::Release).await;
             }
             Err(MessagingErrorKind::CoordinationUnavailable(reason).into())
