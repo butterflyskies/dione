@@ -40,6 +40,38 @@ fn fits_one_message(text: &str) -> bool {
     !text.is_empty() && text.encode_utf16().count() <= 2000
 }
 
+/// What a claim's outcome means for the send. `Ok(true)` leaves a claim to report
+/// once the send ends; `Err` refuses the send.
+async fn settle_claim(
+    coordinator: &Coordinator,
+    reference: &str,
+    outcome: ClaimOutcome,
+) -> Result<bool, PublicationRejection> {
+    match outcome {
+        ClaimOutcome::Unavailable {
+            progress: ClaimProgress::WriteUncertain,
+            ..
+        } => Err(PublicationRejection::CoordinationUncertain),
+        ClaimOutcome::Proceed { .. } => Ok(true),
+        ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
+            Ok(progress == ClaimProgress::Written)
+        }
+        ClaimOutcome::Unavailable {
+            progress: ClaimProgress::Written,
+            ..
+        } => Err(if coordinator.release_checked(reference).await.is_ok() {
+            PublicationRejection::Coordination
+        } else {
+            PublicationRejection::CoordinationUncertain
+        }),
+        ClaimOutcome::Wait { .. }
+        | ClaimOutcome::Unavailable {
+            progress: ClaimProgress::NotSent,
+            ..
+        } => Err(PublicationRejection::Coordination),
+    }
+}
+
 /// Failure constructing the private single-attempt HTTP transport.
 #[derive(Debug, Error)]
 pub enum DiscordPublicationInitError {
@@ -291,33 +323,10 @@ impl DiscordPublicationProvider {
             let outcome = coordinator
                 .claim_without_waiter(&channel.get().to_string(), reference)
                 .await;
-            match outcome {
-                ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::WriteUncertain,
-                    ..
-                } => return not_sent(PublicationRejection::CoordinationUncertain),
-                ClaimOutcome::Proceed { .. } => claimed = true,
-                ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
-                    claimed = progress == ClaimProgress::Written
-                }
-                ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::Written,
-                    ..
-                } => {
-                    return not_sent(if coordinator.release_checked(reference).await.is_ok() {
-                        PublicationRejection::Coordination
-                    } else {
-                        PublicationRejection::CoordinationUncertain
-                    });
-                }
-                ClaimOutcome::Wait { .. }
-                | ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::NotSent,
-                    ..
-                } => {
-                    return not_sent(PublicationRejection::Coordination);
-                }
-            }
+            claimed = match settle_claim(coordinator, reference, outcome).await {
+                Ok(claimed) => claimed,
+                Err(reason) => return not_sent(reason),
+            };
         }
         let current = (self.context)();
         let mut final_check = if current.config.generation() != payload.generation {
