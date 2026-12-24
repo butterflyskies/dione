@@ -25,6 +25,17 @@ impl McpTool for FakeTool {
         Box::pin(async move { Ok(json!({"echo": arguments["message"]})) })
     }
 }
+/// Panics after its first suspension, as a tool does midway through its work.
+struct PanickingTool;
+impl McpTool for PanickingTool {
+    fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            let absent = arguments["absent"].as_str().expect("tool panic sentinel");
+            Ok(json!({"absent": absent}))
+        })
+    }
+}
 fn fake(name: &str, resident: bool) -> RegisteredTool {
     let definition = ToolDefinition::new(
         ToolName::new(name).expect("valid name"),
@@ -996,4 +1007,66 @@ async fn discord_management_registration_preserves_discovery_and_resident_author
         &server.module_tools,
         &json!({"method":"tools/list"})
     ));
+}
+
+#[tokio::test]
+async fn a_panicking_tool_returns_an_error_and_the_stdio_loop_serves_the_next_call() {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+    let (_dir, server) = server(harness).await;
+    let panicking = RegisteredTool::new(
+        ToolDefinition::new(
+            const { ToolName::fixed("panicking") },
+            "Test tool",
+            json!({"type":"object"}),
+        ),
+        Arc::new(PanickingTool),
+    );
+    let server = server
+        .with_module_tools(vec![fake("extension", false), panicking])
+        .unwrap();
+    let mut input = String::new();
+    for (id, name, message) in [
+        (1, "extension", "before"),
+        (2, "panicking", "during"),
+        (3, "extension", "after"),
+    ] {
+        let mut call = request(name, json!({"message": message}));
+        call["id"] = json!(id);
+        input.push_str(&format!("{call}\n"));
+    }
+    let (_events, receiver) = mpsc::channel(1);
+
+    let end = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            CancellationToken::new(),
+            StdioExitPolicy::ShutdownProcess,
+            input.as_bytes(),
+        ),
+    )
+    .await
+    .expect("the loop reads to the end of its input");
+    assert_eq!(end, StdioEnd::ClientClosed);
+
+    let mut lines = BufReader::new(reader).lines();
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        let line = lines.next_line().await.unwrap().unwrap();
+        responses.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    assert_eq!(
+        responses[0],
+        json!({"jsonrpc":"2.0", "id":1, "result":{"content":[{"type":"text","text":"{\"echo\":\"before\"}"}]}})
+    );
+    assert_eq!(responses[1]["id"], json!(2));
+    assert_eq!(responses[1]["error"]["code"], json!(-32000));
+    let message = responses[1]["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("tool panic sentinel"), "{message}");
+    assert_eq!(
+        responses[2],
+        json!({"jsonrpc":"2.0", "id":3, "result":{"content":[{"type":"text","text":"{\"echo\":\"after\"}"}]}})
+    );
 }
