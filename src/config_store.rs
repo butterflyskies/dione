@@ -1,3 +1,4 @@
+use crate::config::ConfigParseError;
 use camino::Utf8Path;
 use serde_json::{Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
@@ -16,6 +17,13 @@ pub struct ConfigStore {
     doc: DocumentMut,
 }
 
+/// Parses TOML for editing. As in [`crate::config::Config::parse`], the parser's
+/// own error, which quotes the source line, goes no further.
+fn parse_document(text: &str) -> Result<DocumentMut, ConfigParseError> {
+    text.parse::<DocumentMut>()
+        .map_err(|e| ConfigParseError::new(text, e.span(), e.message(), "syntax error"))
+}
+
 impl ConfigStore {
     pub(crate) fn load_blocking(state_dir: &Utf8Path) -> Result<Self, BoxError> {
         let config_path = crate::config::config_path(state_dir);
@@ -25,7 +33,7 @@ impl ConfigStore {
             Err(error) => return Err(error.into()),
         };
         Ok(Self {
-            doc: contents.parse()?,
+            doc: parse_document(&contents)?,
         })
     }
 
@@ -40,7 +48,7 @@ impl ConfigStore {
         attention: &crate::attention::config::AttentionConfig,
     ) -> Result<(), BoxError> {
         attention.validate().map_err(std::io::Error::other)?;
-        let table: DocumentMut = toml::to_string(attention)?.parse()?;
+        let table = parse_document(&toml::to_string(attention)?)?;
         self.doc["attention"] = Item::Table(table.as_table().clone());
         Ok(())
     }

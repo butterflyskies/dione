@@ -23,6 +23,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{Read as _, Write as _},
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -43,9 +44,56 @@ pub enum ConfigError {
     #[error("config file not found at {path}")]
     NotFound { path: Utf8PathBuf },
     #[error("config parse error: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(#[from] ConfigParseError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Where config text was refused, and what kind of mistake it is.
+///
+/// `toml`'s own errors quote the refused value and its source line, and that
+/// can be the bot token. This one holds two numbers and a fixed phrase, so no
+/// log line, event, or tool result can show a config value through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("TOML parse error at line {line}, column {column}: {kind}")]
+pub struct ConfigParseError {
+    line: usize,
+    column: usize,
+    kind: &'static str,
+}
+
+impl ConfigParseError {
+    /// The phrases `serde` and `toml` start a message with.
+    const KINDS: [&'static str; 7] = [
+        "invalid type",
+        "invalid length",
+        "unknown variant",
+        "unknown field",
+        "missing field",
+        "duplicate field",
+        "duplicate key",
+    ];
+
+    /// Reads the place from `span` and the kind from the start of `message`,
+    /// or `other` for a message that starts with none of [`Self::KINDS`].
+    pub(crate) fn new(
+        text: &str,
+        span: Option<Range<usize>>,
+        message: &str,
+        other: &'static str,
+    ) -> Self {
+        let offset = span.map_or(0, |span| span.start);
+        let before = text.get(..offset).unwrap_or(text);
+        let line_start = before.rfind('\n').map_or(0, |newline| newline + 1);
+        Self {
+            line: before.matches('\n').count() + 1,
+            column: before[line_start..].chars().count() + 1,
+            kind: Self::KINDS
+                .into_iter()
+                .find(|&kind| message.starts_with(kind))
+                .unwrap_or(other),
+        }
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -469,6 +517,17 @@ pub struct Config {
     pub nameplates: NameplateConfig,
     /// Ingress ledger phantom canary configuration.
     pub phantom_canary: PhantomCanaryConfig,
+}
+
+impl Config {
+    /// Parses config text. Every load, reload, and edit parses through here,
+    /// so `toml`'s own error goes no further.
+    pub(crate) fn parse(text: &str) -> Result<Self, ConfigParseError> {
+        let document = toml::Deserializer::parse(text)
+            .map_err(|e| ConfigParseError::new(text, e.span(), e.message(), "syntax error"))?;
+        Self::deserialize(document)
+            .map_err(|e| ConfigParseError::new(text, e.span(), e.message(), "invalid value"))
+    }
 }
 
 /// Configuration for the ingress ledger phantom canary alerts.
@@ -2030,29 +2089,6 @@ fn sweep_temp_siblings(config_path: &Utf8Path) -> usize {
     swept
 }
 
-/// One-line, snippet-free rendering of a TOML parse error for surfaces that
-/// may be stored or forwarded (startup errors, recovery notes): the error
-/// type and location line, plus the parser's first message line — never the
-/// quoted source line, which for `config.toml` can carry the Discord token.
-///
-/// Deliberately local: the general parse-error-snippet class across the
-/// codebase is #371's lane (central redaction), not this function's.
-fn sanitize_toml_error(error: &toml::de::Error) -> String {
-    let display = error.to_string();
-    let location = display
-        .lines()
-        .next()
-        .unwrap_or("TOML parse error")
-        .trim()
-        .to_owned();
-    let message = error.message().lines().next().unwrap_or("").trim();
-    if message.is_empty() || location.contains(message) {
-        location
-    } else {
-        format!("{location}: {message}")
-    }
-}
-
 /// fsyncs the parent directory of `path`, making a completed link/rename
 /// sequence durable. A directory opened read-only supports `sync_all`
 /// (fsync) on Linux.
@@ -2462,7 +2498,7 @@ impl ConfigRuntime {
     fn load_locked(
         &self,
         config_path: &Utf8Path,
-    ) -> Result<(LoadedConfig, Option<String>), toml::de::Error> {
+    ) -> Result<(LoadedConfig, Option<String>), ConfigParseError> {
         match try_load_config(config_path) {
             Ok((raw, snapshot)) => Ok(self.finish(config_path, raw, None, Some(snapshot))),
             Err(ConfigError::NotFound { .. }) => match write_default_config(config_path) {
@@ -2523,10 +2559,7 @@ impl ConfigRuntime {
         match no_lkg_policy {
             NoLkgPolicy::FailStartup => Err(StartupConfigError::InvalidConfigNoLkg {
                 path: config_path.clone(),
-                // Sanitized one-liner: this string is stored on the
-                // typed error and may be forwarded; it must never
-                // embed a source-line snippet of the config.
-                parse_error: sanitize_toml_error(&e),
+                parse_error: e.to_string(),
             }),
             NoLkgPolicy::RegenerateDefaults => {
                 // Quarantine first: the bad file may hold the only
@@ -2536,14 +2569,10 @@ impl ConfigRuntime {
                 if let Err(qe) = quarantine_canonical(&config_path) {
                     tracing::warn!(path = %config_path, error = %qe, "failed to quarantine invalid config");
                 }
-                // Sanitized one-liner: this message is returned to
-                // the caller and may be forwarded; it must never
-                // embed a source-line snippet of the config.
                 let msg = match write_default_config(&config_path) {
                     Ok(durability_error) => {
                         let base = format!(
-                            "config parse error: {}; regenerated default config (the Discord token cannot be regenerated)",
-                            sanitize_toml_error(&e)
+                            "config parse error: {e}; regenerated default config (the Discord token cannot be regenerated)"
                         );
                         match durability_error {
                             None => base,
@@ -2555,8 +2584,7 @@ impl ConfigRuntime {
                     Err(we) => {
                         tracing::warn!(path = %config_path, error = %we, "failed to write regenerated default config");
                         format!(
-                            "config parse error: {}; writing the regenerated default config failed: {we}",
-                            sanitize_toml_error(&e)
+                            "config parse error: {e}; writing the regenerated default config failed: {we}"
                         )
                     }
                 };
@@ -2627,7 +2655,7 @@ impl ConfigRuntime {
     fn recover_and_finish(
         &self,
         config_path: &Utf8Path,
-        parse_error: &toml::de::Error,
+        parse_error: &ConfigParseError,
     ) -> Option<(LoadedConfig, Option<String>)> {
         let durability_error = match restore_from_lkg(config_path) {
             Ok(RestoreOutcome::Applied(durability_error)) => durability_error,
@@ -2657,12 +2685,8 @@ impl ConfigRuntime {
                 return None;
             }
         };
-        // Sanitized one-liner: the recovery note is returned to callers
-        // (watcher notifications, MCP tool results) and must never embed a
-        // source-line snippet of the quarantined config.
         let mut note = format!(
-            "config parse error: {}; the invalid file was quarantined to {} and the canonical restored from last-known-good",
-            sanitize_toml_error(parse_error),
+            "config parse error: {parse_error}; the invalid file was quarantined to {} and the canonical restored from last-known-good",
             quarantine_path(config_path),
         );
         if let Some(error) = durability_error {
@@ -2713,7 +2737,7 @@ impl ConfigRuntime {
 
                 // Validate and compose before touching disk. The sidecar is
                 // merged at the same boundary as reload.
-                let raw: Config = toml::from_str(&serialized)?;
+                let raw = Config::parse(&serialized)?;
                 let sidecar_entries = load_sidecar_for(&config_path, &raw)?;
                 let loaded = compose_candidate(raw, sidecar_entries, &NEXT_CONFIG_GENERATION)?;
                 let persisted = persist_canonical(&config_path, serialized.as_bytes())?;
@@ -2784,10 +2808,8 @@ pub enum ReadOnlyConfigError {
 /// with a read-only home (`dione-send`, #426). Long-lived seats keep using
 /// [`reload_config`] / [`ConfigRuntime`], which own the durability story.
 ///
-/// Nothing on this path logs a raw parse/IO error: their `Display` can
-/// embed the offending source line (a `token = "..."` line included), and
-/// one-shot callers treat stderr as human-readable but not secret-safe.
-/// A corrupt sidecar is not logged either: the caller reports the error.
+/// Nothing on this path logs an error, a corrupt sidecar's included: the
+/// caller reports it.
 pub fn load_config_readonly(config_path: &Utf8Path) -> Result<LoadedConfig, ReadOnlyConfigError> {
     let (raw, _snapshot) = try_load_config(config_path)?;
     let sidecar_entries =
@@ -2925,7 +2947,7 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
     let permissions = file.metadata()?.permissions();
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
-    let config: Config = toml::from_str(&contents)?;
+    let config = Config::parse(&contents)?;
     Ok((
         config,
         CanonicalSnapshot {
@@ -3093,7 +3115,10 @@ mod tests {
         let error =
             startup_load_now(&ConfigRuntime::new(state_dir), NoLkgPolicy::FailStartup).unwrap_err();
         let StartupConfigError::InvalidConfigNoLkg { parse_error, .. } = error;
-        assert!(parse_error.contains("v2") && parse_error.contains("v3"));
+        assert_eq!(
+            parse_error,
+            "TOML parse error at line 2, column 27: unknown variant"
+        );
     }
 
     fn temp_state_dir() -> (TempDir, Utf8PathBuf) {
@@ -4791,8 +4816,7 @@ mod tests {
     /// (`StartupConfigError::InvalidConfigNoLkg.parse_error`) and the
     /// recovery note are sanitized one-liners — error location retained,
     /// source-line snippet (which can carry the Discord token) never
-    /// embedded. The broader parse-error-snippet class is #371's lane; see
-    /// the threat model.
+    /// embedded.
     #[test]
     fn startup_error_and_recovery_note_omit_source_snippets() {
         let _cache = config_cache_guard();

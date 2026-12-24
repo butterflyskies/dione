@@ -319,12 +319,7 @@ pub fn redacted_config_error(config_path: &Utf8Path, error: &ReadOnlyConfigError
             format!("config file not found at {path}")
         }
         ReadOnlyConfigError::Config(ConfigError::Parse(parse)) => {
-            let location = parse
-                .span()
-                .and_then(|span| line_col_at(config_path, span.start))
-                .map(|(line, col)| format!(" at line {line}, column {col}"))
-                .unwrap_or_default();
-            format!("{config_path}: TOML parse error{location} (source excerpt withheld)")
+            format!("{config_path}: {parse} (source excerpt withheld)")
         }
         ReadOnlyConfigError::Config(ConfigError::Io(io)) => {
             format!("{config_path}: I/O error reading config ({:?})", io.kind())
@@ -336,19 +331,6 @@ pub fn redacted_config_error(config_path: &Utf8Path, error: &ReadOnlyConfigError
             format!("{config_path}: configuration generation counter exhausted")
         }
     }
-}
-
-/// 1-based line/column of byte `offset` in the file at `path`, computed
-/// locally so no file content leaves this function.
-fn line_col_at(path: &Utf8Path, offset: usize) -> Option<(usize, usize)> {
-    let bytes = std::fs::read(path.as_std_path()).ok()?;
-    let offset = offset.min(bytes.len());
-    let line = bytes[..offset].iter().filter(|b| **b == b'\n').count() + 1;
-    let line_start = bytes[..offset]
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |i| i + 1);
-    Some((line, offset - line_start + 1))
 }
 
 // ── Preflight steps ─────────────────────────────────────────────────────────

@@ -203,12 +203,12 @@ Implemented in `src/config.rs` (`replace_secret`, `promote_lkg_or_warn`,
   but the `.bad` name keeps the inode (and the token) alive exactly as long
   as that link exists. Retention of quarantine links is the surviving
   concern.
-- **Parse-error strings can embed config source lines.** `toml::de::Error`'s
-  display quotes the errored source line, which for `config.toml` can carry
-  the token. The startup-error surface and the recovery note are sanitized
-  locally (one line, no snippet); the pre-existing parse-error-snippet class
-  everywhere else is owned by #371 (central redaction), not patched
-  piecemeal here.
+- **`toml`'s errors quote the config.** `toml::de::Error` and
+  `toml_edit::TomlError` display the source line they refuse, and their
+  messages can quote the value, which for `config.toml` can be the token.
+  Every parse of config text turns them into a `ConfigParseError`, which holds
+  only the line, the column, and a fixed phrase for the kind of mistake
+  (#1017). Parse config text with `Config::parse`, not `toml::from_str`.
 - **Regenerate-defaults cannot regenerate the token.** The failure mode it
   produces is a mute-but-running seat: looks alive, hears nothing.
 - **Watcher self-healing masks the sidecar dual-publish bug.** The file

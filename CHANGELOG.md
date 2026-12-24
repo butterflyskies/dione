@@ -119,6 +119,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   keyed by the DM channel. Before, each top-level DM message opened a window
   of its own, so two quick DMs reached the host apart. Channel threads are
   unchanged (#1029).
+- Config errors no longer show config values. A TOML error quotes the line it
+  refuses, or the value itself, so a mistake on the `token` line could put the
+  bot token in a config error event, a tool result or the log. Each error now
+  gives only the line, the column and the kind of mistake, such as
+  `invalid type`. It no longer lists the accepted values, or says which Dione
+  rule refused one. `dione-send` adds the kind to its config error detail. The
+  public `ConfigError::Parse` now holds a `ConfigParseError` (#1017).
 - Dione exits non-zero when an internal failure stopped it: a failed owned
   worker or notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin
