@@ -37,6 +37,7 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `PERIAPSIS_LISTEN_ADDR must be a loopback address`. Unset it, or set it to
   `127.0.0.1:3979`, and reach that from elsewhere through an SSH tunnel, or
   through a TLS proxy on the same machine or in the same network namespace.
+
 - **Upgrade note: nameplates are off until you set a source** (#374). Dione no
   longer has a built-in address for the file that adds pronouns to bots' names.
   The old one pointed at a GitHub copy that is no longer updated. To keep
