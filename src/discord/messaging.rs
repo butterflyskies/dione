@@ -1495,7 +1495,9 @@ fn reject_sentex_chunk_ends(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> 
 
 /// Refuses a forum post whose text isn't exactly one message.
 fn require_one_message(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> {
-    match chunks.len() {
+    // Blank text still makes a chunk.
+    let has_text = |chunk: &&FenceChunk| !chunk.rendered.trim().is_empty();
+    match chunks.iter().filter(has_text).count() {
         1 => Ok(()),
         parts => Err(DeliveryCause::ForumPostSize { parts }),
     }
@@ -4364,6 +4366,7 @@ pub(crate) mod tests {
             // Too long comes before the hold: no_rly could never send it.
             (43, long.as_str(), no_tags, "one Discord message"),
             (43, r"first\nsecond", no_tags, "backticks"),
+            (43, "  \n ", no_tags, "it needs some text"),
             (44, "text", no_tags, "not a permitted outbound target"),
         ] {
             ctx.state.write().await.record_thread_parent(44, None);
