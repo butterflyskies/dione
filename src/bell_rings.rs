@@ -342,16 +342,32 @@ impl BellEvaluator {
         event: NotificationEvent,
         config: &BellRingsConfig,
     ) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
-        self.evict_unwanted(config).await;
-        let NotificationEvent::Message(message) = &event else {
+        let Some(ready) = self.prepare(&event, config).await else {
             return (event, Vec::new(), None);
         };
-        if config.providers.is_empty() || !should_ring(config, message) {
-            return (event, Vec::new(), None);
-        }
-        let providers = self.providers_for(config).await;
-        let (bells, status) = evaluate_multi_provider(message, config, &providers).await;
+        let (bells, status) = ready.ring(config).await;
         (event, bells, Some(status))
+    }
+
+    /// Brings the sessions in line with `config` and picks those for `event`.
+    /// Makes no provider call, so it can run in the order of the events, and a
+    /// ring that starts later changes no session (#249). `None` if no bell rings.
+    pub(crate) async fn prepare(
+        &self,
+        event: &NotificationEvent,
+        config: &BellRingsConfig,
+    ) -> Option<ReadyBells> {
+        self.evict_unwanted(config).await;
+        let NotificationEvent::Message(message) = event else {
+            return None;
+        };
+        if config.providers.is_empty() || !should_ring(config, message) {
+            return None;
+        }
+        Some(ReadyBells {
+            message: message.clone(),
+            providers: self.providers_for(config).await,
+        })
     }
 
     /// Drops the sessions of providers the config no longer uses. While bells
@@ -392,6 +408,18 @@ impl BellEvaluator {
             result.push((provider_config.clone(), provider));
         }
         result
+    }
+}
+
+/// A message whose providers are picked, and not asked yet.
+pub(crate) struct ReadyBells {
+    message: MessageEvent,
+    providers: Vec<(BellProviderConfig, Arc<dyn BellProvider>)>,
+}
+
+impl ReadyBells {
+    pub(crate) async fn ring(&self, config: &BellRingsConfig) -> (Vec<Bell>, BellStatus) {
+        evaluate_multi_provider(&self.message, config, &self.providers).await
     }
 }
 
@@ -590,7 +618,7 @@ fn loudness(distance: f64, max_distance: f64) -> u8 {
 mod tests {
     use super::*;
     use crate::{
-        config::{BellProviderConfig, BellProviderUrl, BellScope, Config},
+        config::{BellMode, BellProviderConfig, BellProviderUrl, BellScope, Config, LoadedConfig},
         discord::events::MessageTargeting,
         gate::MentionKind,
         harness::test_support::FixtureNotification,
@@ -1605,6 +1633,45 @@ mod tests {
                 assert_eq!(evaluator.evaluate(event, config).await.2, status, "{name}");
                 assert_eq!(started.load(Ordering::SeqCst), sessions, "{name}");
             }
+        }
+    }
+
+    /// Shadow rings its bells in the background. The sessions must still follow
+    /// the events in order (#249).
+    #[tokio::test]
+    async fn bells_off_in_shadow_mode_end_the_session_before_the_next_event() {
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let started = Arc::new(AtomicUsize::new(0));
+        let counter = started.clone();
+        tokio::spawn(async move {
+            while let Some(answer) = handshakes.recv().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = answer.send(());
+            }
+        });
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let evaluator = Arc::new(BellEvaluator::default());
+        for (mode, enabled, status, sessions) in [
+            (BellMode::Live, true, Some(BellStatus::Ok), 1),
+            (BellMode::Shadow, false, None, 1),
+            (BellMode::Live, true, Some(BellStatus::Ok), 2),
+        ] {
+            let mut raw = Config {
+                bell_rings: fixture_config(url.clone()),
+                ..Config::default()
+            };
+            raw.bell_rings.mode = mode;
+            raw.bell_rings.enabled = enabled;
+            let config = LoadedConfig::from_raw(raw);
+            let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+            let NotificationEvent::Message(rung) =
+                crate::mcp::server::prepare_bells(event, &config, &evaluator).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(rung.bells_status, status);
+            assert_eq!(started.load(Ordering::SeqCst), sessions);
         }
     }
 

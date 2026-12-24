@@ -2110,19 +2110,19 @@ mod tests {
     }
 }
 
-async fn prepare_bells(
+pub(crate) async fn prepare_bells(
     mut event: NotificationEvent,
     cfg: &crate::config::LoadedConfig,
     evaluator: &Arc<BellEvaluator>,
 ) -> NotificationEvent {
     match cfg.bell_rings.mode {
         BellMode::Shadow => {
-            let evaluator = evaluator.clone();
-            let shadow_event = event.clone();
-            let shadow_config = cfg.bell_rings.clone();
-            tokio::spawn(async move {
-                let _ = evaluator.evaluate(shadow_event, &shadow_config).await;
-            });
+            if let Some(ready) = evaluator.prepare(&event, &cfg.bell_rings).await {
+                let shadow_config = cfg.bell_rings.clone();
+                tokio::spawn(async move {
+                    let _ = ready.ring(&shadow_config).await;
+                });
+            }
         }
         BellMode::Live => {
             let (returned, bells, status) = evaluator.evaluate(event, &cfg.bell_rings).await;
