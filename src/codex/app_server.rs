@@ -185,6 +185,12 @@ pub enum CodexDeliveryErrorKind {
         #[source]
         source: Box<WebSocketError>,
     },
+    /// An earlier send got no answer, and the running turn doesn't show the
+    /// message. A steered message is recorded late, so this proves nothing.
+    #[error(
+        "Codex may already have this message; waiting for the thread to be idle before sending it again"
+    )]
+    ArrivalUnknown,
     /// The active thread did not identify a unique current turn.
     #[error("codex thread is active but its current turn id is unavailable")]
     ActiveTurnUnknown,
@@ -347,7 +353,9 @@ impl AppServerClient {
         preamble: Option<&str>,
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
         let mut receipt = None;
-        let outcome = self.deliver_transport(event, preamble, &mut receipt).await;
+        let outcome = self
+            .deliver_transport(event, preamble, &mut receipt, false)
+            .await;
         persist_attention_receipt(receipt, event).await;
         outcome
     }
@@ -357,6 +365,7 @@ impl AppServerClient {
         event: &LeasedEvent,
         preamble: Option<&str>,
         pending_receipt: &mut Option<PendingAttentionReceipt>,
+        may_have_arrived: bool,
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
         let descriptor =
             match super::legacy_delivery::decode_attention(&event.event, &self.config.legacy_scope)
@@ -390,6 +399,23 @@ impl AppServerClient {
             || format!("dione-{}", event.event_id),
             |attention| format!("dione-attention-{}", attention.record_id),
         );
+        if may_have_arrived {
+            // Codex keeps a repeat of the same id, so look before sending.
+            match self.thread_has_input(&client_message_id, &input).await {
+                Ok(true) => return Ok(DeliveryOutcome::Dispatched),
+                Ok(false) if status == Some("active") => {
+                    return Err(CodexDeliveryErrorKind::ArrivalUnknown.into());
+                }
+                Ok(false) => {}
+                // A Codex that refuses the question gets the message again.
+                Err(CodexDeliveryError {
+                    kind: kind @ CodexDeliveryErrorKind::Rejected { .. },
+                }) => {
+                    tracing::warn!(event_id = %event.event_id, error = %kind, "can't look for an earlier delivery; sending again");
+                }
+                Err(error) => return Err(error),
+            }
+        }
         match status {
             Some("idle") => {
                 let guard = if let Some(descriptor) = descriptor.as_ref() {
@@ -479,6 +505,38 @@ impl AppServerClient {
             }
         }
         Ok(DeliveryOutcome::Dispatched)
+    }
+
+    /// Whether one of the thread's newest turns holds this user message.
+    async fn thread_has_input(
+        &mut self,
+        client_message_id: &str,
+        input: &Value,
+    ) -> Result<bool, CodexDeliveryError> {
+        let turns = self
+            .request(
+                "thread/turns/list",
+                json!({
+                    "threadId": self.thread_id,
+                    "limit": 3,
+                    "sortDirection": "desc",
+                    "itemsView": "full"
+                }),
+            )
+            .await?;
+        // The text must match too: event ids start again if the inbox is lost,
+        // and an old message must not stand in for a new one.
+        Ok(turns["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|turn| turn["items"].as_array())
+            .flatten()
+            .any(|item| {
+                item["type"] == "userMessage"
+                    && item["clientId"] == client_message_id
+                    && item["content"][0]["text"] == input[0]["text"]
+            }))
     }
 
     async fn request(
@@ -738,6 +796,9 @@ impl Backoff {
 struct BindingSession {
     /// The disposable app-server connection.
     client: Option<AppServerClient>,
+    /// Events sent on this binding without an answer. Not saved: after a
+    /// restart they are sent again without looking.
+    unanswered: std::collections::HashSet<crate::durable::EventId>,
     /// A first-mode preamble was delivered on this binding. It survives
     /// reconnects, so it lives outside the client.
     preamble_sent: bool,
@@ -878,6 +939,7 @@ async fn run_resident_delivery_worker_with_lease(
                 continue;
             };
             let preamble = active_client.resolve_preamble(session.preamble_sent);
+            let may_have_arrived = session.unanswered.contains(&event.event_id);
             let mut receipt = None;
             let delivery = tokio::select! {
                 biased;
@@ -893,6 +955,7 @@ async fn run_resident_delivery_worker_with_lease(
                     &event,
                     preamble.as_deref(),
                     &mut receipt,
+                    may_have_arrived,
                 ) => delivery,
             };
             // Once transport has produced a receipt, complete its durable write
@@ -905,6 +968,7 @@ async fn run_resident_delivery_worker_with_lease(
                     if preamble.is_some() {
                         session.preamble_sent = true;
                     }
+                    session.unanswered.remove(&event.event_id);
                     acknowledge_with_retry(&resident, &event, &cancel).await?;
                     session.retry.reset();
                     if event.attention.is_some() {
@@ -1006,6 +1070,9 @@ async fn run_resident_delivery_worker_with_lease(
                 }
                 Err(error) => {
                     let class = failure_class(&error);
+                    if class == FailureClass::Unknown {
+                        session.unanswered.insert(event.event_id);
+                    }
                     tracing::warn!(event_id = %event.event_id, ?class, error = %error, "failed to deliver live Codex event; retrying before later events");
                     session.client = None;
                     match wait_to_retry_or_rebind(
@@ -3966,6 +4033,120 @@ mod tests {
         })
         .await
         .unwrap();
+
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_looked_up_instead_of_sent_again() {
+        let dir = TempDir::new().unwrap();
+        let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (mut reads, mut lists, mut first) = (0, 0, None::<Value>);
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let result = match request["method"].as_str().unwrap() {
+                        "thread/read" => {
+                            reads += 1;
+                            // The first look finds the turn still running.
+                            let status = if reads == 2 { "active" } else { "idle" };
+                            json!({ "thread": { "status": { "type": status } } })
+                        }
+                        "thread/turns/list" => {
+                            lists += 1;
+                            assert_eq!(request["params"]["itemsView"], "full");
+                            let params = first.as_ref().unwrap();
+                            // The message shows only in the second look.
+                            let items = if lists == 1 {
+                                json!([])
+                            } else {
+                                json!([{
+                                    "type": "userMessage",
+                                    "id": "item",
+                                    "clientId": params["clientUserMessageId"],
+                                    "content": params["input"]
+                                }])
+                            };
+                            json!({ "data": [{ "id": "turn", "items": items }] })
+                        }
+                        "turn/start" => {
+                            let params = request["params"].clone();
+                            let message_id =
+                                params["clientUserMessageId"].as_str().unwrap().to_owned();
+                            sent_tx.send(message_id).unwrap();
+                            if first.is_none() {
+                                // Taken, but the answer never arrives.
+                                first = Some(params);
+                                break;
+                            }
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    websocket
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let thread = CodexThreadId::parse("thread-lost-answer").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread.clone()))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let (_binding_tx, binding_rx) = thread_channel(Some(thread));
+        let worker = tokio::spawn(run_delivery_worker(
+            queue.clone(),
+            test_delivery_config(socket_path, Duration::from_secs(5)),
+            binding_rx,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for message_id in ["first", "second"] {
+            queue
+                .enqueue(json!({ "params": { "meta": { "message_id": message_id } } }))
+                .await
+                .unwrap();
+        }
+
+        for expected in ["dione-0", "dione-1"] {
+            let actual = tokio::time::timeout(Duration::from_secs(30), sent.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
 
         cancel.cancel();
         worker.await.unwrap().unwrap();
