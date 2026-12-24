@@ -206,6 +206,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `no_rly` journal is written off the async workers, still one record at a time
   and in order. The attention status file syncs without holding the lock that
   publishing a notice needs.
+- A test of a cancelled Codex admission waits for the write to reach its gate
+  instead of allowing the disk two seconds (#662).
+- A test of disabled evidence markers publishes its own config, so another
+  test running beside it can't turn them on (#469).
 - An answered permission request keeps its DM, with the tool, description and
   input preview, and gains a line saying who answered (#8). It was replaced and
   then deleted. The other admins' copies are still deleted. A request close to

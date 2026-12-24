@@ -2272,6 +2272,9 @@ async fn evidence_handle_dispatch_rejects_legacy_noncanonical_and_over_limit_inp
 #[tokio::test]
 async fn disabled_evidence_markers_reject_present_handle_fields_even_when_empty() {
     let (_dir, state_dir) = temp_state_dir();
+    // Without its own fixture it reads whatever another test last published.
+    let _config =
+        load_config_fixture(&state_dir, "[delivery]\nevidence_markers_enabled = false\n").await;
     let server = make_server(&state_dir).await;
 
     for (index, (tool, destination_field, destination, handle_field)) in [
