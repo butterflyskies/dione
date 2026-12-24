@@ -402,6 +402,19 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
         .await
         .map_err(completion_error)?
     }
+    /// Reads the queued entries in order, leasing and changing none.
+    pub(crate) async fn read_entries<T>(
+        &self,
+        mut read: impl FnMut(&P, &[K]) -> Option<T>,
+    ) -> Vec<T> {
+        let store = self.store.lock().await;
+        store
+            .state
+            .entries
+            .iter()
+            .filter_map(|entry| read(&entry.payload, &entry.replay_keys))
+            .collect()
+    }
     /// Reads current queue and registration diagnostics.
     pub async fn status(&self) -> QueueStatus {
         let store = self.store.lock().await;

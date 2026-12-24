@@ -885,6 +885,56 @@ mod tests {
         }
     }
 
+    /// A message that was in the saved inbox when Dione started is admitted
+    /// again and can be managed, before the gateway has named the bot (#355).
+    #[tokio::test]
+    async fn a_message_queued_before_a_restart_can_be_deleted() {
+        let text = "queued before the restart";
+        let mut target = crate::discord::messaging::tests::wire_message(
+            9001,
+            text,
+            "2026-08-15T09:00:00.000000+00:00",
+            json!([]),
+        );
+        target["channel_id"] = json!("42");
+        let (ctx, server) = fixture(vec![
+            ("200 OK", target),
+            ("200 OK", thread_response()),
+            ("204 No Content", Value::Null),
+        ])
+        .await;
+        let (channel, message) = (ChannelId::new(42), MessageId::new(9001));
+        ctx.ingress_ledger
+            .note_queued(vec![crate::ingress_ledger::QueuedMessage {
+                channel_id: channel,
+                message_id: message,
+                content_hash: crate::attention::types::content_hash(text),
+            }]);
+
+        let result = management_wire::mutation(
+            mutate_message(
+                &ctx,
+                MessageCommand {
+                    channel,
+                    message,
+                    action: MessageAction::Delete,
+                },
+            )
+            .await,
+        );
+
+        assert_eq!(result, json!({"ok":true}));
+        let sent: Vec<_> = server.await.unwrap().into_iter().map(|r| r.line).collect();
+        assert_eq!(
+            sent,
+            [
+                "GET /api/v10/channels/42/messages/9001 HTTP/1.1",
+                "GET /api/v10/channels/42 HTTP/1.1",
+                "DELETE /api/v10/channels/42/messages/9001 HTTP/1.1",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn management_contract_mismatch_blocks_even_recorded_own_send() {
         let (ctx, server) = fixture(vec![("204 No Content", Value::Null)]).await;

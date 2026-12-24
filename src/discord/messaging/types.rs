@@ -285,6 +285,24 @@ impl fmt::Display for TargetOperation {
         f.write_str(self.as_str())
     }
 }
+/// Why a message that was queued before a restart can't be admitted again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum QueuedRefusal {
+    /// Discord no longer has the message.
+    #[error("it has been deleted since")]
+    Deleted,
+    /// The text differs from what was queued.
+    #[error("its text has changed since")]
+    Changed,
+    /// The sender or the channel isn't allowed now.
+    #[error("the current access rules don't allow its sender or channel")]
+    NotAllowed,
+    /// A webhook message or a forward, whose sender was checked at arrival in a
+    /// way that can't be repeated here.
+    #[error("the sender of a webhook message or a forward can't be checked again")]
+    Unverifiable,
+}
+
 /// Failure to establish a permitted message target.
 #[derive(Debug, Error)]
 pub enum TargetError {
@@ -310,6 +328,17 @@ pub enum TargetError {
         message: MessageId,
         /// The requested channel.
         channel: ChannelId,
+        /// The blocked mutation.
+        operation: TargetOperation,
+    },
+    /// The target was in the saved inbox when Dione started, and can't be
+    /// admitted again.
+    #[error("message {message} was queued before a restart, and {refusal}; {operation} blocked")]
+    Queued {
+        /// The requested message.
+        message: MessageId,
+        /// Why it can't be admitted again.
+        refusal: QueuedRefusal,
         /// The blocked mutation.
         operation: TargetOperation,
     },

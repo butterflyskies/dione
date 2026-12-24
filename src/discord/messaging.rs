@@ -7,6 +7,7 @@ pub(crate) mod search;
 mod search_scope;
 mod types;
 use crate::{
+    attention::types::{DirectAuthorKind, content_hash},
     config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig, ReplyToMode},
     contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
@@ -15,13 +16,14 @@ use crate::{
         chunker::FenceChunk,
         events::NotificationEvent,
         outbound::{self, OutboundRefusal},
+        verified_action::EventContext,
     },
     evidence::{
         SentexHandles, SentexRole, append_markers, has_terminal_sentex_syntax, locator_metadata,
         parse_sentex_locators,
     },
-    gate::OutboundGate,
-    ingress_ledger::{IngressLedger, VerifyResult},
+    gate::{GateDecision, InboundGate, OutboundGate},
+    ingress_ledger::{IngressLedger, TransitionResult, VerifyResult},
     markdown::{BlockScanner, LineClass},
     no_rly::{
         consent::{
@@ -54,8 +56,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 pub use types::{
     DeliveryReceipt, DmDeliveryRoute, DmOutcome, LinkPreviews, MessagingError, MessagingErrorKind,
-    PartialReceipt, RedirectRestrictedSurface, ReplyOutcome, ReplyPing, Report, TargetError,
-    TargetOperation,
+    PartialReceipt, QueuedRefusal, RedirectRestrictedSurface, ReplyOutcome, ReplyPing, Report,
+    TargetError, TargetOperation,
 };
 
 /// Preserve wire bits that the installed SDK's typed message flags would truncate.
@@ -121,6 +123,10 @@ pub(crate) enum TargetPolicy {
 /// is still quarantined. It applies **only**
 /// to `Unknown`; `ChannelMismatch`, `Expired`, and `Unavailable` are unaffected.
 ///
+/// A target that was in the saved inbox at startup is admitted again if it still
+/// passes (`readmit_queued`, #355). If it doesn't, a reply or reaction may still
+/// go through under the rule for older messages above.
+///
 /// `operation` names the egress path for tracing and alerts (e.g. "react",
 /// "pin_message").
 pub(crate) async fn verify_message_target(
@@ -174,9 +180,10 @@ async fn verify_message_target_with_mute_store(
     let own_send = own == OwnAuthorship::Recorded;
     let verdict = ledger.verify(message_id, channel_id);
     if matches!(&verdict, VerifyResult::Unknown) && !own_send {
-        // Management accepts only our own message here, so it has nothing to
-        // look up while we don't know who we are.
-        let fetched = if management && own == OwnAuthorship::Unknown {
+        let queued = ledger.queued_hash(message_id, channel_id);
+        // Management accepts only our own message or a queued one here, so
+        // otherwise it has nothing to look up while we don't know who we are.
+        let fetched = if management && own == OwnAuthorship::Unknown && queued.is_none() {
             None
         } else {
             fetch_target(http, channel_id, message_id).await?
@@ -191,6 +198,22 @@ async fn verify_message_target_with_mute_store(
                 "egress: Discord names this bot as the target's author; phantom canary exempt"
             );
             return Ok(());
+        }
+        let mut refused = TargetError::CanonicalRequiresIngress;
+        if let Some(hash) = queued {
+            let Some(refusal) =
+                readmit_queued(ledger, http, config, channel_id, fetched.as_ref(), &hash).await?
+            else {
+                return Ok(());
+            };
+            refused = TargetError::Queued {
+                message: message_id,
+                refusal,
+                operation,
+            };
+            if management || fetched.is_none() {
+                return Err(refused);
+            }
         }
         if management {
             tracing::warn!(
@@ -223,7 +246,7 @@ async fn verify_message_target_with_mute_store(
                     message.author.id.get(),
                 )
             {
-                return Err(TargetError::CanonicalRequiresIngress);
+                return Err(refused);
             }
             // REST messages need not carry guild_id; resolve it rather
             // than treating an unknown guild as unmuted.
@@ -231,7 +254,7 @@ async fn verify_message_target_with_mute_store(
                 Some(id) => id,
                 None => match http.get_channel(channel_id).await {
                     Ok(Channel::Guild(channel)) => channel.guild_id,
-                    Ok(_) => return Err(TargetError::CanonicalRequiresIngress),
+                    Ok(_) => return Err(refused),
                     Err(error) => {
                         return Err(TargetError::GuildLookup(error.into()));
                     }
@@ -257,7 +280,7 @@ async fn verify_message_target_with_mute_store(
                 || drops.contains(channel_id, message_id)
                 || drops.reply_inherits_drop(channel_id, parent_id)
             {
-                return Err(TargetError::CanonicalRequiresIngress);
+                return Err(refused);
             }
             tracing::info!(
                 message_id = message_id.get(),
@@ -277,6 +300,87 @@ async fn verify_message_target_with_mute_store(
         own_send,
         |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
     )
+}
+
+/// Admits a message again that was in the saved inbox at startup, or says why
+/// not. The caller has established that it was there; no other message may be
+/// admitted this way. `message` is the target as Discord has it now.
+async fn readmit_queued(
+    ledger: &IngressLedger,
+    http: &serenity::http::Http,
+    config: &LoadedConfig,
+    channel_id: ChannelId,
+    message: Option<&Message>,
+    queued_hash: &str,
+) -> Result<Option<QueuedRefusal>, TargetError> {
+    let Some(message) = message else {
+        return Ok(Some(QueuedRefusal::Deleted));
+    };
+    if message.webhook_id.is_some() || crate::discord::events::forwarded_snapshot(message).is_some()
+    {
+        return Ok(Some(QueuedRefusal::Unverifiable));
+    }
+    if content_hash(&message.content) != queued_hash {
+        return Ok(Some(QueuedRefusal::Changed));
+    }
+    let author = message.author.id;
+    let (context, parent, decision) = match http
+        .get_channel(channel_id)
+        .await
+        .map_err(|error| TargetError::GuildLookup(error.into()))?
+    {
+        Channel::Guild(channel) => {
+            let parent = channel
+                .parent_id
+                .filter(|_| crate::discord::introspection::is_thread(channel.kind));
+            let gate_channel =
+                crate::gate::gate_channel(config, channel_id.get(), parent.map(ChannelId::get));
+            // It met `require_mention` when it first arrived, or it wouldn't
+            // have been queued.
+            let decision = InboundGate::check_guild(
+                config,
+                gate_channel,
+                author.get(),
+                true,
+                Some(channel.guild_id.get()),
+            );
+            (EventContext::Guild(channel.guild_id), parent, decision)
+        }
+        Channel::Private(_) => (
+            EventContext::DirectMessage,
+            None,
+            InboundGate::check_dm(config, author.get()),
+        ),
+        _ => return Ok(Some(QueuedRefusal::NotAllowed)),
+    };
+    if decision != GateDecision::Deliver
+        || crate::gate::bot_author_dropped(config, message.author.bot, author.get())
+    {
+        return Ok(Some(QueuedRefusal::NotAllowed));
+    }
+    match ledger.admit_direct_create(
+        message.id,
+        channel_id,
+        context,
+        author,
+        DirectAuthorKind::from_bot_flag(message.author.bot),
+        parent,
+        &message.content,
+        message.edited_timestamp.unwrap_or(message.timestamp),
+    ) {
+        TransitionResult::Admitted(_) | TransitionResult::Duplicate => {
+            tracing::info!(
+                message_id = message.id.get(),
+                channel_id = channel_id.get(),
+                "egress: message queued before a restart admitted again"
+            );
+            Ok(None)
+        }
+        // Another record of it appeared meanwhile, such as its deletion.
+        TransitionResult::Rejected => Ok(Some(QueuedRefusal::Changed)),
+        // Unreadable, as `VerifyResult::Unavailable`: the checks above passed.
+        TransitionResult::Unavailable => Ok(None),
+    }
 }
 
 /// The target as Discord has it now, or `None` when Discord says that it
@@ -1966,6 +2070,7 @@ pub(crate) mod tests {
     use crate::{
         config::{ChannelConfig, Config, EvidenceMarkerVersion, ReplyToMode},
         contradictionary::{Action, Entry, MatchMode},
+        ingress_ledger::QueuedMessage,
         mute_store::{GuildMute, MuteState, MuteStore},
         pre_send::{
             Assessment, AuditTrail, ConstructFeedback, HookContext, HookDecision, HookOutput,
@@ -2809,6 +2914,89 @@ pub(crate) mod tests {
                 path.ends_with("/channels/42/messages") || path.contains("/reactions/")
             });
             assert_eq!(changed, accepted, "requests as {own_bot}: {seen:?}");
+            server.abort();
+        }
+    }
+
+    /// A message that was queued before a restart has no record. Dione admits
+    /// it again only if it was in the inbox, its text is the same, and today's
+    /// rules allow it. This channel needs a mention, so nothing else lets the
+    /// reaction through (#355).
+    #[tokio::test]
+    async fn a_queued_message_is_admitted_again_under_todays_rules() {
+        const AUTHOR: &str = "210987654321098765";
+        let queued = |id, text| {
+            vec![QueuedMessage {
+                channel_id: ChannelId::new(42),
+                message_id: MessageId::new(id),
+                content_hash: content_hash(text),
+            }]
+        };
+        let same = "explicit read";
+        for (id, inbox, ignored, refusal) in [
+            (9001, queued(9001, same), None, None),
+            // Another message in the inbox doesn't help.
+            (
+                9001,
+                queued(9006, same),
+                None,
+                Some("canonical_requires_ingress"),
+            ),
+            (
+                9001,
+                queued(9001, "before an edit"),
+                None,
+                Some("queued_message_changed"),
+            ),
+            (
+                9001,
+                queued(9001, same),
+                Some(AUTHOR),
+                Some("queued_message_not_allowed"),
+            ),
+            // A bot that `access.allow_from` doesn't list.
+            (
+                9004,
+                queued(9004, same),
+                None,
+                Some("queued_message_not_allowed"),
+            ),
+            (
+                9018,
+                queued(9018, same),
+                None,
+                Some("queued_message_unverifiable"),
+            ),
+            (8, queued(8, same), None, Some("queued_message_deleted")),
+        ] {
+            let (http, requests, server) = fake_discord_http().await;
+            let mut raw = Config::default();
+            raw.channels.push(ChannelConfig {
+                id: "42".into(),
+                ..Default::default()
+            });
+            raw.access.ignore_from.extend(ignored.map(str::to_owned));
+            raw.phantom_canary.alert_channel_id = "99".into();
+            let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
+            ctx.ingress_ledger.note_queued(inbox);
+            let (channel, target) = (ChannelId::new(42), MessageId::new(id));
+
+            let result =
+                crate::discord::messaging_wire::unit(react(&ctx, channel, target, "✅").await);
+
+            assert_eq!(result["reason"].as_str(), refusal, "{id}: {result}");
+            let admitted = matches!(
+                ctx.ingress_ledger.verify(target, channel),
+                VerifyResult::Admitted { .. }
+            );
+            assert_eq!(admitted, refusal.is_none(), "{id}");
+            let seen = requests.lock().expect("request capture lock");
+            let reacted = seen.iter().any(|(path, _)| path.contains("/reactions/"));
+            assert_eq!(reacted, refusal.is_none(), "{id}: {seen:?}");
+            assert!(
+                seen.iter().all(|(path, _)| !path.ends_with("/messages")),
+                "no phantom alert for {id}: {seen:?}"
+            );
             server.abort();
         }
     }

@@ -268,6 +268,8 @@ pub async fn run() -> Result<(), StartupError> {
     };
 
     let ingress_ledger = std::sync::Arc::new(crate::ingress_ledger::IngressLedger::new());
+    // Before delivery starts, which takes messages out of the inbox.
+    ingress_ledger.note_queued(session.queued_messages().await);
 
     let pk_resolver = std::sync::Arc::new(crate::pluralkit::PkResolver::with_defaults());
 
