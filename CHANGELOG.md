@@ -114,6 +114,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Codex: when a turn ends just before a message arrives, Dione reads the
+  thread again and delivers the message at once. Before, the refused
+  `turn/steer` waited out the retry delay, and later messages waited behind it
+  (#272).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

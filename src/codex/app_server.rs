@@ -316,6 +316,22 @@ impl AppServerClient {
         preamble: Option<&str>,
         pending_receipt: &mut Option<PendingAttentionReceipt>,
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
+        match self.deliver_once(event, preamble, pending_receipt).await {
+            // The turn ended just before the steer, and Codex took no input.
+            // Read the thread again now instead of waiting out the retry delay.
+            Err(error) if no_active_turn(&error) => {
+                self.deliver_once(event, preamble, pending_receipt).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    async fn deliver_once(
+        &mut self,
+        event: &LeasedEvent,
+        preamble: Option<&str>,
+        pending_receipt: &mut Option<PendingAttentionReceipt>,
+    ) -> Result<DeliveryOutcome, CodexDeliveryError> {
         let descriptor =
             match super::legacy_delivery::decode_attention(&event.event, &self.config.legacy_scope)
             {
@@ -472,10 +488,9 @@ impl AppServerClient {
                             if let CodexDeliveryErrorKind::Rejected {
                                 method: "turn/steer",
                                 code: Some(-32600),
-                                rpc_message,
                                 ..
                             } = &rejection.kind
-                                && rpc_message.as_deref() != Some("no active turn to steer")
+                                && !no_active_turn(&rejection)
                                 && params
                                     .get("expectedTurnId")
                                     .and_then(Value::as_str)
@@ -575,6 +590,20 @@ fn active_turn_id(turns: &Value) -> Result<String, CodexDeliveryError> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| CodexDeliveryErrorKind::ActiveTurnUnknown.into())
+}
+
+/// Codex refused a steer because no turn is active. It took no input, so the
+/// same message can be sent again. Any other failure may have delivered it.
+fn no_active_turn(error: &CodexDeliveryError) -> bool {
+    matches!(
+        &error.kind,
+        CodexDeliveryErrorKind::Rejected {
+            method: "turn/steer",
+            code: Some(-32600),
+            rpc_message: Some(message),
+            ..
+        } if message == "no active turn to steer"
+    )
 }
 
 fn stale_turn_mismatch(error: &CodexDeliveryError, expected_turn_id: &str) -> Option<String> {
@@ -3062,6 +3091,126 @@ mod tests {
             assert_eq!(request["params"]["clientUserMessageId"], "dione-99");
             assert_eq!(request["params"]["input"], expected_input);
         }
+    }
+
+    /// Delivers one event to an app-server whose thread is active and whose
+    /// first steer is refused with `rejection`. `reread` is the thread's status
+    /// on every later read. Later steers succeed if `later_steer_ok`.
+    async fn steer_refused(
+        rejection: &'static str,
+        reread: &'static str,
+        later_steer_ok: bool,
+    ) -> (Result<DeliveryOutcome, CodexDeliveryError>, Vec<Value>) {
+        let dir = TempDir::new().unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_async(stream).await.unwrap();
+            let mut requests = Vec::new();
+            let (mut reads, mut steers) = (0, 0);
+            while let Some(Ok(message)) = websocket.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let method = request["method"].as_str().unwrap().to_owned();
+                if method != "initialize" {
+                    requests.push(request);
+                }
+                let response = match method.as_str() {
+                    "thread/read" => {
+                        reads += 1;
+                        let status = if reads == 1 { "active" } else { reread };
+                        json!({ "id": id, "result": { "thread": { "status": { "type": status } } } })
+                    }
+                    "thread/turns/list" => {
+                        let turn = if reads == 1 {
+                            "turn-ended"
+                        } else {
+                            "turn-next"
+                        };
+                        json!({
+                            "id": id,
+                            "result": { "data": [{ "id": turn, "status": "inProgress" }] }
+                        })
+                    }
+                    "turn/steer" => {
+                        steers += 1;
+                        if steers > 1 && later_steer_ok {
+                            json!({ "id": id, "result": {} })
+                        } else {
+                            json!({ "id": id, "error": { "code": -32600, "message": rejection } })
+                        }
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                websocket
+                    .send(Message::Text(response.to_string()))
+                    .await
+                    .unwrap();
+            }
+            requests
+        });
+        let config = test_delivery_config(socket_path, Duration::from_secs(1));
+        let mut client =
+            AppServerClient::connect(config, CodexThreadId::parse("thread-ended-turn").unwrap())
+                .await
+                .unwrap();
+
+        let outcome = client.deliver(&test_event(), None).await;
+
+        client.stream.close(None).await.unwrap();
+        drop(client);
+        let requests = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("timed out waiting for the app-server")
+            .unwrap();
+        (outcome, requests)
+    }
+
+    fn methods(requests: &[Value]) -> Vec<&str> {
+        requests
+            .iter()
+            .map(|request| request["method"].as_str().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn steer_with_no_active_turn_reads_again_and_delivers_the_same_input_once() {
+        const ENDED: &str = "no active turn to steer";
+        const STEER: [&str; 3] = ["thread/read", "thread/turns/list", "turn/steer"];
+
+        let (outcome, requests) = steer_refused(ENDED, "idle", false).await;
+        outcome.unwrap();
+        assert_eq!(
+            methods(&requests),
+            [&STEER[..], &["thread/read", "turn/start"]].concat()
+        );
+        let start = &requests[4]["params"];
+        assert_eq!(start["clientUserMessageId"], "dione-99");
+        assert_eq!(start["input"], event_input(&test_event(), None));
+
+        let (outcome, requests) = steer_refused(ENDED, "active", true).await;
+        outcome.unwrap();
+        assert_eq!(methods(&requests), [STEER, STEER].concat());
+        let steer = &requests[5]["params"];
+        assert_eq!(steer["expectedTurnId"], "turn-next");
+        assert_eq!(steer["clientUserMessageId"], "dione-99");
+        assert_eq!(steer["input"], event_input(&test_event(), None));
+
+        // A second refusal is left to the worker's retry delay.
+        let (outcome, requests) = steer_refused(ENDED, "active", false).await;
+        outcome.unwrap_err();
+        assert_eq!(methods(&requests), [STEER, STEER].concat());
+
+        // Only that exact refusal proves that Codex took nothing.
+        let (outcome, requests) = steer_refused("unrelated rejection", "idle", false).await;
+        outcome.unwrap_err();
+        assert_eq!(methods(&requests), STEER);
     }
 
     #[tokio::test]
