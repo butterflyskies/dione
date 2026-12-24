@@ -1,0 +1,11 @@
+{
+  "about": "A bridge that names another body is refused.",
+  "endpoint_only": true,
+  "token": "right",
+  "spoken": [],
+  "steps": [
+    {"by": "bridge", "sends": {"type": "hello", "protocol": 1, "body": "another-body"}},
+    {"by": "endpoint", "sends": {"type": "error", "code": "wrong_body"}},
+    {"by": "endpoint", "does": "closes"}
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "about": "Another seat's answer is refused, the right seat's answer is spoken once, and its repeat is refused.",
+  "spoken": [
+    "Mine."
+  ],
+  "steps": [
+    {"by": "link", "does": "opens"},
+    {"by": "person", "says": "who"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 1, "text": "who", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 1}},
+    {"by": "other_seat", "answers": {"conversation": "c1", "turn": 1}, "text": "Not mine.", "result": "refused"},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 1}, "text": "Mine.", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c1", "turn": 1, "text": "Mine."}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 1}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 1}},
+    {"by": "body", "plays": "Mine."},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 1, "spoken": "Mine."}},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 1}, "text": "Mine.", "result": "refused"}
+  ]
+}

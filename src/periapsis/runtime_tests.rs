@@ -15,7 +15,7 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue},
 };
 
-const TOKEN: &str = "test-body-token";
+pub(super) const TOKEN: &str = "test-body-token";
 const CONVERSATION: &str = "00000000-0000-4000-8000-000000000001";
 
 struct RecordingSink {
@@ -45,7 +45,7 @@ fn no_seat() -> Result<Admission, InboxError> {
 
 /// Commits the first admission and reports every later one as a duplicate,
 /// as the inbox does for a resent `heard` with the same key. Only
-/// `a_resent_heard_the_inbox_already_holds_is_answered_away_and_done` uses it.
+/// `a_resent_heard_the_inbox_already_holds_is_answered_busy` uses it.
 fn committed_then_duplicate() -> Result<Admission, InboxError> {
     static ADMITTED: AtomicBool = AtomicBool::new(false);
     if ADMITTED.swap(true, Ordering::SeqCst) {
@@ -55,7 +55,7 @@ fn committed_then_duplicate() -> Result<Admission, InboxError> {
     }
 }
 
-fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSettings {
+pub(super) fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSettings {
     PeriapsisSettings {
         body: "test-body".parse().unwrap(),
         construct: ConstructName::new("TestConstruct").unwrap(),
@@ -64,10 +64,10 @@ fn settings(turn_timeout: u64, timeout_notice: Option<&str>) -> PeriapsisSetting
     }
 }
 
-struct Endpoint {
-    voice: Arc<PeriapsisVoice>,
+pub(super) struct Endpoint {
+    pub(super) voice: Arc<PeriapsisVoice>,
     address: SocketAddr,
-    events: mpsc::UnboundedReceiver<InboxEvent>,
+    pub(super) events: mpsc::UnboundedReceiver<InboxEvent>,
     cancel: CancellationToken,
     server: JoinHandle<()>,
 }
@@ -88,6 +88,16 @@ impl Endpoint {
     ) -> Self {
         let (events, received) = mpsc::unbounded_channel();
         let inbox = Inbox::new(RecordingSink { events, outcome });
+        Self::serving(settings, inbox, received, write_timeout).await
+    }
+
+    /// An endpoint over `inbox`, whose admitted events arrive on `received`.
+    pub(super) async fn serving(
+        settings: PeriapsisSettings,
+        inbox: Inbox,
+        received: mpsc::UnboundedReceiver<InboxEvent>,
+        write_timeout: Duration,
+    ) -> Self {
         let mut voice = PeriapsisVoice::new(settings, &SecretString::from(TOKEN.to_owned()), inbox);
         voice.write_timeout = write_timeout;
         let voice = Arc::new(voice);
@@ -104,7 +114,7 @@ impl Endpoint {
         }
     }
 
-    async fn connect(&self, authorization: Option<&str>) -> WebSocketStream<TcpStream> {
+    pub(super) async fn connect(&self, authorization: Option<&str>) -> WebSocketStream<TcpStream> {
         let stream = TcpStream::connect(self.address).await.unwrap();
         self.handshake(stream, authorization).await
     }
@@ -130,7 +140,7 @@ impl Endpoint {
     }
 
     /// A connection past `hello`.
-    async fn ready(&self) -> WebSocketStream<TcpStream> {
+    pub(super) async fn ready(&self) -> WebSocketStream<TcpStream> {
         let socket = self.connect(Some(&format!("Bearer {TOKEN}"))).await;
         Self::hello(socket).await
     }
@@ -156,7 +166,7 @@ impl Endpoint {
             .unwrap()
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.cancel.cancel();
         timeout(Duration::from_secs(15), self.server)
             .await
@@ -165,11 +175,11 @@ impl Endpoint {
     }
 }
 
-async fn send_frame(socket: &mut WebSocketStream<TcpStream>, frame: Value) {
+pub(super) async fn send_frame(socket: &mut WebSocketStream<TcpStream>, frame: Value) {
     socket.send(Message::Text(frame.to_string())).await.unwrap();
 }
 
-async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
+pub(super) async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
     loop {
         match timeout(Duration::from_secs(15), socket.next())
             .await
@@ -185,7 +195,7 @@ async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
 }
 
 /// Waits until the endpoint closes the connection.
-async fn assert_closed(socket: &mut WebSocketStream<TcpStream>) {
+pub(super) async fn assert_closed(socket: &mut WebSocketStream<TcpStream>) {
     loop {
         match timeout(Duration::from_secs(15), socket.next())
             .await
@@ -460,22 +470,23 @@ async fn an_empty_notice_times_out_with_done_alone() {
 }
 
 #[tokio::test]
-async fn a_heard_no_seat_takes_is_answered_away_and_done() {
+async fn a_heard_no_seat_takes_is_answered_away_and_done_then_closed() {
     let mut endpoint = Endpoint::start(settings(60, None), no_seat).await;
     let mut socket = endpoint.ready().await;
     send_frame(&mut socket, heard(1)).await;
     let handle = handle_of(&endpoint.next_event().await);
     assert_eq!(next_frame(&mut socket).await, state("away", 1));
     assert_eq!(next_frame(&mut socket).await, done(1));
+    assert_closed(&mut socket).await;
     assert_eq!(
         endpoint.voice.say(&handle, "late").await,
-        Err(SayRefusal::TurnClosed)
+        Err(SayRefusal::NoConnection)
     );
     endpoint.stop().await;
 }
 
 #[tokio::test]
-async fn a_resent_heard_the_inbox_already_holds_is_answered_away_and_done() {
+async fn a_resent_heard_the_inbox_already_holds_is_answered_busy() {
     let mut endpoint = Endpoint::start(settings(60, None), committed_then_duplicate).await;
     let mut older = endpoint.ready().await;
     send_frame(&mut older, heard(1)).await;
@@ -485,8 +496,9 @@ async fn a_resent_heard_the_inbox_already_holds_is_answered_away_and_done() {
     assert_closed(&mut older).await;
     send_frame(&mut newer, heard(1)).await;
     let handle = handle_of(&endpoint.next_event().await);
-    assert_eq!(next_frame(&mut newer).await, state("away", 1));
+    assert_eq!(next_frame(&mut newer).await["code"], "busy");
     assert_eq!(next_frame(&mut newer).await, done(1));
+    assert_eq!(next_frame(&mut newer).await, state("idle", 1));
     assert_eq!(
         endpoint.voice.say(&handle, "late").await,
         Err(SayRefusal::TurnClosed)

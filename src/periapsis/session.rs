@@ -83,9 +83,11 @@ pub(crate) enum Input {
     Internal(String),
     /// The inbox took the last `heard` event, durably or not.
     Admitted,
-    /// The inbox refused the last `heard` event, or already held it and so
-    /// stored no reply handle the seat could answer with.
+    /// The inbox is unavailable: it did not take the last `heard` event.
     AdmitRefused,
+    /// The inbox already held the last `heard` event, so it stored no reply
+    /// handle the seat could answer with.
+    AdmitDuplicate,
     /// A `periapsis_say` call.
     Say {
         handle: ReplyHandle,
@@ -107,7 +109,11 @@ impl Input {
             | Self::Traffic
             | Self::BadFrame(_)
             | Self::Internal(_) => true,
-            Self::Admitted | Self::AdmitRefused | Self::Say { .. } | Self::Tick => false,
+            Self::Admitted
+            | Self::AdmitRefused
+            | Self::AdmitDuplicate
+            | Self::Say { .. }
+            | Self::Tick => false,
         }
     }
 }
@@ -116,8 +122,8 @@ impl Input {
 #[derive(Debug)]
 pub(crate) enum Output {
     Send(FromEndpoint),
-    /// Admit a `heard` event and answer with `Admitted` or `AdmitRefused`
-    /// before the next input.
+    /// Admit a `heard` event and answer with `Admitted`, `AdmitRefused` or
+    /// `AdmitDuplicate` before the next input.
     AdmitHeard(InboxEvent),
     /// Admit a closing event. Nothing waits on the result.
     Record(InboxEvent),
@@ -169,9 +175,11 @@ enum Reply {
     Pending,
     Said,
     TimedOut,
-    /// The inbox refused the event or already held it; the bridge was told
-    /// `away`.
+    /// The inbox was unavailable; the bridge was told `away`, and the
+    /// connection closes.
     Away,
+    /// The inbox already held the event; the bridge was told `busy`.
+    Duplicate,
 }
 
 impl Reply {
@@ -180,7 +188,7 @@ impl Reply {
         match self {
             Self::Said => SayRefusal::AlreadyAnswered,
             Self::TimedOut => SayRefusal::Expired,
-            Self::Pending | Self::Away => SayRefusal::TurnClosed,
+            Self::Pending | Self::Away | Self::Duplicate => SayRefusal::TurnClosed,
             Self::Admitting => SayRefusal::UnknownHandle,
         }
     }
@@ -356,6 +364,11 @@ impl Session {
                     ready.admit_refused(&mut out);
                 }
             }
+            Input::AdmitDuplicate => {
+                if let Phase::Ready(ready) = &mut self.phase {
+                    ready.admit_duplicate(&mut out);
+                }
+            }
             Input::Heard {
                 heard,
                 handle,
@@ -513,6 +526,23 @@ impl Ready {
                 conversation: open.conversation.clone(),
                 turn: open.turn,
             }));
+            // The body cannot leave `away` by itself. The bridge reconnects,
+            // and the person can try again.
+            out.push(Output::Close);
+        }
+    }
+
+    /// The turn is refused as `busy`, and the person can talk again at once.
+    fn admit_duplicate(&mut self, out: &mut Vec<Output>) {
+        if let Some(open) = &mut self.open
+            && open.reply == Reply::Admitting
+        {
+            open.reply = Reply::Duplicate;
+            out.push(Output::Send(FromEndpoint::error(
+                ErrorCode::Busy,
+                "this turn was already heard",
+            )));
+            open.finish(out);
         }
     }
 
@@ -574,7 +604,9 @@ impl Ready {
         };
         let ending = match open.reply {
             Reply::TimedOut => TurnEnding::TimedOut,
-            Reply::Admitting | Reply::Pending | Reply::Said | Reply::Away => TurnEnding::InTime,
+            Reply::Admitting | Reply::Pending | Reply::Said | Reply::Away | Reply::Duplicate => {
+                TurnEnding::InTime
+            }
         };
         // A closing frame the inbox cannot hold is refused whole, and the
         // turn stays open for a valid one, `end`, or a drop.
@@ -911,11 +943,28 @@ mod tests {
         let (_, handle) = machine.heard_in(CONVERSATION, 1);
         let out = machine.step(Input::AdmitRefused);
         assert_eq!(frames(&out), [state("away", 1), done(1)]);
+        assert!(matches!(out.last(), Some(Output::Close)));
         assert_eq!(
             refusal(&machine.say(&handle, "late")),
             Some(SayRefusal::TurnClosed)
         );
         assert!(machine.step(Input::Admitted).is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_admission_reports_busy_and_leaves_the_connection_open() {
+        let mut machine = Machine::ready(None);
+        let (_, handle) = machine.heard_in(CONVERSATION, 1);
+        let out = machine.step(Input::AdmitDuplicate);
+        assert_eq!(error_codes(&out), [error("busy")]);
+        assert_eq!(frames(&out)[1..], [done(1), state("idle", 1)]);
+        assert!(!out.iter().any(|output| matches!(output, Output::Close)));
+        assert_eq!(
+            refusal(&machine.say(&handle, "late")),
+            Some(SayRefusal::TurnClosed)
+        );
+        assert!(machine.close("played", 1, "").len() == 1);
+        machine.thinking(2);
     }
 
     #[test]

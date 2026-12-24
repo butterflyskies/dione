@@ -119,6 +119,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Periapsis: a `heard` that the inbox already holds is refused as `busy`, and
+  the body no longer shows `away`. When the inbox is unavailable, the body still
+  shows `away`, and Dione now closes the connection so that the bridge
+  reconnects and the person can try again (#1080).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

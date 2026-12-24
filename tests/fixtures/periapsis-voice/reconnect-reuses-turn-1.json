@@ -1,0 +1,24 @@
+{
+  "about": "The link drops during turn 1. A new conversation starts at turn 1, and the old answer is never spoken.",
+  "spoken": [
+    "New."
+  ],
+  "steps": [
+    {"by": "link", "does": "opens"},
+    {"by": "person", "says": "old"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 1, "text": "old", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 1}},
+    {"by": "link", "does": "drops"},
+    {"by": "link", "does": "opens"},
+    {"by": "person", "says": "new"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c2", "turn": 1, "text": "new", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c2", "turn": 1}},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 1}, "text": "Old.", "result": "refused"},
+    {"by": "seat", "answers": {"conversation": "c2", "turn": 1}, "text": "New.", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c2", "turn": 1, "text": "New."}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c2", "turn": 1}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c2", "turn": 1}},
+    {"by": "body", "plays": "New."},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c2", "turn": 1, "spoken": "New."}}
+  ]
+}

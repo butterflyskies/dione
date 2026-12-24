@@ -286,13 +286,14 @@ impl PeriapsisVoice {
                             // receives this turn's reply handle. Waiting on it
                             // would only end in the turn timeout. The voice
                             // contract never resends a turn, so this is a
-                            // misbehaving bridge.
+                            // misbehaving bridge. The inbox works, so the
+                            // body must not show `away`.
                             Ok(Admission::Duplicate) => {
                                 tracing::warn!(
                                     connection = id,
-                                    "Periapsis heard event was already admitted; the body shows away"
+                                    "Periapsis heard event was already admitted; the turn is refused as busy"
                                 );
-                                Input::AdmitRefused
+                                Input::AdmitDuplicate
                             }
                             Ok(
                                 admission @ (Admission::Committed
@@ -303,7 +304,7 @@ impl PeriapsisVoice {
                                 Input::Admitted
                             }
                             Err(error) => {
-                                tracing::warn!(connection = id, %error, "Periapsis heard event refused; the body shows away");
+                                tracing::warn!(connection = id, %error, "Periapsis heard event refused; the body shows away and the connection closes");
                                 Input::AdmitRefused
                             }
                         };
@@ -465,3 +466,7 @@ pub async fn run_listener(
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "contract_tests.rs"]
+mod contract_tests;

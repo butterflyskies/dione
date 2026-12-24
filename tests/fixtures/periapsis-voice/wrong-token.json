@@ -1,0 +1,10 @@
+{
+  "about": "A bridge with the wrong token is refused before it says anything.",
+  "endpoint_only": true,
+  "token": "wrong",
+  "spoken": [],
+  "steps": [
+    {"by": "endpoint", "sends": {"type": "error", "code": "unauthorized"}},
+    {"by": "endpoint", "does": "closes"}
+  ]
+}
