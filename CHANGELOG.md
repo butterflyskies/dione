@@ -44,9 +44,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
     than root or Dione's user. They refuse a store file whose mode is not
     0600, or that has more than one hard link. Attention and GAIE still
     tighten a legacy 0644 file inside a 0700 directory. They used to `chmod`
-    any other file to 0600 and carry on, so a seat the old binary repaired
-    can now refuse to start. Teams had no ancestor check before. GAIE also
-    refuses an existing data directory unless its mode is exactly 0700.
+    any other file to 0600 and carry on. Teams had no ancestor check before.
+    GAIE also refuses an existing data directory unless its mode is exactly
+    0700. Only a refused Teams store stops Dione from starting, and only when
+    Teams is on. With a refused attention store, Dione starts, reports
+    attention as degraded and delivers messages without it. GAIE's store is
+    opened only by `gaie_archive`, which exits with an error.
   - A GAIE request, with its retries, can take about 270 s (5 attempts of
     up to 30 s, plus Retry-After waits clamped to 30 s). An outer 90 s
     timeout used to cut it off.
