@@ -68,6 +68,10 @@ pub struct AttentionRuntime {
     store_lane: OwnedLane<()>,
     store: Mutex<Result<AttentionStore, Arc<AttentionInitializationError>>>,
     health: Mutex<AttentionHealth>,
+    /// Held while the status file is written, so an older snapshot can't
+    /// replace a newer one. Async code never takes it: `health` stays free
+    /// while the disk syncs (#1005).
+    status_file: Mutex<()>,
     health_dirty: AtomicBool,
     health_epoch_ms: u64,
     health_epoch: tokio::time::Instant,
@@ -176,6 +180,7 @@ impl AttentionRuntime {
             store_lane: OwnedLane::new(()),
             store: Mutex::new(store),
             health: Mutex::new(health),
+            status_file: Mutex::new(()),
             health_dirty: AtomicBool::new(true),
             health_epoch_ms: now_ms(),
             health_epoch: tokio::time::Instant::now(),
@@ -238,26 +243,37 @@ impl AttentionRuntime {
         }
         let runtime = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut health = runtime
+            let _writing = runtime
+                .status_file
+                .lock()
+                .map_err(|_| "attention status file lock failed".to_owned())?;
+            let mut snapshot = runtime
                 .health
                 .lock()
-                .map_err(|_| "attention health lock failed".to_owned())?;
+                .map_err(|_| "attention health lock failed".to_owned())?
+                .clone();
+            snapshot.status_write_error = None;
             let path = runtime.resolver.state_dir.join("attention-status.json");
             let result = (|| -> std::io::Result<()> {
                 std::fs::create_dir_all(&runtime.resolver.state_dir)?;
                 let mut temporary = tempfile::NamedTempFile::new_in(&runtime.resolver.state_dir)?;
-                health.status_write_error = None;
-                serde_json::to_writer(&mut temporary, &*health).map_err(std::io::Error::other)?;
+                serde_json::to_writer(&mut temporary, &snapshot).map_err(std::io::Error::other)?;
                 temporary.as_file().sync_all()?;
                 temporary.persist(&path).map_err(|error| error.error)?;
                 std::fs::File::open(&runtime.resolver.state_dir)?.sync_all()
             })();
-            if result.is_err() {
-                health.status_write_error = Some("attention status persistence failed".to_owned());
+            let failed = result
+                .is_err()
+                .then(|| "attention status persistence failed".to_owned());
+            if failed.is_some() {
                 runtime.health_dirty.store(true, Ordering::Release);
-                return Err("attention status persistence failed".to_owned());
             }
-            Ok(())
+            runtime
+                .health
+                .lock()
+                .map_err(|_| "attention health lock failed".to_owned())?
+                .status_write_error = failed.clone();
+            failed.map_or(Ok(()), Err)
         })
         .await
         .map_err(|_| "attention status worker failed".to_owned())?

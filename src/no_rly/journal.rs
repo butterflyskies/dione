@@ -39,7 +39,10 @@ use std::{
     fs, io,
     io::Write,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::spawn_blocking,
+};
 
 /// Name of the journal file, created under the channel state directory
 /// (`~/.claude/channels/dione/no_rly_journal.jsonl`).
@@ -573,6 +576,28 @@ enum JournalCommand {
     Flush(oneshot::Sender<()>),
 }
 
+/// Carries out one command. It blocks on disk I/O.
+fn run_command(journal: &Journal, command: JournalCommand) {
+    match command {
+        JournalCommand::Append(record) => {
+            // A journal write failure must not undo or block the consented
+            // action that produced it — log and move on.
+            if let Err(e) = journal.append(&record) {
+                tracing::warn!(error = %e, "failed to append no_rly journal record");
+            }
+        }
+        JournalCommand::Condense { cutoff, reply } => {
+            let _ = reply.send(journal.condense(cutoff));
+        }
+        JournalCommand::Vacuum { cutoff, reply } => {
+            let _ = reply.send(journal.vacuum(cutoff));
+        }
+        JournalCommand::Flush(ack) => {
+            let _ = ack.send(());
+        }
+    }
+}
+
 /// The single owner of journal *writes*. Clone-cheap: every clone shares the
 /// one background writer task, so no matter how many gate paths append (the
 /// request loop, the sweeper, the shutdown drain) there is exactly one writer.
@@ -596,23 +621,11 @@ impl JournalHandle {
         let (tx, mut rx) = mpsc::unbounded_channel::<JournalCommand>();
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    JournalCommand::Append(record) => {
-                        // A journal write failure must not undo or block the
-                        // consented action that produced it — log and move on.
-                        if let Err(e) = writer.append(&record) {
-                            tracing::warn!(error = %e, "failed to append no_rly journal record");
-                        }
-                    }
-                    JournalCommand::Condense { cutoff, reply } => {
-                        let _ = reply.send(writer.condense(cutoff));
-                    }
-                    JournalCommand::Vacuum { cutoff, reply } => {
-                        let _ = reply.send(writer.vacuum(cutoff));
-                    }
-                    JournalCommand::Flush(ack) => {
-                        let _ = ack.send(());
-                    }
+                // Writes and fsyncs run off the async workers. Each command
+                // finishes before the next starts, so their order holds.
+                let writer = writer.clone();
+                if let Err(error) = spawn_blocking(move || run_command(&writer, cmd)).await {
+                    tracing::warn!(%error, "no_rly journal command failed to run");
                 }
             }
         });
