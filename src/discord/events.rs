@@ -21,7 +21,7 @@ use crate::{
     ingress_ledger::LifecycleSnapshot,
     mute_store::guild_muted,
     queue::AccessRequest,
-    state::remember_dm_channel,
+    state::{BlockedBot, remember_dm_channel},
     timestamp::Timestamp,
 };
 use serenity::{
@@ -329,6 +329,18 @@ impl EventHandler for Handler {
         // Quick bot filter for non-webhook bots — no expensive lookups needed.
         let is_webhook = msg.webhook_id.is_some();
         if bot_author_dropped(&config, msg.author.bot, msg.author.id.get()) && !is_webhook {
+            self.report_blocked_bot(
+                &ctx.http,
+                &config,
+                BlockedBotMessage {
+                    bot_user_id: msg.author.id,
+                    guild_id: msg.guild_id,
+                    channel_id: msg.channel_id,
+                    observed_parent: prepared.parent,
+                    message_id: msg.id,
+                },
+            )
+            .await;
             return;
         }
 
@@ -778,6 +790,18 @@ impl EventHandler for Handler {
 
         // Quick bot filter for non-webhook bots.
         if bot_author_dropped(&config, author.bot, author.id.get()) && !is_webhook {
+            self.report_blocked_bot(
+                &ctx.http,
+                &config,
+                BlockedBotMessage {
+                    bot_user_id: author.id,
+                    guild_id: event.guild_id,
+                    channel_id: event.channel_id,
+                    observed_parent: prepared.parent,
+                    message_id: event.id,
+                },
+            )
+            .await;
             return;
         }
 
@@ -1931,6 +1955,85 @@ fn channel_configured(
     config
         .channel_policy(gate_channel(config, channel_id, thread_parent_id))
         .is_some()
+}
+
+/// A guild message, or its edit, from a bot that isn't on `access.allow_from`.
+struct BlockedBotMessage {
+    bot_user_id: UserId,
+    guild_id: Option<GuildId>,
+    channel_id: ChannelId,
+    observed_parent: Option<Option<u64>>,
+    message_id: MessageId,
+}
+
+impl Handler {
+    /// Says in the log that a bot's message was dropped and which setting lets
+    /// it in (#638): a warning the first time for each bot and channel entry,
+    /// then debug. IDs only, never the text.
+    ///
+    /// Silent where `allow_from` isn't what keeps the message out: for the
+    /// construct's own messages, an ignored bot, a muted guild, a DM and a
+    /// channel Dione isn't configured for.
+    async fn report_blocked_bot(
+        &self,
+        http: &serenity::http::Http,
+        config: &crate::config::LoadedConfig,
+        message: BlockedBotMessage,
+    ) {
+        let bot_user_id = message.bot_user_id;
+        // Zero until the gateway is ready. This could be our own message then.
+        let own_id = self.bot_user_id.load(Ordering::Relaxed);
+        if own_id == 0
+            || own_id == bot_user_id.get()
+            || config.is_ignored(bot_user_id.get())
+            || message
+                .guild_id
+                .is_none_or(|guild| guild_muted(guild.get()))
+        {
+            return;
+        }
+        let channel_id = message.channel_id;
+        // Only an unconfigured channel can need its parent's entry.
+        let parent = if config.channel_policy(channel_id.get()).is_some() {
+            None
+        } else {
+            thread_parent(message.observed_parent, http, &self.state, channel_id.get()).await
+        };
+        let config_channel_id = gate_channel(config, channel_id.get(), parent);
+        let Some(policy) = config.channel_policy(config_channel_id) else {
+            return;
+        };
+        let blocked = BlockedBot {
+            bot_user_id,
+            config_channel_id: ChannelId::new(config_channel_id),
+            channel_blocks_too: !channel_admits(policy, bot_user_id.get(), None),
+        };
+        let first = self.state.write().await.first_blocked_bot(blocked);
+        let BlockedBot {
+            config_channel_id,
+            channel_blocks_too,
+            ..
+        } = blocked;
+        let message_id = message.message_id;
+        let mention_required = policy.require_mention;
+        if !first {
+            tracing::debug!(
+                %bot_user_id, %channel_id, %message_id, %config_channel_id,
+                "dropped a bot's message: the bot isn't on access.allow_from"
+            );
+        } else if channel_blocks_too {
+            tracing::warn!(
+                %bot_user_id, %channel_id, %message_id, %config_channel_id, mention_required,
+                "dropped a bot's message: to let the bot in, add its ID to access.allow_from \
+                 and to allow_from in the [[channels]] entry of config_channel_id"
+            );
+        } else {
+            tracing::warn!(
+                %bot_user_id, %channel_id, %message_id, %config_channel_id, mention_required,
+                "dropped a bot's message: to let the bot in, add its ID to access.allow_from"
+            );
+        }
+    }
 }
 
 /// The thread parent observation already resolved, else the cached lookup.

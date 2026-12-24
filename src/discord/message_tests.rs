@@ -318,6 +318,125 @@ fn a_mentioning_reply_to_a_refused_person_stays_dropped(parent_text: &str) {
     });
 }
 
+/// Everything Dione logs, down to debug, while `run` is polled.
+async fn logged(run: impl Future<Output = ()>) -> String {
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    run.with_subscriber(subscriber).await;
+    let bytes = log.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn dropped_bot_lines(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains("dropped a bot's message"))
+        .collect()
+}
+
+/// Ticker is a bot outside `access.allow_from`. It posts twice in the channel
+/// and once in a thread, and edits a message. The operator gets one warning
+/// that names the settings to change, and never the text (#638).
+#[test_case::test_case("require_mention = true", false; "only the global list")]
+#[test_case::test_case("allow_from = [\"800\"]", false; "already on the channel list")]
+#[test_case::test_case("allow_from = [\"12\"]", true; "missing from both lists")]
+fn a_blocked_bot_is_warned_about_once(settings: &str, channel_blocks_too: bool) {
+    scenario(|| async move {
+        let mut room = Room::open(settings).await;
+        let thread = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
+        room.handler
+            .state
+            .write()
+            .await
+            .record_thread_parent(thread, Some(room.channel));
+        let ticker = bot(800, "ticker");
+        let first = room.post(1, &ticker, "build 41 is green");
+        let second = room.post(2, &ticker, "build 42 is green");
+        let mut in_thread = room.post(3, &ticker, "build 43 is green");
+        in_thread["channel_id"] = json!(thread.to_string());
+        let mut edit = first.clone();
+        edit["edited_timestamp"] = json!("2026-01-01T00:01:00.000000+00:00");
+
+        let log = logged(async {
+            assert!(
+                room.deliver(&[&first, &second, &in_thread])
+                    .await
+                    .is_empty()
+            );
+            let edit = serde_json::from_value(edit).unwrap();
+            room.handler
+                .message_update(room.context.clone(), None, None, edit)
+                .await;
+        })
+        .await;
+
+        let lines = dropped_bot_lines(&log);
+        let levels: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(levels, ["WARN", "DEBUG", "DEBUG", "DEBUG"], "{log}");
+        assert!(lines[0].contains("access.allow_from"), "{log}");
+        assert_eq!(lines[0].contains("[[channels]]"), channel_blocks_too);
+        for line in lines {
+            assert!(line.contains("bot_user_id=800"), "{line}");
+            assert!(
+                line.contains(&format!("config_channel_id={}", room.channel)),
+                "{line}"
+            );
+        }
+        assert!(!log.contains("is green"), "{log}");
+    });
+}
+
+/// Adding the bot to a list wouldn't help in these cases, so nothing advises it.
+#[test_case::test_case("", CONSTRUCT, true; "the construct's own message")]
+#[test_case::test_case("[access]\nignore_from = [\"800\"]", 800, true; "an ignored bot")]
+#[test_case::test_case("", 800, false; "a channel that isn't configured")]
+fn a_drop_that_allow_from_would_not_change_is_not_reported(
+    settings: &str,
+    author: u64,
+    configured: bool,
+) {
+    scenario(|| async move {
+        let mut room = Room::open(settings).await;
+        let mut message = room.post(1, &bot(author, "ticker"), "build 41 is green");
+        if !configured {
+            let other = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
+            room.handler
+                .state
+                .write()
+                .await
+                .record_thread_parent(other, None);
+            message["channel_id"] = json!(other.to_string());
+        }
+        let log = logged(async {
+            assert!(room.deliver(&[&message]).await.is_empty());
+        })
+        .await;
+        assert!(dropped_bot_lines(&log).is_empty(), "{log}");
+    });
+}
+
 /// A bot outside `access.allow_from` posts and Juno replies to it. The host
 /// hears Juno and who she is answering, but not what the bot said, whether her
 /// reply arrives alone or in a batch (#1007).

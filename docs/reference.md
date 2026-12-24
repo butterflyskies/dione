@@ -102,6 +102,14 @@ take a minute to work. The other causes start with `webhook-`, `creator-` or
 `pluralkit-`. A message that the identity filter refuses is logged only at
 debug.
 
+Messages from another bot's own account arrive only if the bot is on
+`access.allow_from`, and also on the channel's `allow_from` if the channel has an
+identity filter. When Dione drops one, the log
+says which list to change: a warning the first time for each bot and channel,
+then debug. It gives IDs, never the text. The message can still be read with
+`fetch_messages`. If the warning says `mention_required=true`, the channel also
+delivers only messages that mention your bot.
+
 `ignore_from` covers the sender. For a PluralKit message, that is the person
 behind it. For any other webhook, it covers both the webhook's own ID and the
 user who made the webhook, because they control what it posts.

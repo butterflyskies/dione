@@ -30,6 +30,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- When Dione drops a message because `access.allow_from` doesn't list the bot
+  that wrote it, the log now says so and names the list to change (#638). It is
+  a warning the first time for each bot and channel, then debug, with IDs and
+  never the text. What Dione delivers doesn't change. It stays silent for your
+  bot's own messages, ignored bots, muted servers and channels it isn't
+  configured for.
+
 - `reply`, `edit_message` and `rephrase` now refuse content with a literal `\n`
   outside code, and send nothing (#52). It reached the channel as two
   characters. Use real newlines, or put an intended `\n`, such as the one in

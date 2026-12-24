@@ -47,6 +47,16 @@ struct DmChannel {
     user_id: UserId,
 }
 
+/// A bot that `access.allow_from` keeps out of a configured channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BlockedBot {
+    pub(crate) bot_user_id: UserId,
+    /// The channel whose `[[channels]]` entry applies: for a thread, its parent.
+    pub(crate) config_channel_id: ChannelId,
+    /// Whether that entry's own `allow_from` keeps the bot out as well.
+    pub(crate) channel_blocks_too: bool,
+}
+
 /// Shared runtime state accessed by both MCP and Discord tasks.
 pub struct SharedState {
     /// Recently sent Discord message IDs used for reply-to-bot detection.
@@ -88,6 +98,8 @@ pub struct SharedState {
     refused_webhooks: RecentMap<u64, WebhookFault>,
     /// Webhook faults the log has already warned about.
     warned_webhooks: RecentMap<(u64, WebhookFault), ()>,
+    /// Blocked bots the log has already warned about.
+    warned_bots: RecentMap<BlockedBot, ()>,
 }
 
 /// Thread-safe shared state handle.
@@ -106,6 +118,7 @@ const WEBHOOK_CREATOR_TTL: Duration = Duration::from_secs(300);
 /// Also how long a newly granted Manage Webhooks can take to work.
 const REFUSED_WEBHOOK_TTL: Duration = Duration::from_secs(60);
 const WARNED_WEBHOOKS_CAP: usize = 1_000;
+const WARNED_BOTS_CAP: usize = 1_000;
 
 // ── Implementation ────────────────────────────────────────────────────────────
 
@@ -126,6 +139,7 @@ impl SharedState {
             webhook_creators: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(WEBHOOK_CREATOR_TTL)),
             refused_webhooks: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(REFUSED_WEBHOOK_TTL)),
             warned_webhooks: RecentMap::new(Some(WARNED_WEBHOOKS_CAP), None),
+            warned_bots: RecentMap::new(Some(WARNED_BOTS_CAP), None),
         }
     }
 
@@ -268,13 +282,13 @@ impl SharedState {
         webhook_id: WebhookId,
         fault: WebhookFault,
     ) -> bool {
-        let key = (webhook_id.get(), fault);
-        let now = Instant::now();
-        let first = self.warned_webhooks.get(&key, now).is_none();
-        if first {
-            self.warned_webhooks.insert(key, (), now);
-        }
-        first
+        self.warned_webhooks
+            .first((webhook_id.get(), fault), Instant::now())
+    }
+
+    /// Whether this is the first time the log hears of this blocked bot.
+    pub(crate) fn first_blocked_bot(&mut self, blocked: BlockedBot) -> bool {
+        self.warned_bots.first(blocked, Instant::now())
     }
 
     /// The value that marks permission buttons posted by this process.
