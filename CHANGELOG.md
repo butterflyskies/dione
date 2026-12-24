@@ -364,6 +364,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   row in the journal (#1136).
 - When too many messages are held, Dione first drops one whose send was cut off
   and so can't be used any more, not a usable one (#1136).
+- Dione keeps at most 1,000 Slack display names in memory (#1003). There was no
+  limit. Above it, the oldest name is looked up again when it is needed.
 - With Codex, a Discord message that was still in the saved inbox when Dione
   restarted can be answered again (#355). Replies, reactions and the other
   message tools were refused in most channels, because Dione had lost its record

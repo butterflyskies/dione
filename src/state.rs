@@ -65,6 +65,10 @@ pub struct SharedState {
     own_bot: Option<UserId>,
     /// DM channel IDs seen since this process started, for O(1) outbound gate
     /// checks.
+    ///
+    /// It has no count limit on purpose (#1003): dropping an entry could refuse
+    /// a reply to that person. Only a DM that the config delivers, or one Dione
+    /// sent, adds an ID, so strangers can't make it grow.
     pub dm_channel_ids: HashSet<u64>,
     /// DM channels kept across restarts, each with the person it is with. The
     /// access rules may have changed since one was recorded, so an entry alone
