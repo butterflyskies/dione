@@ -163,6 +163,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `my-seat` (#332). The message lost all of that provider's bells and showed
   `partial_error` or `error`. A memory from any other scope still rejects the
   answer.
+- A long line inside a code block no longer makes Dione refuse the message
+  because the line starts with backticks. If it doesn't close the block, it
+  is split like any other line. A split also no longer cuts off a run of
+  backticks that would then close the block early (#852).
 - Dione remembers its Discord DM channels across a restart, in
   `dm-channels.json` in the state directory. Before, replying to or reading a
   known DM by its channel id was refused until the person wrote again or
