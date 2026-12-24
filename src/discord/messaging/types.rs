@@ -174,6 +174,11 @@ pub enum MessagingErrorKind {
         "raw terminal sentex locators are not accepted in content; use structured handles on reply or send_dm"
     )]
     RawSentexLocators,
+    /// A literal backslash-n in prose would reach the channel as two characters.
+    #[error(
+        "content has a literal \\n outside code, so nothing was sent: use real newlines, or put an intended \\n (a Windows path such as C:\\new included) in backticks"
+    )]
+    LiteralNewline,
     /// Evidence could not be appended outside quoted text.
     #[error("sentex locators cannot be attached inside quoted or fenced content")]
     SentexInsideQuoteOrFence,

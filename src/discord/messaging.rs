@@ -21,6 +21,7 @@ use crate::{
     },
     gate::OutboundGate,
     ingress_ledger::{IngressLedger, VerifyResult},
+    markdown::{BlockScanner, LineClass},
     no_rly::{
         consent::{
             ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
@@ -590,6 +591,12 @@ async fn prepare_outbound(
 ) -> Result<PreparedOutbound, MessagingError> {
     let version = ctx.config.delivery.evidence_marker_version;
     reject_raw_sentex_locators(draft.text)?;
+    if matches!(
+        draft.pre_send.surface,
+        OutboundSurface::Reply | OutboundSurface::EditMessage
+    ) {
+        reject_literal_newlines(draft.text)?;
+    }
     let disabled_handles = SentexHandles::empty();
     let sentex_handles = if ctx.config.delivery.evidence_markers_enabled {
         draft.sentex_handles
@@ -718,6 +725,25 @@ fn reject_raw_sentex_locators(content: &str) -> Result<(), MessagingError> {
         return Ok(());
     }
     Err(MessagingErrorKind::RawSentexLocators.into())
+}
+
+/// Refuses a literal backslash-n in prose. Code is left alone, and the text is
+/// never rewritten.
+fn reject_literal_newlines(content: &str) -> Result<(), MessagingError> {
+    let mut scanner = BlockScanner::block_scoped();
+    for line in content.split('\n') {
+        let mut spans = Vec::new();
+        let class = scanner.push_with_spans(line, |begin, end| spans.push((begin, end)));
+        let prose = matches!(class, LineClass::Content | LineClass::Quote);
+        if prose
+            && line
+                .match_indices(r"\n")
+                .any(|(at, _)| !spans.iter().any(|&(begin, end)| (begin..end).contains(&at)))
+        {
+            return Err(MessagingErrorKind::LiteralNewline.into());
+        }
+    }
+    Ok(())
 }
 
 /// Applies the same pre-send seam to text before a voice backend performs TTS.
@@ -1419,6 +1445,7 @@ pub(crate) async fn rephrase_held_through<D: DeliverReply>(
         return Err(MessagingErrorKind::EmptyRephrase.into());
     }
     reject_raw_sentex_locators(content)?;
+    reject_literal_newlines(content)?;
     let report = ctx.consent().rephrase(deliver, handle, content).await;
     match report.result {
         Ok(outcome) => Ok(Report {
@@ -1886,6 +1913,28 @@ pub(crate) mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn a_literal_backslash_n_is_refused_only_in_prose() {
+        for text in [
+            r"first\n\nsecond",
+            r"> quoted\nline",
+            r"saved to C:\new",
+            r"`code` then\nprose",
+        ] {
+            let error = reject_literal_newlines(text).unwrap_err();
+            assert!(error.to_string().contains("backticks"), "{text}: {error}");
+        }
+        for text in [
+            "first\nsecond",
+            r"use `\n` here",
+            r"saved to `C:\new`",
+            "```\nprintf(\"a\\n\");\n```",
+            "text\n\n    printf(\"a\\n\");",
+        ] {
+            assert!(reject_literal_newlines(text).is_ok(), "{text}");
+        }
+    }
 
     #[test]
     fn outbound_surface_strings_are_canonical() {
