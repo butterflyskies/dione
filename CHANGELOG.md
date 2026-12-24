@@ -202,6 +202,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A test of disabled evidence markers publishes its own config, so another
+  test running beside it can't turn them on (#469).
 - An answered permission request keeps its DM, with the tool, description and
   input preview, and gains a line saying who answered (#8). It was replaced and
   then deleted. The other admins' copies are still deleted. A request close to
