@@ -337,6 +337,7 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   dropped, and so is one whose author can't be found, such as a message from a
   server or channel the bot can't read. **A seat with an ignore list therefore
   gets no forwards from outside.** Replies to a dropped forward are dropped too.
+  A forward of a bot's answer to a slash command is judged by that bot.
 - **Breaking:** `access.ignore_from` now covers whoever made a webhook. A person
   on the list could still reach the seat by posting through a webhook they made.
   Its new messages and edits are now dropped, and a reply to one of its earlier

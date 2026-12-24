@@ -3390,7 +3390,7 @@ pub(crate) mod tests {
                 } else if request_line.starts_with("GET ")
                     // 7001 is a source message whose id no posted reply
                     // shares (posted ids start at 9001).
-                    && [7001, 9001, 9004, 9006, 9007, 9008, 9017, 9018, 9019, 9020]
+                    && [7001, 9001, 9004, 9006, 9007, 9008, 9017, 9018, 9019, 9020, 9021]
                         .iter()
                         .any(|id| path.ends_with(&format!("/channels/42/messages/{id}")))
                 {
@@ -3414,6 +3414,16 @@ pub(crate) mod tests {
                     }
                     if id == 9018 {
                         message["webhook_id"] = json!("40");
+                    }
+                    if id == 9021 {
+                        message["webhook_id"] = message["author"]["id"].clone();
+                        message["application_id"] = message["author"]["id"].clone();
+                        message["interaction_metadata"] = json!({
+                            "type": 2,
+                            "id": "700",
+                            "user": message["author"].clone(),
+                            "authorizing_integration_owners": {},
+                        });
                     }
                     match id {
                         9017 | 9019 => make_forward(&mut message, 9001),

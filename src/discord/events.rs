@@ -1331,8 +1331,12 @@ async fn resolve_forward_author(
     .await
     {
         Ok(Ok(original)) if is_forward(&original) => ReplyParentResolution::Unresolvable,
-        // The transport author isn't the person behind a webhook message.
-        Ok(Ok(original)) if original.webhook_id.is_some() => {
+        // The transport author isn't the person behind a webhook message. A
+        // bot's slash command answer carries a webhook ID too, but the bot
+        // wrote it, and it is judged as the bot's own message below.
+        Ok(Ok(original))
+            if original.webhook_id.is_some() && original.interaction_metadata.is_none() =>
+        {
             recorded.unwrap_or(ReplyParentResolution::Unresolvable)
         }
         Ok(Ok(original)) if config.is_ignored(original.author.id.get()) => {
@@ -4373,6 +4377,9 @@ mod tests {
 
         assert_eq!(judge(&[AUTHOR], 9001).await, DropForwardIgnored);
         assert_eq!(judge(&[600], 9001).await, Admit);
+        // 9021 is the bot's answer to a slash command, which is never recorded.
+        assert_eq!(judge(&[600], 9021).await, Admit);
+        assert_eq!(judge(&[AUTHOR], 9021).await, DropForwardIgnored);
         for (original, why) in [
             (8, "deleted"),
             (9003, "in a channel the bot can't read"),
