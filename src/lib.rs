@@ -29,6 +29,7 @@ pub mod oneshot;
 pub(crate) mod owned_lane;
 pub mod periapsis;
 pub mod permissions;
+pub(crate) mod plugins;
 pub mod pluralkit;
 pub mod pre_send;
 pub(crate) mod private_dir;

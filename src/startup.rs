@@ -8,7 +8,7 @@ use crate::{
         HarnessSessionError, supervise,
     },
     mcp::server::{DioneServer, StdioEnd},
-    periapsis::{PeriapsisSettings, PeriapsisVoice},
+    plugins::{Enabled, Environment, Loaded},
     slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
     teams::{
@@ -78,11 +78,6 @@ struct Cli {
     /// Metadata commands require exclusive store ownership; use MCP while the daemon runs.
     #[arg(long)]
     attention_command: Option<Utf8PathBuf>,
-}
-
-struct PreparedPeriapsis {
-    voice: Arc<PeriapsisVoice>,
-    listen: SocketAddr,
 }
 
 struct PreparedTeams {
@@ -185,8 +180,8 @@ pub async fn run() -> Result<(), StartupError> {
     let platforms = EnabledPlatforms::read(|key| env::var(key));
     let teams_or_slack_enabled =
         platforms.teams_app_id.is_some() || platforms.slack_app_token.is_some();
-    let periapsis_enabled = platforms.periapsis_token.is_some();
-    let resident_enabled = teams_or_slack_enabled || periapsis_enabled;
+    let plugins = crate::plugins::enabled(&config.raw, &|key| env::var(key));
+    let resident_enabled = teams_or_slack_enabled || !plugins.is_empty();
     let token = crate::config::resolve_token(&config);
     if token.is_none() && !resident_enabled {
         return Err(StartupErrorKind::DiscordToken.into());
@@ -203,7 +198,7 @@ pub async fn run() -> Result<(), StartupError> {
     validate_teams_control(
         cli.mode,
         teams_or_slack_enabled,
-        periapsis_enabled,
+        plugins.first().map(|plugin| plugin.switch),
         cli.resident_control_socket.as_deref(),
     )?;
     let session = cli
@@ -235,12 +230,7 @@ pub async fn run() -> Result<(), StartupError> {
         |key| env::var(key),
     )
     .await?;
-    let periapsis = prepare_periapsis(
-        &session,
-        &config.raw.periapsis,
-        platforms.periapsis_token,
-        |key| env::var(key),
-    )?;
+    let plugins = load_plugins(&session, plugins, &|key| env::var(key))?;
 
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(crate::pronouns::PronounService::new(
@@ -334,10 +324,11 @@ pub async fn run() -> Result<(), StartupError> {
         crate::slack::mcp_tools(slack.clone(), server.no_rly().clone(), &state_dir)
             .map_err(StartupErrorKind::ModuleToolDefinition)?,
     );
-    tools.extend(
-        crate::periapsis::mcp_tools(periapsis.as_ref().map(|prepared| prepared.voice.clone()))
-            .map_err(StartupErrorKind::ModuleToolDefinition)?,
-    );
+    let mut plugin_tasks = Vec::new();
+    for (name, loaded) in plugins {
+        tools.extend(loaded.tools);
+        plugin_tasks.push((name, loaded.run));
+    }
     let server = if discord_client.is_some() {
         server
     } else {
@@ -350,15 +341,11 @@ pub async fn run() -> Result<(), StartupError> {
     );
 
     let ingresses = PlatformIngresses::new(
-        [
-            teams.is_some(),
-            slack.is_some(),
-            periapsis.is_some(),
-            discord_client.is_some(),
-        ]
-        .into_iter()
-        .filter(|enabled| *enabled)
-        .count(),
+        [teams.is_some(), slack.is_some(), discord_client.is_some()]
+            .into_iter()
+            .filter(|enabled| *enabled)
+            .count()
+            + plugin_tasks.len(),
         cancel.clone(),
     );
     let teams_handle = teams.as_ref().map(|prepared| {
@@ -377,16 +364,10 @@ pub async fn run() -> Result<(), StartupError> {
             crate::slack::runtime::run_socket_mode(bridge, cancel.clone()),
         )
     });
-    let periapsis_handle = periapsis.map(|prepared| {
-        ingresses.spawn(
-            "Periapsis",
-            crate::periapsis::runtime::run_listener(
-                prepared.voice,
-                prepared.listen,
-                cancel.clone(),
-            ),
-        )
-    });
+    let plugin_handles = plugin_tasks
+        .into_iter()
+        .map(|(name, run)| (name, ingresses.spawn(name, run(cancel.clone()))))
+        .collect();
 
     // Resident control is an owned worker, not a platform ingress: its failure
     // or panic stops the process.
@@ -478,7 +459,7 @@ pub async fn run() -> Result<(), StartupError> {
     let stdio = drain_shutdown(
         teams_handle,
         slack_handle,
-        periapsis_handle,
+        plugin_handles,
         resident_control_handle,
         mcp_handle,
         async {
@@ -551,7 +532,7 @@ fn stop_outcome(trigger: StopTrigger, stdio: StdioEnd) -> Result<(), StartupErro
 async fn drain_shutdown(
     teams: Option<JoinHandle<()>>,
     slack: Option<JoinHandle<()>>,
-    periapsis: Option<JoinHandle<()>>,
+    plugins: Vec<(&'static str, JoinHandle<()>)>,
     resident_control: Option<JoinHandle<()>>,
     mcp: JoinHandle<StdioEnd>,
     replies: impl Future<Output = ()>,
@@ -559,7 +540,14 @@ async fn drain_shutdown(
 ) -> Result<StdioEnd, StartupError> {
     let teams_result = join_owned(teams, StartupErrorKind::TeamsDrain).await;
     let slack_result = join_owned(slack, StartupErrorKind::SlackDrain).await;
-    let periapsis_result = join_owned(periapsis, StartupErrorKind::PeriapsisDrain).await;
+    let mut plugin_results = Vec::new();
+    for (plugin, handle) in plugins {
+        plugin_results.push(
+            handle
+                .await
+                .map_err(|source| StartupErrorKind::PluginDrain { plugin, source }),
+        );
+    }
     let resident_result = join_owned(resident_control, StartupErrorKind::ResidentDrain).await;
     let (stdio, mcp_result) = match mcp.await {
         Ok(end) => (end, Ok(())),
@@ -569,14 +557,11 @@ async fn drain_shutdown(
     let session_result = session.await.map_err(StartupErrorKind::Harness);
 
     let mut outcome = Ok(());
-    for result in [
-        teams_result,
-        slack_result,
-        periapsis_result,
-        resident_result,
-        mcp_result,
-        session_result,
-    ] {
+    for result in [teams_result, slack_result]
+        .into_iter()
+        .chain(plugin_results)
+        .chain([resident_result, mcp_result, session_result])
+    {
         if let Err(error) = result {
             if outcome.is_ok() {
                 outcome = Err(error.into());
@@ -657,21 +642,16 @@ impl Drop for IngressExit {
 }
 
 /// The platforms the environment enables, read once. Teams and Slack treat
-/// an unreadable value as absent; an unreadable Periapsis token stops startup.
+/// an unreadable value as absent.
 struct EnabledPlatforms {
     teams_app_id: Option<String>,
     slack_app_token: Option<SecretString>,
-    periapsis_token: Option<Result<SecretString, SecretEnvironmentError>>,
 }
 impl EnabledPlatforms {
     fn read(environment: impl Fn(&str) -> Result<String, env::VarError>) -> Self {
         Self {
             teams_app_id: environment("TEAMS_APP_ID").ok(),
             slack_app_token: environment("SLACK_APP_TOKEN").ok().map(SecretString::from),
-            periapsis_token: match environment("PERIAPSIS_BODY_TOKEN") {
-                Err(env::VarError::NotPresent) => None,
-                token => Some(token.map(SecretString::from).map_err(Into::into)),
-            },
         }
     }
 }
@@ -760,17 +740,19 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
 
 /// Refuses resident modules the selected harness cannot carry.
 ///
-/// Periapsis is refused under Oh My Pi whatever the socket: the extension
+/// A plugin is refused under Oh My Pi whatever the socket: the extension
 /// cannot consume voice events yet (lacuna/dione#929), so every one would be
 /// redelivered. Teams and Slack under Oh My Pi need the control socket.
 fn validate_teams_control(
     mode: HarnessSelection,
     teams_or_slack_enabled: bool,
-    periapsis_enabled: bool,
+    plugin_switch: Option<&'static str>,
     socket: Option<&Utf8Path>,
 ) -> Result<(), StartupError> {
-    if matches!(mode, HarnessSelection::OhMyPi) && periapsis_enabled {
-        return Err(StartupErrorKind::PeriapsisOmpUnsupported.into());
+    if matches!(mode, HarnessSelection::OhMyPi)
+        && let Some(switch) = plugin_switch
+    {
+        return Err(StartupErrorKind::PluginOmpUnsupported(switch).into());
     }
     if matches!(mode, HarnessSelection::OhMyPi) && teams_or_slack_enabled && socket.is_none() {
         return Err(StartupErrorKind::OmpControlRequired.into());
@@ -827,45 +809,20 @@ async fn prepare_teams(
     Ok(Some(PreparedTeams { bridge, listen }))
 }
 
-/// Builds the voice endpoint when `PERIAPSIS_BODY_TOKEN` enables Periapsis.
-fn prepare_periapsis(
+/// Loads each enabled plugin over the seat inbox, paired with its name.
+fn load_plugins(
     session: &HarnessSession,
-    periapsis_config: &crate::config::PeriapsisConfig,
-    token: Option<Result<SecretString, SecretEnvironmentError>>,
-    environment: impl Fn(&str) -> Result<String, env::VarError>,
-) -> Result<Option<PreparedPeriapsis>, StartupError> {
-    let token = match token {
-        None => return Ok(None),
-        Some(token) => token.map_err(StartupErrorKind::PeriapsisToken)?,
-    };
-    if secrecy::ExposeSecret::expose_secret(&token).is_empty() {
-        return Err(StartupErrorKind::PeriapsisTokenEmpty.into());
-    }
-    let body = periapsis_config
-        .body
-        .clone()
-        .ok_or(StartupErrorKind::PeriapsisBodyRequired)?;
-    let construct = periapsis_config
-        .construct
-        .clone()
-        .ok_or(StartupErrorKind::PeriapsisConstructRequired)?;
-    let inbox = session.resident_inbox()?;
-    let listen = listen_addr(
-        environment,
-        "PERIAPSIS_LISTEN_ADDR",
-        "127.0.0.1:3979",
-        StartupErrorKind::PeriapsisListen,
-    )?;
-    let settings = PeriapsisSettings {
-        body,
-        construct,
-        turn_timeout: periapsis_config.turn_timeout,
-        timeout_notice: periapsis_config.timeout_notice.clone(),
-    };
-    Ok(Some(PreparedPeriapsis {
-        voice: Arc::new(PeriapsisVoice::new(settings, &token, inbox)),
-        listen,
-    }))
+    plugins: Vec<Enabled>,
+    environment: Environment<'_>,
+) -> Result<Vec<(&'static str, Loaded)>, StartupError> {
+    plugins
+        .into_iter()
+        .map(|plugin| -> Result<_, StartupError> {
+            let inbox = session.resident_inbox()?;
+            let loaded = (plugin.load)(inbox, environment).map_err(StartupErrorKind::Plugin)?;
+            Ok((plugin.name, loaded))
+        })
+        .collect()
 }
 
 /// Builds the Slack bridge when `SLACK_APP_TOKEN` enables Slack.
