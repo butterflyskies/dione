@@ -346,6 +346,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - A guild mute or unmute that failed because the disk refused it no longer takes
   effect at the next start (#1136). Its line is removed from the log again. If
   that fails too, the error says that the change may still take effect.
+- A held message whose send was cut off while Dione was stopping now gets its
+  row in the journal (#1136).
 - With Codex, a Discord message that was still in the saved inbox when Dione
   restarted can be answered again (#355). Replies, reactions and the other
   message tools were refused in most channels, because Dione had lost its record
