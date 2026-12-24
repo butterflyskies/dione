@@ -275,7 +275,7 @@ pub enum MessagingErrorKind {
     ZeroEmojiId(String),
 }
 /// The Discord mutation requiring target verification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetOperation {
     /// A reply reference.
     ReplyTo,
