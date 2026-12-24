@@ -5597,12 +5597,6 @@ mod tests {
                 .bind_live_thread(Some(thread_id.clone()))
                 .await
                 .unwrap();
-            for index in 0..3 {
-                queue
-                    .enqueue(json!({"params":{"content":format!("event {index}")}}))
-                    .await
-                    .unwrap();
-            }
             let (_binding, watched) = thread_channel(Some(thread_id));
             let cancel = CancellationToken::new();
             let worker = tokio::spawn(run_delivery_worker(
@@ -5611,6 +5605,21 @@ mod tests {
                 watched,
                 cancel.clone(),
             ));
+
+            // The worker takes only what is queued after it registered.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while queue.status().await.primary_consumer.is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            for index in 0..3 {
+                queue
+                    .enqueue(json!({"params":{"content":format!("event {index}")}}))
+                    .await
+                    .unwrap();
+            }
 
             for (index, has_it) in [before == PreambleMode::First, next_has_it, false]
                 .into_iter()
