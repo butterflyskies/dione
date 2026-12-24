@@ -3384,6 +3384,8 @@ pub(crate) mod tests {
                 None,
                 None,
             ),
+            // An edit is saved without the embed.
+            (9022, queued(9022, "explicit read"), None, None),
             // The embed was another one then.
             (
                 9022,
