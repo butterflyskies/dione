@@ -1263,6 +1263,7 @@ async fn a_plugins_event_and_a_ci_notice_leave_the_inbox_once_written_and_a_team
     let admission = session.admission();
     let control = session.control();
     let queue = session.queue.clone();
+    let live = session.live_delivery();
     let (writer, reader) = tokio::io::duplex(64 * 1024);
     let running = session.start(ProtocolOutput::new(writer), CancellationToken::new());
     let mut lines = BufReader::new(reader).lines();
@@ -1290,9 +1291,11 @@ async fn a_plugins_event_and_a_ci_notice_leave_the_inbox_once_written_and_a_team
         "a selected job finished",
         "external conversation",
     ] {
-        let line = timeout(Duration::from_secs(5), lines.next_line())
+        // Every line takes several saves, and a busy disk can hold each up for a
+        // second or more. Nothing recovers a lost binding here, so that still fails.
+        let line = timeout(Duration::from_secs(30), lines.next_line())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| panic!("no line for {content:?}: {}", live.status()))
             .unwrap()
             .unwrap();
         let frame: Value = serde_json::from_str(&line).unwrap();
