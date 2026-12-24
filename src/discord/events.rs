@@ -353,9 +353,14 @@ impl EventHandler for Handler {
                     // #369: resolve the reply-parent (3-tier) for redaction /
                     // fail-closed drop. Short-circuits with no fetch when no ids
                     // are ignored.
-                    let reply_parent =
-                        resolve_reply_parent_ignore(&config, &self.ingress_ledger, &ctx.http, &msg)
-                            .await;
+                    let reply_parent = resolve_reply_parent_ignore(
+                        &config,
+                        bot_user_id,
+                        &self.ingress_ledger,
+                        &ctx.http,
+                        &msg,
+                    )
+                    .await;
                     if reply_parent.drops() {
                         tracing::trace!(
                             sender_id,
@@ -457,6 +462,7 @@ impl EventHandler for Handler {
                 // post-wait config the admission was taken under.
                 let reply_parent = resolve_reply_parent_ignore(
                     &plan.config,
+                    bot_user_id,
                     &self.ingress_ledger,
                     &ctx.http,
                     &delivery_msg,
@@ -521,9 +527,14 @@ impl EventHandler for Handler {
                     // #369: resolve the reply-parent (3-tier) for redaction /
                     // fail-closed drop. Only reached for an admitted message,
                     // and short-circuits with no fetch when no ids are ignored.
-                    let reply_parent =
-                        resolve_reply_parent_ignore(&config, &self.ingress_ledger, &ctx.http, &msg)
-                            .await;
+                    let reply_parent = resolve_reply_parent_ignore(
+                        &config,
+                        bot_user_id,
+                        &self.ingress_ledger,
+                        &ctx.http,
+                        &msg,
+                    )
+                    .await;
                     if reply_parent.drops() {
                         tracing::trace!(
                             channel_id,
@@ -803,9 +814,14 @@ impl EventHandler for Handler {
             // delivery (an ignored parent is admitted). Resolve from the full
             // `new` message when the gateway provided it (best-effort).
             if let Some(new_msg) = new.as_ref() {
-                let reply_parent =
-                    resolve_reply_parent_ignore(&config, &self.ingress_ledger, &ctx.http, new_msg)
-                        .await;
+                let reply_parent = resolve_reply_parent_ignore(
+                    &config,
+                    self.bot_user_id.load(Ordering::Relaxed),
+                    &self.ingress_ledger,
+                    &ctx.http,
+                    new_msg,
+                )
+                .await;
                 if reply_parent.drops() {
                     tracing::trace!(
                         channel_id,
@@ -1106,6 +1122,12 @@ const IGNORE_PARENT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// then [`classify_reply_parent_ignore_default`] applies the flagged fail
 /// policy to any unresolvable residual.
 ///
+/// A parent written by a blocked bot is recognized first, from the inlined
+/// copy alone (#1007). That copy is the only parent text a reply carries, so
+/// when it is absent there is nothing to leave out and nothing to look up. The
+/// construct's own bot is rarely on `access.allow_from`, so it is excepted by
+/// `bot_user_id` and its messages stay quoted.
+///
 /// The ignore DECISION is always read from the live config snapshot
 /// (`is_ignored`), so an un-ignore takes effect on the very next message. The
 /// ledger is consulted ONLY to learn WHO authored the parent — an immutable
@@ -1117,10 +1139,20 @@ const IGNORE_PARENT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// *message* ingress path; reactions are gated in their own handler, not here.
 async fn resolve_reply_parent_ignore(
     config: &crate::config::LoadedConfig,
+    bot_user_id: u64,
     ingress_ledger: &crate::ingress_ledger::IngressLedger,
     http: &serenity::http::Http,
     msg: &Message,
 ) -> ReplyParentAction {
+    if msg.referenced_message.as_deref().is_some_and(|parent| {
+        let author = &parent.author;
+        // A bot's slash command answer carries a webhook ID too.
+        (parent.webhook_id.is_none() || parent.interaction_metadata.is_some())
+            && author.id.get() != bot_user_id
+            && bot_author_dropped(config, author.bot, author.id.get())
+    }) {
+        return classify_reply_parent_ignore_default(ReplyParentResolution::ParentBlockedBot);
+    }
     // Short-circuit: the feature is unused → no ledger lookup, no live fetch.
     if config.ignored_ids.is_empty() {
         return classify_reply_parent_ignore_default(ReplyParentResolution::Clear);
@@ -1227,8 +1259,8 @@ enum DirectGuildAdmission {
     /// dictates). `MentionRequired` means the missing mention was the only
     /// reason, and is never recorded: a reply is judged on its own mention.
     Preflight(GuildPreflight),
-    /// Bot author outside the identity allow list (recorded for reply
-    /// inheritance — preflight already refused unconfigured scopes).
+    /// Blocked bot: a bot author that `access.allow_from` doesn't list. Not
+    /// recorded, so a reply to it is judged on its own (#1007).
     BotAuthor,
     /// Dropped by the inbound gate (recorded for reply inheritance).
     GateDrop,
@@ -1241,9 +1273,13 @@ enum DirectGuildAdmission {
     UnexpectedQueue,
 }
 
-/// The full admission authority for direct guild messages: preflight
-/// (inheritance + policy + mute + mention), bot-author filtering, and the
+/// The full admission authority for direct guild messages: bot-author
+/// filtering, preflight (inheritance + policy + mute + mention), and the
 /// inbound gate, with every ledger write that reply inheritance depends on.
+///
+/// A blocked bot is refused before anything is recorded, as `message()` does
+/// before it gets here (#1007). This check sees the config that `message()`
+/// reloads after its lookups.
 ///
 /// A missing mention takes effect only after the sender checks. A refused
 /// sender's message is therefore recorded whether or not it carried a
@@ -1264,6 +1300,9 @@ fn admit_direct_guild_message(
     author_id: u64,
     mention_kind: Option<MentionKind>,
 ) -> DirectGuildAdmission {
+    if bot_author_dropped(config, author_is_bot, author_id) {
+        return DirectGuildAdmission::BotAuthor;
+    }
     let mention_missing = match guild_message_preflight(
         ledger,
         config,
@@ -1279,13 +1318,6 @@ fn admit_direct_guild_message(
         | GuildPreflight::NotOptedIn
         | GuildPreflight::GuildMuted) => return DirectGuildAdmission::Preflight(reason),
     };
-    if bot_author_dropped(config, author_is_bot, author_id) {
-        // Preflight returned NotOptedIn for an unconfigured scope above, so
-        // recording here cannot mint an untrusted scope. Identity-list
-        // drops are roots like any other — replies inherit them.
-        ledger.record(gate_scope, message_id);
-        return DirectGuildAdmission::BotAuthor;
-    }
     // Preflight already judged the mention. Passing `true` leaves this gate to
     // judge the sender alone, so a missing mention can't pass for a refusal.
     match InboundGate::check_guild(config, gate_scope.get(), author_id, true, guild_id) {
@@ -1738,9 +1770,9 @@ fn build_message_event(
     let reply_to_message_id = msg.message_reference.as_ref().and_then(reply_to_id);
     let (reply_to_user_id, reply_to_user, mut reply_to_content_preview) =
         reply_context(msg, ingress_ledger);
-    // #369 v2: when the resolved parent author is ignored (or unresolvable
-    // under fail-open), strip ONLY the quoted content preview — the sole
-    // content-leak vector a reply carries from the ignored person. The parent
+    // #369 v2: when the resolved parent author is ignored or a blocked bot (or
+    // unresolvable under fail-open), strip ONLY the quoted content preview — the
+    // sole content-leak vector a reply carries from that author. The parent
     // user id/name are kept for threading (they are not the leak). Mirrors the
     // preview-None convention in host batch presentation.
     if redact_reply_preview {
@@ -2197,9 +2229,8 @@ mod tests {
         );
         assert!(!ledger4.contains(scope(), mid(9)));
 
-        // Disallowed-bot root in a configured scope is recorded (round-3
-        // blocker): an allowed human replying immediately inherits the
-        // drop, and the chain holds hop by hop.
+        // A blocked bot's message is refused but is not a root: an allowed
+        // person's reply to it is judged on its own (#1007).
         assert_eq!(
             admit_direct_guild_message(
                 &ledger4,
@@ -2215,19 +2246,12 @@ mod tests {
             ),
             DirectGuildAdmission::BotAuthor
         );
-        assert!(
-            ledger4.contains(scope(), mid(10)),
-            "configured-scope bot-author root must be recorded"
-        );
+        assert!(!ledger4.contains(scope(), mid(10)));
         assert_eq!(
-            admit(&open, &ledger4, 11, Some(10), false, 42, true),
-            DirectGuildAdmission::Preflight(GuildPreflight::InheritedDrop),
-            "allowed human reply to a dropped bot message inherits"
-        );
-        assert_eq!(
-            admit(&open, &ledger4, 12, Some(11), false, 42, true),
-            DirectGuildAdmission::Preflight(GuildPreflight::InheritedDrop),
-            "the chain rooted in a bot drop stays dropped hopwise"
+            admit(&open, &ledger4, 11, Some(10), false, 42, false),
+            DirectGuildAdmission::Deliver {
+                targeting: MessageTargeting::Ambient
+            }
         );
     }
 
@@ -2238,13 +2262,14 @@ mod tests {
     #[test_case::test_case(false, 42, false, false, DirectGuildAdmission::Preflight(GuildPreflight::MentionRequired), false; "missing mention alone")]
     #[test_case::test_case(false, 7, false, false, DirectGuildAdmission::GateDrop, true; "refused person without a mention")]
     #[test_case::test_case(false, 7, false, true, DirectGuildAdmission::GateDrop, true; "refused person with a mention")]
-    #[test_case::test_case(false, 800, true, false, DirectGuildAdmission::BotAuthor, true; "blocked bot without a mention")]
-    #[test_case::test_case(false, 800, true, true, DirectGuildAdmission::BotAuthor, true; "blocked bot with a mention")]
+    #[test_case::test_case(false, 800, true, false, DirectGuildAdmission::BotAuthor, false; "blocked bot without a mention")]
+    #[test_case::test_case(false, 800, true, true, DirectGuildAdmission::BotAuthor, false; "blocked bot with a mention")]
+    #[test_case::test_case(true, 800, true, false, DirectGuildAdmission::BotAuthor, false; "blocked bot in a muted guild")]
     #[test_case::test_case(true, 42, false, false, DirectGuildAdmission::Preflight(GuildPreflight::GuildMuted), true; "muted guild without a mention")]
     #[test_case::test_case(true, 42, false, true, DirectGuildAdmission::Preflight(GuildPreflight::GuildMuted), true; "muted guild with a mention")]
     #[test_case::test_case(false, 900, false, false, DirectGuildAdmission::IdentityIgnored, false; "ignored person without a mention")]
     #[test_case::test_case(false, 900, false, true, DirectGuildAdmission::IdentityIgnored, false; "ignored person with a mention")]
-    fn a_mentioning_reply_inherits_every_drop_but_a_missing_mention(
+    fn a_mentioning_reply_inherits_only_a_refused_person_or_a_mute(
         muted: bool,
         author: u64,
         author_is_bot: bool,
@@ -3463,7 +3488,7 @@ mod tests {
             )),
         );
 
-        let action = resolve_reply_parent_ignore(&config, &ledger, &http, &msg).await;
+        let action = resolve_reply_parent_ignore(&config, 999, &ledger, &http, &msg).await;
         assert_eq!(action, ReplyParentAction::AdmitRedactPreview);
 
         let event = admitted_direct_event(
@@ -3638,7 +3663,7 @@ mod tests {
             "webhook parent's ignored PRINCIPAL (77) is resolved via the ledger, not the transport id (500)"
         );
         assert_eq!(
-            resolve_reply_parent_ignore(&ignored_cfg, &ledger, &http, &reply).await,
+            resolve_reply_parent_ignore(&ignored_cfg, 999, &ledger, &http, &reply).await,
             ReplyParentAction::AdmitRedactPreview
         );
 
@@ -3651,7 +3676,7 @@ mod tests {
             "principal 77 resolves and, not being ignored, the parent is Clear (not Unresolvable)"
         );
         assert_eq!(
-            resolve_reply_parent_ignore(&other_cfg, &ledger, &http, &reply).await,
+            resolve_reply_parent_ignore(&other_cfg, 999, &ledger, &http, &reply).await,
             ReplyParentAction::Admit
         );
     }
@@ -3674,7 +3699,7 @@ mod tests {
                 "content",
             )),
         );
-        let action = resolve_reply_parent_ignore(&config, &ledger, &http, &msg).await;
+        let action = resolve_reply_parent_ignore(&config, 999, &ledger, &http, &msg).await;
         assert_eq!(action, ReplyParentAction::Admit);
         assert!(!action.redacts_preview());
     }
@@ -3748,12 +3773,12 @@ mod tests {
         );
         let ignored = ignore_channel_config(1, &[], &[500], false);
         assert_eq!(
-            resolve_reply_parent_ignore(&ignored, &ledger, &http, &msg).await,
+            resolve_reply_parent_ignore(&ignored, 999, &ledger, &http, &msg).await,
             ReplyParentAction::AdmitRedactPreview
         );
         let unignored = ignore_channel_config(1, &[], &[], false);
         assert_eq!(
-            resolve_reply_parent_ignore(&unignored, &ledger, &http, &msg).await,
+            resolve_reply_parent_ignore(&unignored, 999, &ledger, &http, &msg).await,
             ReplyParentAction::Admit,
             "removing the id delivers the very next reply with its preview restored"
         );

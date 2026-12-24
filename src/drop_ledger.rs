@@ -6,9 +6,11 @@
 //! and its own id is recorded in turn, so a reply chain rooted in a dropped
 //! message stays dropped without any per-hop policy re-derivation.
 //!
-//! Two drops are not recorded, because each message is judged for them on its
+//! Three drops are not recorded, so a reply to such a message is judged on its
 //! own: a missing mention from a sender the channel would otherwise admit
-//! (#702), and a sender on the identity ignore list (#369).
+//! (#702), a sender on the identity ignore list (#369), and a blocked bot, one
+//! that `access.allow_from` doesn't list (#1007). For the last two, the reply
+//! is delivered without the quoted text.
 //!
 //! The ledger is bounded in-memory state: no receipts, no persistence, no
 //! TTL. Restart forgets it — a reply that arrives after a restart is judged

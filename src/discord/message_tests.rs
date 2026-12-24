@@ -2,9 +2,14 @@
 //! `EventHandler::message`, and judged by what reaches the host.
 
 use super::{
-    events::{Handler, NotificationEvent},
+    delivery,
+    events::{Handler, MessageEvent, NotificationEvent},
     observation::ObservationIngress,
     presence::SharedPresence,
+};
+use crate::{
+    codex::{LegacyDiscordScope, legacy_delivery},
+    harness::test_support,
 };
 use serde_json::{Value, json};
 use serenity::{
@@ -109,14 +114,15 @@ struct Room {
 }
 
 impl Room {
-    /// Publishes a config with this channel and these `[[channels]]` settings.
-    async fn open(channel_settings: &str) -> Self {
+    /// Publishes a config with this channel. `settings` continues its
+    /// `[[channels]]` entry and may open more tables after it.
+    async fn open(settings: &str) -> Self {
         let channel = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
         let directory = tempfile::tempdir().unwrap();
         let state_dir = camino::Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
         std::fs::write(
             state_dir.join("config.toml"),
-            format!("[[channels]]\nid = \"{channel}\"\n{channel_settings}\n"),
+            format!("[[channels]]\nid = \"{channel}\"\n{settings}\n"),
         )
         .unwrap();
         let (_, error) = crate::config::reload_config(&state_dir).await;
@@ -206,6 +212,12 @@ impl Room {
     /// Sends the messages through `message()` in order and returns the ids
     /// that reached the host.
     async fn deliver(&mut self, messages: &[&Value]) -> Vec<MessageId> {
+        let events = self.events(messages).await;
+        events.iter().map(|event| event.message_id).collect()
+    }
+
+    /// Like [`Room::deliver`], with everything each notification carries.
+    async fn events(&mut self, messages: &[&Value]) -> Vec<MessageEvent> {
         for message in messages {
             let message = serde_json::from_value((*message).clone()).unwrap();
             self.handler.message(self.context.clone(), message).await;
@@ -215,10 +227,23 @@ impl Room {
             let NotificationEvent::Message(event) = event else {
                 panic!("a create can only become a message notification");
             };
-            delivered.push(event.message_id);
+            delivered.push(event);
         }
         delivered
     }
+}
+
+/// The frame the host reads: `first` on its own, or batched with `rest`.
+fn frame(first: &MessageEvent, rest: Vec<NotificationEvent>) -> Value {
+    let module = test_support::module();
+    let delivery = delivery::batch(
+        &module,
+        NotificationEvent::Message(first.clone()),
+        rest,
+        test_support::context(),
+    )
+    .unwrap();
+    legacy_delivery::encode(&delivery, &LegacyDiscordScope::new(module)).unwrap()
 }
 
 fn person(id: u64, name: &str) -> Value {
@@ -266,6 +291,108 @@ fn a_mentioning_reply_to_a_refused_person_stays_dropped(parent_text: &str) {
         assert_eq!(
             room.deliver(&[&parent, &reply, &top_level]).await,
             [MessageId::new(3)]
+        );
+    });
+}
+
+/// A bot outside `access.allow_from` posts and Juno replies to it. The host
+/// hears Juno and who she is answering, but not what the bot said, whether her
+/// reply arrives alone or in a batch (#1007).
+#[test_case::test_case("require_mention = false", "thanks, ticker", false; "open channel")]
+#[test_case::test_case("require_mention = true", "<@999> is that good?", false; "mention required")]
+#[test_case::test_case("require_mention = false\nallow_from = [\"12\"]", "thanks, ticker", false; "bot outside the channel list")]
+#[test_case::test_case("require_mention = false\n[access]\nignore_from = [\"13\"]", "thanks, ticker", false; "someone else ignored")]
+#[test_case::test_case("require_mention = false", "thanks, ticker", true; "a slash command answer")]
+fn a_reply_to_a_blocked_bot_arrives_without_the_bots_words(
+    settings: &str,
+    words: &str,
+    answers_a_command: bool,
+) {
+    scenario(|| async move {
+        let mut room = Room::open(settings).await;
+        let juno = person(12, "juno");
+        let mut root = room.post(1, &bot(800, "ticker"), "build 41 is green");
+        if answers_a_command {
+            root["webhook_id"] = json!("800");
+            root["interaction_metadata"] = json!({
+                "type": 2,
+                "id": "700",
+                "user": person(12, "juno"),
+                "authorizing_integration_owners": {},
+            });
+        }
+        let reply = room.reply(2, &juno, words, &root);
+        let next = room.post(3, &juno, "<@999> and the next one?");
+
+        // The answer itself takes the webhook path, which isn't under test, so
+        // only the replies are sent. The reply still embeds it.
+        let mut sent = vec![&root, &reply, &next];
+        if answers_a_command {
+            sent.remove(0);
+        }
+        let events = room.events(&sent).await;
+        let [reply, next] = events.as_slice() else {
+            panic!("only Juno's two messages arrive: {events:?}");
+        };
+
+        let alone = frame(reply, Vec::new());
+        let meta = &alone["params"]["meta"];
+        assert_eq!(alone["params"]["content"], words);
+        assert_eq!(meta["reply_to_message_id"], "1");
+        // A webhook author's ID is only taken from the ingress ledger.
+        let bot_id = if answers_a_command {
+            Value::Null
+        } else {
+            json!("800")
+        };
+        assert_eq!(meta["reply_to_user_id"], bot_id);
+        assert_eq!(meta["reply_to_user"], "ticker");
+        assert!(!alone.to_string().contains("build 41"), "{alone}");
+
+        let deletion = NotificationEvent::MessageDelete {
+            chat_id: reply.chat_id,
+            message_id: MessageId::new(4),
+            thread_parent_id: None,
+        };
+        for (other, format) in [
+            (NotificationEvent::Message(next.clone()), "batch_v1"),
+            (deletion, "events_v1"),
+        ] {
+            let batch = frame(reply, vec![other]);
+            let content = batch["params"]["content"].as_str().unwrap();
+            assert_eq!(batch["params"]["meta"]["format"], format);
+            assert!(
+                content.contains(&format!("|juno|L=1|>1\n{words}\n")),
+                "{content}"
+            );
+            assert!(!batch.to_string().contains("build 41"), "{batch}");
+        }
+    });
+}
+
+/// Replies to the construct's own messages and to an allowed bot's keep the
+/// quoted text. The construct's bot is not on `access.allow_from`.
+#[test_case::test_case(bot(CONSTRUCT, "construct"), true; "the construct")]
+#[test_case::test_case(bot(CONSTRUCT, "construct"), false; "the construct in a direct message")]
+#[test_case::test_case(bot(801, "librarian"), true; "an allowed bot")]
+fn a_reply_to_the_construct_or_an_allowed_bot_keeps_the_quote(author: Value, in_guild: bool) {
+    scenario(|| async move {
+        let mut room =
+            Room::open("require_mention = false\n[access]\nallow_from = [\"12\", \"801\"]").await;
+        let mut parent = room.post(1, &author, "the east wall is free");
+        let mut reply = room.reply(2, &person(12, "juno"), "the east wall it is", &parent);
+        if !in_guild {
+            for message in [&mut parent, &mut reply] {
+                message.as_object_mut().unwrap().remove("guild_id");
+            }
+        }
+
+        let events = room.events(&[&parent, &reply]).await;
+        let reply = events.last().expect("the reply arrives");
+        assert_eq!(reply.message_id, MessageId::new(2));
+        assert_eq!(
+            reply.reply_to_content_preview.as_deref(),
+            Some("the east wall is free")
         );
     });
 }
