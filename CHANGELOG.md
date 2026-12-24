@@ -202,6 +202,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A test of a cancelled Codex admission waits for the write to reach its gate
+  instead of allowing the disk two seconds (#662).
 - A test of disabled evidence markers publishes its own config, so another
   test running beside it can't turn them on (#469).
 - An answered permission request keeps its DM, with the tool, description and
