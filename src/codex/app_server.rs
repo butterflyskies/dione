@@ -863,7 +863,9 @@ async fn run_resident_delivery_worker_with_lease(
                     if preamble.is_some() {
                         session.preamble_sent = true;
                     }
-                    acknowledge_with_retry(&resident, &event, &cancel).await?;
+                    if acknowledge_with_retry(&resident, &event, &cancel).await? {
+                        steer_retried.remove(&event.event_id);
+                    }
                     session.retry.reset();
                     if event.attention.is_some() {
                         session.attention_retry.reset();
@@ -985,11 +987,12 @@ async fn run_resident_delivery_worker_with_lease(
     }
 }
 
+/// `true` when the queue confirmed the acknowledgement, so the event is gone.
 async fn acknowledge_with_retry(
     resident: &CodexResidentHandle,
     event: &LeasedEvent,
     cancel: &CancellationToken,
-) -> Result<(), CodexDeliveryError> {
+) -> Result<bool, CodexDeliveryError> {
     let token = &event.delivery_token;
     let Some((acknowledgement, _)) =
         settle_with_retry("acknowledgement", event, cancel, move || {
@@ -997,10 +1000,10 @@ async fn acknowledge_with_retry(
         })
         .await
     else {
-        return Ok(());
+        return Ok(false);
     };
     match acknowledgement {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if unknown_token(&error) => {
             // The durable event may already have been acknowledged, or a
             // newer lease may own it. In either case this token can never
@@ -1010,7 +1013,7 @@ async fn acknowledge_with_retry(
                 event_id = %event.event_id,
                 "Codex live-delivery acknowledgement token is no longer current"
             );
-            Ok(())
+            Ok(false)
         }
         Err(error) => Err(error.into()),
     }
@@ -2007,11 +2010,15 @@ mod tests {
 
     /// Runs the delivery worker over two queued events against an app-server
     /// that starts active and refuses the first steer. Returns the first
-    /// `sends` steers and turn starts, each with its time.
+    /// `sends` steers and turn starts, each with its time and the number of the
+    /// connection it came on. A delivery that backs off reconnects.
+    ///
+    /// With `lose_lease` the queue reads a test clock, so that only the test
+    /// decides when a lease or a hold has run out.
     async fn refused_steer_sends(
         case: RefusedSteer,
         sends: usize,
-    ) -> Vec<(Value, tokio::time::Instant)> {
+    ) -> Vec<(Value, tokio::time::Instant, usize)> {
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
@@ -2044,10 +2051,11 @@ mod tests {
             earlier_held,
         } = case;
         let server = tokio::spawn(async move {
-            let (mut reads, mut steers) = (0, 0);
+            let (mut reads, mut steers, mut connection) = (0, 0, 0);
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut websocket = accept_async(stream).await.unwrap();
+                connection += 1;
                 while let Some(Ok(message)) = websocket.next().await {
                     let Message::Text(text) = message else {
                         continue;
@@ -2078,14 +2086,14 @@ mod tests {
                         }),
                         "turn/start" => {
                             sent_tx
-                                .send((request.clone(), tokio::time::Instant::now()))
+                                .send((request.clone(), tokio::time::Instant::now(), connection))
                                 .unwrap();
                             json!({ "id": id, "result": {} })
                         }
                         "turn/steer" => {
                             steers += 1;
                             sent_tx
-                                .send((request.clone(), tokio::time::Instant::now()))
+                                .send((request.clone(), tokio::time::Instant::now(), connection))
                                 .unwrap();
                             if steers == 1 {
                                 server_release.notified().await;
@@ -2112,8 +2120,8 @@ mod tests {
         let cancel = CancellationToken::new();
         let (_binding_tx, binding_rx) = thread_channel(Some(thread_id));
         let lease = if lose_lease {
-            // Long enough that a slow runner still acknowledges in time.
-            Duration::from_secs(1)
+            // Long enough that a slow runner sends before it runs out.
+            Duration::from_secs(3)
         } else {
             Duration::from_secs(30)
         };
@@ -2131,6 +2139,10 @@ mod tests {
         })
         .await
         .unwrap();
+        let start = chrono::Utc::now();
+        if lose_lease {
+            queue.test_set_now(start);
+        }
         if earlier_held {
             // Admitted first, but due only after the next one is leased.
             queue
@@ -2145,7 +2157,7 @@ mod tests {
                         "conversation".parse().unwrap(),
                         "held".parse().unwrap(),
                     ),
-                    Some(chrono::Utc::now() + chrono::Duration::milliseconds(500)),
+                    Some(start + chrono::Duration::milliseconds(500)),
                 )
                 .await
                 .unwrap();
@@ -2173,7 +2185,11 @@ mod tests {
                     .unwrap(),
             );
             if lose_lease && seen.len() == 1 {
-                tokio::time::sleep(Duration::from_millis(1200)).await;
+                // The worker checks its lease against real time, so wait for
+                // that, then let the queue see it gone and the held one due.
+                // Later leases are far enough ahead not to run out.
+                tokio::time::sleep(lease + Duration::from_millis(100)).await;
+                queue.test_set_now(start + chrono::Duration::seconds(60));
                 let other = queue
                     .register_consumer("other".to_owned(), Duration::from_secs(60), false, false)
                     .await
@@ -2189,10 +2205,8 @@ mod tests {
                         .test_snapshot()
                         .await
                         .entries
-                        .front()
-                        .unwrap()
-                        .lease
-                        .is_none()
+                        .iter()
+                        .all(|entry| entry.lease.is_none())
                 );
                 release.notify_one();
             }
@@ -2203,9 +2217,9 @@ mod tests {
         seen
     }
 
-    fn sent_ids(seen: &[(Value, tokio::time::Instant)]) -> Vec<(&str, &str)> {
+    fn sent_ids(seen: &[(Value, tokio::time::Instant, usize)]) -> Vec<(&str, &str)> {
         seen.iter()
-            .map(|(request, _)| {
+            .map(|(request, _, _)| {
                 (
                     request["method"].as_str().unwrap(),
                     request["params"]["clientUserMessageId"].as_str().unwrap(),
@@ -2258,10 +2272,10 @@ mod tests {
                 ("turn/start", "dione-1"),
             ]
         );
-        let backoff = Duration::from_millis(900);
-        // B's first refusal is retried at once; A's second one waits.
-        assert!(seen[2].1 - seen[1].1 < backoff);
-        assert!(seen[4].1 - seen[3].1 >= backoff);
+        // B's first refusal is retried on the same connection; A's second one
+        // waits and reconnects.
+        assert_eq!(seen[2].2, seen[1].2);
+        assert_ne!(seen[4].2, seen[3].2);
     }
 
     #[tokio::test]
@@ -2277,7 +2291,7 @@ mod tests {
 
         // A new turn is active: steer it, with the same id and input.
         let seen = refused_steer_sends(retried("active", NO_ACTIVE_TURN, true), 2).await;
-        assert!(seen[1].1 - seen[0].1 < backoff);
+        assert_eq!(seen[1].2, seen[0].2, "retried without backing off");
         let (first, second) = (&seen[0].0["params"], &seen[1].0["params"]);
         assert_eq!(second["expectedTurnId"], "turn-next");
         assert_eq!(second["clientUserMessageId"], first["clientUserMessageId"]);
@@ -2285,7 +2299,7 @@ mod tests {
 
         // A second refusal is left to the retry delay.
         let seen = refused_steer_sends(retried("active", NO_ACTIVE_TURN, false), 3).await;
-        assert!(seen[1].1 - seen[0].1 < backoff);
+        assert_eq!(seen[1].2, seen[0].2);
         assert!(seen[2].1 - seen[1].1 >= backoff);
 
         // Only that exact refusal proves that Codex took nothing.
@@ -4316,13 +4330,14 @@ mod tests {
             .unwrap();
         assert_ne!(stale.delivery_token, current.delivery_token);
 
-        tokio::time::timeout(
+        let confirmed = tokio::time::timeout(
             Duration::from_millis(100),
             acknowledge_with_retry(&consumer_id, &stale, &CancellationToken::new()),
         )
         .await
         .unwrap()
         .unwrap();
+        assert!(!confirmed, "a stale token leaves the event pending");
         consumer_id
             .acknowledge(&current.delivery_token)
             .await
