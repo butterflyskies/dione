@@ -418,9 +418,11 @@ fn literal_newline_outside_spans(block: &str) -> bool {
 
     let mut prose_start = 0;
     let mut rest = runs.as_slice();
-    while let Some((&(start, end, escaped), after)) = rest.split_first() {
+    while let Some((&(run_start, end, escaped), after)) = rest.split_first() {
         rest = after;
-        if escaped {
+        // A backslash escapes one backtick. The others can still open a span.
+        let start = run_start + usize::from(escaped);
+        if start == end {
             continue;
         }
         let closer = after

@@ -2315,6 +2315,8 @@ pub(crate) mod tests {
             "# it`s a heading\nnext\\nline",
             r"`code` and ` then\nprose",
             r"\`escaped\nprose`",
+            r"\``one\ntwo``",
+            r"\``code` then\nprose",
         ] {
             let error = reject_literal_newlines(text).unwrap_err();
             assert!(error.to_string().contains("backticks"), "{text}: {error}");
@@ -2329,6 +2331,8 @@ pub(crate) mod tests {
             "it`s first\n```\na\\nb\n```",
             r"a ` then ``\n`` here",
             r"`` a ` and \n ``",
+            r"\``one\ntwo`",
+            r"\```one\ntwo``",
             "`one\ntwo\\n`",
         ] {
             assert!(reject_literal_newlines(text).is_ok(), "{text}");
