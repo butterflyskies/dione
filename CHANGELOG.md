@@ -135,6 +135,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Splitting a long message no longer makes a part that is only spaces or line
+  breaks. Discord refused that part, and the parts after it were never posted.
 - A long line inside a code block no longer makes Dione refuse the message
   because the line starts with backticks. If it doesn't close the block, it
   is split like any other line. A split also no longer cuts off a run of
