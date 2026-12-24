@@ -1179,7 +1179,14 @@ async fn resolve_reply_parent_ignore(
         return classify_reply_parent_ignore_default(ReplyParentResolution::Clear);
     }
     if is_forward(msg) {
-        return judge_forward(config, ingress_ledger, http, msg.message_reference.as_ref()).await;
+        let action =
+            judge_forward(config, ingress_ledger, http, msg.message_reference.as_ref()).await;
+        if let Some(reason) = action.forward_drop_reason() {
+            // The reason only: naming the message or its author would point at
+            // the ignored person.
+            tracing::info!(reason, "forward dropped by the ignore list");
+        }
+        return action;
     }
     let resolution = resolve_reply_parent_resolution(config, ingress_ledger, http, msg).await;
     classify_reply_parent_ignore_default(resolution)
@@ -1371,8 +1378,7 @@ fn drops_for_parent(
     gate_scope: ChannelId,
     message_id: MessageId,
 ) -> bool {
-    if action.drops_forward() {
-        tracing::debug!(%message_id, reason = ?action, "forward dropped and recorded");
+    if action.forward_drop_reason().is_some() {
         ledger.record(gate_scope, message_id);
     }
     action.drops()
@@ -3970,6 +3976,11 @@ mod tests {
             resolve_reply_parent_ignore(&config, 999, &ledger, &unused_http(), &wire_forward(9001))
                 .await;
         assert_eq!(action, ReplyParentAction::DropForwardIgnored);
+        assert_eq!(action.forward_drop_reason(), Some("ignored-author"));
+        assert_eq!(
+            ReplyParentAction::DropForwardUnresolved.forward_drop_reason(),
+            Some("unresolvable-source")
+        );
     }
 
     /// Only a dropped forward is recorded, so a reply to it inherits the drop.
@@ -3985,6 +3996,7 @@ mod tests {
         ] {
             let ledger = crate::drop_ledger::DropLedger::new();
             let message = MessageId::new(100);
+            assert_eq!(action.forward_drop_reason().is_some(), recorded);
             assert_eq!(drops_for_parent(action, &ledger, scope, message), drops);
             assert_eq!(
                 ledger.reply_inherits_drop(scope, Some(message)),

@@ -92,12 +92,17 @@ impl ReplyParentAction {
 
     /// Whether the handler must suppress the message entirely.
     pub(crate) fn drops(self) -> bool {
-        matches!(self, Self::DropUnresolved) || self.drops_forward()
+        matches!(self, Self::DropUnresolved) || self.forward_drop_reason().is_some()
     }
 
-    /// Whether the message is dropped as a forward.
-    pub(crate) fn drops_forward(self) -> bool {
-        matches!(self, Self::DropForwardIgnored | Self::DropForwardUnresolved)
+    /// Why the message is dropped as a forward, as the log names it. `None` if
+    /// it isn't.
+    pub(crate) fn forward_drop_reason(self) -> Option<&'static str> {
+        match self {
+            Self::DropForwardIgnored => Some("ignored-author"),
+            Self::DropForwardUnresolved => Some("unresolvable-source"),
+            Self::Admit | Self::AdmitRedactPreview | Self::DropUnresolved => None,
+        }
     }
 }
 

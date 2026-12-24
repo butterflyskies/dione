@@ -87,7 +87,9 @@ an ignore list therefore gets no forwards from outside:** nothing from a server
 or channel its bot can't read, no deleted original, no forward of a forward, and
 no webhook post that Dione didn't take in itself. In a server, replies to a
 dropped forward are dropped too, until Dione restarts or 1,024 newer drops in
-that channel push it out. With an empty list every forward arrives.
+that channel push it out. The log says
+why at info level, `ignored-author` or `unresolvable-source`, and names nobody.
+With an empty list every forward arrives.
 
 A forwarded message arrives under a `[forwarded message]` line, with
 `forwarded` set when it is delivered alone and `|fwd` in a batch. Its words
