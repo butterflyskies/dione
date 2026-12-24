@@ -407,6 +407,48 @@ mod tests {
         assert_eq!(requests.len(), 2);
     }
 
+    /// Only "gone" and "hidden" are remembered. After an outage at Discord, the
+    /// next search must find the channel again.
+    #[tokio::test]
+    async fn a_channel_that_failed_to_load_is_looked_up_again_by_the_next_search() {
+        let outage = (
+            "503 Service Unavailable",
+            json!({"code": 0, "message": "fixture"}),
+        );
+        let (discord, server) = fixture(vec![
+            server_channels(),
+            outage,
+            server_channels(),
+            ("200 OK", channel(700, 11, Some(42))),
+        ])
+        .await;
+        let config = LoadedConfig::from_raw(Config {
+            channels: ["42", "700"]
+                .map(|id| ChannelConfig {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+        let ctx = messaging_ctx_with_http(config, discord.http);
+        let thread = ChannelId::new(700);
+
+        let first = SearchScope::resolve(&ctx, GuildId::new(7), &[])
+            .await
+            .unwrap();
+        assert_eq!(first.not_searched(), [thread]);
+        assert!(!first.covers(thread, None));
+
+        let second = SearchScope::resolve(&ctx, GuildId::new(7), &[])
+            .await
+            .unwrap();
+        assert!(second.not_searched().is_empty());
+        assert!(second.covers(thread, None));
+        let lookup = "GET /api/v10/channels/700 HTTP/1.1";
+        assert_eq!(server.await.unwrap(), [LIST, lookup, LIST, lookup]);
+    }
+
     /// A deleted channel that is still configured mustn't cost a request with
     /// every search. Naming it still asks Discord.
     #[tokio::test]
