@@ -322,9 +322,18 @@ impl Owner {
     fn forget_recovery(&mut self) {
         self.recovery_predecessor = None;
         self.recovery_receipt = None;
+        // A failed poll was still reported as retried while it could recover.
+        if self.state.binding().is_none() {
+            self.live.unbound();
+        }
     }
     fn publish(&mut self, state: State) {
         self.state = state;
+        // Without a binding nothing is polled, so an earlier poll's outcome says
+        // nothing any more. The next binding's first poll sets it again.
+        if self.state.binding().is_none() {
+            self.live.unbound();
+        }
         self.published.send_replace(self.state.binding().cloned());
     }
     fn revoke_binding(&mut self) {
