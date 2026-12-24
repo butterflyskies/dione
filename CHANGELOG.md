@@ -180,6 +180,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   that can't be reached is logged by its alias, because the query part of its
   address can hold a key. The warning still gives the cause, such as the HTTP
   status, but no longer the text the provider answered with.
+- `download_attachment` no longer reports success when a file can't be saved.
+  The result names each failed file and why under `failed`, and is an error when
+  nothing was saved (#351).
 - Memory bells no longer reject a provider's whole answer because one memory is
   in a sub-scope of the provider's scope, such as `my-seat/persona` for
   `my-seat` (#332). The message lost all of that provider's bells and showed
