@@ -3,6 +3,7 @@
 use crate::{
     contradictionary::DiaryRecord,
     discord::{FenceContext, chunker::FenceChunkError},
+    oneshot::classify_rest_error,
 };
 use serde::{Serialize, Serializer};
 use serenity::model::id::{ChannelId, MessageId};
@@ -35,6 +36,26 @@ pub enum DeliveryCause {
     /// A Slack reply posted some chunks, and a later one failed.
     #[error(transparent)]
     SlackPartial(crate::slack::SlackPartialFailure),
+}
+
+impl DeliveryCause {
+    /// True when a failed Discord send cannot prove that no message was
+    /// created, so the sender has to look before sending again.
+    pub(crate) fn may_have_posted(&self) -> bool {
+        match self {
+            // A body that will not decode follows a 2xx: the message exists.
+            // The empty token is safe here, as the detail is dropped.
+            Self::ChunkSend { source, .. } => {
+                matches!(**source, serenity::Error::Json(_))
+                    || classify_rest_error(source, "").class.post_is_ambiguous()
+            }
+            Self::OutboundDenied(_)
+            | Self::Chunking(_)
+            | Self::SlackUnavailable
+            | Self::Slack(_)
+            | Self::SlackPartial(_) => false,
+        }
+    }
 }
 
 /// At least one message published by an attempt, in delivery order:
