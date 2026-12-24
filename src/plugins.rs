@@ -28,7 +28,6 @@ pub(crate) struct Enabled {
     /// The name in logs and errors.
     pub(crate) name: &'static str,
     /// The setting that turned the plugin on, named when it is refused.
-    #[allow(dead_code, reason = "read only where a harness refuses plugins")]
     pub(crate) switch: &'static str,
     pub(crate) load: Load,
 }
