@@ -40,6 +40,7 @@ trusted_webhook_creators = ["466378653216014359"]  # default: PluralKit
 id = "846209..."
 require_mention = true
 allow_from = []                 # empty = any member (subject to require_mention)
+mention_exempt = []             # user IDs heard without a mention
 allow_pk_systems = []           # full PluralKit system UUIDs
 allow_pk_members = []           # full PluralKit member UUIDs
 # delivery_delay_ms = 0         # per-channel coalescing delay; overrides [delivery]
@@ -88,6 +89,14 @@ still unknown. A creator
 not listed in `trusted_webhook_creators` is treated as an app, admitted only
 on channels with no identity filter. A PluralKit message is resolved to its
 system and member, and a filtered channel requires an allowed identity.
+
+`mention_exempt` lists people whose messages and edits arrive without a mention
+while `require_mention` is on. It lifts only that rule. `ignore_from`,
+`allow_from`, a muted server and the rule for bots still apply, and listing
+someone here doesn't filter the channel. Such a message isn't marked as aimed at
+your bot. For a PluralKit message, the person behind it counts. Other webhooks
+are never exempt, because anyone can type the name on one. `add_channel` and
+`update_channel` set the list, and an empty list clears it.
 
 `allow_pk_systems` and `allow_pk_members` take only full UUIDs, the `uuid` field
 in PluralKit's API. Dione compares them with the UUIDs that API returns, so a

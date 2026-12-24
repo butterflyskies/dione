@@ -114,6 +114,7 @@ trusted_webhook_creators = ["466378653216014359"]   # PluralKit
 # id = ""               # Discord channel ID
 # require_mention = true
 # coordinate = "claim-once"   # name of a [coordination.*] block; absent = no reply coordination
+# mention_exempt = []   # user IDs heard without a mention; every other rule still applies
 # allow_from = []       # Discord user IDs (direct messages)
 # allow_pk_systems = [] # full PluralKit system UUIDs (8-4-4-4-12 hex), not 5-char short IDs
 # allow_pk_members = [] # full PluralKit member UUIDs (8-4-4-4-12 hex), not 5-char short IDs

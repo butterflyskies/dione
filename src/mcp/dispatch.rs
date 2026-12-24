@@ -36,7 +36,7 @@ use std::sync::LazyLock;
 /// Their advertised schemas leave `additionalProperties` unset on purpose. Oh
 /// My Pi deletes the keys that a schema forbids and then makes the call, so a
 /// misspelled `allow_from` would never reach this check.
-const CHANNEL_ARGUMENTS: &[&str] = &["id", "require_mention", "allow_from"];
+const CHANNEL_ARGUMENTS: &[&str] = &["id", "require_mention", "allow_from", "mention_exempt"];
 
 /// Every argument `no_rly_condense` and `no_rly_vacuum` read.
 const CLEANUP_ARGUMENTS: &[&str] = &["older_than_days"];
@@ -365,10 +365,16 @@ pub(crate) async fn call_tool(
                 let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
-                let allow_from = parse_channel_allow_from(&args)?.unwrap_or_default();
+                let allow_from = parse_user_ids(&args, "allow_from")?.unwrap_or_default();
+                let mention_exempt = parse_user_ids(&args, "mention_exempt")?.unwrap_or_default();
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| {
-                        editor.add_channel_entry(&id, require_mention.unwrap_or(true), allow_from)
+                        editor.add_channel_entry(
+                            &id,
+                            require_mention.unwrap_or(true),
+                            allow_from,
+                            mention_exempt,
+                        )
                     })
                     .await
                 {
@@ -396,13 +402,19 @@ pub(crate) async fn call_tool(
                 let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
-                let allow_from = parse_channel_allow_from(&args)?;
-                if require_mention.is_none() && allow_from.is_none() {
-                    json!({ "error": "at least one of require_mention or allow_from must be provided" })
+                let allow_from = parse_user_ids(&args, "allow_from")?;
+                let mention_exempt = parse_user_ids(&args, "mention_exempt")?;
+                if require_mention.is_none() && allow_from.is_none() && mention_exempt.is_none() {
+                    json!({ "error": "at least one of require_mention, allow_from or mention_exempt must be provided" })
                 } else {
                     match crate::config::ConfigRuntime::new(server.state_dir().clone())
                         .mutate(move |editor| {
-                            editor.update_channel_entry(&id, require_mention, allow_from)
+                            editor.update_channel_entry(
+                                &id,
+                                require_mention,
+                                allow_from,
+                                mention_exempt,
+                            )
                         })
                         .await
                     {
@@ -599,13 +611,14 @@ fn optional<'a, T>(
     }
 }
 
-/// The `allow_from` sent to a channel tool, or `None` when it is absent or null.
+/// The list of user IDs sent to a channel tool as `key`, or `None` when it is
+/// absent or null.
 ///
 /// One bad entry refuses the whole list. Dropping it could leave the list
 /// empty, and a channel with an empty `allow_from` admits everyone.
-fn parse_channel_allow_from(args: &Value) -> Result<Option<Vec<String>>, String> {
+fn parse_user_ids(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
     let expected = "an array of user ID strings";
-    let Some(entries) = optional(args, "allow_from", Value::as_array, expected)? else {
+    let Some(entries) = optional(args, key, Value::as_array, expected)? else {
         return Ok(None);
     };
     entries
@@ -613,7 +626,7 @@ fn parse_channel_allow_from(args: &Value) -> Result<Option<Vec<String>>, String>
         .map(|entry| {
             let user_id = entry
                 .as_str()
-                .ok_or_else(|| format!("invalid allow_from: expected {expected}"))?;
+                .ok_or_else(|| format!("invalid {key}: expected {expected}"))?;
             parse_snowflake(user_id)?;
             Ok(user_id.to_owned())
         })
@@ -753,7 +766,7 @@ mod tests {
                 assert_eq!(
                     call_tool(&server, tool, args).await.unwrap_err(),
                     format!(
-                        "unknown argument {unknown}; expected only `id`, `require_mention`, `allow_from`"
+                        "unknown argument {unknown}; expected only `id`, `require_mention`, `allow_from`, `mention_exempt`"
                     ),
                     "{tool}"
                 );

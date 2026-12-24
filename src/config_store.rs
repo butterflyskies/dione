@@ -76,6 +76,7 @@ impl ConfigStore {
                     "id": ch.id,
                     "require_mention": ch.require_mention,
                     "allow_from": ch.allow_from,
+                    "mention_exempt": ch.mention_exempt,
                 })
             })
             .collect();
@@ -137,6 +138,7 @@ impl ConfigStore {
         id: &str,
         require_mention: bool,
         allow_from: Vec<String>,
+        mention_exempt: Vec<String>,
     ) -> Result<(), BoxError> {
         if !self.channel_entries(id).is_empty() {
             return Err(format!("channel {id} already exists in config").into());
@@ -146,6 +148,10 @@ impl ConfigStore {
         entry.insert("require_mention", value(require_mention));
         let af_arr: Array = allow_from.into_iter().collect();
         entry.insert("allow_from", Item::Value(toml_edit::Value::Array(af_arr)));
+        if !mention_exempt.is_empty() {
+            let exempt: Array = mention_exempt.into_iter().collect();
+            entry.insert("mention_exempt", value(exempt));
+        }
         self.ensure_channels();
         self.channels_mut()?.push(entry);
         Ok(())
@@ -168,6 +174,7 @@ impl ConfigStore {
         id: &str,
         require_mention: Option<bool>,
         allow_from: Option<Vec<String>>,
+        mention_exempt: Option<Vec<String>>,
     ) -> Result<(), BoxError> {
         if self.channel_entries(id).is_empty() {
             return Err(format!("channel {id} not found in config").into());
@@ -183,6 +190,10 @@ impl ConfigStore {
             if let Some(af) = &allow_from {
                 let af_arr: Array = af.iter().cloned().collect();
                 entry.insert("allow_from", Item::Value(toml_edit::Value::Array(af_arr)));
+            }
+            if let Some(exempt) = &mention_exempt {
+                let exempt: Array = exempt.iter().cloned().collect();
+                entry.insert("mention_exempt", value(exempt));
             }
         }
         Ok(())

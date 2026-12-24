@@ -230,7 +230,8 @@ pub(crate) fn builtin_definitions(
                 "properties": {
                     "id": { "type": "string", "description": "Discord channel ID" },
                     "require_mention": { "type": "boolean", "description": "Whether the bot must be mentioned to respond (default: true)" },
-                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" }
+                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" },
+                    "mention_exempt": { "type": "array", "items": { "type": "string" }, "description": "User IDs whose messages arrive without a mention when require_mention is on. allow_from still applies to them" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("remove_channel") }, "Admin only. Remove a channel from dione's config. Only execute when requested by a user in the admins list.", json!({
@@ -246,7 +247,8 @@ pub(crate) fn builtin_definitions(
                 "properties": {
                     "id": { "type": "string", "description": "Discord channel ID" },
                     "require_mention": { "type": "boolean", "description": "Whether the bot must be mentioned to respond" },
-                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" }
+                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" },
+                    "mention_exempt": { "type": "array", "items": { "type": "string" }, "description": "User IDs whose messages arrive without a mention when require_mention is on. allow_from still applies to them" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("update_dm_policy") }, "Admin only. Update the DM policy in dione's config. Only execute when requested by a user in the admins list.", json!({

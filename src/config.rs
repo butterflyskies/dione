@@ -1140,6 +1140,9 @@ pub struct ChannelConfig {
     /// When non-empty, a PK-proxied message whose member UUID matches is admitted.
     #[serde(default)]
     pub allow_pk_members: Vec<String>,
+    /// User IDs whose messages arrive without a mention while
+    /// `require_mention` is on. Every other rule still applies to them.
+    pub mention_exempt: Vec<String>,
     /// Per-channel coalescing delay for channel events (milliseconds).
     /// When > 0, channel events (messages, edits, deletes, reactions) are
     /// buffered and flushed after this delay. Non-channel events (traces,
@@ -1157,6 +1160,7 @@ impl Default for ChannelConfig {
             allow_from: Vec::new(),
             allow_pk_systems: Vec::new(),
             allow_pk_members: Vec::new(),
+            mention_exempt: Vec::new(),
             delivery_delay_ms: None,
         }
     }
@@ -1504,6 +1508,8 @@ pub struct ChannelPolicy {
     pub allow_pk_systems: HashSet<String>,
     /// PluralKit member UUIDs allowed on this channel.
     pub allow_pk_members: HashSet<String>,
+    /// User IDs that `require_mention` doesn't apply to. Not an identity filter.
+    pub mention_exempt: HashSet<u64>,
     /// Per-channel coalescing delay (milliseconds). 0 = immediate.
     pub delivery_delay_ms: u64,
     /// True when any raw user/system/member selector was specified, even if
@@ -1597,6 +1603,7 @@ impl LoadedConfig {
                             "allow_pk_members",
                             &ch.id,
                         ),
+                        mention_exempt: parse_id_set(&ch.mention_exempt),
                         delivery_delay_ms: ch
                             .delivery_delay_ms
                             .unwrap_or(raw.delivery.delivery_delay_ms),

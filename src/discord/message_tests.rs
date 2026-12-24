@@ -3,7 +3,7 @@
 
 use super::{
     delivery,
-    events::{Handler, MessageEvent, NotificationEvent},
+    events::{Handler, MessageEvent, MessageTargeting, NotificationEvent},
     observation::ObservationIngress,
     presence::SharedPresence,
 };
@@ -315,6 +315,69 @@ fn a_mentioning_reply_to_a_refused_person_stays_dropped(parent_text: &str) {
             room.deliver(&[&parent, &reply, &top_level]).await,
             [MessageId::new(3)]
         );
+    });
+}
+
+/// The channel requires a mention and lists some people as exempt. Juno writes
+/// without a mention, and so do Wren and a bot (#190).
+#[test_case::test_case("", &[]; "nobody exempt")]
+#[test_case::test_case("mention_exempt = []", &[]; "an empty list")]
+#[test_case::test_case("mention_exempt = [\"12\"]", &[1]; "juno exempt")]
+#[test_case::test_case("mention_exempt = [\"12\"]\nallow_from = [\"11\"]", &[]; "not an allowed sender")]
+#[test_case::test_case("mention_exempt = [\"12\"]\n[access]\nignore_from = [\"12\"]", &[]; "ignored")]
+#[test_case::test_case("mention_exempt = [\"800\"]", &[]; "a blocked bot")]
+#[test_case::test_case("mention_exempt = [\"800\"]\n[access]\nallow_from = [\"800\"]", &[3]; "an allowed bot")]
+fn an_exempt_person_needs_no_mention(settings: &str, arrives: &[u64]) {
+    scenario(|| async move {
+        let mut room = Room::open(&format!("require_mention = true\n{settings}")).await;
+        let juno = room.post(1, &person(12, "juno"), "the kettle is on");
+        let wren = room.post(2, &person(11, "wren"), "the kettle is on");
+        let ticker = room.post(3, &bot(800, "ticker"), "build 41 is green");
+
+        let events = room.events(&[&juno, &wren, &ticker]).await;
+        let ids: Vec<_> = events.iter().map(|event| event.message_id.get()).collect();
+        assert_eq!(ids, arrives);
+        // It arrives, but it isn't aimed at the construct.
+        assert!(
+            events
+                .iter()
+                .all(|event| event.targeting == MessageTargeting::Ambient)
+        );
+    });
+}
+
+/// An exempt person's edit arrives too, and stops once they're off the list.
+#[test]
+fn an_exempt_persons_edit_needs_no_mention() {
+    scenario(|| async move {
+        let mut room = Room::open("mention_exempt = [\"12\"]").await;
+        let first = room.post(1, &person(12, "juno"), "the kettle is on");
+        assert_eq!(room.deliver(&[&first]).await, [MessageId::new(1)]);
+
+        for (minute, exempt) in [(1, "12"), (2, "11")] {
+            std::fs::write(
+                room.handler.state_dir.join("config.toml"),
+                format!(
+                    "[[channels]]\nid = \"{}\"\nmention_exempt = [\"{exempt}\"]\n",
+                    room.channel
+                ),
+            )
+            .unwrap();
+            let (_, error) = crate::config::reload_config(&room.handler.state_dir).await;
+            assert!(error.is_none(), "{error:?}");
+            let mut edit = first.clone();
+            edit["content"] = json!(format!("the kettle is on, take {minute}"));
+            edit["edited_timestamp"] = json!(format!("2026-01-01T00:0{minute}:00.000000+00:00"));
+            let edit = serde_json::from_value(edit).unwrap();
+            room.handler
+                .message_update(room.context.clone(), None, None, edit)
+                .await;
+            let arrived = matches!(
+                room.notifications.try_recv(),
+                Ok(NotificationEvent::MessageEdit { .. })
+            );
+            assert_eq!(arrived, exempt == "12", "{exempt}");
+        }
     });
 }
 
