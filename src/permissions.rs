@@ -114,10 +114,12 @@ fn unfenced(text: &str) -> String {
 
 /// Whether Claude Code cut the request itself. From 2.1.211 it puts a counted
 /// marker in place of the middle; before that, the preview ends in an ellipsis.
+/// From 2.1.234 it also replaces a value it can't serialize.
 fn cut_before_dione(description: &str, input_preview: &str) -> bool {
     [description, input_preview]
         .iter()
         .any(|text| text.contains("code points elided \u{22ef}"))
+        || input_preview.contains("(value unserializable)")
         || input_preview.ends_with('\u{2026}')
         || input_preview.ends_with("...")
 }
@@ -358,6 +360,7 @@ mod tests {
     fn a_request_cut_by_claude_code_says_so() {
         for (preview, cut) in [
             ("ls ⋯ 90 code points elided ⋯ x", true),
+            (r#"{"edits":"(value unserializable)"}"#, true),
             ("ls …", true),
             ("ls ...", true),
             ("ls", false),
