@@ -255,7 +255,14 @@ impl fmt::Display for SentexLocator {
 
 /// Whether content ends in unquoted sentex marker syntax, including malformed
 /// or over-limit sequences that the read-side parser intentionally ignores.
+///
+/// Whitespace around the content does not hide a marker. A reader may see the
+/// message with its outer whitespace trimmed, so both forms are checked.
 pub(crate) fn has_terminal_sentex_syntax(content: &str) -> bool {
+    ends_in_sentex_syntax(content.trim_end()) || ends_in_sentex_syntax(content.trim())
+}
+
+fn ends_in_sentex_syntax(content: &str) -> bool {
     if !content.ends_with(MARKER_SUFFIX) {
         return false;
     }

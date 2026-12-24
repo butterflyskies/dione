@@ -218,4 +218,5 @@ an eight-byte token) remain readable with their roles, including events already
 queued for Codex before an upgrade. Parsed locators are projected exactly as
 written, so a v2 marker still reads as `v2:…`. Put literal marker examples inside quoted or fenced content; raw
 terminal locators in outbound message text are rejected so they cannot bypass
-the structured handle and audit path.
+the structured handle and audit path. The same holds for each part of a message
+that is split to fit Discord's limit.
