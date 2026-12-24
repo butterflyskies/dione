@@ -3506,7 +3506,7 @@ pub(crate) mod tests {
                         }
                         message.to_string()
                     })
-                } else if request_line.starts_with("GET ") && path.ends_with("/messages?limit=7") {
+                } else if request_line.starts_with("GET ") && path.ends_with("/messages?&limit=7") {
                     let page = [(9019, 9001), (9020, 8)].map(|(id, original)| {
                         let mut message =
                             wire_message(id, "", "2026-08-15T09:00:01.000000+00:00", json!([]));
