@@ -76,6 +76,13 @@ not listed in `trusted_webhook_creators` is treated as an app, admitted only
 on channels with no identity filter. A PluralKit message is resolved to its
 system and member, and a filtered channel requires an allowed identity.
 
+When Dione can't tell who sent a webhook message, the log says why: a warning
+the first time for each webhook and cause, then debug. `creator-no-permission`
+means the bot needs Manage Webhooks in that channel. After you grant it, it can
+take a minute to work. The other causes start with `webhook-`, `creator-` or
+`pluralkit-`. A message that the identity filter refuses is logged only at
+debug.
+
 `ignore_from` covers the sender. For a PluralKit message, that is the person
 behind it. For any other webhook, it covers both the webhook's own ID and the
 user who made the webhook, because they control what it posts.

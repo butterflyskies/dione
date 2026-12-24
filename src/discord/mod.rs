@@ -25,6 +25,7 @@ pub(crate) mod visibility;
 #[cfg(test)]
 mod visibility_contract_tests;
 pub(crate) mod visibility_read;
+pub(crate) mod webhook_fault;
 
 pub(crate) use chunker::{FenceContext, chunk_preserving_fences_with_context};
 pub use chunker::{chunk, chunk_preserving_fences};

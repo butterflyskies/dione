@@ -8,8 +8,8 @@ use crate::{
             PresenceSink, SharedPresence,
         },
         verified_action::{
-            EventBinding, EventContext, LifecycleAdmissionFacts, VerifiedActionGate,
-            VerifiedAppAction, VerifiedGateVerdict,
+            EventBinding, EventContext, LifecycleAdmissionFacts, LifecycleProvenance,
+            VerifiedActionGate, VerifiedAppAction, VerifiedGateVerdict,
         },
         verified_action_runtime::{resolve, update_binding},
     },
@@ -433,6 +433,11 @@ impl EventHandler for Handler {
             let channel_id = msg.channel_id.get();
 
             if is_webhook {
+                let thread_parent_id =
+                    thread_parent(prepared.parent, &ctx.http, &self.state, channel_id).await;
+                if !channel_configured(&config, channel_id, thread_parent_id) {
+                    return;
+                }
                 let delivery_msg = msg.clone();
                 let resolution = async {
                     resolve(
@@ -450,7 +455,7 @@ impl EventHandler for Handler {
                     bot_user_id,
                     &self.ingress_ledger,
                     resolution,
-                    thread_parent(prepared.parent, &ctx.http, &self.state, channel_id),
+                    std::future::ready(thread_parent_id),
                     || crate::config::load_config(&self.state_dir),
                     |guild_id, _gate_channel_id| guild_muted(guild_id),
                 )
@@ -868,6 +873,19 @@ impl EventHandler for Handler {
             let Some(webhook_id) = webhook_id.filter(|id| *id != 0).map(WebhookId::new) else {
                 return;
             };
+            // A slash command's answer: see `EventBinding::from_message`.
+            let application_id = event
+                .application_id
+                .flatten()
+                .or_else(|| new.as_ref().and_then(|message| message.application_id));
+            if application_id.is_some_and(|application| application.get() == webhook_id.get()) {
+                return;
+            }
+            let thread_parent_id =
+                thread_parent(prepared.parent, &ctx.http, &self.state, channel_id).await;
+            if !channel_configured(&config, channel_id, thread_parent_id) {
+                return;
+            }
             let resolution = resolve(
                 &ctx.http,
                 &self.state,
@@ -887,7 +905,7 @@ impl EventHandler for Handler {
                 self.bot_user_id.load(Ordering::Relaxed),
                 &self.ingress_ledger,
                 resolution,
-                thread_parent(prepared.parent, &ctx.http, &self.state, channel_id),
+                std::future::ready(thread_parent_id),
                 || crate::config::load_config(&self.state_dir),
                 |guild_id, _gate_channel_id| guild_muted(guild_id),
             )
@@ -1438,7 +1456,15 @@ fn verified_admission(
         None => {
             let policy = config.channel_policy(gate_channel_id)?;
             match VerifiedActionGate::evaluate(action?, |provenance| {
-                channel_admits(policy, observed_author.get(), Some(provenance))
+                let admitted = channel_admits(policy, observed_author.get(), Some(provenance));
+                if !admitted {
+                    tracing::debug!(
+                        gate_channel_id,
+                        sender_known = provenance != &LifecycleProvenance::Unavailable,
+                        "verified guild message dropped: the channel's identity filter"
+                    );
+                }
+                admitted
             }) {
                 VerifiedGateVerdict::Allow(facts) => facts,
                 VerifiedGateVerdict::Deny => return None,
@@ -1874,6 +1900,19 @@ fn build_message_event(
         bells_status: None,
         forwarded: forwarded_content(msg),
     })
+}
+
+/// Whether Dione is configured for the channel, or for the thread's parent.
+/// Checked before a webhook's sender is looked up: elsewhere the message is
+/// dropped whoever sent it, and the log must not name the channel.
+fn channel_configured(
+    config: &crate::config::LoadedConfig,
+    channel_id: u64,
+    thread_parent_id: Option<u64>,
+) -> bool {
+    config
+        .channel_policy(gate_channel(config, channel_id, thread_parent_id))
+        .is_some()
 }
 
 /// The thread parent observation already resolved, else the cached lookup.

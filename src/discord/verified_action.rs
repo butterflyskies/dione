@@ -46,13 +46,19 @@ pub(crate) struct EventBinding {
 
 impl EventBinding {
     /// Binds a webhook message to its own coordinates. `None` when the message
-    /// did not arrive through a webhook.
+    /// did not arrive through a webhook. That includes the answer to a bot's
+    /// slash command: its webhook ID is the application's own, and no webhook
+    /// with that ID can be looked up.
     pub(crate) fn from_message(message: &Message) -> Option<Self> {
         Some(Self {
             message_id: message.id,
             channel_id: message.channel_id,
             context: EventContext::of(message.guild_id),
-            webhook_id: message.webhook_id?,
+            webhook_id: message.webhook_id.filter(|webhook| {
+                message
+                    .application_id
+                    .is_none_or(|application| application.get() != webhook.get())
+            })?,
         })
     }
 
