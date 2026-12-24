@@ -246,7 +246,7 @@ Complete list of MCP tools Dione exposes to Claude Code:
 |------|-----------|---------|
 | `pin_message` | `chat_id`, `message_id` | Confirmation |
 | `unpin_message` | `chat_id`, `message_id` | Confirmation |
-| `create_thread` | `chat_id`, `message_id?`, `name`, `auto_archive?` | Thread channel ID |
+| `create_thread` | `channel_id`, `message_id?`, `name`, `content?`, `applied_tags?` | Thread channel ID |
 | `delete_message` | `chat_id`, `message_id` | Confirmation (bot's own only) |
 
 ### Access Management (new)

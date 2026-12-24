@@ -116,12 +116,15 @@ pub enum RedirectRestrictedSurface {
     Edit,
     /// Voice output cannot change channels during preparation.
     Voice,
+    /// A forum post's title and tags belong to its forum.
+    ForumPost,
 }
 impl fmt::Display for RedirectRestrictedSurface {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Edit => "message edits",
             Self::Voice => "voice output",
+            Self::ForumPost => "forum posts",
         })
     }
 }
@@ -166,6 +169,28 @@ pub enum MessagingErrorKind {
     /// This operation cannot follow a redirect.
     #[error("pre-send redirect is not supported for {0}")]
     RedirectUnsupported(RedirectRestrictedSurface),
+    /// Discord could not say what kind of channel this is.
+    #[error("could not check that channel {channel} is a forum, so nothing was posted: {source}")]
+    ForumLookup {
+        /// The channel looked up.
+        channel: ChannelId,
+        /// Original Discord error.
+        #[source]
+        source: Box<serenity::Error>,
+    },
+    /// Only a forum or media channel takes a post with text.
+    #[error(
+        "channel {0} is not a forum, so nothing was posted: leave out content to create a thread there"
+    )]
+    NotForum(ChannelId),
+    /// The forum has no such tag.
+    #[error("this forum has no tag `{tag}`, so nothing was posted; its tags: {available}")]
+    UnknownForumTag {
+        /// The tag as given.
+        tag: String,
+        /// The forum's tag names, or "none".
+        available: String,
+    },
     /// Hook overrides require a caption.
     #[error("no_rly_hooks cannot be used when no caption is sent")]
     CaptionlessHookOverrides,

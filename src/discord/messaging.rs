@@ -27,8 +27,8 @@ use crate::{
     markdown::{BlockScanner, LineClass},
     no_rly::{
         consent::{
-            ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
-            Released, Rephrased, ReplyRequest,
+            ConsentGate, DeliverError, DeliverReply, DeliveryCause, ForumPost, PostedMessages,
+            RejectedHandle, Released, Rephrased, ReplyRequest,
         },
         judge::Verdict,
         outbound::{Consent, Landed, due},
@@ -45,11 +45,13 @@ pub use rook_publication::{DiscordPublicationInitError, DiscordPublicationProvid
 use serde::Deserialize;
 use serde_json::json;
 use serenity::{
-    builder::{CreateAllowedMentions, CreateAttachment, CreateMessage, EditMessage},
+    builder::{
+        CreateAllowedMentions, CreateAttachment, CreateForumPost, CreateMessage, EditMessage,
+    },
     http::{LightMethod, Request, Route},
     model::{
         channel::{Channel, Message, MessageFlags, MessageReference},
-        id::{ChannelId, MessageId, UserId},
+        id::{ChannelId, ForumTagId, MessageId, UserId},
     },
 };
 use std::sync::Arc;
@@ -606,6 +608,7 @@ enum OutboundSurface {
     EditMessage,
     SendFileCaption,
     SendDm,
+    ForumPost,
     VoiceBeforeTts,
 }
 
@@ -624,6 +627,7 @@ impl OutboundSurface {
             Self::EditMessage => "edit-message",
             Self::SendFileCaption => "send-file-caption",
             Self::SendDm => "send-dm",
+            Self::ForumPost => "forum-post",
             Self::VoiceBeforeTts => "voice-before-tts",
         }
     }
@@ -642,6 +646,7 @@ impl SurfacePolicy {
             }
             OutboundSurface::EditMessage => Some(RedirectRestrictedSurface::Edit),
             OutboundSurface::VoiceBeforeTts => Some(RedirectRestrictedSurface::Voice),
+            OutboundSurface::ForumPost => Some(RedirectRestrictedSurface::ForumPost),
         };
         Self { redirect_error }
     }
@@ -729,7 +734,7 @@ async fn prepare_outbound(
     reject_raw_sentex_locators(draft.text)?;
     if matches!(
         draft.pre_send.surface,
-        OutboundSurface::Reply | OutboundSurface::EditMessage
+        OutboundSurface::Reply | OutboundSurface::EditMessage | OutboundSurface::ForumPost
     ) {
         reject_literal_newlines(draft.text)?;
     }
@@ -752,7 +757,9 @@ async fn prepare_outbound(
     // The `auto` rewrite runs first, so the hooks judge, and the evidence
     // markers are appended to, the text that will be sent.
     let rewritten = match draft.pre_send.surface {
-        OutboundSurface::Reply | OutboundSurface::SendDm => apply_auto_rewrites(ctx, draft.text),
+        OutboundSurface::Reply | OutboundSurface::SendDm | OutboundSurface::ForumPost => {
+            apply_auto_rewrites(ctx, draft.text)
+        }
         _ => None,
     };
     let (rewritten_text, auto) = match rewritten {
@@ -1017,9 +1024,121 @@ pub(crate) async fn reply_with_evidence_and_hook_overrides(
         ReplyTransportOptions {
             suppress_ping: options.suppress_ping,
             suppress_embeds: options.suppress_embeds,
+            forum_post: None,
         },
     )
     .await
+}
+
+// ── forum posts ───────────────────────────────────────────────────────────────
+
+/// A forum post as asked for. Each tag is a tag's name or its ID.
+pub(crate) struct ForumPostDraft<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) content: &'a str,
+    pub(crate) tags: Vec<&'a str>,
+}
+
+/// Opens a forum post. Its text goes through the checks a reply goes through.
+pub(crate) async fn create_forum_post(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    draft: ForumPostDraft<'_>,
+) -> Result<Report<ReplyOutcome>, MessagingError> {
+    check_outbound(ctx, channel_id).await?;
+    let applied_tags = forum_tags(ctx, channel_id, &draft.tags).await?;
+    let prepared = prepare_outbound(
+        ctx,
+        OutboundDraft::channel(
+            channel_id,
+            draft.content,
+            None,
+            PreSendOptions {
+                surface: OutboundSurface::ForumPost,
+                bypasses: &[],
+            },
+        ),
+    )
+    .await?;
+    deliver_prepared_reply(
+        ctx,
+        ChannelPrepared {
+            channel_id,
+            prepared,
+        },
+        ReplyTransportOptions {
+            suppress_ping: ReplyPing::Allow,
+            suppress_embeds: LinkPreviews::Allow,
+            forum_post: Some(ForumPost {
+                name: draft.name.to_owned(),
+                applied_tags,
+            }),
+        },
+    )
+    .await
+}
+
+/// The part of a channel that says whether it takes forum posts. The SDK can't
+/// decode a media channel.
+#[derive(Deserialize)]
+struct ForumChannel {
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(default)]
+    available_tags: Vec<AvailableTag>,
+}
+
+#[derive(Deserialize)]
+struct AvailableTag {
+    id: ForumTagId,
+    name: String,
+}
+
+/// Resolves `tags` against the forum's own. Refuses any other channel: Discord
+/// would drop the text there and create an empty private thread.
+async fn forum_tags(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    tags: &[&str],
+) -> Result<Vec<ForumTagId>, MessagingError> {
+    const FORUM: u8 = 15;
+    const MEDIA: u8 = 16;
+    let channel: ForumChannel = ctx
+        .http
+        .fire(Request::new(
+            Route::Channel { channel_id },
+            LightMethod::Get,
+        ))
+        .await
+        .map_err(|source| MessagingErrorKind::ForumLookup {
+            channel: channel_id,
+            source: Box::new(source),
+        })?;
+    if !matches!(channel.kind, FORUM | MEDIA) {
+        return Err(MessagingErrorKind::NotForum(channel_id).into());
+    }
+    let available = channel.available_tags;
+    tags.iter()
+        .map(|tag| {
+            let wanted = tag.trim().to_lowercase();
+            available
+                .iter()
+                .find(|tag| tag.id.to_string() == wanted || tag.name.to_lowercase() == wanted)
+                .map(|tag| tag.id)
+                .ok_or_else(|| {
+                    let names: Vec<_> = available.iter().map(|tag| tag.name.as_str()).collect();
+                    MessagingErrorKind::UnknownForumTag {
+                        tag: (*tag).to_owned(),
+                        available: if names.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            names.join(", ")
+                        },
+                    }
+                    .into()
+                })
+        })
+        .collect()
 }
 
 /// The coordinator (and its config-block name) for a channel, if one is
@@ -1164,6 +1283,7 @@ struct ChannelPrepared {
 struct ReplyTransportOptions {
     suppress_ping: ReplyPing,
     suppress_embeds: LinkPreviews,
+    forum_post: Option<ForumPost>,
 }
 
 /// Attach rewrite metadata at the delivery stage, including holds and failures.
@@ -1199,11 +1319,18 @@ async fn deliver_prepared_text(
     } = resolved;
     debug_assert!(matches!(
         prepared.surface,
-        OutboundSurface::Reply | OutboundSurface::SendDm
+        OutboundSurface::Reply | OutboundSurface::SendDm | OutboundSurface::ForumPost
     ));
     let reply_to_message_id = prepared.reply_to;
     let content = prepared.text;
     validate_evidence_chunking(&ctx.config, &content)?;
+    if options.forum_post.is_some() {
+        // Before the judge, so a post that can't go out is never held.
+        let (limit, mode) = effective_chunking(&ctx.config.delivery);
+        let chunks = chunk_preserving_fences(&content, limit, mode)
+            .map_err(|error| MessagingErrorKind::Delivery(DeliveryCause::Chunking(error)))?;
+        require_one_message(&chunks).map_err(MessagingErrorKind::Delivery)?;
+    }
 
     // A rewritten send owes its `auto` records alongside the usual send-side
     // ones, all written once every chunk lands.
@@ -1222,6 +1349,7 @@ async fn deliver_prepared_text(
         pending_diary_records,
         fence_context: None,
         first_posted: None,
+        forum_post: options.forum_post,
     };
 
     if let Some(ref judge) = ctx.config.contradictionary
@@ -1323,6 +1451,14 @@ fn reject_sentex_chunk_ends(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> 
     }
 }
 
+/// Refuses a forum post whose text isn't exactly one message.
+fn require_one_message(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> {
+    match chunks.len() {
+        1 => Ok(()),
+        parts => Err(DeliveryCause::ForumPostSize { parts }),
+    }
+}
+
 /// The chunk limit and mode a send uses: a `text_chunk_limit` of 0 means
 /// 2000 bytes in paragraph mode.
 pub(crate) fn effective_chunking(delivery: &DeliveryConfig) -> (usize, ChunkMode) {
@@ -1395,7 +1531,10 @@ async fn deliver_reply(
     }
 
     // Fire typing indicator now that we've committed to sending a reply.
-    let _ = ctx.http.broadcast_typing(ch).await;
+    // Nobody can type in a forum itself.
+    if request.forum_post.is_none() {
+        let _ = ctx.http.broadcast_typing(ch).await;
+    }
 
     let (limit, mode) = effective_chunking(&ctx.config.delivery);
     let reply_mode = ctx.config.delivery.reply_to_mode;
@@ -1405,6 +1544,9 @@ async fn deliver_reply(
             .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
     // A rephrased or resumed message reaches this point without the earlier check.
     reject_sentex_chunk_ends(&chunks).map_err(DeliverError::total)?;
+    if request.forum_post.is_some() {
+        require_one_message(&chunks).map_err(DeliverError::total)?;
+    }
     let mut sent_ids: Vec<MessageId> = Vec::new();
     let mut first_posted = request.first_posted;
     let mut bot_author: Option<(UserId, BotDisplayName)> = None;
@@ -1434,20 +1576,37 @@ async fn deliver_reply(
             builder = builder.allowed_mentions(CreateAllowedMentions::new().replied_user(false));
         }
 
-        match ch.send_message(&ctx.http, builder).await {
-            Ok(msg) => {
-                let mid = msg.id.get();
-                sent_ids.push(msg.id);
-                first_posted.get_or_insert(msg.id);
+        let posted = match &request.forum_post {
+            None => ch.send_message(&ctx.http, builder).await.map(|msg| {
+                let name = BotDisplayName::from_discord(&msg.author.name);
+                (msg.id, Some((msg.author.id, name)))
+            }),
+            Some(post) => {
+                let post = CreateForumPost::new(&post.name, builder)
+                    .set_applied_tags(post.applied_tags.iter().copied());
+                match ch.create_forum_post(&ctx.http, post).await {
+                    Ok(thread) => {
+                        ctx.state
+                            .write()
+                            .await
+                            .record_thread_parent(thread.id.get(), Some(ch.get()));
+                        // The thread has its first message's ID.
+                        Ok((MessageId::new(thread.id.get()), None))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        match posted {
+            Ok((id, author)) => {
+                sent_ids.push(id);
+                first_posted.get_or_insert(id);
                 if i == 0 {
-                    bot_author = Some((
-                        msg.author.id,
-                        BotDisplayName::from_discord(&msg.author.name),
-                    ));
+                    bot_author = author;
                 }
                 // Record sent IDs in state.
                 let mut state = ctx.state.write().await;
-                state.note_sent(mid);
+                state.note_sent(id.get());
             }
             Err(e) => {
                 tracing::warn!(channel_id = ch.get(), chunk = i, error = %e, "failed to send chunk");
@@ -1997,6 +2156,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
             ReplyTransportOptions {
                 suppress_ping: ReplyPing::Allow,
                 suppress_embeds,
+                forum_post: None,
             },
         )
         .await
@@ -2021,6 +2181,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
         ReplyTransportOptions {
             suppress_ping: ReplyPing::Allow,
             suppress_embeds,
+            forum_post: None,
         },
     )
     .await;
@@ -2116,6 +2277,7 @@ pub(crate) mod tests {
             "send-file-caption"
         );
         assert_eq!(OutboundSurface::SendDm.as_str(), "send-dm");
+        assert_eq!(OutboundSurface::ForumPost.as_str(), "forum-post");
         assert_eq!(OutboundSurface::VoiceBeforeTts.as_str(), "voice-before-tts");
     }
 
@@ -3162,6 +3324,26 @@ pub(crate) mod tests {
                     )
                 } else if path.ends_with("/typing") {
                     ("204 No Content", String::new())
+                } else if request_line.starts_with("GET ") && path.ends_with("/channels/43") {
+                    (
+                        "200 OK",
+                        json!({"id": "43", "type": 16, "name": "forum", "available_tags": [
+                            {"id": "501", "name": "Bug", "moderated": false},
+                            {"id": "502", "name": "Idea", "moderated": false}
+                        ]})
+                        .to_string(),
+                    )
+                } else if path.ends_with("/channels/43/threads") && body.contains("answer-lost") {
+                    (
+                        "503 Service Unavailable",
+                        json!({ "message": "Service Unavailable", "code": 0 }).to_string(),
+                    )
+                } else if path.ends_with("/channels/43/threads") {
+                    (
+                        "201 Created",
+                        json!({"id": "8001", "guild_id": "7", "type": 11, "name": "post", "parent_id": "43"})
+                            .to_string(),
+                    )
                 } else if request_line.starts_with("GET ")
                     // 7001 is a source message whose id no posted reply
                     // shares (posted ids start at 9001).
@@ -3817,6 +3999,127 @@ pub(crate) mod tests {
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         );
         (ctx, requests, server, dir)
+    }
+
+    /// Opens a forum post in `channel` and returns the tool's answer.
+    async fn open_post(ctx: &MessagingCtx, channel: u64, content: &str, tags: &[&str]) -> Value {
+        crate::discord::messaging_wire::forum_post(
+            create_forum_post(
+                ctx,
+                ChannelId::new(channel),
+                ForumPostDraft {
+                    name: "Post title",
+                    content,
+                    tags: tags.to_vec(),
+                },
+            )
+            .await,
+        )
+    }
+
+    fn opened_posts(requests: &std::sync::Mutex<Vec<(String, String)>>) -> Vec<Value> {
+        requests
+            .lock()
+            .expect("request capture lock")
+            .iter()
+            .filter(|(path, _)| path.ends_with("/threads"))
+            .map(|(_, body)| multipart_payload(body))
+            .collect()
+    }
+
+    async fn forum_ctx() -> (
+        MessagingCtx,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let mut raw = auto_test_config();
+        raw.channels.push(ChannelConfig {
+            id: "43".into(),
+            ..Default::default()
+        });
+        auto_test_ctx_with(raw).await
+    }
+
+    #[tokio::test]
+    async fn a_forum_post_sends_its_title_text_and_tags_in_one_request() {
+        let (ctx, requests, server, _dir) = forum_ctx().await;
+        let response = open_post(&ctx, 43, "we utilize it", &["bug", "502"]).await;
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["thread_id"], "8001");
+        assert_eq!(response["message_ids"], json!([8001]));
+        assert!(response["auto_rewrites"].is_array(), "{response}");
+        let posts = opened_posts(&requests);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["name"], "Post title");
+        assert_eq!(posts[0]["message"]["content"], "we use it");
+        assert_eq!(posts[0]["applied_tags"], json!(["501", "502"]));
+        let state = ctx.state.read().await;
+        assert!(state.is_own_send(8001));
+        assert_eq!(state.thread_parents.get(&8001), Some(&Some(43)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_forum_post_that_cannot_go_out_whole_posts_nothing() {
+        let (ctx, requests, server, _dir) = forum_ctx().await;
+        let long = format!("straightforward {}", "word ".repeat(600));
+        let no_tags: &[&str] = &[];
+        for (channel, content, tags, expected) in [
+            (42, "text", no_tags, "is not a forum"),
+            (43, "text", &["nope"][..], "its tags: Bug, Idea"),
+            // Too long comes before the hold: no_rly could never send it.
+            (43, long.as_str(), no_tags, "one Discord message"),
+            (43, r"first\nsecond", no_tags, "backticks"),
+            (44, "text", no_tags, "not a permitted outbound target"),
+        ] {
+            ctx.state.write().await.record_thread_parent(44, None);
+            let response = open_post(&ctx, channel, content, tags).await;
+            let error = response["error"].as_str().unwrap_or_default();
+            assert!(error.contains(expected), "{response}");
+            assert!(response.get("held").is_none(), "{response}");
+            assert!(response.get("delivery_ambiguous").is_none(), "{response}");
+        }
+        assert!(opened_posts(&requests).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_held_forum_post_keeps_its_title_and_tags() {
+        for rephrased in [None, Some("it is simple")] {
+            let (ctx, requests, server, _dir) = forum_ctx().await;
+            let held = open_post(&ctx, 43, "a straightforward post", &["Idea"]).await;
+            let handle = HoldHandle::new(held["held"]["handle"].as_str().expect("held"));
+            assert!(opened_posts(&requests).is_empty());
+            match rephrased {
+                None => {
+                    release_held(&ctx, &handle).await.expect("released");
+                }
+                Some(text) => {
+                    rephrase_held(&ctx, &handle, text).await.expect("rephrased");
+                }
+            }
+            let posts = opened_posts(&requests);
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["name"], "Post title");
+            assert_eq!(posts[0]["applied_tags"], json!(["502"]));
+            assert_eq!(
+                posts[0]["message"]["content"],
+                rephrased.unwrap_or("a straightforward post")
+            );
+            assert!(posted_contents(&requests).is_empty());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forum_post_whose_answer_is_lost_says_so_and_is_sent_once() {
+        let (ctx, requests, server, _dir) = forum_ctx().await;
+        let response = open_post(&ctx, 43, "answer-lost", &[]).await;
+        assert_eq!(response["delivery_ambiguous"], true, "{response}");
+        assert!(response.get("thread_id").is_none(), "{response}");
+        assert_eq!(opened_posts(&requests).len(), 1);
+        server.abort();
     }
 
     #[tokio::test]
@@ -5413,9 +5716,9 @@ pub(crate) mod tests {
     async fn send_file_caption_hooks_gate_transport_and_honor_overrides() {
         let halt = HookName::parse("surface-halt").unwrap();
         for (caption, overrides, delivered, expected_surfaces) in [
-            (None, &[][..], true, &[][..]),
-            (Some(""), std::slice::from_ref(&halt), true, &[][..]),
-            (Some("caption"), &[][..], false, &["send-file-caption"][..]),
+            (None, no_tags, true, no_tags),
+            (Some(""), std::slice::from_ref(&halt), true, no_tags),
+            (Some("caption"), no_tags, false, &["send-file-caption"][..]),
         ] {
             let (http, requests, server) = fake_discord_http().await;
             let (ctx, _dir, file) = send_file_fixture(http, b"attachment body");

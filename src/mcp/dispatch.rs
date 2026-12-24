@@ -1147,6 +1147,28 @@ mod tests {
                 })
             );
         }
+        for (extra, expected) in [
+            (json!({"content":7}), "content must be a string"),
+            (
+                json!({"content":"text","applied_tags":"bug"}),
+                "applied_tags must be an array",
+            ),
+            (
+                json!({"applied_tags":["bug"]}),
+                "applied_tags needs content",
+            ),
+            (
+                json!({"content":"text","message_id":"9001"}),
+                "combined with message_id",
+            ),
+        ] {
+            let mut args = json!({"channel_id":"42","name":"post"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let error = call_tool(&server, "create_thread", args).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
         for args in [
             json!({"channel_id":42}),
             json!({"channel_id":42,"name":7}),

@@ -39,6 +39,14 @@ pub(crate) enum ArgumentErrorKind {
     ZeroId(&'static str),
     #[error("{0} must be a boolean")]
     Boolean(&'static str),
+    #[error("content must be a string")]
+    ContentType,
+    #[error("applied_tags must be an array of tag names or tag IDs, as strings")]
+    ForumTags,
+    #[error("applied_tags needs content: only a forum post has tags")]
+    ForumTagsWithoutContent,
+    #[error("content opens a forum post, so it can't be combined with message_id")]
+    ForumPostFromMessage,
     #[error("no_rly_hooks must be an array of hook-name strings")]
     HookArray,
     #[error("no_rly_hooks must contain only strings")]

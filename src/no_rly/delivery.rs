@@ -41,6 +41,14 @@ pub enum DeliveryCause {
         /// One-based position of the first such part.
         part: usize,
     },
+    /// A forum post opens with one message, and this text doesn't make one.
+    #[error(
+        "a forum post opens with one Discord message, and this text makes {parts}, so nothing was posted: shorten it, and add the rest as replies in the post"
+    )]
+    ForumPostSize {
+        /// How many messages the text makes.
+        parts: usize,
+    },
     /// Discord rejected a chunk.
     #[error("failed to send chunk {index}: {source}")]
     ChunkSend {
@@ -83,6 +91,7 @@ impl DeliveryCause {
             | Self::Claim(_)
             | Self::Chunking(_)
             | Self::SentexEndsChunk { .. }
+            | Self::ForumPostSize { .. }
             | Self::SlackUnavailable
             | Self::Slack(_)
             | Self::SlackPartial(_) => false,

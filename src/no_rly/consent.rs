@@ -48,7 +48,7 @@ use crate::{
     slack::{SlackReplyHandle, SlackTs, runtime::SlackReplyReceipt},
 };
 use camino::Utf8Path;
-use serenity::model::id::{ChannelId, MessageId};
+use serenity::model::id::{ChannelId, ForumTagId, MessageId};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -76,6 +76,15 @@ pub struct ReplyRequest {
     /// The reply's first posted chunk, set once a partial send has posted one.
     /// A later attempt continues that reply instead of starting a new one.
     pub(crate) first_posted: Option<MessageId>,
+    /// Set when the text opens a forum post in `channel_id`.
+    pub(crate) forum_post: Option<ForumPost>,
+}
+
+/// The title and tags of a forum post. Its text is the request's `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForumPost {
+    pub(crate) name: String,
+    pub(crate) applied_tags: Vec<ForumTagId>,
 }
 
 /// A held Slack reply: the sealed handle that names its thread, and the text.
@@ -139,6 +148,7 @@ impl HeldReply {
                 pending_diary_records: diary,
                 fence_context: None,
                 first_posted: request.first_posted,
+                forum_post: request.forum_post.clone(),
             }),
             Self::Slack(request) => Self::Slack(SlackReplyRequest {
                 handle: request.handle.clone(),
@@ -956,6 +966,7 @@ mod tests {
             pending_diary_records: Vec::new(),
             fence_context: None,
             first_posted: None,
+            forum_post: None,
             reply_to_message_id: Some(MessageId::new(7)),
             suppress_ping: true,
             suppress_embeds: true,
