@@ -877,7 +877,7 @@ async fn test_client_notification_no_response() {
 }
 
 #[tokio::test]
-async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
+async fn teams_reply_tool_refuses_routing_fields_and_forwards_only_handle_and_speech() {
     let (_dir, state_dir) = temp_state_dir();
     let authority = Arc::new(CapturingTeamsReply::default());
     let server = make_server(&state_dir)
@@ -886,22 +886,37 @@ async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
             dione::teams::mcp_tools(Some(authority.clone())).expect("valid Teams definition"),
         )
         .expect("disjoint module tools");
-    let response = test_helpers::dispatch_request(
-        &server,
+    let request = |arguments| {
         json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {
-                "name": "teams_reply",
-                "arguments": {
-                    "reply_handle": "teams-00000000-0000-4000-8000-000000000003",
-                    "content": "resident speech",
-                    "service_url": "https://caller-supplied.invalid",
-                    "conversation_id": "caller-supplied"
-                }
-            }
-        }),
+            "params": { "name": "teams_reply", "arguments": arguments }
+        })
+    };
+    let refused = test_helpers::dispatch_request(
+        &server,
+        request(json!({
+            "reply_handle": "teams-00000000-0000-4000-8000-000000000003",
+            "content": "resident speech",
+            "service_url": "https://caller-supplied.invalid",
+            "conversation_id": "caller-supplied"
+        })),
+    )
+    .await
+    .expect("dispatch Teams reply");
+    let message = refused["error"]["message"].as_str().unwrap();
+    for name in ["`service_url`", "`conversation_id`"] {
+        assert!(message.contains(name), "{message}");
+    }
+    assert!(authority.calls.lock().unwrap().is_empty());
+
+    let response = test_helpers::dispatch_request(
+        &server,
+        request(json!({
+            "reply_handle": "teams-00000000-0000-4000-8000-000000000003",
+            "content": "resident speech"
+        })),
     )
     .await
     .expect("dispatch Teams reply");
@@ -1775,6 +1790,16 @@ async fn test_get_version_returns_current_version() {
     let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["name"], "dione");
     assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "get_version", "arguments": { "verbose": true } }
+    });
+    let resp = test_helpers::dispatch_request(&server, req).await.unwrap();
+    let message = resp["error"]["message"].as_str().unwrap();
+    assert!(message.contains("takes no arguments"), "{message}");
 }
 
 #[tokio::test]
@@ -2478,10 +2503,10 @@ async fn test_reply_blocked_returns_parseable_held_handle() {
 }
 
 /// A stale client that still sends `no_rly: true` must not get a pre-emptive
-/// override: the flag is ignored, the judge runs, and blocked content bounces
-/// (fail-closed). The old resend-with-a-flag path is dead.
+/// override: the whole call is refused, so blocked content is neither sent nor
+/// held (fail-closed). The old resend-with-a-flag path is dead.
 #[tokio::test]
-async fn test_reply_no_rly_flag_is_ignored_and_still_bounces() {
+async fn test_reply_no_rly_flag_is_refused_and_nothing_is_sent_or_held() {
     let (_dir, state_dir) = temp_state_dir();
     let _cfg = load_config_fixture(&state_dir, BLOCKING_CONFIG).await;
     let server = make_server(&state_dir).await;
@@ -2500,17 +2525,76 @@ async fn test_reply_no_rly_flag_is_ignored_and_still_bounces() {
         }
     });
     let resp = test_helpers::dispatch_request(&server, req).await.unwrap();
-    assert_eq!(
-        resp["result"]["isError"],
-        json!(true),
-        "a leftover no_rly flag must not bypass the judge"
-    );
+    assert!(resp.get("result").is_none(), "{resp}");
+    let message = resp["error"]["message"].as_str().unwrap();
+    assert!(message.contains("unknown argument `no_rly`"), "{message}");
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 82,
+        "method": "tools/call",
+        "params": { "name": "no_rly_stats", "arguments": {} }
+    });
+    let resp = test_helpers::dispatch_request(&server, req).await.unwrap();
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
-    assert!(
-        parsed["held"]["handle"].as_str().is_some(),
-        "blocked content must still be held under a handle, not sent"
-    );
+    let stats: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(stats["pending"], 0, "a refused call must not hold anything");
+}
+
+#[tokio::test]
+async fn test_no_rly_with_content_is_refused_and_the_handle_stays_usable() {
+    let (_dir, state_dir) = temp_state_dir();
+    let _cfg = load_config_fixture(&state_dir, BLOCKING_CONFIG).await;
+    let server = make_server(&state_dir).await;
+    let request = |name: &str, arguments: serde_json::Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 83,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    };
+    let held = test_helpers::dispatch_request(
+        &server,
+        request(
+            "reply",
+            json!({ "channel_id": "42", "content": "a straightforward plan" }),
+        ),
+    )
+    .await
+    .unwrap();
+    let text = held["result"]["content"][0]["text"].as_str().unwrap();
+    let held: serde_json::Value = serde_json::from_str(text).unwrap();
+    let handle = held["held"]["handle"].as_str().unwrap();
+
+    let refused = test_helpers::dispatch_request(
+        &server,
+        request(
+            "no_rly",
+            json!({ "handle": handle, "content": "a better plan" }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(refused.get("result").is_none(), "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`content`"), "{message}");
+    assert!(message.contains("`handle`"), "{message}");
+
+    // A released or dead handle could not be rephrased: a blocked replacement
+    // chaining to a new hold shows the original is still live, without a send.
+    let rebounced = test_helpers::dispatch_request(
+        &server,
+        request(
+            "rephrase",
+            json!({ "handle": handle, "content": "still straightforward" }),
+        ),
+    )
+    .await
+    .unwrap();
+    let text = rebounced["result"]["content"][0]["text"].as_str().unwrap();
+    let rebounced: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert!(rebounced["held"]["handle"].is_string(), "{rebounced}");
 }
 
 /// A present-but-wrong-type stats filter is a caller error, not a silently

@@ -1070,27 +1070,27 @@ mod tests {
         )
         .await
         .unwrap();
+        // Only `create_thread` takes a name.
+        let arguments = |tool: &str, channel: &str| {
+            let mut arguments = json!({"channel_id":channel, "message_id":"9001"});
+            if tool == "create_thread" {
+                arguments["name"] = json!("thread");
+            }
+            arguments
+        };
         for name in [
             "pin_message",
             "unpin_message",
             "delete_message",
             "create_thread",
         ] {
-            let invalid = crate::mcp::dispatch::call_tool(
-                &server,
-                name,
-                json!({"channel_id":"bad", "message_id":"9001", "name":"thread"}),
-            )
-            .await
-            .unwrap_err();
+            let invalid = crate::mcp::dispatch::call_tool(&server, name, arguments(name, "bad"))
+                .await
+                .unwrap_err();
             assert_eq!(invalid, "invalid channel_id: not a valid u64");
-            let denied = crate::mcp::dispatch::call_tool(
-                &server,
-                name,
-                json!({"channel_id":"42", "message_id":"9001", "name":"thread"}),
-            )
-            .await
-            .unwrap();
+            let denied = crate::mcp::dispatch::call_tool(&server, name, arguments(name, "42"))
+                .await
+                .unwrap();
             assert_eq!(
                 denied,
                 json!({"content":[{"type":"text","text":"{\"error\":\"channel not in allowlist\"}"}],"isError":true})
@@ -1099,10 +1099,19 @@ mod tests {
         std::fs::write(path.join("config.toml"), "[[channels]]\nid = \"42\"\n").unwrap();
         assert!(crate::config::reload_config(&path).await.1.is_none());
         for name in ["pin_message", "unpin_message", "delete_message"] {
-            let result = crate::mcp::dispatch::call_tool(
+            // The peer's request list below shows the refused call sent nothing.
+            let refused = crate::mcp::dispatch::call_tool(
                 &server,
                 name,
                 json!({"channel_id":42,"message_id":"9001","extra":true}),
+            )
+            .await
+            .unwrap_err();
+            assert!(refused.contains("unknown argument `extra`"), "{refused}");
+            let result = crate::mcp::dispatch::call_tool(
+                &server,
+                name,
+                json!({"channel_id":42,"message_id":"9001"}),
             )
             .await
             .unwrap();
@@ -1112,10 +1121,18 @@ mod tests {
             );
         }
         for message in [json!({}), json!("9001")] {
-            let result = crate::mcp::dispatch::call_tool(
+            let refused = crate::mcp::dispatch::call_tool(
                 &server,
                 "create_thread",
                 json!({"channel_id":"42","message_id":message,"name":"","extra":true}),
+            )
+            .await
+            .unwrap_err();
+            assert!(refused.contains("unknown argument `extra`"), "{refused}");
+            let result = crate::mcp::dispatch::call_tool(
+                &server,
+                "create_thread",
+                json!({"channel_id":"42","message_id":message,"name":""}),
             )
             .await
             .unwrap();
