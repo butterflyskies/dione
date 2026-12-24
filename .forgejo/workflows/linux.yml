@@ -68,11 +68,48 @@ jobs:
           components: rustfmt
       - run: cargo fmt -- --check
 
+  # The jobs that compile Dione wait for this one, so they don't run on code that
+  # review may still change (#1181). A PR's own copy decides here, as for every
+  # job in this file, so this saves runner time and proves nothing: main's
+  # checker writes the status that counts. Until the approval is there,
+  # this job fails, and the waiting jobs fail in their first step. They must not
+  # be skipped: Forgejo's branch rule lets a skipped check pass, so an approved PR
+  # could merge with no test run.
+  # Nothing re-runs it after a review; docs/pr-ready.md says how.
+  review:
+    name: Six-lens approval
+    if: ${{ forgejo.event_name == 'pull_request' }}
+    # The in-cluster runner, which can reach the API, as in review-nudge.yml.
+    runs-on: [docker, docs-release]
+    timeout-minutes: 5
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require a six-lens approval of this commit
+        env:
+          FORGEJO_API_URL: ${{ forgejo.api_url }}
+          FORGEJO_REPOSITORY: ${{ forgejo.repository }}
+          FORGEJO_EVENT_PATH: ${{ forgejo.event_path }}
+          FORGEJO_TOKEN: ${{ forgejo.token }}
+        run: python3 -B .forgejo/scripts/review_gate.py
+
   lint:
     name: Clippy
+    needs: [review]
+    if: ${{ always() }}
     runs-on: docker
     timeout-minutes: 60
     steps:
+      - name: Require the six-lens approval
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          APPROVAL: ${{ needs.review.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ "$APPROVAL" != success ]; then
+            echo "::error::Not run: this commit has no six-lens approval yet. See the Six-lens approval job."
+            exit 1
+          fi
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -86,6 +123,8 @@ jobs:
 
   test:
     name: Tests
+    needs: [review]
+    if: ${{ always() }}
     runs-on: docker
     timeout-minutes: 120
     env:
@@ -95,6 +134,15 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
+      - name: Require the six-lens approval
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          APPROVAL: ${{ needs.review.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ "$APPROVAL" != success ]; then
+            echo "::error::Not run: this commit has no six-lens approval yet. See the Six-lens approval job."
+            exit 1
+          fi
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -144,9 +192,20 @@ jobs:
 
   package:
     name: Public package boundary
+    needs: [review]
+    if: ${{ always() }}
     runs-on: docker
     timeout-minutes: 60
     steps:
+      - name: Require the six-lens approval
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          APPROVAL: ${{ needs.review.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ "$APPROVAL" != success ]; then
+            echo "::error::Not run: this commit has no six-lens approval yet. See the Six-lens approval job."
+            exit 1
+          fi
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -164,9 +223,20 @@ jobs:
 
   msrv:
     name: Rust 1.98 minimum supported version
+    needs: [review]
+    if: ${{ always() }}
     runs-on: docker
     timeout-minutes: 120
     steps:
+      - name: Require the six-lens approval
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          APPROVAL: ${{ needs.review.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ "$APPROVAL" != success ]; then
+            echo "::error::Not run: this commit has no six-lens approval yet. See the Six-lens approval job."
+            exit 1
+          fi
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -177,9 +247,20 @@ jobs:
 
   build:
     name: Release binaries
+    needs: [review]
+    if: ${{ always() }}
     runs-on: docker
     timeout-minutes: 120
     steps:
+      - name: Require the six-lens approval
+        env:
+          EVENT_NAME: ${{ forgejo.event_name }}
+          APPROVAL: ${{ needs.review.result }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ] && [ "$APPROVAL" != success ]; then
+            echo "::error::Not run: this commit has no six-lens approval yet. See the Six-lens approval job."
+            exit 1
+          fi
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -274,7 +355,8 @@ jobs:
   # (#1038); a status a step posts would prove nothing.
   candidate:
     name: Candidate merge
-    if: ${{ forgejo.event_name == 'pull_request' }}
+    needs: [review]
+    if: ${{ needs.review.result == 'success' }}
     runs-on: docker
     timeout-minutes: 180
     env:
@@ -335,7 +417,7 @@ jobs:
   candidate-nudge:
     name: Re-check candidate merge
     needs: [candidate]
-    if: ${{ always() && forgejo.event_name == 'pull_request' && (forgejo.event.pull_request.base.ref == 'main' || forgejo.event.pull_request.base.ref == 'develop') }}
+    if: ${{ always() && needs.candidate.result != 'skipped' && (forgejo.event.pull_request.base.ref == 'main' || forgejo.event.pull_request.base.ref == 'develop') }}
     runs-on: [docker, docs-release]
     timeout-minutes: 5
     steps:

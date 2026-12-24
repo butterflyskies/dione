@@ -15,9 +15,10 @@ cannot run this gate.
    release hygiene, which applies that branch's version and changelog rule.
 4. Review that commit with the group's pinned design principles and review
    lenses linked below. Resolve actionable findings before opening the PR.
-5. Attach the commit ID and command result to the PR. Wait for CI at the same
-   head commit, then obtain independent review and
-   approval of the final commit.
+5. Attach the commit ID and command result to the PR. Obtain independent
+   review and approval of the final commit, then let the full CI run on that
+   commit. Reviewers don't wait for CI: see
+   [Review before the long CI jobs](#review-before-the-long-ci-jobs).
    A member of `lacuna-blinkers` performs the final merge.
    [Merging](../CODING_STANDARDS.md#merging) lists the PRs into `develop` that
    can merge without waiting for the repository owner. Every merge into `main`
@@ -69,6 +70,54 @@ Keep `block_on_outdated_branch` and stale-approval dismissal enabled. The
 `Dione integration / Candidate merge` status alone does not make it safe to
 turn off; see [Candidate merge status](#candidate-merge-status).
 Repository files cannot prove the server rule is enabled.
+
+## Review before the long CI jobs
+
+The jobs that compile Dione take over half an hour. On a PR into `main` or
+`develop` they run only once its newest commit has a six-lens approval (#1181),
+so no long run is spent on code that review still changes.
+
+- **At once:** release hygiene, formatting, the dependency audit, the OMP
+  extension tests and the scan for known identities. They don't compile Dione.
+- **After the approval:** Clippy, the tests, the package boundary, the minimum
+  Rust version, the release binaries and the candidate merge.
+
+The `Six-lens approval` job decides, by the same rules as the receipt status.
+Without the approval it fails, and each long job fails in its first step, before
+it compiles anything. That is expected on a PR nobody has approved yet, and it
+keeps the PR from merging until the long jobs have really run.
+
+**Starting the long jobs.** A review doesn't start them, and Forgejo 16.0.3 has
+no API call that re-runs a job. Once the receipt is there:
+
+| PR | What to do |
+| --- | --- |
+| From a branch in this repository | Someone with write access to Actions presses **Re-run** on the `Six-lens approval` job. The waiting jobs follow. Closing and reopening the PR starts a new run as well, also through the API. |
+| From a fork or through `refs/for/` | This workflow waits until someone chooses **Approve once** for the run. Do that once the receipt is there, and it starts everything. If it was done earlier, use **Re-run** as above. Don't choose **Approve always**: from then on, everything that author sends runs without asking. A push by a trusted person to such a PR also runs without asking. Don't close and reopen such a PR: when a trusted person does, Forgejo runs it without asking for the approval. |
+
+Approving the run and approving the PR are two different things. The first lets
+an outsider's code run on our runners, so look at the workflow and script
+changes first. This order doesn't replace that look.
+
+**What changes the answer:**
+
+- **A new commit** needs a new review, and its long jobs wait again. A re-run of
+  an older commit's run doesn't use the newer approval.
+- **Red CI after the approval:** the fix is a new commit, so it is reviewed
+  again. The reviewer can keep to what changed, but the receipt names the new
+  head. If a job failed for a reason outside the code, re-run that job; the
+  approval stands.
+- **A push to `main` or `develop`** has been reviewed, so every job runs.
+
+For the Tests lens, say what you read or ran yourself. There is no CI result to
+point to yet.
+
+This saves runner time and is not a merge gate. A PR runs its own copy of
+`linux.yml`, so it could drop the check. Before merging, the blinker still
+verifies the approval and the `Dione review / Six lenses` status, which main's
+checker writes. The long jobs
+fail and aren't skipped because Forgejo's branch rule lets a skipped check pass:
+an approved PR could then merge with no test run.
 
 ## Collect evidence without running the candidate
 
@@ -182,8 +231,8 @@ account merge authority.
 
 `Dione integration / Candidate merge` on a PR head means CI's `Candidate merge`
 job passed Clippy and the full Nextest suite on that head merged with its base
-branch's current tip. The job runs on every `pull_request` event into `main`
-or `develop`. It merges `origin/<base>` into the head without committing or
+branch's current tip. The job runs on `pull_request` events into `main` or
+`develop` once the PR's newest commit has its six-lens approval. It merges `origin/<base>` into the head without committing or
 pushing; a merge conflict fails it. The job is not a prerequisite of
 `Forgejo Linux CI / Required checks`.
 

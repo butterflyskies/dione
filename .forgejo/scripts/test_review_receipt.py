@@ -1741,7 +1741,6 @@ class CandidateTests(unittest.TestCase):
         tests = job_block(linux, "test")
         for required in (
             f"    name: {review_receipt.CANDIDATE_JOB}\n",
-            "    if: ${{ forgejo.event_name == 'pull_request' }}\n",
             "          persist-credentials: false\n",
             "          fetch-depth: 0\n",
             "          BASE_REF: ${{ forgejo.event.pull_request.base.ref }}\n",
@@ -1763,7 +1762,7 @@ class CandidateTests(unittest.TestCase):
         self.assertNotIn("candidate", job_block(linux, "required"))
         nudge = job_block(linux, "candidate-nudge")
         for required in ("    needs: [candidate]\n", "    runs-on: [docker, docs-release]\n", "    timeout-minutes: 5\n",
-                         "    if: ${{ always() && forgejo.event_name == 'pull_request' && (forgejo.event.pull_request.base.ref"
+                         "    if: ${{ always() && needs.candidate.result != 'skipped' && (forgejo.event.pull_request.base.ref"
                          " == 'main' || forgejo.event.pull_request.base.ref == 'develop') }}\n"):
             with self.subTest(required=required):
                 self.assertIn(required, nudge)
