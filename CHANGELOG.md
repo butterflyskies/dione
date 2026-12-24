@@ -568,7 +568,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   if you name it. If Discord can't look up a configured channel just then, the
   answer names it in `not_searched`: hits in it may be missing. Channels Dione
   knows to be in another server are not looked up and never named. A configured
-  channel that is gone or hidden from the bot is looked up at most once a minute.
+  channel that is gone or hidden from the bot is looked up at most once a minute,
+  so one the bot has just been let into can be missing for up to 60 seconds.
 - A forwarded message now arrives with its text and attachments, marked as
   forwarded (#337). Before, it arrived empty, because Dione never read the copy
   Discord sends with a forward. Live delivery, message reads, pins, search and
