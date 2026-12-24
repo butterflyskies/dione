@@ -169,6 +169,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `allow_pk_systems` and `allow_pk_members` take only full PluralKit UUIDs
   (#984). They promised that 5-character short IDs work too, which Dione has
   always refused.
+- `add_channel` refuses a channel ID given as a number above 2^53 - 1, which
+  includes real Discord IDs (#1094). A client can round a number that long,
+  which saved the entry for another channel.
 - Memory bells no longer reject a provider's whole answer because one memory is
   in a sub-scope of the provider's scope, such as `my-seat/persona` for
   `my-seat` (#332). The message lost all of that provider's bells and showed
@@ -466,8 +469,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   delivery. A refused reload keeps the last-known-good config. **Before you
   upgrade, fix these values:** a seat that has one, such as `max_tokens = 0`
   with the limiter disabled, will not start after the upgrade until it is
-  fixed. Last-known-good does not help there, because it holds the same value
-  (#1021).
+  fixed. Last-known-good does not help there, because it holds the same value.
+  `dione-send` stops too: it reads the settings before it builds the request,
+  so it refuses every send, `--dry-run` included (#1021).
 
 ## [0.92.2]
 
