@@ -192,6 +192,15 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   100 per channel or thread and leave the rest for later runs. A resumed run
   now asks again from the newest message it has until a page is empty, which
   costs at least one more request for each stream with new messages (#1016).
+- `[rate_limit]` values the limiter cannot run are refused when the config
+  loads, even with `enabled = false`: `max_tokens = 0`, and a `window_secs` or
+  `cooldown_secs` above 4611686018427387903. Before, they loaded, and with
+  the limiter enabled a message panicked it and stopped Discord or Slack
+  delivery. A refused reload keeps the last-known-good config. **Before you
+  upgrade, fix these values:** a seat that has one, such as `max_tokens = 0`
+  with the limiter disabled, will not start after the upgrade until it is
+  fixed. Last-known-good does not help there, because it holds the same value
+  (#1021).
 
 ## [0.92.2]
 
