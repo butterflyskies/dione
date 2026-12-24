@@ -362,11 +362,13 @@ impl SourceResolver {
         if resolved.message.webhook_id.is_some() {
             return None;
         }
+        // Short, because one recovery cycle shares its time among up to 64 messages.
         let timeout = Duration::from_millis(
             load_config(&self.state_dir)
                 .raw
                 .attention
-                .request_timeout_ms,
+                .request_timeout_ms
+                .min(1_000),
         );
         let member = self.http.get_member(guild, resolved.message.author.id);
         tokio::time::timeout(timeout, member).await.ok()?.ok()?.nick
