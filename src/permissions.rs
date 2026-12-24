@@ -243,7 +243,7 @@ fn permission_prompt(
 
 /// Sends a permission request DM to all configured admins.
 ///
-/// Creates Allow/Deny buttons on the message, or only Deny if [`Shown`] says
+/// Creates Allow/Deny buttons on the message, or only Deny if `Shown` says
 /// that Allow has to be given in the terminal. `PermissionButton` defines their
 /// `custom_id`, which names this process as well as the request.
 pub async fn send_permission_request(
