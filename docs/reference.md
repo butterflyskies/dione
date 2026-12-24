@@ -218,7 +218,13 @@ Each event keeps the session that was bound when it arrived. Events that arrive
 while nothing is bound stay in the inbox: no later binding delivers them.
 `event_queue_status` counts them as `unbound`. When the hook then binds a
 session, Dione logs a warning and tells the session how many there are. Read
-the messages with `fetch_messages`.
+Discord messages with `fetch_messages`.
+
+The number isn't only about the current start. Nothing clears it, so after a
+restart the next session is told about the same events again. If Dione's worker
+then stays away for more than 24 hours, its registration expires. Those events
+drop out of `unbound` without having been delivered, and only `queued` still
+counts them.
 
 ## Codex event consumers
 

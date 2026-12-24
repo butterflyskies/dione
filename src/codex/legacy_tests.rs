@@ -1157,7 +1157,7 @@ async fn the_start_hook_reports_events_that_arrived_before_it() {
     let context = &output["hookSpecificOutput"];
     assert_eq!(context["hookEventName"], "SessionStart");
     let text = context["additionalContext"].as_str().unwrap();
-    assert!(text.contains("1 Discord event"), "{text}");
+    assert!(text.contains("took in 1 event(s)"), "{text}");
     assert_eq!(session_start(&server, "thread-a").await, Ok(json!({})));
 
     queue.enqueue(message("2", "in time")).await.unwrap();

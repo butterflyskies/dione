@@ -130,7 +130,7 @@ fn session_start_output(found: FirstBinding) -> Result<Value, HarnessError> {
                 "hookSpecificOutput": {
                     "hookEventName": "SessionStart",
                     "additionalContext": format!(
-                        "Dione took in {unbound} Discord event(s) while no session was bound, and won't deliver them here. Read recent messages with fetch_messages."
+                        "Dione took in {unbound} event(s) while no session was bound, and won't deliver them here. Read recent Discord messages with fetch_messages."
                     )
                 }
             }))
