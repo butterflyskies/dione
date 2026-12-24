@@ -88,7 +88,9 @@ impl SearchScope {
                 .keys()
                 .filter_map(|&id| Snowflake::new(id).map(Snowflake::channel))
                 .filter(|&channel| {
-                    in_guild.contains(&channel) || !state.channel_hidden(channel, now)
+                    in_guild.contains(&channel)
+                        || !(state.in_another_server(channel, guild)
+                            || state.channel_hidden(channel, now))
                 })
                 .collect()
         } else {
@@ -405,6 +407,42 @@ mod tests {
             "{error}"
         );
         assert_eq!(requests.len(), 2);
+    }
+
+    /// 700 is configured and in server 8. Searching server 7 has nothing to do
+    /// with it, so it isn't looked up, and an outage can't put it in the answer.
+    #[tokio::test]
+    async fn a_channel_known_to_be_in_another_server_is_not_looked_up() {
+        for (configured, channels) in [(vec!["42", "700"], 1), (vec!["700"], 0)] {
+            let (discord, server) = fixture(vec![server_channels()]).await;
+            let config = LoadedConfig::from_raw(Config {
+                channels: configured
+                    .into_iter()
+                    .map(|id| ChannelConfig {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let ctx = messaging_ctx_with_http(config, discord.http);
+            ctx.state
+                .write()
+                .await
+                .record_server(GuildId::new(8), [ChannelId::new(700)]);
+
+            match SearchScope::resolve(&ctx, GuildId::new(7), &[]).await {
+                Ok(scope) => {
+                    assert_eq!(scope.query().len(), channels);
+                    assert!(scope.not_searched().is_empty());
+                }
+                Err(error) => {
+                    assert!(matches!(error, ScopeError::NoReadableChannel), "{error}");
+                    assert_eq!(channels, 0);
+                }
+            }
+            assert_eq!(server.await.unwrap(), [LIST]);
+        }
     }
 
     /// Only "gone" and "hidden" are remembered. After an outage at Discord, the

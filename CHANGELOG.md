@@ -566,7 +566,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   channels: name fewer. If you name more than 500, it is refused before Dione
   asks Discord anything. A thread Dione hasn't seen since it started is searched
   if you name it. If Discord can't look up a configured channel just then, the
-  answer names it in `not_searched`: hits in it may be missing. A configured
+  answer names it in `not_searched`: hits in it may be missing. Channels Dione
+  knows to be in another server are not looked up and never named. A configured
   channel that is gone or hidden from the bot is looked up at most once a minute.
 - A forwarded message now arrives with its text and attachments, marked as
   forwarded (#337). Before, it arrived empty, because Dione never read the copy
