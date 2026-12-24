@@ -1060,6 +1060,124 @@ async fn dispatch_binding(
     .await
 }
 
+fn open_queue(path: &Utf8Path) -> CodexEventQueue {
+    CodexEventQueue::load(
+        path,
+        crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+            crate::core::ProviderId::new("discord").unwrap(),
+            crate::core::ModuleSlotId::new("primary").unwrap(),
+        )),
+    )
+    .unwrap()
+}
+
+async fn session_start(
+    server: &crate::mcp::server::DioneServer,
+    session_id: &str,
+) -> Result<Value, String> {
+    crate::mcp::dispatch::call_tool(
+        server,
+        "bind_codex_session_start",
+        json!({ "session_id": session_id }),
+    )
+    .await
+    .map(tool_result)
+}
+
+/// #642: the hook never moves the binding away from another session.
+#[tokio::test]
+async fn the_start_hook_binds_only_when_no_other_session_is_bound() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let (server, binding_rx) = binding_server(&path, &queue).await;
+    let bound = || {
+        binding_rx
+            .borrow()
+            .as_ref()
+            .map(|endpoint| endpoint.as_str().to_owned())
+    };
+
+    // A Codex that doesn't fill in the placeholder sends it as it stands.
+    for not_an_id in ["", "${session_id}", " thread-a"] {
+        session_start(&server, not_an_id).await.unwrap_err();
+        assert_eq!(bound(), None, "{not_an_id:?}");
+    }
+
+    for _ in 0..2 {
+        assert_eq!(session_start(&server, "thread-a").await, Ok(json!({})));
+        assert_eq!(bound().as_deref(), Some("thread-a"));
+    }
+
+    let refused = session_start(&server, "thread-b").await.unwrap_err();
+    assert!(refused.contains("bind_codex_thread"), "{refused}");
+    assert_eq!(bound().as_deref(), Some("thread-a"));
+    assert_eq!(
+        queue.test_snapshot().await.endpoint,
+        Some(EndpointId::new("thread-a").unwrap())
+    );
+
+    dispatch_binding(&server, "thread-b").await.unwrap();
+    session_start(&server, "thread-a").await.unwrap_err();
+    assert_eq!(bound().as_deref(), Some("thread-b"));
+}
+
+#[tokio::test]
+async fn of_two_sessions_starting_together_one_is_bound_and_the_other_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let (server, binding_rx) = binding_server(&path, &queue).await;
+
+    let (a, b) = tokio::join!(
+        session_start(&server, "thread-a"),
+        session_start(&server, "thread-b"),
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    let winner = if a.is_ok() { "thread-a" } else { "thread-b" };
+    assert_eq!(
+        binding_rx.borrow().as_ref().map(EndpointId::as_str),
+        Some(winner)
+    );
+}
+
+/// An event that arrives before the hook stays behind, but not silently.
+#[tokio::test]
+async fn the_start_hook_reports_events_that_arrived_before_it() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let (server, _binding_rx) = binding_server(&path, &queue).await;
+    let resident = queue.register_live_consumer().await.unwrap();
+    queue.enqueue(message("1", "too early")).await.unwrap();
+    let status = queue.status().await;
+    assert_eq!((status.unbound, status.unassigned), (1, 0));
+
+    let output = session_start(&server, "thread-a").await.unwrap();
+    let context = &output["hookSpecificOutput"];
+    assert_eq!(context["hookEventName"], "SessionStart");
+    let text = context["additionalContext"].as_str().unwrap();
+    assert!(text.contains("took in 1 event(s)"), "{text}");
+    assert_eq!(session_start(&server, "thread-a").await, Ok(json!({})));
+
+    queue.enqueue(message("2", "in time")).await.unwrap();
+    let thread = CodexThreadId::parse("thread-a").unwrap();
+    let event = resident
+        .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.event["params"]["content"], "in time");
+    assert!(
+        resident
+            .next_event(&thread, Duration::ZERO, DEFAULT_LEASE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(queue.status().await.unbound, 1);
+}
+
 #[tokio::test]
 async fn dispatch_binding_publishes_retained_commit_on_failure() {
     for stage in [

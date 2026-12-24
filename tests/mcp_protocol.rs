@@ -380,6 +380,10 @@ async fn harness_contract_claude_queue_tools_reject_before_parsing() {
             "bind_codex_thread",
             "bind_codex_thread is only available in Codex mode",
         ),
+        (
+            "bind_codex_session_start",
+            "bind_codex_session_start is only available in Codex mode",
+        ),
         ("next_event", "next_event is only available in Codex mode"),
         ("ack_event", "ack_event is only available in Codex mode"),
         (
@@ -446,7 +450,7 @@ async fn harness_contract_codex_consumer_receives_and_acknowledges_event() {
             "event_queue_status",
             json!({}),
             json!({"queued": 1, "leased": 0, "next_event_id": 1,
-                "primary_consumer": null, "consumers": [], "unassigned": 1}),
+                "primary_consumer": null, "consumers": [], "unassigned": 1, "unbound": 0}),
         ),
         (
             "register_event_consumer",

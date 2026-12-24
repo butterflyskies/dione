@@ -146,8 +146,37 @@ codex mcp add dione \
   -- dione --mode codex
 ```
 
-After MCP startup, read the session's `CODEX_THREAD_ID` and call
-`bind_codex_thread` with it. Repeat the binding for every new, resumed, forked
+Let Codex bind each session when it starts, with a hook in
+`$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "dione",
+            "tool": "bind_codex_session_start",
+            "input": { "session_id": "${session_id}" },
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Trust the hook once in `/hooks`. Codex fills in the session ID and calls Dione
+over the connection the session already has. The hook binds only when nothing
+is bound, and never replaces another session. The [operator
+reference](docs/reference.md#binding-a-codex-session) says when you still have
+to bind by hand.
+
+Without the hook, read the session's `CODEX_THREAD_ID` after MCP startup and
+call `bind_codex_thread` with it. Repeat the binding for every new, resumed, forked
 or switched conversation; Dione never guesses among loaded threads.
 `--codex-thread-id`, or an inherited `CODEX_THREAD_ID`, gives an initial
 binding for standalone deployments, but startup does not require one.
@@ -321,7 +350,7 @@ and these tools: `add_allow_from`, `remove_allow_from`, `update_dm_policy`,
 | Diagnostics | `get_version`, `set_trace_level`, `set_stderr_level` |
 | Held messages | `no_rly`, `rephrase`, `no_rly_stats`, `no_rly_condense`, `no_rly_vacuum` |
 | Attention | `attention` |
-| Codex mode only | `bind_codex_thread`, `register_event_consumer`, `handoff_event_consumer`, `claim_event_consumer`, `next_event`, `ack_event`, `event_queue_status` |
+| Codex mode only | `bind_codex_thread`, `bind_codex_session_start`, `register_event_consumer`, `handoff_event_consumer`, `claim_event_consumer`, `next_event`, `ack_event`, `event_queue_status` |
 | Teams enabled only | `teams_reply` |
 
 The [channel audience guide](docs/channel-audience.md) explains bounded member

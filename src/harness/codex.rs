@@ -6,7 +6,7 @@ use crate::{
         consumer_ttl, lease_duration, timeout_response, wait_duration,
     },
     core::{MessageRef, delivery::Delivery},
-    durable::EndpointId,
+    durable::{EndpointId, FirstBinding},
     mcp::{
         harness_wire::HarnessProtocol,
         tool_registry::{ToolDefinition, ToolName, ToolSet, required_str},
@@ -112,7 +112,40 @@ impl HarnessProtocol for CodexAdapter {
         Box::pin(async move { Some(self.call_tool(CodexTool::from_name(name)?, args).await) })
     }
 }
+/// The `SessionStart` hook output for a binding. Codex fails a hook whose JSON
+/// has a field it doesn't know, so this can't be the shape `bind_codex_thread`
+/// answers with. An empty object means success with nothing to say.
+fn session_start_output(found: FirstBinding) -> Result<Value, HarnessError> {
+    match found {
+        FirstBinding::Taken => Err(HarnessError::source(ToolArgumentError(
+            "Dione is bound to another Codex session, so nothing changed. To move new messages to this session, call bind_codex_thread with its CODEX_THREAD_ID.".to_string(),
+        ))),
+        FirstBinding::Current | FirstBinding::Bound { unbound: 0 } => Ok(json!({})),
+        FirstBinding::Bound { unbound } => {
+            tracing::warn!(
+                unbound,
+                "events arrived before a Codex session was bound; they stay in the inbox and are not delivered"
+            );
+            Ok(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": format!(
+                        "Dione took in {unbound} event(s) while no session was bound, and won't deliver them here. Read recent Discord messages with fetch_messages."
+                    )
+                }
+            }))
+        }
+    }
+}
 impl CodexAdapter {
+    fn require_worker(&self) -> Result<(), HarnessError> {
+        if self.binding.receiver_count() == 0 {
+            return Err(HarnessError::source(ToolArgumentError(
+                "Codex live delivery worker is unavailable".to_string(),
+            )));
+        }
+        Ok(())
+    }
     async fn call_tool(&self, tool: CodexTool, args: &Value) -> Result<Value, HarnessError> {
         Ok(match tool {
             CodexTool::BindThread => {
@@ -123,12 +156,19 @@ impl CodexAdapter {
                     .bind_live_thread_and_publish(Some(thread_id.clone()), binding)
                     .await
                     .map_err(HarnessError::source)?;
-                if binding.receiver_count() == 0 {
-                    return Err(HarnessError::source(ToolArgumentError(
-                        "Codex live delivery worker is unavailable".to_string(),
-                    )));
-                }
+                self.require_worker()?;
                 json!({ "bound": true, "thread_id": thread_id })
+            }
+            CodexTool::BindSessionStart => {
+                let session = CodexThreadId::parse(parse_str(args, "session_id")?)
+                    .map_err(HarnessError::source)?;
+                let found = self
+                    .controller
+                    .bind_first_live_thread_and_publish(session, &self.binding)
+                    .await
+                    .map_err(HarnessError::source)?;
+                self.require_worker()?;
+                session_start_output(found)?
             }
             CodexTool::NextEvent => {
                 let queue = &self.queue;
@@ -244,6 +284,7 @@ impl CodexAdapter {
 #[derive(Clone, Copy)]
 pub(crate) enum CodexTool {
     BindThread,
+    BindSessionStart,
     Register,
     Handoff,
     Claim,
@@ -264,13 +305,14 @@ impl CodexTool {
             Self::Register | Self::Handoff | Self::NextEvent | Self::Ack | Self::QueueStatus => {
                 true
             }
-            Self::BindThread | Self::Claim => false,
+            Self::BindThread | Self::BindSessionStart | Self::Claim => false,
         }
     }
 }
 impl ToolSet for CodexTool {
     const ALL: &'static [Self] = &[
         Self::BindThread,
+        Self::BindSessionStart,
         Self::Register,
         Self::Handoff,
         Self::Claim,
@@ -281,6 +323,7 @@ impl ToolSet for CodexTool {
     fn name(self) -> ToolName {
         match self {
             Self::BindThread => const { ToolName::fixed("bind_codex_thread") },
+            Self::BindSessionStart => const { ToolName::fixed("bind_codex_session_start") },
             Self::Register => const { ToolName::fixed("register_event_consumer") },
             Self::Handoff => const { ToolName::fixed("handoff_event_consumer") },
             Self::Claim => const { ToolName::fixed("claim_event_consumer") },
@@ -293,6 +336,9 @@ impl ToolSet for CodexTool {
         match self {
             Self::BindThread => {
                 "Bind live inbound Discord delivery to this exact Codex thread. Call once at startup and after resuming, forking, or switching conversations. Future events move to the new binding; old backlog is not replayed."
+            }
+            Self::BindSessionStart => {
+                "For Codex's SessionStart hook, which fills in the session ID. Don't call it yourself; use bind_codex_thread. It binds only when no session is bound, and refuses when another one is."
             }
             Self::Register => {
                 "Register this Codex conversation as an event consumer. A consumer may become primary only when no live primary exists; use handoff_event_consumer to switch deliberately."
@@ -319,6 +365,13 @@ impl ToolSet for CodexTool {
                 "required": ["thread_id"],
                 "properties": {
                     "thread_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Exact current CODEX_THREAD_ID; Dione never guesses among loaded threads" }
+                }
+            }),
+            Self::BindSessionStart => json!({
+                "type": "object",
+                "required": ["session_id"],
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 1, "maxLength": 128, "description": "The hook's ${session_id}" }
                 }
             }),
             Self::Register => json!({

@@ -9,7 +9,9 @@ use crate::{
     delivery::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
-    durable::{self, DurableQueue, EndpointId, QueueErrorKind, QueueOptions, ResidentHandle},
+    durable::{
+        self, DurableQueue, EndpointId, FirstBinding, QueueErrorKind, QueueOptions, ResidentHandle,
+    },
     ingress_ledger::QueuedMessage,
 };
 use camino::Utf8Path;
@@ -383,6 +385,17 @@ impl CodexBindingController {
     ) -> Result<(), CodexQueueError> {
         self.inner
             .bind_and_publish(thread.map(endpoint).transpose()?, binding.clone())
+            .await
+            .map_err(Into::into)
+    }
+    /// Binds `thread` unless another thread is bound.
+    pub(crate) async fn bind_first_live_thread_and_publish(
+        &self,
+        thread: CodexThreadId,
+        binding: &watch::Sender<Option<EndpointId>>,
+    ) -> Result<FirstBinding, CodexQueueError> {
+        self.inner
+            .bind_first_and_publish(endpoint(thread)?, binding.clone())
             .await
             .map_err(Into::into)
     }
