@@ -119,7 +119,7 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   that Discord marks as edited: answer in the session's terminal.
 - A permission request always shows its whole text, in code blocks (#1147).
 - `send_file` refuses files that hold Dione's own secrets (#1155).
-- `react` refuses text that isn't an emoji, and a custom emoji whose name
+- `react` refuses an empty emoji, dots alone, and a custom emoji whose name
   Discord doesn't allow (#1156).
 - `set_trace_level` and `set_stderr_level` show only Dione's own log lines
   (#1157). A level alone means all of Dione. `RUST_LOG` and `--log-level` work
