@@ -28,6 +28,10 @@ pub(crate) enum ConvertedEvent {
 
 pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> MessageCreated {
     let sender_verified = event.author_kind != SourceAuthorKind::Unknown;
+    let thread_starter = event
+        .thread_parent_id
+        .zip(event.thread_starter_message_id)
+        .map(|(parent, id)| message_ref(module, parent, id));
     let reply = ReplyObservation::new(
         event
             .reply_to_message_id
@@ -54,6 +58,7 @@ pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> Message
             .map(|id| conversation_ref(module, id)),
         reply,
     )
+    .with_thread_starter(thread_starter)
     .with_bells(BellObservation::new(event.bells, event.bells_status))
     .with_forwarded(event.forwarded)
     .with_sender_verified(sender_verified)

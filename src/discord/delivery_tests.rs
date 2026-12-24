@@ -34,6 +34,7 @@ fn fixture() -> MessageEvent {
             .collect(),
         is_voice_message: true,
         thread_parent_id: Some(ChannelId::new(9)),
+        thread_starter_message_id: None,
         reply_to_message_id: Some(DiscordMessageId::new(19)),
         reply_to_user_id: Some(UserId::new(29)),
         reply_to_user: Some("original author".into()),

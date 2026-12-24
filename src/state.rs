@@ -91,6 +91,11 @@ pub struct SharedState {
     /// `None` means the channel was looked up and confirmed **not** to be a thread
     /// (negative cache), avoiding repeated HTTP calls.
     pub thread_parents: BTreeMap<u64, Option<u64>>,
+    /// Whether each thread was started from a message in its parent channel.
+    thread_starters: RecentMap<ChannelId, bool>,
+    /// Threads whose starter Discord couldn't say a moment ago. Saves requests
+    /// only, so that an outage doesn't hold up every message.
+    unanswered_starters: RecentMap<ChannelId, ()>,
     /// Cache of webhook ID → the Discord user ID of the bot that created it.
     /// It stores an observed fact, not a classification verdict, so provider
     /// semantics are re-derived at use time under current policy (P3 —
@@ -117,6 +122,7 @@ const DM_RECORD_FILE: &str = "dm-channels.json";
 const DM_RECORD_CAP: usize = 4096;
 
 const THREAD_CACHE_CAP: usize = 200;
+const UNANSWERED_STARTER_TTL: Duration = Duration::from_secs(60);
 const WEBHOOK_CACHE_CAP: usize = 200;
 const WEBHOOK_CREATOR_TTL: Duration = Duration::from_secs(300);
 /// Also how long a newly granted Manage Webhooks can take to work.
@@ -140,6 +146,11 @@ impl SharedState {
             non_bot_message_ids: BTreeSet::new(),
             user_names: BTreeMap::new(),
             thread_parents: BTreeMap::new(),
+            thread_starters: RecentMap::new(Some(THREAD_CACHE_CAP), None),
+            unanswered_starters: RecentMap::new(
+                Some(THREAD_CACHE_CAP),
+                Some(UNANSWERED_STARTER_TTL),
+            ),
             webhook_creators: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(WEBHOOK_CREATOR_TTL)),
             refused_webhooks: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(REFUSED_WEBHOOK_TTL)),
             warned_webhooks: RecentMap::new(Some(WARNED_WEBHOOKS_CAP), None),
@@ -244,6 +255,29 @@ impl SharedState {
                 break;
             };
             self.thread_parents.remove(&oldest);
+        }
+    }
+
+    /// Whether a thread was started from a message, or `None` when Discord has
+    /// to be asked. Just after a failed look-up it reads as not started from one.
+    pub(crate) fn thread_starter(&mut self, thread: ChannelId, now: Instant) -> Option<bool> {
+        if let Some(known) = self.thread_starters.get(&thread, now) {
+            return Some(*known);
+        }
+        self.unanswered_starters.get(&thread, now).map(|&()| false)
+    }
+
+    /// Records whether a thread was started from a message, or with `None`
+    /// that the look-up failed.
+    pub(crate) fn record_thread_starter(
+        &mut self,
+        thread: ChannelId,
+        from_message: Option<bool>,
+        now: Instant,
+    ) {
+        match from_message {
+            Some(known) => self.thread_starters.insert(thread, known, now),
+            None => self.unanswered_starters.insert(thread, (), now),
         }
     }
 
@@ -584,6 +618,19 @@ mod tests {
         assert_eq!(state.thread_parents.get(&7), Some(&Some(42)));
         assert_eq!(state.thread_parents.len(), THREAD_CACHE_CAP);
         assert!(!state.thread_parents.contains_key(&1_000));
+    }
+
+    #[test]
+    fn a_failed_starter_look_up_is_due_again_after_a_minute() {
+        let mut state = SharedState::new();
+        let (thread, now) = (ChannelId::new(7), Instant::now());
+        assert_eq!(state.thread_starter(thread, now), None);
+        state.record_thread_starter(thread, None, now);
+        assert_eq!(state.thread_starter(thread, now), Some(false));
+        let later = now + UNANSWERED_STARTER_TTL;
+        assert_eq!(state.thread_starter(thread, later), None);
+        state.record_thread_starter(thread, Some(true), later);
+        assert_eq!(state.thread_starter(thread, later), Some(true));
     }
 
     #[test]

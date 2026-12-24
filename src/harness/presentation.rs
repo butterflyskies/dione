@@ -159,6 +159,9 @@ fn message_projection(
     result.text("ts", message.occurred_at());
     result.flag("is_voice_message", message.is_voice());
     result.parent(message.thread_parent());
+    if let Some(starter) = message.thread_starter() {
+        result.text("thread_starter_message_id", starter.local());
+    }
     let reply = message.reply();
     if let Some(target) = reply.target() {
         result.text("reply_to_message_id", target.local());
@@ -688,6 +691,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -699,10 +703,11 @@ mod single_tests {
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert!(meta.get("thread_parent_id").is_none());
+        assert!(meta.get("thread_starter_message_id").is_none());
     }
 
     #[test]
-    fn test_message_includes_thread_parent_id() {
+    fn test_message_includes_thread_parent_and_starter() {
         let event = NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(100),
             message_id: MessageId::new(200),
@@ -715,6 +720,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(600)),
+            thread_starter_message_id: Some(MessageId::new(100)),
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -726,6 +732,7 @@ mod single_tests {
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
         assert_eq!(meta["thread_parent_id"], "600");
+        assert_eq!(meta["thread_starter_message_id"], "100");
     }
 
     // ── Reply-to-message-id tests ─────────────────────────────────────────────
@@ -744,6 +751,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: None,
             reply_to_user: None,
@@ -771,6 +779,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -798,6 +807,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: Some(UserId::new(888)),
             reply_to_user: Some("bob".into()),
@@ -827,6 +837,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -856,6 +867,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: None,
             reply_to_user: None,
@@ -886,6 +898,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -917,6 +930,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -944,6 +958,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(999)),
             reply_to_user_id: Some(UserId::new(888)),
             reply_to_user: Some("bob".into()),
@@ -1017,6 +1032,7 @@ mod single_tests {
             ],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -1063,6 +1079,7 @@ mod single_tests {
                     .collect(),
                 is_voice_message: false,
                 thread_parent_id: None,
+                thread_starter_message_id: None,
                 reply_to_message_id: None,
                 reply_to_user_id: None,
                 reply_to_user: None,
@@ -1110,6 +1127,7 @@ mod single_tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,

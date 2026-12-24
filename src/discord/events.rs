@@ -82,6 +82,9 @@ pub struct MessageEvent {
     pub is_voice_message: bool,
     /// If the message was sent in a thread, the parent channel ID.
     pub thread_parent_id: Option<ChannelId>,
+    /// If the thread was started from a message, that message's ID. The message
+    /// is in the parent channel.
+    pub thread_starter_message_id: Option<MessageId>,
     /// If the message is a reply, the ID of the message being replied to.
     pub reply_to_message_id: Option<MessageId>,
     /// If the message is a reply, the author ID of the replied-to message.
@@ -405,6 +408,7 @@ impl EventHandler for Handler {
                         &self.ingress_ledger,
                         MessageTargeting::DirectMessage,
                         user,
+                        None,
                         reply_parent.redacts_preview(),
                     );
                     emit(&self.tx, event, "dm").await;
@@ -467,6 +471,14 @@ impl EventHandler for Handler {
                     .await;
                     Some(action)
                 };
+                // Before admission, so that a deletion meanwhile stops the message.
+                let thread_starter_message_id = thread_starter(
+                    &ctx.http,
+                    &self.state,
+                    msg.channel_id,
+                    thread_parent_id.map(ChannelId::new),
+                )
+                .await;
                 let Some(plan) = admit_verified_create_after_wait(
                     prepared.admission,
                     &delivery_msg,
@@ -520,6 +532,7 @@ impl EventHandler for Handler {
                     &self.ingress_ledger,
                     plan.targeting,
                     user,
+                    thread_starter_message_id,
                     reply_parent.redacts_preview(),
                 );
                 emit(&self.tx, event, "verified guild").await;
@@ -584,6 +597,14 @@ impl EventHandler for Handler {
                         return;
                     }
                     let user = self.sender_name(&msg.author, &display_name(&msg)).await;
+                    // Before admission, so that a deletion meanwhile stops the message.
+                    let thread_starter_message_id = thread_starter(
+                        &ctx.http,
+                        &self.state,
+                        msg.channel_id,
+                        thread_parent_id.map(ChannelId::new),
+                    )
+                    .await;
                     let Some(admission) = admit_direct_message(
                         &self.ingress_ledger,
                         &msg,
@@ -598,6 +619,7 @@ impl EventHandler for Handler {
                         &self.ingress_ledger,
                         targeting,
                         user,
+                        thread_starter_message_id,
                         reply_parent.redacts_preview(),
                     );
                     emit(&self.tx, event, "guild").await;
@@ -1929,6 +1951,10 @@ fn reply_preview(content: &str) -> Option<String> {
 /// Builds a create notification from the ledger's admission snapshot: the
 /// coordinates, effective user, author class and thread parent all come from
 /// what the ledger admitted.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each caller resolves these facts at its own point in admission"
+)]
 fn build_message_event(
     admission: &LifecycleSnapshot,
     msg: &Message,
@@ -1936,6 +1962,7 @@ fn build_message_event(
     ingress_ledger: &crate::ingress_ledger::IngressLedger,
     targeting: MessageTargeting,
     user: String,
+    thread_starter_message_id: Option<MessageId>,
     redact_reply_preview: bool,
 ) -> NotificationEvent {
     let attachments = msg.attachments.iter().map(attachment_summary).collect();
@@ -1966,6 +1993,7 @@ fn build_message_event(
         attachments,
         is_voice_message,
         thread_parent_id: admission.thread_parent_id(),
+        thread_starter_message_id,
         reply_to_message_id,
         reply_to_user_id,
         reply_to_user,
@@ -2141,6 +2169,65 @@ pub(super) async fn lookup_thread_parent(
     }
 
     Ok(parent_id)
+}
+
+/// How long a message may wait to learn what its thread was started from.
+const THREAD_STARTER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The message in `parent` that `thread` was started from.
+///
+/// Such a thread has the message's own ID, but nothing in a thread's ID says
+/// whether it was started that way. So Discord is asked for the message, once
+/// for each thread, or again a minute after a failure. Only its ID is used:
+/// someone else wrote the text, and may be on the ignore list. Without an
+/// answer there is no starter to report.
+pub(crate) async fn thread_starter(
+    http: &serenity::http::Http,
+    state: &crate::state::State,
+    thread: ChannelId,
+    parent: Option<ChannelId>,
+) -> Option<MessageId> {
+    let parent = parent?;
+    let candidate = MessageId::new(thread.get());
+    let now = std::time::Instant::now();
+    let known = state.write().await.thread_starter(thread, now);
+    let started_from_message = match known {
+        Some(known) => known,
+        None => {
+            let request = http.get_message(parent, candidate);
+            let found = match tokio::time::timeout(THREAD_STARTER_WAIT, request).await {
+                // A thread started without a message leaves a notice in the parent.
+                Ok(Ok(message)) => Some(
+                    message.id == candidate
+                        && message.channel_id == parent
+                        && message.kind != MessageType::ThreadCreated,
+                ),
+                // Not there, a forum, or not ours to read.
+                Ok(Err(serenity::Error::Http(error)))
+                    if error.status_code().is_some_and(|status| {
+                        status.is_client_error() && status.as_u16() != 429
+                    }) =>
+                {
+                    Some(false)
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(%thread, %error, "couldn't look up a thread's starter message");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!(%thread, "looking up a thread's starter message took too long");
+                    None
+                }
+            };
+            let now = std::time::Instant::now();
+            state
+                .write()
+                .await
+                .record_thread_starter(thread, found, now);
+            found.unwrap_or(false)
+        }
+    };
+    started_from_message.then_some(candidate)
 }
 
 /// Returns the attributed reactor for a gateway reaction, or `None` when the
@@ -3520,6 +3607,74 @@ mod tests {
         assert!(preview.ends_with('…'));
     }
 
+    // ── thread_starter tests ──────────────────────────────────────────────────
+
+    /// Asks twice which message thread 70 in channel 20 was started from, with
+    /// Discord giving `status` and `body` for it. Returns both answers and the
+    /// paths requested.
+    async fn thread_starter_twice(
+        status: axum::http::StatusCode,
+        body: serde_json::Value,
+    ) -> ([Option<MessageId>; 2], Vec<String>) {
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = paths.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            recorded.lock().unwrap().push(uri.path().to_owned());
+            let body = body.clone();
+            async move { (status, axum::Json(body)) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = serenity::http::HttpBuilder::new("fake")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+        let state = crate::state::new_state();
+        let ask = || thread_starter(&http, &state, ChannelId::new(70), Some(scope()));
+        let answers = [ask().await, ask().await];
+        server.abort();
+        let paths = paths.lock().unwrap().clone();
+        (answers, paths)
+    }
+
+    fn starter_message(kind: u8) -> serde_json::Value {
+        let mut message = wire_message_body(70, wire_author(7, "alice"), "look at this");
+        message["channel_id"] = serde_json::json!(SCOPE.to_string());
+        message["type"] = serde_json::json!(kind);
+        message
+    }
+
+    /// #11: Discord is asked once whether a thread was started from a message.
+    #[tokio::test]
+    async fn a_thread_names_the_message_it_was_started_from() {
+        let unknown = serde_json::json!({"code": 10008, "message": "Unknown Message"});
+        let ok = axum::http::StatusCode::OK;
+        for (status, body, expected) in [
+            (ok, starter_message(0), Some(mid(70))),
+            // The notice Discord posts for a thread started without a message.
+            (ok, starter_message(18), None),
+            (axum::http::StatusCode::NOT_FOUND, unknown, None),
+        ] {
+            let (answers, paths) = thread_starter_twice(status, body).await;
+            assert_eq!(answers, [expected; 2], "{status}");
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            assert!(paths[0].ends_with("/channels/20/messages/70"), "{paths:?}");
+        }
+    }
+
+    /// An outage must not hold up every message in the thread.
+    #[tokio::test]
+    async fn a_failed_starter_look_up_is_not_repeated_at_once() {
+        let (answers, paths) = thread_starter_twice(
+            axum::http::StatusCode::BAD_GATEWAY,
+            serde_json::json!({"code": 0, "message": "bad gateway"}),
+        )
+        .await;
+        assert_eq!(answers, [None; 2]);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+    }
+
     // ── reply_context tests ───────────────────────────────────────────────────
 
     fn wire_author(id: u64, username: &str) -> serde_json::Value {
@@ -3568,6 +3723,7 @@ mod tests {
             ledger,
             targeting,
             resolve_user_identity(Some(&display_name(msg)), Some(&msg.author.name)),
+            None,
             redact_reply_preview,
         )
     }
@@ -3640,6 +3796,7 @@ mod tests {
             &ledger,
             MessageTargeting::DirectMessage,
             "alice".to_string(),
+            None,
             false,
         );
         emit(&tx, event, "test").await;
@@ -4547,6 +4704,7 @@ mod tests {
                 &ledger,
                 MessageTargeting::Ambient,
                 "proxy".into(),
+                None,
                 false,
             )
         };
@@ -4911,6 +5069,7 @@ mod tests {
                 Some(&display_name(&represented_message)),
                 Some(&represented_message.author.name),
             ),
+            None,
             false,
         ) else {
             panic!("verified builder must return a message");

@@ -123,6 +123,7 @@ pub(crate) struct MessageCreated {
     attachments: Vec<AttachmentSummary>,
     voice: bool,
     thread_parent: Option<ConversationRef>,
+    thread_starter: Option<MessageRef>,
     reply: ReplyObservation,
     bells: BellObservation,
     forwarded: Option<ForwardedContent>,
@@ -143,6 +144,7 @@ impl MessageCreated {
             attachments: Vec::new(),
             voice: false,
             thread_parent: None,
+            thread_starter: None,
             reply: ReplyObservation::default(),
             bells: BellObservation::default(),
             forwarded: None,
@@ -165,6 +167,10 @@ impl MessageCreated {
     ) -> Self {
         self.thread_parent = thread_parent;
         self.reply = reply;
+        self
+    }
+    pub(crate) fn with_thread_starter(mut self, starter: Option<MessageRef>) -> Self {
+        self.thread_starter = starter;
         self
     }
     pub(crate) fn with_bells(mut self, bells: BellObservation) -> Self {
@@ -206,6 +212,10 @@ impl MessageCreated {
     }
     pub(crate) fn thread_parent(&self) -> Option<&ConversationRef> {
         self.thread_parent.as_ref()
+    }
+    /// The message in the parent channel that the thread was started from.
+    pub(crate) fn thread_starter(&self) -> Option<&MessageRef> {
+        self.thread_starter.as_ref()
     }
     pub(crate) fn reply(&self) -> &ReplyObservation {
         &self.reply

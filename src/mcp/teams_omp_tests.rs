@@ -143,6 +143,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,

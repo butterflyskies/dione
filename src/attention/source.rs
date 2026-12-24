@@ -384,6 +384,13 @@ impl SourceResolver {
             .await?;
         let reply = resolved.reply();
         let nick = self.nickname(&resolved).await;
+        let thread_starter_message_id = crate::discord::events::thread_starter(
+            &self.http,
+            &self.state,
+            source.key.channel_id,
+            resolved.thread_parent,
+        )
+        .await;
         let message = resolved.message;
         let is_voice_message = crate::discord::events::is_voice(&message);
         let config = load_config(&self.state_dir);
@@ -422,6 +429,7 @@ impl SourceResolver {
                 .collect(),
             is_voice_message,
             thread_parent_id: resolved.thread_parent,
+            thread_starter_message_id,
             reply_to_message_id: reply
                 .filter(|key| key.channel_id == source.key.channel_id)
                 .map(|key| key.message_id),
