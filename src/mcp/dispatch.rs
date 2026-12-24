@@ -638,6 +638,14 @@ pub(crate) async fn call_tool(
     {
         fields.insert("live_delivery".to_owned(), live.status());
     }
+    if name == crate::harness::SESSION_START_TOOL
+        && let Some(notice) = server
+            .harness()
+            .live_delivery()
+            .and_then(|live| live.notice())
+    {
+        crate::harness::add_session_start_context(&mut result, &notice);
+    }
 
     Ok(tool_result(&result))
 }

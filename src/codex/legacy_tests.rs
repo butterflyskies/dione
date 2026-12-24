@@ -1028,13 +1028,21 @@ async fn binding_server(
     tokio::sync::watch::Receiver<Option<EndpointId>>,
 ) {
     let (binding_tx, binding_rx) = tokio::sync::watch::channel(None);
-    let server = crate::mcp::server::DioneServer::new(
+    let connection = crate::harness::HarnessConnection::codex(queue.clone(), binding_tx);
+    (server_for(path, connection).await, binding_rx)
+}
+
+async fn server_for(
+    path: &Utf8Path,
+    connection: crate::harness::HarnessConnection,
+) -> crate::mcp::server::DioneServer {
+    crate::mcp::server::DioneServer::new(
         crate::state::new_state(),
         Arc::new(Mutex::new(crate::queue::AccessQueue::load(path))),
         Arc::new(serenity::http::Http::new("fake")),
         path.to_owned(),
         crate::tracing_channel::TraceLevelController::noop(),
-        crate::harness::HarnessConnection::codex(queue.clone(), binding_tx),
+        connection,
         Arc::new(crate::no_rly::consent::ConsentGate::new(path)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
         crate::core::ModuleInstanceId::new(
@@ -1044,8 +1052,7 @@ async fn binding_server(
         None,
     )
     .await
-    .expect("Discord reply registration");
-    (server, binding_rx)
+    .expect("Discord reply registration")
 }
 
 async fn dispatch_binding(
@@ -1139,6 +1146,48 @@ async fn of_two_sessions_starting_together_one_is_bound_and_the_other_refused() 
         binding_rx.borrow().as_ref().map(EndpointId::as_str),
         Some(winner)
     );
+}
+
+/// Codex parses the hook's text as one JSON object, so the notice that delivery
+/// is down goes inside it, after what the hook already had to say.
+#[tokio::test]
+async fn the_start_hook_answer_stays_one_object_while_delivery_is_down() {
+    let dir = TempDir::new().unwrap();
+    let path = temp_path(&dir);
+    let queue = open_queue(&path);
+    let live = crate::harness::LiveDelivery::default();
+    let (binding_tx, _binding_rx) = tokio::sync::watch::channel(None);
+    let connection = crate::harness::HarnessConnection::codex(queue.clone(), binding_tx)
+        .with_live_delivery(live.clone());
+    let server = server_for(&path, connection).await;
+    let _resident = queue.register_live_consumer().await.unwrap();
+    queue.enqueue(message("1", "too early")).await.unwrap();
+    live.failed(&std::io::Error::other("disk full"));
+
+    for early_events in [true, false] {
+        let response = crate::mcp::server::test_helpers::dispatch_request(
+            &server,
+            json!({
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "bind_codex_session_start",
+                    "arguments": { "session_id": "thread-a" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let content = response["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{content:?}");
+        let output: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(output.as_object().unwrap().len(), 1);
+        let context = &output["hookSpecificOutput"];
+        assert_eq!(context["hookEventName"], "SessionStart");
+        let text = context["additionalContext"].as_str().unwrap();
+        assert!(text.contains("live delivery is down"), "{text}");
+        assert_eq!(text.contains("took in 1 event(s)"), early_events, "{text}");
+    }
 }
 
 /// An event that arrives before the hook stays behind, but not silently.

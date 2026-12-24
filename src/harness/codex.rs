@@ -112,6 +112,22 @@ impl HarnessProtocol for CodexAdapter {
         Box::pin(async move { Some(self.call_tool(CodexTool::from_name(name)?, args).await) })
     }
 }
+
+pub(crate) const SESSION_START_TOOL: &str = "bind_codex_session_start";
+
+/// Adds `text` for the session to a hook output. Codex reads the whole result
+/// as one JSON object, so nothing may follow it.
+pub(crate) fn add_session_start_context(output: &mut Value, text: &str) {
+    let known = output["hookSpecificOutput"]["additionalContext"].as_str();
+    let text = known.map_or_else(|| text.to_owned(), |known| format!("{known} {text}"));
+    *output = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": text
+        }
+    });
+}
+
 /// The `SessionStart` hook output for a binding. Codex fails a hook whose JSON
 /// has a field it doesn't know, so this can't be the shape `bind_codex_thread`
 /// answers with. An empty object means success with nothing to say.
@@ -126,14 +142,14 @@ fn session_start_output(found: FirstBinding) -> Result<Value, HarnessError> {
                 unbound,
                 "events arrived before a Codex session was bound; they stay in the inbox and are not delivered"
             );
-            Ok(json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "SessionStart",
-                    "additionalContext": format!(
-                        "Dione took in {unbound} event(s) while no session was bound, and won't deliver them here. Read recent Discord messages with fetch_messages."
-                    )
-                }
-            }))
+            let mut output = json!({});
+            add_session_start_context(
+                &mut output,
+                &format!(
+                    "Dione took in {unbound} event(s) while no session was bound, and won't deliver them here. Read recent Discord messages with fetch_messages."
+                ),
+            );
+            Ok(output)
         }
     }
 }
@@ -323,7 +339,7 @@ impl ToolSet for CodexTool {
     fn name(self) -> ToolName {
         match self {
             Self::BindThread => const { ToolName::fixed("bind_codex_thread") },
-            Self::BindSessionStart => const { ToolName::fixed("bind_codex_session_start") },
+            Self::BindSessionStart => const { ToolName::fixed(SESSION_START_TOOL) },
             Self::Register => const { ToolName::fixed("register_event_consumer") },
             Self::Handoff => const { ToolName::fixed("handoff_event_consumer") },
             Self::Claim => const { ToolName::fixed("claim_event_consumer") },

@@ -388,6 +388,17 @@ impl CodexBindingController {
             .await
             .map_err(Into::into)
     }
+    /// Binds the thread this process was started for, unless one was bound since.
+    pub(crate) async fn bind_startup_thread_and_publish(
+        &self,
+        thread: Option<CodexThreadId>,
+        binding: &watch::Sender<Option<EndpointId>>,
+    ) -> Result<(), CodexQueueError> {
+        self.inner
+            .bind_at_startup_and_publish(thread.map(endpoint).transpose()?, binding.clone())
+            .await
+            .map_err(Into::into)
+    }
     /// Binds `thread` unless another thread is bound.
     pub(crate) async fn bind_first_live_thread_and_publish(
         &self,
