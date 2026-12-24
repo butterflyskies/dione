@@ -457,6 +457,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   as ambiguous instead of as a plain refusal. A long reply whose later part
   may have posted says so too, and a held one can't be released again, so
   that part is not sent twice (#1076).
+- A held reply that has posted a part, and is then rephrased and held again,
+  still counts that part. If the next send may have posted, the handle can't be
+  used again, and the answer names every part known to be in the channel.
+  Before, the new handle stayed live, so another release could post the text a
+  second time.
 - A saved inbox that holds an event from a plugin Dione doesn't have now loads
   (#1080). One such entry used to make the whole file unreadable, Teams and
   Slack messages included. Dione delivers the event with generic wording and

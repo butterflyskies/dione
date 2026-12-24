@@ -741,14 +741,7 @@ impl ConsentGate {
                 let latency_ms = entry.latency(now).as_millis() as u64;
                 let new_handle = {
                     let mut queue = self.queue.lock().await;
-                    queue.settle(handle);
-                    queue.hold(
-                        as_written,
-                        new_reason.clone(),
-                        Some(handle.clone()),
-                        ttl,
-                        now,
-                    )
+                    queue.hold_again(handle, as_written, new_reason.clone(), ttl, now)
                 };
                 self.journal_rephrase(handle, &entry, replacement.written, latency_ms);
                 Ok(Rephrased::ReBounced(BounceTicket {
@@ -1745,6 +1738,103 @@ mod tests {
             Err(RejectedHandle::Unknown(_))
         ));
         assert_eq!(*deliver.0.lock().unwrap(), 2, "nothing more is sent");
+    }
+
+    /// Holds a reply, posts its first part, then rephrases it `holds` times,
+    /// each time into a text that is held again. Returns the last handle.
+    async fn half_posted_and_held_again(
+        gate: &ConsentGate,
+        deliver: &RefusedThenLost,
+        holds: usize,
+        now: Instant,
+    ) -> HoldHandle {
+        let text = "the first half the second half";
+        let mut handle = gate
+            .bounce(request(text), reason(), TTL, MAX_PENDING, now)
+            .await
+            .handle;
+        let first = gate.release(deliver, &handle, now).await;
+        assert!(
+            matches!(first, Err(RejectedHandle::SendFailed { .. })),
+            "{first:?}"
+        );
+        for _ in 0..holds {
+            let text = "a straightforward half";
+            let held = gate
+                .rephrase(deliver, Some(&judge()), &handle, text, TTL, now)
+                .await;
+            let Ok(Rephrased::ReBounced(ticket)) = held else {
+                panic!("expected ReBounced, got {held:?}");
+            };
+            handle = ticket.handle;
+        }
+        handle
+    }
+
+    #[test_case::test_case(1, false; "held once more, then released")]
+    #[test_case::test_case(1, true; "held once more, then rephrased")]
+    #[test_case::test_case(2, false; "held twice more, then released")]
+    #[tokio::test]
+    async fn a_doubtful_send_after_another_hold_kills_the_handle(holds: usize, rephrase: bool) {
+        let (_dir, gate) = gate();
+        let deliver = RefusedThenLost(StdMutex::new(0));
+        let now = Instant::now();
+        let handle = half_posted_and_held_again(&gate, &deliver, holds, now).await;
+
+        let next = if rephrase {
+            gate.rephrase(&deliver, None, &handle, "another half", TTL, now)
+                .await
+                .err()
+        } else {
+            gate.release(&deliver, &handle, now).await.err()
+        };
+        let Some(RejectedHandle::Unconfirmed { sent, .. }) = next else {
+            panic!("expected Unconfirmed, got {next:?}");
+        };
+        assert_eq!(sent.iter().collect::<Vec<_>>(), [MessageId::new(100)]);
+        assert!(matches!(
+            gate.release(&deliver, &handle, now).await,
+            Err(RejectedHandle::Unknown(_))
+        ));
+        assert_eq!(*deliver.0.lock().unwrap(), 2, "nothing more is sent");
+    }
+
+    #[tokio::test]
+    async fn a_release_after_another_hold_reports_the_parts_posted_before_it() {
+        let (_dir, gate) = gate();
+        let now = Instant::now();
+        let refused = RefusedThenLost(StdMutex::new(0));
+        let handle = half_posted_and_held_again(&gate, &refused, 1, now).await;
+
+        let released = gate
+            .release(&MockDeliver::ok(), &handle, now)
+            .await
+            .expect("the rest goes out");
+        assert_eq!(
+            released.delivered,
+            Delivered::Discord(vec![MessageId::new(100), MessageId::new(1001)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_half_posted_reply_held_again_still_expires() {
+        let (_dir, gate) = gate();
+        let deliver = RefusedThenLost(StdMutex::new(0));
+        let now = Instant::now();
+        let handle = half_posted_and_held_again(&gate, &deliver, 1, now).await;
+
+        assert!(matches!(
+            gate.release(&deliver, &handle, now + TTL).await,
+            Err(RejectedHandle::Expired { .. })
+        ));
+        assert_eq!(*deliver.0.lock().unwrap(), 1, "nothing more is sent");
+        assert_eq!(gate.pending().await, 0);
+        let outcomes: Vec<_> = journal_bounces(&gate)
+            .await
+            .into_iter()
+            .map(|bounce| bounce.outcome)
+            .collect();
+        assert_eq!(outcomes, [Outcome::Rephrased, Outcome::Expired]);
     }
 
     #[tokio::test]
