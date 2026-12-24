@@ -9,8 +9,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// How long calls already received get to finish once Dione is told to stop or
-/// its client closes stdin.
+/// How long calls already received get to finish once Dione is told to stop,
+/// counted from then, or once it sees that stdin ended, counted from when it
+/// sees that and not from when the client closed it.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Lines held while a call runs. Past this, stdin waits for the call. Once the
 /// call has run for [`BUSY_AFTER`], a transport that stops at the end of stdin
@@ -18,7 +19,9 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// A detaching one goes on waiting.
 const READ_AHEAD: usize = 64;
 /// How long a call has to have run, with the read ahead full, before requests
-/// are refused.
+/// are refused. Each call starts this clock again. So calls that each finish
+/// sooner leave the end of stdin unseen until the lines before it are taken in,
+/// and there is no limit counted from the client's close.
 const BUSY_AFTER: Duration = Duration::from_secs(5);
 /// Room past [`READ_AHEAD`] for notifications. They can't be refused, since
 /// nothing answers them, and a permission request is one. One more than this
@@ -248,6 +251,40 @@ mod tests {
         let ended = input.ended().unwrap();
         assert!(!ended.client_closed);
         assert!(ended.error.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quick_calls_behind_a_full_read_ahead_delay_seeing_the_end() {
+        let count = READ_AHEAD + 6;
+        let stdin: String = (0..count).map(|n| format!("{n}\n")).collect();
+        let mut input = StdioInput::new(stdin.as_bytes(), true, CancellationToken::new());
+        let each = BUSY_AFTER - Duration::from_millis(100);
+        let started = Instant::now();
+        let mut served = Vec::new();
+        let mut end_seen_during = None;
+        let mut cut_off = None;
+        while let Some(line) = input.next_line().await {
+            let call = tokio::time::sleep(each);
+            let done = input
+                .run(call, |line| async move { panic!("refused {line}") })
+                .await;
+            if input.ended().is_some() {
+                end_seen_during.get_or_insert_with(|| line.clone());
+            }
+            match done {
+                Some(()) => served.push(line),
+                None => cut_off = Some(line),
+            }
+        }
+        // Each finished call let one more line in, so the end was seen only
+        // once all of them were in.
+        assert_eq!(end_seen_during.as_deref(), Some("6"));
+        assert_eq!(served, ["0", "1", "2", "3", "4", "5", "6"]);
+        assert_eq!(cut_off.as_deref(), Some("7"));
+        let unstarted: Vec<String> = input.unstarted().collect();
+        let expected: Vec<String> = (8..count).map(|n| n.to_string()).collect();
+        assert_eq!(unstarted, expected);
+        assert!(started.elapsed() >= each * 6 + STOP_GRACE);
     }
 
     #[tokio::test(start_paused = true)]
