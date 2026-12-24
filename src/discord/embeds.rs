@@ -7,15 +7,29 @@ use serenity::model::channel::Embed;
 /// (link unfurls, media previews, poll results) from content it fetched itself.
 const SENDER_COMPOSED: &str = "rich";
 
+/// How PluralKit ends the author name of the embed that quotes the message a
+/// proxied reply answers. It finds its own embeds by this too.
+const PLURALKIT_REPLY: &str = "\u{2004}\u{21a9}\u{fe0f}";
+
+/// The quote is someone else's text, and they may be a person Dione ignores.
+fn quotes_a_reply(embed: &Embed) -> bool {
+    embed
+        .author
+        .as_ref()
+        .is_some_and(|author| author.name.ends_with(PLURALKIT_REPLY))
+}
+
 impl RichEmbeds {
     /// Builds the shown form of a message's embeds for every inbound path.
     ///
-    /// The filter is on embed type only, never on the message author.
+    /// The filter is on the embed, never on the message author.
     pub(crate) fn from_discord(embeds: &[Embed]) -> Self {
         Self::capped(
             embeds
                 .iter()
-                .filter(|embed| embed.kind.as_deref() == Some(SENDER_COMPOSED))
+                .filter(|embed| {
+                    embed.kind.as_deref() == Some(SENDER_COMPOSED) && !quotes_a_reply(embed)
+                })
                 .map(|embed| EmbedText {
                     title: embed.title.as_deref(),
                     description: embed.description.as_deref(),
@@ -66,6 +80,20 @@ mod tests {
         assert_eq!(titles(&shown), ["kept"]);
         assert!(!shown.is_truncated());
         assert!(RichEmbeds::from_discord(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_pluralkit_reply_quote_is_not_shown() {
+        let wire = embeds(json!([
+            {
+                "type": "rich",
+                "author": {"name": "Someone\u{2004}\u{21a9}\u{fe0f}"},
+                "description": "**[Reply to:](https://discord.com/channels/1/2/3)** their words",
+            },
+            {"type": "rich", "author": {"name": "Alertmanager"}, "title": "kept"},
+        ]));
+        assert_eq!(titles(&RichEmbeds::from_discord(&wire)), ["kept"]);
+        assert!(RichEmbeds::from_discord(&wire[..1]).is_empty());
     }
 
     /// TC-05: only title, description, fields, footer text and url survive.

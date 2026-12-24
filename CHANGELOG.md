@@ -18,7 +18,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   is shown, and v2 context reports `embeds` with explicit availability. Text
   past Discord's embed limits is cut and marked `embeds_truncated`. Link
   unfurls and other Discord-generated embed types, embed authors, providers
-  and media are not shown.
+  and media are not shown, and neither is PluralKit's quote of the message a
+  proxied reply answers, which can carry an ignored person's words.
 
 ### Changed
 

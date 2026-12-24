@@ -25,7 +25,7 @@ targeting, the attention provider, or the contradictionary.
 | Id | Requirement |
 |----|-------------|
 | R-01 | Every inbound Discord output path (live delivery single and batch, `fetch_messages`, `get_message`, `fetch_new_since`, `fetch_pins`, `search_messages`, v2 context) shows the text of each embed whose `type` is `rich`. |
-| R-02 | Embeds of any other type (`link`, `article`, `image`, `video`, `gifv`, `poll_result`, absent or unknown) are not shown. The filter is on embed type, never on message author. |
+| R-02 | Embeds of any other type (`link`, `article`, `image`, `video`, `gifv`, `poll_result`, absent or unknown) are not shown. The filter is on embed type, never on message author. One `rich` embed is left out too: PluralKit's quote of the message a proxied reply answers, recognized by the end of its author name. Dione can't tell who wrote the quoted text, and that person may be ignored. |
 | R-03 | Shown fields: `title`, `description`, each field's `name` and `value`, `footer.text`, `url`. Not shown: `author`, `provider`, `image`, `thumbnail`, `video`, `color`, `timestamp`. |
 | R-04 | One conversion function, `RichEmbeds::from_discord`, builds the shown form from serenity's `Embed` list, and every output path calls it. The type filter and field selection live in `src/discord/embeds.rs`; the caps live in the platform-independent `RichEmbeds::capped` in `src/core/events.rs`. |
 | R-05 | Size limits match Discord's documented embed limits and are enforced on read: at most 10 embeds, title 256 chars, description 4096, 25 fields, field name 256, field value 1024, footer 2048, url 2048, and 6000 chars total per message, counting `url` (Discord's own total does not). Text past a limit is cut on a char boundary and the result carries a truncated flag, written as `embeds_truncated: true` in v1, v2 and single live meta only when text was cut; batch delivery carries no marker. |
@@ -66,7 +66,7 @@ channel) → dione → construct context. Embed text is attacker-controlled.
 | E | Embed text containing a mention of the construct makes an ambient message look directed and triggers directed-only work. | M / M | R-06: mention classification keeps reading `mentions` and `content` only. A test with `<@self>` in an embed asserts ambient targeting. |
 | E | Embed text is sent to the third-party attention provider without the gate that holds attachments back. | L / M | R-06: refuse provider admission when shown embeds exist. |
 | D | A sender posts 10 maximal embeds per message to flood construct context. | M / L | R-05 caps match Discord's own, so one message costs at most 6000 chars; `truncated` marks any cut. |
-| I | Embed text leaks into channels or tools the reader could not otherwise see. | L / M | No new read path: embeds ride on messages already returned by the existing visibility and audience gates. |
+| I | Embed text leaks into channels or tools the reader could not otherwise see. | L / M | No new read path: embeds ride on messages already returned by the existing visibility and audience gates. R-02 leaves out PluralKit's reply quote, which would carry an ignored person's words. |
 | R | — | — | Not applicable: dione adds no actions here. |
 
 The `url` value is text only; dione never fetches it.
