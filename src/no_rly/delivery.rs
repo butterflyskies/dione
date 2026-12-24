@@ -19,6 +19,15 @@ pub enum DeliveryCause {
     /// Fence-preserving chunking could not fit the message.
     #[error(transparent)]
     Chunking(#[from] FenceChunkError),
+    /// Splitting the message would leave hand-written marker syntax at the end
+    /// of a part, where a reader takes it for one Dione attached.
+    #[error(
+        "part {part} of this message would end in a raw sentex locator; put the locator inside quoted or fenced content, or move it"
+    )]
+    SentexEndsChunk {
+        /// One-based position of the first such part.
+        part: usize,
+    },
     /// Discord rejected a chunk.
     #[error("failed to send chunk {index}: {source}")]
     ChunkSend {
@@ -58,6 +67,7 @@ impl DeliveryCause {
             }
             Self::OutboundDenied(_)
             | Self::Chunking(_)
+            | Self::SentexEndsChunk { .. }
             | Self::SlackUnavailable
             | Self::Slack(_)
             | Self::SlackPartial(_) => false,

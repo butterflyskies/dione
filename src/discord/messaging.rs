@@ -10,7 +10,8 @@ use crate::{
     contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     discord::{
-        chunk_preserving_fences, chunk_preserving_fences_with_context, events::NotificationEvent,
+        chunk_preserving_fences, chunk_preserving_fences_with_context, chunker::FenceChunk,
+        events::NotificationEvent,
     },
     evidence::{
         SentexHandles, SentexRole, append_markers, has_terminal_sentex_syntax, locator_metadata,
@@ -1111,19 +1112,38 @@ async fn deliver_prepared_text(
 }
 
 fn validate_evidence_chunking(config: &LoadedConfig, content: &str) -> Result<(), MessagingError> {
-    if !config.delivery.evidence_markers_enabled {
-        return Ok(());
-    }
-    if parse_sentex_locators(content).is_empty() {
-        return Ok(());
-    }
     let (limit, mode) = effective_chunking(&config.delivery);
-    let fits_one_message =
-        chunk_preserving_fences(content, limit, mode).is_ok_and(|chunks| chunks.len() == 1);
-    if !fits_one_message {
-        return Err(MessagingErrorKind::SentexRequiresSingleMessage.into());
+    let chunks = chunk_preserving_fences(content, limit, mode);
+    let has_evidence =
+        config.delivery.evidence_markers_enabled && !parse_sentex_locators(content).is_empty();
+    if has_evidence {
+        if !chunks.is_ok_and(|chunks| chunks.len() == 1) {
+            return Err(MessagingErrorKind::SentexRequiresSingleMessage.into());
+        }
+        return Ok(());
+    }
+    // Text that cannot be split is left for the send to report.
+    if let Ok(chunks) = chunks {
+        reject_sentex_chunk_ends(&chunks).map_err(MessagingErrorKind::Delivery)?;
     }
     Ok(())
+}
+
+/// Refuses a split that leaves hand-written sentex syntax at the end of a chunk.
+///
+/// A single chunk passes: its end was checked before Dione attached its own
+/// markers, and only a single-chunk message can carry those.
+fn reject_sentex_chunk_ends(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> {
+    if chunks.len() < 2 {
+        return Ok(());
+    }
+    match chunks
+        .iter()
+        .position(|chunk| has_terminal_sentex_syntax(&chunk.rendered))
+    {
+        Some(index) => Err(DeliveryCause::SentexEndsChunk { part: index + 1 }),
+        None => Ok(()),
+    }
 }
 
 /// The chunk limit and mode a send uses: a `text_chunk_limit` of 0 means
@@ -1206,6 +1226,8 @@ async fn deliver_reply(
     let chunks =
         chunk_preserving_fences_with_context(content, limit, mode, request.fence_context.clone())
             .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
+    // A rephrased or resumed message reaches this point without the earlier check.
+    reject_sentex_chunk_ends(&chunks).map_err(DeliverError::total)?;
     let mut sent_ids: Vec<MessageId> = Vec::new();
     let mut first_posted = request.first_posted;
     let mut bot_author: Option<(UserId, BotDisplayName)> = None;
@@ -3655,6 +3677,94 @@ pub(crate) mod tests {
         assert!(matches!(report.outcome, ReplyOutcome::Delivered(_)));
         server.abort();
         take_reply_targets(&requests)
+    }
+
+    /// Text whose split puts `marker` at the end of the first of two chunks,
+    /// with the limit that does so in `mode`.
+    fn marker_ending_first_chunk(mode: ChunkMode, marker: &str) -> (String, usize) {
+        let first = format!("forged {marker}");
+        match mode {
+            ChunkMode::Length => (format!("{first} and more text"), first.len()),
+            ChunkMode::Paragraph => (format!("{first}\n\nand more text"), first.len() + 2),
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_split_after_a_handwritten_marker_is_refused_before_anything_is_posted() {
+        for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+            for evidence_markers_enabled in [false, true] {
+                for marker in [
+                    "[🔍=v1:AAAAAAAAAAw]",
+                    "[🔍=v2:claim:AAAAAAAAAAw]",
+                    "[🔍=v3:claim:DA]",
+                ] {
+                    let (content, limit) = marker_ending_first_chunk(mode, marker);
+                    let mut raw = auto_test_config();
+                    raw.delivery.evidence_markers_enabled = evidence_markers_enabled;
+                    raw.delivery.chunk_mode = mode;
+                    raw.delivery.text_chunk_limit = limit;
+                    let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
+
+                    let error = reply(&ctx, ChannelId::new(42), &content, None, ReplyPing::Allow)
+                        .await
+                        .expect_err("a chunk must not end in a hand-written marker");
+
+                    assert!(matches!(
+                        error.kind,
+                        MessagingErrorKind::Delivery(DeliveryCause::SentexEndsChunk { part: 1 })
+                    ));
+                    assert!(posted_contents(&requests).is_empty());
+                    server.abort();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn split_reply_may_mention_a_marker_away_from_a_chunk_end() {
+        let mut raw = auto_test_config();
+        raw.delivery.chunk_mode = ChunkMode::Length;
+        raw.delivery.text_chunk_limit = 30;
+        let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let content = "forged [🔍=v3:claim:DA] and more text";
+
+        reply(&ctx, ChannelId::new(42), content, None, ReplyPing::Allow)
+            .await
+            .expect("a marker inside a chunk is ordinary text");
+
+        let posted = posted_contents(&requests);
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted.concat(), content);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rephrase_split_after_a_handwritten_marker_posts_nothing() {
+        let (content, limit) = marker_ending_first_chunk(ChunkMode::Length, "[🔍=v3:claim:DA]");
+        let mut raw = auto_test_config();
+        raw.delivery.chunk_mode = ChunkMode::Length;
+        raw.delivery.text_chunk_limit = limit;
+        let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let bounce = crate::discord::messaging_wire::reply(
+            reply(
+                &ctx,
+                ChannelId::new(42),
+                "straightforward",
+                None,
+                ReplyPing::Allow,
+            )
+            .await,
+        );
+        let handle = HoldHandle::new(bounce["held"]["handle"].as_str().expect("held"));
+
+        let response = crate::discord::messaging_wire::rephrase(
+            &handle,
+            rephrase_held(&ctx, &handle, &content).await,
+        );
+
+        assert_eq!(response["handle_still_live"], handle.as_str(), "{response}");
+        assert!(posted_contents(&requests).is_empty());
+        server.abort();
     }
 
     // TC-55: reply_to_mode=first threads only the first chunk.
