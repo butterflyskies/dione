@@ -1,13 +1,54 @@
-//! MCP projections of typed access requests and decisions.
+//! MCP projections of typed access requests and decisions, and of the policy
+//! the gate enforces.
 
 use super::dispatch::mutation_receipt;
 use crate::{
     access::{AccessApproval, AccessDenial, AccessError, AccessErrorKind},
-    config::ConfigDurability,
+    config::{ChannelPolicy, ConfigDurability, LoadedConfig},
     queue::AccessRequest,
     timestamp::Timestamp,
 };
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+/// Each channel's policy as the gate holds it, not as `config.toml` spells it
+/// (#450). There is one per channel, however many entries the file has for it,
+/// and IDs Dione couldn't read are left out. PluralKit IDs are only counted.
+pub(super) fn gate_policy(config: &LoadedConfig) -> Value {
+    let policies: BTreeMap<u64, &ChannelPolicy> = config
+        .channel_policies
+        .iter()
+        .map(|(id, policy)| (*id, policy))
+        .collect();
+    let channels: Vec<Value> = policies
+        .into_iter()
+        .map(|(id, policy)| {
+            let entries = config
+                .raw
+                .channels
+                .iter()
+                .filter(|entry| entry.id.parse::<u64>().ok() == Some(id))
+                .count();
+            json!({
+                "id": id.to_string(),
+                "config_entries": entries,
+                "require_mention": policy.require_mention,
+                "mention_exempt": user_ids(&policy.mention_exempt),
+                "identity_filter": policy.has_identity_filter(),
+                "allow_from": user_ids(&policy.allow_from),
+                "allow_pk_count": policy.allow_pk_systems.len() + policy.allow_pk_members.len(),
+                "delivery_delay_ms": policy.delivery_delay_ms,
+                "coordinate": policy.coordinate,
+            })
+        })
+        .collect();
+    json!({ "generation": config.generation(), "channels": channels })
+}
+
+fn user_ids(ids: &HashSet<u64>) -> Vec<String> {
+    let sorted: BTreeSet<u64> = ids.iter().copied().collect();
+    sorted.iter().map(u64::to_string).collect()
+}
 
 pub(super) fn requests(requests: Vec<(AccessRequest, Timestamp)>) -> Value {
     let requests: Vec<Value> = requests
@@ -82,6 +123,50 @@ mod tests {
         access: AccessCtx,
         queue: Arc<tokio::sync::Mutex<AccessQueue>>,
         state_dir: Utf8PathBuf,
+    }
+
+    #[test]
+    fn the_gate_policy_shows_what_is_enforced_and_not_the_file() {
+        let system = "11111111-1111-4111-8111-111111111111";
+        let raw: Config = toml::from_str(&format!(
+            "[delivery]\ndelivery_delay_ms = 250\n\
+             [[channels]]\nid = \"42\"\nrequire_mention = true\nallow_from = [\"9\"]\n\
+             [[channels]]\nid = \"7\"\nallow_from = [\"30\", \"200\", \"not an id\"]\n\
+             mention_exempt = [\"30\"]\nallow_pk_systems = [\"{system}\"]\ndelivery_delay_ms = 0\n\
+             [[channels]]\nid = \"8\"\nallow_from = [\"not an id\"]\ncoordinate = \"missing\"\n\
+             [[channels]]\nid = \"42\"\nrequire_mention = false\n",
+        ))
+        .unwrap();
+        let config = LoadedConfig::try_from_raw(raw).unwrap();
+
+        let shown = gate_policy(&config);
+        assert_eq!(
+            shown,
+            json!({
+                "generation": config.generation(),
+                "channels": [
+                    {
+                        "id": "7", "config_entries": 1, "require_mention": true,
+                        "mention_exempt": ["30"], "identity_filter": true,
+                        "allow_from": ["30", "200"], "allow_pk_count": 1,
+                        "delivery_delay_ms": 0, "coordinate": null,
+                    },
+                    {
+                        "id": "8", "config_entries": 1, "require_mention": true,
+                        "mention_exempt": [], "identity_filter": true,
+                        "allow_from": [], "allow_pk_count": 0,
+                        "delivery_delay_ms": 250, "coordinate": null,
+                    },
+                    {
+                        "id": "42", "config_entries": 2, "require_mention": false,
+                        "mention_exempt": [], "identity_filter": false,
+                        "allow_from": [], "allow_pk_count": 0,
+                        "delivery_delay_ms": 250, "coordinate": null,
+                    },
+                ],
+            })
+        );
+        assert!(!shown.to_string().contains(system));
     }
 
     fn access_fixture(config: &str) -> (TempDir, AccessFixture) {

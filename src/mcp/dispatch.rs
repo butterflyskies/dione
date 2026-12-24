@@ -335,6 +335,7 @@ pub(crate) async fn call_tool(
                 result
             }
             "get_access_config" => ConfigStore::get_access(server.state_dir()),
+            "get_gate_policy" => access_wire::gate_policy(&config),
             "attention" => {
                 let command: crate::attention::control::AttentionCommand =
                     serde_json::from_value(args.clone())

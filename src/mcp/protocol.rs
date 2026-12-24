@@ -224,6 +224,10 @@ pub(crate) fn builtin_definitions(
                 "type": "object",
                 "properties": {}
             })),
+            ToolDefinition::new(const { ToolName::fixed("get_gate_policy") }, "Get each configured Discord channel's policy as the gate in this running process enforces it, and the config generation. list_config_channels shows the entries in the config instead. config_entries above 1: only the last entry is enforced. identity_filter true with an empty allow_from and allow_pk_count 0: nobody is admitted", json!({
+                "type": "object",
+                "properties": {}
+            })),
             ToolDefinition::new(const { ToolName::fixed("add_channel") }, "Admin only. Add a channel to dione's config. Only execute when requested by a user in the admins list.", json!({
                 "type": "object",
                 "required": ["id"],
