@@ -1893,14 +1893,17 @@ async fn test_permission_request_ignores_missing_ids_but_relays_valid_id() {
         .1;
     let message: serde_json::Value = serde_json::from_str(message_body).unwrap();
     assert!(message["content"].as_str().unwrap().contains("perm-123"));
-    assert_eq!(
-        message["components"][0]["components"][0]["custom_id"],
-        "perm:allow:perm-123"
-    );
-    assert_eq!(
-        message["components"][0]["components"][1]["custom_id"],
-        "perm:deny:perm-123"
-    );
+    let button = |index: usize| {
+        message["components"][0]["components"][index]["custom_id"]
+            .as_str()
+            .unwrap()
+    };
+    let relay_id = button(0)
+        .strip_prefix("perm:allow:")
+        .and_then(|rest| rest.strip_suffix(":perm-123"))
+        .expect("the button names the relay and the request");
+    assert!(!relay_id.is_empty());
+    assert_eq!(button(1), format!("perm:deny:{relay_id}:perm-123"));
 }
 
 #[tokio::test]
