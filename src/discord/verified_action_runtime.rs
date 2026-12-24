@@ -129,7 +129,7 @@ pub(crate) async fn resolve(
     trusted: &TrustedWebhookCreators,
     pluralkit: &PkResolver,
     binding: EventBinding,
-) -> Option<VerifiedAppAction> {
+) -> VerifiedAppAction {
     let (channel_id, webhook_id) = (binding.channel_id(), binding.webhook_id());
     let Resolution { action, fault } = resolve_with(
         trusted,
@@ -146,8 +146,7 @@ pub(crate) async fn resolve(
 
 /// What the two lookups established, and what went wrong in them.
 struct Resolution {
-    /// `None` when the creator is unknown.
-    action: Option<VerifiedAppAction>,
+    action: VerifiedAppAction,
     fault: Option<WebhookFault>,
 }
 
@@ -162,8 +161,8 @@ async fn report(state: &State, channel_id: ChannelId, webhook_id: WebhookId, fau
     }
 }
 
-/// The verify-and-resolve path over injected sources. An unobserved creator,
-/// or one not observed within the deadline, is never verified (no action).
+/// The verify-and-resolve path over injected sources. A creator that isn't
+/// observed within the deadline leaves the message unverified.
 /// Generic webhooks resolve app-only without consulting `facts`; every
 /// PluralKit failure is unavailable, never app-only.
 async fn resolve_with(
@@ -179,7 +178,7 @@ async fn resolve_with(
         Ok(creator_user_id) => creator_user_id,
         Err(fault) => {
             return Resolution {
-                action: None,
+                action: VerifiedAppAction::unverified(binding),
                 fault: Some(fault),
             };
         }
@@ -207,10 +206,7 @@ async fn resolve_with(
             }
         },
     };
-    Resolution {
-        action: Some(action),
-        fault,
-    }
+    Resolution { action, fault }
 }
 
 #[cfg(test)]
@@ -229,14 +225,14 @@ pub(super) async fn resolve_test_update_with_sources(
     creator: impl Future<Output = Option<u64>>,
     facts: impl Future<Output = Result<VerifiedPkFacts, PkResolveError>>,
 ) -> Option<VerifiedAppAction> {
-    resolve_with(
+    let resolution = resolve_with(
         &TrustedWebhookCreators::default(),
         binding,
         async { creator.await.ok_or(WebhookFault::CreatorNotReported) },
         async move |_| facts.await,
     )
-    .await
-    .action
+    .await;
+    Some(resolution.action)
 }
 
 #[cfg(test)]
@@ -316,7 +312,6 @@ mod tests {
         })
         .await
         .action
-        .expect("observed creator verifies")
     }
 
     fn config_with_channel(channel: ChannelConfig) -> LoadedConfig {
@@ -331,6 +326,14 @@ mod tests {
         VerifiedActionGate::evaluate(action, |provenance| {
             crate::gate::channel_admits(policy, 7, Some(provenance))
         })
+    }
+
+    fn assert_unverified(action: VerifiedAppAction) {
+        assert!(matches!(
+            gate(action, &restricted(false)),
+            VerifiedGateVerdict::Allow(facts)
+                if facts.provenance() == &LifecycleProvenance::Unverified
+        ));
     }
 
     fn restricted(restricted: bool) -> LoadedConfig {
@@ -359,7 +362,7 @@ mod tests {
             .action
         };
 
-        let unrestricted = resolve_generic(10).await.expect("generic webhook verifies");
+        let unrestricted = resolve_generic(10).await;
         assert_eq!(unrestricted.provider(), TransportProvider::GenericWebhook);
         assert!(matches!(
             gate(unrestricted, &restricted(false)),
@@ -367,9 +370,7 @@ mod tests {
                 if facts.provenance() == &LifecycleProvenance::AppOnly { creator: UserId::new(999) }
         ));
 
-        let denied = resolve_generic(11)
-            .await
-            .expect("resolution ignores channel policy");
+        let denied = resolve_generic(11).await;
         assert!(matches!(
             gate(denied, &restricted(true)),
             VerifiedGateVerdict::Deny
@@ -404,7 +405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unobserved_creator_is_never_verified() {
+    async fn an_unobserved_creator_leaves_the_message_unverified() {
         let resolution = resolve_with(
             &TrustedWebhookCreators::default(),
             binding(10),
@@ -412,8 +413,8 @@ mod tests {
             async |_| represented(42),
         )
         .await;
-        assert!(resolution.action.is_none());
         assert_eq!(resolution.fault, Some(WebhookFault::NoPermission));
+        assert_unverified(resolution.action);
     }
 
     #[tokio::test(start_paused = true)]
@@ -425,8 +426,8 @@ mod tests {
             async |_| represented(42),
         )
         .await;
-        assert!(resolution.action.is_none());
         assert_eq!(resolution.fault, Some(WebhookFault::CreatorLookupTimedOut));
+        assert_unverified(resolution.action);
     }
 
     #[tokio::test]
@@ -453,9 +454,8 @@ mod tests {
 
         let refused = resolve_pk(represented(42)).await;
         assert_eq!(refused.fault, None);
-        let action = refused.action.expect("observed creator verifies");
         assert!(matches!(
-            gate(action, &restricted(true)),
+            gate(refused.action, &restricted(true)),
             VerifiedGateVerdict::Deny
         ));
     }
@@ -516,7 +516,7 @@ mod tests {
                     binding(id),
                 )
                 .await;
-                assert!(action.is_none());
+                assert_unverified(action);
             }
         }
         .with_subscriber(subscriber)

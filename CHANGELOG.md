@@ -208,7 +208,15 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   Manage Webhooks. Dione also no longer looks up the webhook in channels it
   isn't configured for, nor for the answers to other bots' slash commands. It
   remembers a refused lookup for a minute, so a permission you grant can take
-  that long to work. The same messages are delivered as before.
+  that long to work.
+- **Breaking:** a webhook message whose creator Discord doesn't name now arrives,
+  marked as unverified, instead of being dropped (#639). That is only on channels
+  with no identity filter, and only while `access.ignore_from` is empty. The mark
+  is `sender_verified: false`, or `|unverified` in a batch. Nothing needs
+  migrating: the attention store saves these as `unknown`, which older versions
+  can read. An identity filter, or any entry in `ignore_from`, still drops them.
+  Rust callers of the library: `NotificationEvent::MessageEdit` has a new
+  `sender_verified` field.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A

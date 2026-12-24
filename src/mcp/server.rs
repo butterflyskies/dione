@@ -1899,6 +1899,7 @@ mod tests {
             message_id: MessageId::new(1),
             user: "u".into(),
             user_id: UserId::new(1),
+            sender_verified: true,
             new_content: "edited".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,

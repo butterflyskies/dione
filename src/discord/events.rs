@@ -8,8 +8,8 @@ use crate::{
             PresenceSink, SharedPresence,
         },
         verified_action::{
-            EventBinding, EventContext, LifecycleAdmissionFacts, LifecycleProvenance,
-            VerifiedActionGate, VerifiedAppAction, VerifiedGateVerdict,
+            EventBinding, EventContext, LifecycleAdmissionFacts, VerifiedActionGate,
+            VerifiedAppAction, VerifiedGateVerdict,
         },
         verified_action_runtime::{resolve, update_binding},
     },
@@ -144,6 +144,8 @@ pub enum NotificationEvent {
         message_id: MessageId,
         user: String,
         user_id: UserId,
+        /// False when the message came through a webhook whose creator is unknown.
+        sender_verified: bool,
         new_content: String,
         timestamp: Timestamp,
         /// If the edit was in a thread, the parent channel ID.
@@ -440,14 +442,16 @@ impl EventHandler for Handler {
                 }
                 let delivery_msg = msg.clone();
                 let resolution = async {
-                    resolve(
+                    let binding = EventBinding::from_message(&msg)?;
+                    let action = resolve(
                         &ctx.http,
                         &self.state,
                         &config.trusted_webhook_creators,
                         &self.pk_resolver,
-                        EventBinding::from_message(&msg)?,
+                        binding,
                     )
-                    .await
+                    .await;
+                    Some(action)
                 };
                 let Some(plan) = admit_verified_create_after_wait(
                     prepared.admission,
@@ -886,13 +890,17 @@ impl EventHandler for Handler {
             if !channel_configured(&config, channel_id, thread_parent_id) {
                 return;
             }
-            let resolution = resolve(
-                &ctx.http,
-                &self.state,
-                &config.trusted_webhook_creators,
-                &self.pk_resolver,
-                binding,
-            );
+            let resolution = async {
+                let action = resolve(
+                    &ctx.http,
+                    &self.state,
+                    &config.trusted_webhook_creators,
+                    &self.pk_resolver,
+                    binding,
+                )
+                .await;
+                Some(action)
+            };
             let Some(plan) = admit_verified_edit_after_wait(
                 prepared.admission,
                 &event,
@@ -983,6 +991,7 @@ impl EventHandler for Handler {
             message_id: admission.message_id(),
             user: sender_name,
             user_id: admission.effective_user_id(),
+            sender_verified: admission.author_kind() != SourceAuthorKind::Unknown,
             new_content,
             timestamp,
             thread_parent_id: admission.thread_parent_id(),
@@ -1460,7 +1469,7 @@ fn verified_admission(
                 if !admitted {
                     tracing::debug!(
                         gate_channel_id,
-                        sender_known = provenance != &LifecycleProvenance::Unavailable,
+                        sender_known = provenance.sender_known(),
                         "verified guild message dropped: the channel's identity filter"
                     );
                 }
@@ -4134,6 +4143,170 @@ mod tests {
             plan.is_none(),
             "an ignored principal's verified edit must be dropped (P1 bypass)"
         );
+    }
+
+    /// #639: when Discord doesn't say who made a webhook, its messages and edits
+    /// arrive marked as unverified. They are dropped where the sender matters.
+    #[tokio::test]
+    async fn a_webhook_of_an_unknown_creator_arrives_marked_as_unverified() {
+        use crate::discord::verified_action_runtime::{
+            resolve_test_create_with_sources, resolve_test_update_with_sources,
+        };
+        use crate::harness::presentation::{Presentation, project};
+
+        let open = || handler_policy_config(20, &[], false, &[]);
+        let message = verified_message(170, "before", Some(60));
+        let create = async |ledger: &crate::ingress_ledger::IngressLedger,
+                            creator: Option<u64>,
+                            config: Arc<LoadedConfig>| {
+            let action = resolve_test_create_with_sources(
+                message.clone(),
+                std::future::ready(creator),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
+                &message,
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                move || config,
+                |_, _| false,
+            )
+            .await
+        };
+        let new_ledger = crate::ingress_ledger::IngressLedger::new;
+        for (refusing, why) in [
+            (handler_policy_config(20, &[42], false, &[]), "a filter"),
+            (
+                Arc::new(ignore_channel_config(20, &[], &[901], false)),
+                "an ignore list",
+            ),
+            (
+                handler_policy_config(30, &[], false, &[]),
+                "an unconfigured channel",
+            ),
+        ] {
+            assert!(
+                create(&new_ledger(), None, refusing).await.is_none(),
+                "{why}"
+            );
+        }
+
+        let ledger = new_ledger();
+        let plan = create(&ledger, None, open()).await.expect("delivered");
+        let saved = serde_json::to_value(plan.admission.author_kind()).unwrap();
+        assert_eq!(
+            saved, "unknown",
+            "the store saves a value older versions know"
+        );
+        assert_eq!(plan.admission.attributable_user_id(), None);
+
+        let edit = async |ledger: &crate::ingress_ledger::IngressLedger,
+                          creator: Option<u64>,
+                          config: Arc<LoadedConfig>| {
+            let event = verified_update_event(170, 500, Some(60), Some(40));
+            let action = resolve_test_update_with_sources(
+                update_binding(&event, None, None)
+                    .expect("consistent raw update")
+                    .expect("raw update is sufficient"),
+                std::future::ready(creator),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
+                &event,
+                None,
+                None,
+                event.author.as_ref().expect("author"),
+                event.content.as_deref().expect("content"),
+                event.edited_timestamp.expect("edited timestamp"),
+                WebhookId::new(40),
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                move || config,
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        let verified = new_ledger();
+        assert!(create(&verified, Some(900), open()).await.is_some());
+        assert!(
+            !edit(&verified, None, open()).await,
+            "the create was verified"
+        );
+        assert!(
+            !edit(&ledger, Some(900), open()).await,
+            "the create was not"
+        );
+        let ignoring = Arc::new(ignore_channel_config(20, &[], &[901], false));
+        assert!(
+            !edit(&ledger, None, ignoring).await,
+            "someone is ignored now"
+        );
+        assert!(
+            edit(&ledger, None, open()).await,
+            "established the same way"
+        );
+
+        let shown = |delivery: &crate::core::delivery::Delivery| match project(delivery) {
+            Presentation::Channel(shown) => shown.into_parts(),
+            other => panic!("channel presentation, got {other:?}"),
+        };
+        let unverified = || {
+            build_message_event(
+                &plan.admission,
+                &message,
+                &plan.config,
+                &ledger,
+                MessageTargeting::Ambient,
+                "proxy".into(),
+                false,
+            )
+        };
+        let edited = |sender_verified| NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(20),
+            message_id: MessageId::new(170),
+            user: "proxy".into(),
+            user_id: UserId::new(500),
+            sender_verified,
+            new_content: "after".into(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        };
+        let delivery = crate::harness::test_support::delivery;
+        for event in [unverified(), edited(false)] {
+            let (_, meta) = shown(&delivery(event));
+            assert_eq!(meta["sender_verified"], serde_json::json!(false));
+        }
+        let (_, meta) = shown(&delivery(edited(true)));
+        assert!(!meta.contains_key("sender_verified"));
+
+        let batch = crate::discord::delivery::batch(
+            &crate::harness::test_support::module(),
+            unverified(),
+            vec![edited(false), edited(true)],
+            crate::core::delivery::PresentationContext::new(
+                None,
+                crate::core::delivery::EvidenceVisibility::Disabled,
+            ),
+        )
+        .unwrap();
+        let (content, _) = shown(&batch);
+        assert!(
+            content.contains("|proxy|L=1|unverified\nbefore\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains("|proxy|L=1|unverified\nafter\n"),
+            "{content}"
+        );
+        assert!(content.contains("|proxy|L=1\nafter\n"), "{content}");
     }
 
     /// #484: whoever made a generic webhook controls what it posts, so ignoring

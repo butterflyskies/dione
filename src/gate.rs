@@ -175,15 +175,16 @@ pub(crate) fn author_ignored(config: &LoadedConfig, author_id: u64) -> bool {
 
 /// The ignore list for a message whose transport was verified. It covers the
 /// sender and, for a generic webhook, whoever made the webhook: they control
-/// what it posts (#484). A sender that couldn't be resolved, as when PluralKit
-/// doesn't answer, may be anyone, so any entry on the list covers it (#639).
+/// what it posts (#484). An unknown sender, as when PluralKit doesn't answer or
+/// Discord doesn't say who made the webhook, may be anyone, so any entry on the
+/// list covers it (#639).
 pub(crate) fn sender_ignored(
     config: &LoadedConfig,
     actor: UserId,
     provenance: Option<&LifecycleProvenance>,
 ) -> bool {
     match provenance {
-        Some(LifecycleProvenance::Unavailable) => !config.ignored_ids.is_empty(),
+        Some(unknown) if !unknown.sender_known() => !config.ignored_ids.is_empty(),
         Some(LifecycleProvenance::AppOnly { creator }) if config.is_ignored(creator.get()) => true,
         _ => config.is_ignored(effective_user_id(provenance, actor).get()),
     }
@@ -533,7 +534,7 @@ pub(crate) fn channel_envelope(
 /// everyone. A direct author (`provenance` is `None`) must be in
 /// `allow_from`: provider-specific selectors cannot authorize a direct
 /// transport. A represented sender needs a listed user, system or member.
-/// App-only and unavailable senders are refused.
+/// App-only and unknown senders are refused.
 pub(crate) fn channel_admits(
     policy: &ChannelPolicy,
     actor_id: u64,
@@ -553,7 +554,11 @@ pub(crate) fn channel_admits(
                 || system_id.is_some_and(|id| policy.allow_pk_systems.contains(&id.to_string()))
                 || member_id.is_some_and(|id| policy.allow_pk_members.contains(&id.to_string()))
         }
-        Some(LifecycleProvenance::AppOnly { .. } | LifecycleProvenance::Unavailable) => false,
+        Some(
+            LifecycleProvenance::AppOnly { .. }
+            | LifecycleProvenance::Unavailable
+            | LifecycleProvenance::Unverified,
+        ) => false,
     }
 }
 
@@ -1258,6 +1263,7 @@ mod tests {
     #[test_case::test_case(300, Some(represented(500, None, None)), true; "represented user")]
     #[test_case::test_case(500, Some(represented(300, None, None)), false; "webhook of a represented user")]
     #[test_case::test_case(300, Some(LifecycleProvenance::Unavailable), true; "sender that could not be resolved")]
+    #[test_case::test_case(300, Some(LifecycleProvenance::Unverified), true; "webhook of an unknown creator")]
     fn ignore_list_covers_whoever_controls_the_message(
         actor: u64,
         provenance: Option<LifecycleProvenance>,
@@ -1280,6 +1286,7 @@ mod tests {
     #[test_case::test_case(100, Some(represented(300, None, None)), false; "represented sender is judged without the webhook author")]
     #[test_case::test_case(100, Some(app_only(100)), false; "app only")]
     #[test_case::test_case(100, Some(LifecycleProvenance::Unavailable), false; "unavailable")]
+    #[test_case::test_case(100, Some(LifecycleProvenance::Unverified), false; "unverified")]
     fn filtered_channel_admits_by_identity(
         actor: u64,
         provenance: Option<LifecycleProvenance>,
@@ -1294,6 +1301,7 @@ mod tests {
     #[test_case::test_case(None; "direct")]
     #[test_case::test_case(Some(app_only(100)); "app only")]
     #[test_case::test_case(Some(LifecycleProvenance::Unavailable); "unavailable")]
+    #[test_case::test_case(Some(LifecycleProvenance::Unverified); "unverified")]
     fn unfiltered_channel_admits_everyone(provenance: Option<LifecycleProvenance>) {
         assert!(channel_admits(
             &channel_policy(false),
