@@ -114,6 +114,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- The PronounDB lookup has limits (#616). An answer over 16 KiB is refused, at
+  most 1,024 users are remembered, and at most 8 requests are open at once.
+  Several messages from one person share one request. The deadline now includes
+  the wait for a free request. A failed lookup is tried again after a minute;
+  it used to hide the person's pronouns for the whole `cache_ttl_seconds`.
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
