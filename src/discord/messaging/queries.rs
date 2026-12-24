@@ -30,7 +30,9 @@ use serde::Serialize;
 use serenity::{
     http::{LightMethod, MessagePagination, Request, Route},
     model::{
-        channel::{Attachment, Message, MessageReference, MessageReferenceKind, MessageType},
+        channel::{
+            Attachment, Message, MessageReference, MessageReferenceKind, MessageType, ReactionType,
+        },
         id::{ApplicationId, ChannelId, GuildId, MessageId, UserId, WebhookId},
         user::User,
     },
@@ -137,6 +139,7 @@ pub struct MessageView {
 #[derive(Debug, Serialize)]
 pub struct ReactionCount {
     /// A Unicode emoji, or `<:name:id>` for a custom one, as `react` takes it.
+    /// The name is `deleted` if the emoji no longer exists.
     pub emoji: String,
     /// How many reacted with it, super reactions included.
     pub count: u64,
@@ -204,7 +207,16 @@ impl MessageView {
                 .reactions
                 .iter()
                 .map(|reaction| ReactionCount {
-                    emoji: reaction.reaction_type.to_string(),
+                    emoji: match &reaction.reaction_type {
+                        // Discord sends no name for a deleted emoji. The ID
+                        // tells it apart, and `get_reactions` needs some name.
+                        ReactionType::Custom {
+                            animated,
+                            id,
+                            name: None,
+                        } => format!("<{}:deleted:{id}>", if *animated { "a" } else { "" }),
+                        named => named.to_string(),
+                    },
                     count: reaction.count,
                     me: reaction.me || reaction.me_burst,
                 })
@@ -1567,6 +1579,9 @@ mod tests {
         raw["reactions"] = serde_json::json!([{
             "count": 2, "count_details": {"burst": 0, "normal": 2}, "me": true,
             "me_burst": false, "emoji": {"id": null, "name": "✅"}, "burst_colors": [],
+        }, {
+            "count": 1, "count_details": {"burst": 0, "normal": 1}, "me": false,
+            "me_burst": false, "emoji": {"id": "123", "name": null}, "burst_colors": [],
         }]);
         let message: Message = serde_json::from_value(raw).unwrap();
         let config = LoadedConfig::from_raw(Config::default());
@@ -1576,8 +1591,15 @@ mod tests {
 
         assert_eq!(
             shown["messages"][0]["reactions"],
-            serde_json::json!([{"emoji": "✅", "count": 2, "me": true}])
+            serde_json::json!([
+                {"emoji": "✅", "count": 2, "me": true},
+                {"emoji": "<:deleted:123>", "count": 1, "me": false},
+            ])
         );
+        for reaction in shown["messages"][0]["reactions"].as_array().unwrap() {
+            let emoji = reaction["emoji"].as_str().unwrap();
+            assert!(parse_reaction_type(emoji).is_ok(), "{emoji}");
+        }
     }
 
     #[tokio::test]
