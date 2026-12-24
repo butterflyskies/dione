@@ -770,7 +770,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         endpoint: Option<EndpointId>,
         sender: watch::Sender<Option<EndpointId>>,
     ) -> Result<(), QueueError> {
-        self.bind_where(endpoint, sender, |_| true).await
+        self.bind_where(endpoint, sender, false).await
     }
     /// Binds what this process was started with, unless something was bound
     /// meanwhile, even the endpoint the store already named.
@@ -779,15 +779,14 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         endpoint: Option<EndpointId>,
         sender: watch::Sender<Option<EndpointId>>,
     ) -> Result<(), QueueError> {
-        self.bind_where(endpoint, sender, |bound| !bound).await
+        self.bind_where(endpoint, sender, true).await
     }
-    /// `allowed` gets whether this process has bound an endpoint. That check
-    /// and the change are one owned operation.
+    /// The check that a startup bind needs and the change are one owned operation.
     async fn bind_where(
         &self,
         endpoint: Option<EndpointId>,
         sender: watch::Sender<Option<EndpointId>>,
-        allowed: fn(bool) -> bool,
+        startup: bool,
     ) -> Result<(), QueueError> {
         #[cfg(test)]
         let gate = self
@@ -799,8 +798,11 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         self.queue
             .run_owned(
                 move |store| {
-                    if !allowed(store.bound) {
-                        return Ok(());
+                    if startup {
+                        if store.bound {
+                            return Ok(());
+                        }
+                        store.startup = endpoint.clone();
                     }
                     let result = store.bind(endpoint);
                     #[cfg(test)]
@@ -816,7 +818,9 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
             .await
             .map_err(completion_error)?
     }
-    /// Like [`Self::bind_and_publish`], but never replaces another endpoint.
+    /// Like [`Self::bind_and_publish`], but never replaces another endpoint that
+    /// this process has bound or was started for. One that only an earlier
+    /// process bound doesn't count.
     /// The check and the change are one owned operation.
     pub(crate) async fn bind_first_and_publish(
         &self,
@@ -826,7 +830,12 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         self.queue
             .run_owned(
                 move |store| {
-                    let found = match &store.state.endpoint {
+                    let current = if store.bound {
+                        &store.state.endpoint
+                    } else {
+                        &store.startup
+                    };
+                    let found = match current {
                         Some(current) if *current != endpoint => return Ok(FirstBinding::Taken),
                         Some(_) => FirstBinding::Current,
                         None => FirstBinding::Bound {

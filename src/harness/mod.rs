@@ -24,7 +24,7 @@ pub use session::{
 pub(crate) use supervisor::{supervise, supervise_delivery};
 
 mod selection;
-pub(crate) use codex::CodexTool;
+pub(crate) use codex::{CodexTool, SESSION_START_TOOL, add_session_start_context};
 pub(crate) use selection::HarnessSelection;
 
 pub(crate) mod presentation;

@@ -452,6 +452,15 @@ mod tests {
             snapshot.consumers.is_empty(),
             "nothing may be delivered to the earlier thread"
         );
+        connection
+            .protocol()
+            .call(
+                "bind_codex_session_start",
+                &json!({ "session_id": "other-thread" }),
+            )
+            .await
+            .unwrap()
+            .expect_err("Dione was started for another thread");
 
         queue.test_set_persist_failure(None).await;
         wait_for_state(&connection, "running").await;
@@ -462,19 +471,18 @@ mod tests {
         running.shutdown().await.unwrap();
     }
 
-    /// The session that was bound before the restart comes back while the inbox
-    /// can't be saved. Its bind changes nothing in the inbox, but still counts.
-    async fn assert_returning_session_stays_bound(tool: &str, argument: &str) {
+    /// Dione restarts without a thread while the inbox can't be saved, and saving
+    /// works again before `bound` binds itself with `tool`.
+    async fn assert_bound_after_a_failed_startup_save(tool: &str, argument: &str, bound: &str) {
         let dir = TempDir::new().unwrap();
         let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
         let mut options = options(root.join("unused.sock"));
         options.initial_thread = None;
         let session = CodexSession::prepare(&root, options).await.unwrap();
         let queue = session.codex_admission();
-        let returning = CodexThreadId::parse("returning-thread").unwrap();
+        let earlier = CodexThreadId::parse("earlier-thread").unwrap();
         let controller = queue.binding_controller();
-        controller.bind_live_thread(Some(returning)).await.unwrap();
-        let saved = queue.test_snapshot().await.endpoint;
+        controller.bind_live_thread(Some(earlier)).await.unwrap();
         queue
             .test_set_persist_failure(Some(crate::codex::PersistFailure::BeforeWrite))
             .await;
@@ -493,23 +501,46 @@ mod tests {
         queue.test_set_persist_failure(None).await;
         connection
             .protocol()
-            .call(tool, &json!({ argument: "returning-thread" }))
+            .call(tool, &json!({ argument: bound }))
             .await
             .unwrap()
             .unwrap();
         wait_for_state(&connection, "running").await;
-        assert_eq!(queue.test_snapshot().await.endpoint, saved);
+        assert_eq!(
+            queue.test_snapshot().await.endpoint,
+            Some(EndpointId::new(bound).unwrap())
+        );
         running.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn the_start_hook_keeps_a_returning_session_bound_after_a_failed_startup_save() {
-        assert_returning_session_stays_bound("bind_codex_session_start", "session_id").await;
+        assert_bound_after_a_failed_startup_save(
+            "bind_codex_session_start",
+            "session_id",
+            "earlier-thread",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn bind_codex_thread_keeps_a_returning_session_bound_after_a_failed_startup_save() {
-        assert_returning_session_stays_bound("bind_codex_thread", "thread_id").await;
+        assert_bound_after_a_failed_startup_save(
+            "bind_codex_thread",
+            "thread_id",
+            "earlier-thread",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_start_hook_is_not_refused_for_an_earlier_process_session() {
+        assert_bound_after_a_failed_startup_save(
+            "bind_codex_session_start",
+            "session_id",
+            "new-thread",
+        )
+        .await;
     }
 
     #[tokio::test]

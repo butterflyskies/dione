@@ -1052,8 +1052,10 @@ async fn dispatch(
             }
             let mut response = call_tool(server, tool_name, arguments).await?;
             // The seat may not see that events stopped, so each tool result
-            // says it. The result itself stays the first item.
+            // says it. The result itself stays the first item. The start hook's
+            // result carries it inside, because Codex allows nothing after it.
             if origin == RequestOrigin::Stdio
+                && tool_name != crate::harness::SESSION_START_TOOL
                 && let Some(notice) = server
                     .harness
                     .live_delivery()

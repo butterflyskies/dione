@@ -18,6 +18,8 @@ pub(super) struct DurableStore<P, K> {
     /// Whether this process has bound an endpoint. The saved one may be an
     /// earlier process's.
     pub(super) bound: bool,
+    /// What this process was started to bind, while that isn't saved.
+    pub(super) startup: Option<EndpointId>,
     codec: Arc<dyn QueueCodec<Payload = P, Key = K>>,
     path: Utf8PathBuf,
     temporary_name: String,
@@ -97,6 +99,7 @@ impl<P: Clone, K: Clone + Eq + Hash> DurableStore<P, K> {
             state,
             options,
             bound: false,
+            startup: None,
             codec,
             path,
             temporary_name,

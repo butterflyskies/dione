@@ -519,7 +519,7 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   ended the process, and the last refused to start. Oh My Pi already retried,
   but only the log said so. While delivery is down, `event_queue_status` and
   `get_version` give the reason and the time in a new `live_delivery` field,
-  every tool result says it, and Claude also gets a channel message when
+  every tool result says it (the start hook's inside its answer), and Claude also gets a channel message when
   delivery goes down and when it works again. A crashed delivery worker is
   reported the same way, but needs a restart. Discord messages that arrive while
   another consumer holds the Codex inbox are saved for that consumer and not
