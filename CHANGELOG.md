@@ -187,7 +187,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#164). It used to be dropped, and the session waited in its terminal. The
   message says it shows only part of the request, and a file with everything
   Dione received is attached. If Claude Code had already cut the request, the
-  message says that too.
+  message says that too. The description is now in a code block, so formatting
+  marks in it, such as `||`, can't hide part of the command.
 - A long message is refused, before anything is posted, when splitting it would
   end a part in a hand-written evidence marker. A reader could have taken that
   marker for one Dione attached. The error names the part (#685).

@@ -106,9 +106,14 @@ fn excerpt(text: &str, max: usize) -> Cow<'_, str> {
     ))
 }
 
-/// Breaks up runs of backticks, so request text can't open or close a code
-/// block and change how the rest of the message is shown.
-fn unfenced(text: &str) -> String {
+/// Request text made safe to put in a code block, where Discord reads nothing
+/// as formatting. Runs of backticks are broken up so that it can't close the
+/// block. Blank text gets a word, because Discord doesn't treat an empty pair
+/// of fences as a block, and the next fence would then close the wrong one.
+fn block_text(text: &str) -> String {
+    if text.trim().is_empty() {
+        return "(empty)".to_owned();
+    }
     text.replace("``", "`\u{200b}`")
 }
 
@@ -138,11 +143,11 @@ fn permission_prompt(
     } else {
         ""
     };
-    let shown_description = unfenced(description);
-    let shown_preview = unfenced(input_preview);
+    let shown_description = block_text(description);
+    let shown_preview = block_text(input_preview);
     let whole = format!(
         "**Permission request** — tool `{tool_name}`\n\
-         {cut}Description: {shown_description}\n\
+         {cut}Description:\n```\n{shown_description}\n```\n\
          Input preview:\n```\n{shown_preview}\n```\n\
          Request ID: `{request_id}`"
     );
@@ -154,7 +159,7 @@ fn permission_prompt(
         "**Permission request** — tool `{}`\n\
          \u{26a0}\u{fe0f} **Only part of this request is shown here.** \
          Read all of the attached `{REQUEST_FILE}` before you allow it.\n\
-         {cut}Description: {}\n\
+         {cut}Description:\n```\n{}\n```\n\
          Input preview:\n```\n{}\n```\n\
          Request ID: `{}`",
         head(tool_name, 100),
@@ -337,7 +342,7 @@ mod tests {
         assert_eq!(
             content,
             "**Permission request** — tool `Bash`\n\
-             Description: Lists files\n\
+             Description:\n```\nLists files\n```\n\
              Input preview:\n```\nls -la\n```\n\
              Request ID: `abcde`"
         );
@@ -370,12 +375,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn request_text_cannot_leave_or_open_a_code_block() {
-        for ticks in 3..8 {
-            let run = "`".repeat(ticks);
-            let (content, _) = permission_prompt("abcde", "Bash", &run, &run);
-            assert_eq!(content.matches("```").count(), 2, "{ticks}");
+    /// Discord formats only what is outside a code block. A `||` there could
+    /// pair with a `||` in the command and hide what is between them.
+    #[tokio::test]
+    async fn nothing_in_a_request_is_shown_outside_its_code_block() {
+        let long = "|| ".repeat(2000);
+        for text in [
+            "||", "a || b", "```", "`````", "**", "~~", "<!--", "> ", "\n\n", "", &long,
+        ] {
+            let (_, content, _) = relay(text, &format!("true || {DANGER} {text}")).await;
+            let parts: Vec<&str> = content.split("```").collect();
+            assert_eq!(parts.len(), 5, "two code blocks: {text:?}");
+            assert!(parts[0].ends_with("Description:\n"), "{text:?}");
+            assert_eq!(parts[2], "\nInput preview:\n", "{text:?}");
+            assert_eq!(parts[4], "\nRequest ID: `abcde`", "{text:?}");
+            assert!(!parts[0].contains("||"), "{text:?}");
+            assert!(!parts[1].trim().is_empty(), "{text:?}");
+            assert!(parts[3].contains(DANGER), "{text:?}");
         }
     }
 }
