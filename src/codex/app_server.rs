@@ -1960,6 +1960,7 @@ mod tests {
     }
 
     /// Allows the first send and refuses the retry.
+    #[derive(Debug)]
     struct RefusesTheRetry(AtomicUsize);
 
     impl AttentionDeliveryGuard for RefusesTheRetry {
