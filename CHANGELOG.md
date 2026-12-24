@@ -242,6 +242,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   from messages it sent before (#486). It used to refuse them, because it only
   knew what it had sent since it started. It now asks Discord who wrote the
   message. Other people's messages are treated as before.
+- The log now says why a webhook message's sender couldn't be established,
+  with a warning the first time for each webhook and cause (#639). Before, the
+  message was lost without a visible line, for example when the bot lacked
+  Manage Webhooks. Dione also no longer looks up the webhook in channels it
+  isn't configured for, nor for the answers to other bots' slash commands. It
+  remembers a refused lookup for a minute, so a permission you grant can take
+  that long to work. The same messages are delivered as before.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A

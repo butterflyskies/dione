@@ -1,4 +1,8 @@
-use crate::{discord::ids::Snowflake, recent_map::RecentMap, remembered::Remembered};
+use crate::{
+    discord::{ids::Snowflake, webhook_fault::WebhookFault},
+    recent_map::RecentMap,
+    remembered::Remembered,
+};
 use camino::Utf8Path;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -79,6 +83,11 @@ pub struct SharedState {
     /// webhook cache stores facts). The oldest insertion is evicted first,
     /// regardless of key value.
     webhook_creators: RecentMap<u64, u64>,
+    /// Creator lookups Discord refused a moment ago. Saves requests only: it
+    /// never decides access.
+    refused_webhooks: RecentMap<u64, WebhookFault>,
+    /// Webhook faults the log has already warned about.
+    warned_webhooks: RecentMap<(u64, WebhookFault), ()>,
 }
 
 /// Thread-safe shared state handle.
@@ -94,6 +103,9 @@ const DM_RECORD_CAP: usize = 4096;
 const THREAD_CACHE_CAP: usize = 200;
 const WEBHOOK_CACHE_CAP: usize = 200;
 const WEBHOOK_CREATOR_TTL: Duration = Duration::from_secs(300);
+/// Also how long a newly granted Manage Webhooks can take to work.
+const REFUSED_WEBHOOK_TTL: Duration = Duration::from_secs(60);
+const WARNED_WEBHOOKS_CAP: usize = 1_000;
 
 // ── Implementation ────────────────────────────────────────────────────────────
 
@@ -112,6 +124,8 @@ impl SharedState {
             user_names: BTreeMap::new(),
             thread_parents: BTreeMap::new(),
             webhook_creators: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(WEBHOOK_CREATOR_TTL)),
+            refused_webhooks: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(REFUSED_WEBHOOK_TTL)),
+            warned_webhooks: RecentMap::new(Some(WARNED_WEBHOOKS_CAP), None),
         }
     }
 
@@ -241,6 +255,28 @@ impl SharedState {
         self.webhook_creators.get(&webhook_id, now).copied()
     }
 
+    /// Remembers a refusal that asking again soon would only repeat.
+    fn record_webhook_refusal(&mut self, webhook_id: u64, fault: WebhookFault, now: Instant) {
+        if fault.repeats() {
+            self.refused_webhooks.insert(webhook_id, fault, now);
+        }
+    }
+
+    /// Whether this is the first time the log hears of `fault` on this webhook.
+    pub(crate) fn first_webhook_fault(
+        &mut self,
+        webhook_id: WebhookId,
+        fault: WebhookFault,
+    ) -> bool {
+        let key = (webhook_id.get(), fault);
+        let now = Instant::now();
+        let first = self.warned_webhooks.get(&key, now).is_none();
+        if first {
+            self.warned_webhooks.insert(key, (), now);
+        }
+        first
+    }
+
     /// The value that marks permission buttons posted by this process.
     pub(crate) fn permission_relay_id(&self) -> &str {
         &self.permission_relay_id
@@ -298,17 +334,22 @@ impl SharedState {
 ///
 /// Callers can request an observation but cannot seed creator facts. Only a
 /// successful Discord lookup publishes a positive fact into the bounded cache.
+/// A refusal is remembered for a short time, so that a busy webhook doesn't
+/// send Discord one refused request per message.
 pub(crate) async fn observe_webhook_creator(
     http: &Http,
     state: &State,
     webhook_id: WebhookId,
-) -> Option<u64> {
-    if let Some(creator_bot_id) = state
-        .write()
-        .await
-        .cached_webhook_creator(webhook_id.get(), Instant::now())
+) -> Result<u64, WebhookFault> {
     {
-        return Some(creator_bot_id);
+        let mut state = state.write().await;
+        let now = Instant::now();
+        if let Some(creator_bot_id) = state.cached_webhook_creator(webhook_id.get(), now) {
+            return Ok(creator_bot_id);
+        }
+        if let Some(fault) = state.refused_webhooks.get(&webhook_id.get(), now) {
+            return Err(*fault);
+        }
     }
 
     let webhook = match http.get_webhook(webhook_id).await {
@@ -319,15 +360,24 @@ pub(crate) async fn observe_webhook_creator(
                 %error,
                 "failed to obtain Discord webhook creator facts"
             );
-            return None;
+            let fault = WebhookFault::from_lookup(&error);
+            state
+                .write()
+                .await
+                .record_webhook_refusal(webhook_id.get(), fault, Instant::now());
+            return Err(fault);
         }
     };
-    let creator_bot_id = webhook.user.as_ref().map(|user| user.id.get())?;
+    let creator_bot_id = webhook
+        .user
+        .as_ref()
+        .map(|user| user.id.get())
+        .ok_or(WebhookFault::CreatorNotReported)?;
     state
         .write()
         .await
         .record_webhook_creator(webhook_id.get(), creator_bot_id, Instant::now());
-    Some(creator_bot_id)
+    Ok(creator_bot_id)
 }
 
 fn prune_oldest(set: &mut BTreeSet<u64>, cap: usize) {
@@ -602,5 +652,25 @@ mod tests {
             None
         );
         assert_eq!(state.webhook_creators.len(), 0);
+    }
+
+    #[test]
+    fn only_a_refusal_is_remembered_and_only_for_a_minute() {
+        let mut state = SharedState::new();
+        let now = Instant::now();
+        state.record_webhook_refusal(100, WebhookFault::NoPermission, now);
+        state.record_webhook_refusal(200, WebhookFault::CreatorLookupFailed, now);
+
+        let just_before = now + REFUSED_WEBHOOK_TTL - Duration::from_secs(1);
+        assert_eq!(
+            state.refused_webhooks.get(&100, just_before),
+            Some(&WebhookFault::NoPermission)
+        );
+        assert_eq!(state.refused_webhooks.get(&200, now), None);
+        assert_eq!(
+            state.refused_webhooks.get(&100, now + REFUSED_WEBHOOK_TTL),
+            None,
+            "a permission granted since then takes effect"
+        );
     }
 }

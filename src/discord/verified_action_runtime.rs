@@ -3,8 +3,11 @@
 //! Network clients and shared state live here so compile-fail tests can exercise
 //! the proof API itself without replacing production dependencies with stubs.
 
-use super::verified_action::{
-    EventBinding, EventContext, RepresentedPrincipal, TransportProvider, VerifiedAppAction,
+use super::{
+    verified_action::{
+        EventBinding, EventContext, RepresentedPrincipal, TransportProvider, VerifiedAppAction,
+    },
+    webhook_fault::WebhookFault,
 };
 use crate::{
     config::TrustedWebhookCreators,
@@ -13,7 +16,11 @@ use crate::{
 };
 use serenity::{
     http::Http,
-    model::{channel::Message, event::MessageUpdateEvent, id::UserId},
+    model::{
+        channel::Message,
+        event::MessageUpdateEvent,
+        id::{ChannelId, UserId, WebhookId},
+    },
 };
 use std::time::Duration;
 
@@ -113,6 +120,9 @@ fn trusted_provider(trusted: &TrustedWebhookCreators, creator_user_id: u64) -> T
 /// classification are repeated for each event under the supplied config
 /// snapshot, so cached observations never become durable authorization
 /// verdicts and a reload of `trusted_webhook_creators` applies at once.
+///
+/// A fault in either lookup is logged with the channel and webhook, so call
+/// this only for a channel that Dione is configured for.
 pub(crate) async fn resolve(
     http: &Http,
     state: &State,
@@ -120,32 +130,63 @@ pub(crate) async fn resolve(
     pluralkit: &PkResolver,
     binding: EventBinding,
 ) -> Option<VerifiedAppAction> {
-    let webhook_id = binding.webhook_id();
-    resolve_with(
+    let (channel_id, webhook_id) = (binding.channel_id(), binding.webhook_id());
+    let Resolution { action, fault } = resolve_with(
         trusted,
         binding,
         observe_webhook_creator(http, state, webhook_id),
         async |binding| pluralkit.resolve_verified_facts(binding).await,
     )
-    .await
+    .await;
+    if let Some(fault) = fault {
+        report(state, channel_id, webhook_id, fault).await;
+    }
+    action
+}
+
+/// What the two lookups established, and what went wrong in them.
+struct Resolution {
+    /// `None` when the creator is unknown.
+    action: Option<VerifiedAppAction>,
+    fault: Option<WebhookFault>,
+}
+
+/// Warns once per webhook and cause. Later faults of the same kind go to
+/// debug, because a missing permission fails every message.
+async fn report(state: &State, channel_id: ChannelId, webhook_id: WebhookId, fault: WebhookFault) {
+    let (reason, effect) = (fault.reason(), fault.effect());
+    if state.write().await.first_webhook_fault(webhook_id, fault) {
+        tracing::warn!(%channel_id, %webhook_id, reason, "can't tell who sent a webhook message: {effect}");
+    } else {
+        tracing::debug!(%channel_id, %webhook_id, reason, "can't tell who sent a webhook message");
+    }
 }
 
 /// The verify-and-resolve path over injected sources. An unobserved creator,
-/// or one not observed within the deadline, is never verified (`None`).
+/// or one not observed within the deadline, is never verified (no action).
 /// Generic webhooks resolve app-only without consulting `facts`; every
 /// PluralKit failure is unavailable, never app-only.
 async fn resolve_with(
     trusted: &TrustedWebhookCreators,
     binding: EventBinding,
-    creator: impl Future<Output = Option<u64>>,
+    creator: impl Future<Output = Result<u64, WebhookFault>>,
     facts: impl AsyncFnOnce(&EventBinding) -> Result<VerifiedPkFacts, PkResolveError>,
-) -> Option<VerifiedAppAction> {
-    let creator_user_id = tokio::time::timeout(DISCORD_VERIFICATION_DEADLINE, creator)
+) -> Resolution {
+    let creator = tokio::time::timeout(DISCORD_VERIFICATION_DEADLINE, creator)
         .await
-        .ok()
-        .flatten()?;
+        .unwrap_or(Err(WebhookFault::CreatorLookupTimedOut));
+    let creator_user_id = match creator {
+        Ok(creator_user_id) => creator_user_id,
+        Err(fault) => {
+            return Resolution {
+                action: None,
+                fault: Some(fault),
+            };
+        }
+    };
     let provider = trusted_provider(trusted, creator_user_id);
-    Some(match provider {
+    let mut fault = None;
+    let action = match provider {
         TransportProvider::GenericWebhook => {
             VerifiedAppAction::app_only(binding, provider, UserId::new(creator_user_id))
         }
@@ -159,9 +200,17 @@ async fn resolve_with(
                 provider,
                 RepresentedPrincipal::from_verified_facts(discord_user_id, system_id, member_id),
             ),
-            Err(_) => VerifiedAppAction::unavailable(binding, provider),
+            Err(error) => {
+                tracing::debug!(%error, "failed to obtain PluralKit facts");
+                fault = Some(WebhookFault::from(&error));
+                VerifiedAppAction::unavailable(binding, provider)
+            }
         },
-    })
+    };
+    Resolution {
+        action: Some(action),
+        fault,
+    }
 }
 
 #[cfg(test)]
@@ -183,10 +232,11 @@ pub(super) async fn resolve_test_update_with_sources(
     resolve_with(
         &TrustedWebhookCreators::default(),
         binding,
-        creator,
+        async { creator.await.ok_or(WebhookFault::CreatorNotReported) },
         async move |_| facts.await,
     )
     .await
+    .action
 }
 
 #[cfg(test)]
@@ -261,13 +311,11 @@ mod tests {
         creator: u64,
         facts: Result<VerifiedPkFacts, PkResolveError>,
     ) -> VerifiedAppAction {
-        resolve_with(
-            trusted,
-            binding(id),
-            ready(Some(creator)),
-            async move |_| facts,
-        )
+        resolve_with(trusted, binding(id), ready(Ok(creator)), async move |_| {
+            facts
+        })
         .await
+        .action
         .expect("observed creator verifies")
     }
 
@@ -304,10 +352,11 @@ mod tests {
             resolve_with(
                 &TrustedWebhookCreators::default(),
                 binding(id),
-                ready(Some(999)),
+                ready(Ok(999)),
                 async |binding| pluralkit.resolve_verified_facts(binding).await,
             )
             .await
+            .action
         };
 
         let unrestricted = resolve_generic(10).await.expect("generic webhook verifies");
@@ -356,14 +405,149 @@ mod tests {
 
     #[tokio::test]
     async fn unobserved_creator_is_never_verified() {
-        let action = resolve_with(
+        let resolution = resolve_with(
             &TrustedWebhookCreators::default(),
             binding(10),
-            ready(None),
+            ready(Err(WebhookFault::NoPermission)),
             async |_| represented(42),
         )
         .await;
-        assert!(action.is_none());
+        assert!(resolution.action.is_none());
+        assert_eq!(resolution.fault, Some(WebhookFault::NoPermission));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_creator_lookup_that_hangs_is_a_timeout() {
+        let resolution = resolve_with(
+            &TrustedWebhookCreators::default(),
+            binding(10),
+            std::future::pending(),
+            async |_| represented(42),
+        )
+        .await;
+        assert!(resolution.action.is_none());
+        assert_eq!(resolution.fault, Some(WebhookFault::CreatorLookupTimedOut));
+    }
+
+    #[tokio::test]
+    async fn a_pluralkit_fault_is_told_apart_from_a_refused_sender() {
+        let resolve_pk = async |facts: Result<VerifiedPkFacts, PkResolveError>| {
+            resolve_with(
+                &TrustedWebhookCreators::default(),
+                binding(10),
+                ready(Ok(PLURALKIT_APPLICATION_ID)),
+                async move |_| facts,
+            )
+            .await
+        };
+        for (error, fault) in [
+            (
+                PkResolveError::NotFound,
+                WebhookFault::PluralKitUnknownMessage,
+            ),
+            (PkResolveError::Timeout, WebhookFault::PluralKitTimedOut),
+            (PkResolveError::RateLimited, WebhookFault::PluralKitFailed),
+        ] {
+            assert_eq!(resolve_pk(Err(error)).await.fault, Some(fault));
+        }
+
+        let refused = resolve_pk(represented(42)).await;
+        assert_eq!(refused.fault, None);
+        let action = refused.action.expect("observed creator verifies");
+        assert!(matches!(
+            gate(action, &restricted(true)),
+            VerifiedGateVerdict::Deny
+        ));
+    }
+
+    /// A seat without Manage Webhooks: two messages cost Discord one refused
+    /// request, and the operator gets one warning.
+    #[tokio::test]
+    async fn a_refused_creator_lookup_asks_once_and_warns_once() {
+        use axum::{Router, http::StatusCode, http::Uri};
+        use std::sync::{Arc, Mutex};
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = Router::new().fallback(move |uri: Uri| {
+            seen.lock().unwrap().push(uri.path().to_owned());
+            std::future::ready((
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({"code": 50013, "message": "Missing Permissions"})),
+            ))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = serenity::http::HttpBuilder::new("fake")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+
+        let state = crate::state::new_state();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        async {
+            for id in [10, 11] {
+                let action = resolve(
+                    &http,
+                    &state,
+                    &TrustedWebhookCreators::default(),
+                    &PkResolver::with_defaults(),
+                    binding(id),
+                )
+                .await;
+                assert!(action.is_none());
+            }
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(requests[0].ends_with("/webhooks/40"), "{requests:?}");
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let levels: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("creator-no-permission"))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(levels, ["WARN", "DEBUG"], "{log}");
+        assert!(log.contains("Manage Webhooks"), "{log}");
+    }
+
+    #[test]
+    fn a_slash_command_answer_is_not_a_webhook_to_look_up() {
+        let mut event = message(10, 20, Some(30), Some(40));
+        event.application_id = Some(serenity::model::id::ApplicationId::new(40));
+        assert!(EventBinding::from_message(&event).is_none());
+
+        event.application_id = Some(serenity::model::id::ApplicationId::new(
+            PLURALKIT_APPLICATION_ID,
+        ));
+        assert!(
+            EventBinding::from_message(&event).is_some(),
+            "a webhook that an application made has its own ID"
+        );
     }
 
     #[test]
