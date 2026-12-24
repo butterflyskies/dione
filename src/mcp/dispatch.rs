@@ -35,6 +35,24 @@ use serde_json::{Value, json};
 /// misspelled `allow_from` would never reach this check.
 const CHANNEL_ARGUMENTS: &[&str] = &["id", "require_mention", "allow_from"];
 
+/// Every argument `no_rly_condense` and `no_rly_vacuum` read.
+const CLEANUP_ARGUMENTS: &[&str] = &["older_than_days"];
+
+/// The cutoff sent to a cleanup tool, or `None` when it is absent or null.
+/// Every other call is refused, because the default cutoff deletes records.
+fn parse_cleanup_cutoff(args: &Value) -> Result<Option<u64>, String> {
+    if !(args.is_object() || args.is_null()) {
+        return Err("invalid arguments: expected an object".to_owned());
+    }
+    refuse_unknown_arguments(args, CLEANUP_ARGUMENTS)?;
+    optional(
+        args,
+        "older_than_days",
+        Value::as_u64,
+        "a whole number of days",
+    )
+}
+
 /// The `user_id` of an access decision: a Discord user ID, which is all
 /// digits, or a Slack user ID such as `U0123ABCD`.
 fn parse_requester(args: &Value) -> Result<crate::queue::AccessRequester, String> {
@@ -141,13 +159,11 @@ pub(crate) async fn call_tool(
             }
             "no_rly_condense" => {
                 let ctx = server.no_rly_ctx(config.clone());
-                let older_than_days = args.get("older_than_days").and_then(Value::as_u64);
-                no_rly_condense(&ctx, older_than_days).await
+                no_rly_condense(&ctx, parse_cleanup_cutoff(&args)?).await
             }
             "no_rly_vacuum" => {
                 let ctx = server.no_rly_ctx(config.clone());
-                let older_than_days = args.get("older_than_days").and_then(Value::as_u64);
-                no_rly_vacuum(&ctx, older_than_days).await
+                no_rly_vacuum(&ctx, parse_cleanup_cutoff(&args)?).await
             }
             "react" => {
                 let ctx = server.messaging_ctx(config.clone());
