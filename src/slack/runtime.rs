@@ -52,9 +52,12 @@ const NAME_TTL: Duration = Duration::from_secs(60 * 60);
 /// The longest a display-name lookup may delay an acknowledgement.
 const NAME_LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// An empty sender-name cache: no count cap, [`NAME_TTL`] per answer.
+/// The most display names kept. Above it the oldest is looked up again.
+const NAME_CAP: usize = 1_000;
+
+/// An empty sender-name cache: [`NAME_CAP`] answers, [`NAME_TTL`] each.
 fn name_cache() -> std::sync::Mutex<RecentMap<SlackUserId, Option<String>>> {
-    std::sync::Mutex::new(RecentMap::new(None, Some(NAME_TTL)))
+    std::sync::Mutex::new(RecentMap::new(Some(NAME_CAP), Some(NAME_TTL)))
 }
 
 /// What Slack recorded for a sent reply.
