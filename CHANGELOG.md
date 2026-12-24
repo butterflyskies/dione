@@ -172,6 +172,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - `add_channel` refuses a channel ID given as a number above 2^53 - 1, which
   includes real Discord IDs (#1094). A client can round a number that long,
   which saved the entry for another channel.
+- Two warnings no longer show a config value (#1135). A channel's `coordinate`
+  that names no `[coordination]` block is logged by its length. A bell provider
+  that can't be reached is logged by its alias, because the query part of its
+  address can hold a key. The warning still gives the cause, such as the HTTP
+  status, but no longer the text the provider answered with.
 - Memory bells no longer reject a provider's whole answer because one memory is
   in a sub-scope of the provider's scope, such as `my-seat/persona` for
   `my-seat` (#332). The message lost all of that provider's bells and showed

@@ -14,8 +14,11 @@ use futures_util::future::join_all;
 use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ClientConfig},
-    service::{RoleClient, RunningService},
-    transport::StreamableHttpClientTransport,
+    service::{ClientInitializeError, RoleClient, RunningService},
+    transport::{
+        StreamableHttpClientTransport,
+        streamable_http_client::{StreamableHttpClient, StreamableHttpError},
+    },
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -85,6 +88,59 @@ pub trait BellProvider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Value, BellProviderError>> + Send + '_>>;
 }
 
+/// Gives [`handshake_failure`] the error type of the transport's HTTP client,
+/// which belongs to rmcp's own version of reqwest.
+fn failure_text<C: StreamableHttpClient>(
+    _: &StreamableHttpClientTransport<C>,
+) -> fn(&ClientInitializeError) -> String {
+    handshake_failure::<C::Error>
+}
+
+/// Says why a handshake failed, without the address and without any text from
+/// the server, which can repeat the address (#1135).
+fn handshake_failure<E>(error: &ClientInitializeError) -> String
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let error = match error {
+        ClientInitializeError::TransportError { error, .. } => &error.error,
+        ClientInitializeError::JsonRpcError(error) => {
+            return format!("JSON-RPC error {}", error.code.0);
+        }
+        ClientInitializeError::ConnectionClosed(_) => return "connection closed".to_owned(),
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
+            return handshake_failure::<E>(fallback);
+        }
+        _ => return "unexpected answer to the handshake".to_owned(),
+    };
+    match error.downcast_ref::<StreamableHttpError<E>>() {
+        Some(StreamableHttpError::Client(error)) => request_failure(error),
+        Some(StreamableHttpError::HttpStatus(error)) => format!("HTTP {}", error.status),
+        // rmcp writes this as "HTTP 404 Not Found: " and the server's answer.
+        Some(StreamableHttpError::UnexpectedServerResponse(text)) => text
+            .strip_prefix("HTTP ")
+            .and_then(|rest| rest.get(..3))
+            .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or_else(
+                || "unexpected answer".to_owned(),
+                |status| format!("HTTP {status}"),
+            ),
+        Some(StreamableHttpError::AuthRequired(_)) => "authorization required".to_owned(),
+        Some(StreamableHttpError::InsufficientScope(_)) => "insufficient scope".to_owned(),
+        _ => "transport error".to_owned(),
+    }
+}
+
+/// The innermost cause, such as "Connection refused". The HTTP client's own
+/// text names the address, so that is never used.
+fn request_failure(error: &dyn std::error::Error) -> String {
+    let mut cause = error.source();
+    while let Some(inner) = cause.and_then(|error| error.source()) {
+        cause = Some(inner);
+    }
+    cause.map_or_else(|| "request failed".to_owned(), ToString::to_string)
+}
+
 /// Persistent, lazily initialized memory-mcp client.
 ///
 /// rmcp owns the stateful Streamable HTTP session, including SSE and session
@@ -92,13 +148,16 @@ pub trait BellProvider: Send + Sync {
 /// initialization is never repeated per successful message.
 struct MemoryMcpProvider {
     endpoint: String,
+    /// Names the provider in logs. The endpoint's query can hold a key.
+    alias: String,
     client: Arc<Mutex<Option<RunningService<RoleClient, ClientConfig>>>>,
 }
 
 impl MemoryMcpProvider {
-    fn new(endpoint: String) -> Self {
+    fn new(endpoint: String, alias: String) -> Self {
         Self {
             endpoint,
+            alias,
             client: Arc::new(Mutex::new(None)),
         }
     }
@@ -115,8 +174,10 @@ impl MemoryMcpProvider {
             return Ok(());
         }
         let endpoint = self.endpoint.clone();
+        let alias = self.alias.clone();
         let handshake = tokio::spawn(async move {
-            let transport = StreamableHttpClientTransport::from_uri(endpoint.clone());
+            let transport = StreamableHttpClientTransport::from_uri(endpoint);
+            let failure_text = failure_text(&transport);
             let connecting = ClientConfig::default().serve(transport);
             match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
                 Ok(Ok(connected)) => {
@@ -124,12 +185,13 @@ impl MemoryMcpProvider {
                     Ok(())
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(endpoint = %endpoint, error = ?e, "bell provider cold-start failed");
+                    let error = failure_text(&e);
+                    tracing::warn!(provider = %alias, %error, "bell provider cold-start failed");
                     Err(BellProviderError::Transport)
                 }
                 Err(_) => {
                     tracing::warn!(
-                        endpoint = %endpoint,
+                        provider = %alias,
                         "bell provider connection timed out after {}s",
                         CONNECT_TIMEOUT.as_secs()
                     );
@@ -200,10 +262,13 @@ impl BellProvider for MemoryMcpProvider {
 
 /// Cache key for provider sessions. Two config entries with the same URL but
 /// different scopes get independent sessions so fan-out is genuinely concurrent.
+/// The alias is part of the key so that a renamed provider is logged by its
+/// current name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ProviderKey {
     endpoint: String,
     scope: String,
+    alias: String,
 }
 
 struct ProviderSlot {
@@ -284,6 +349,7 @@ impl BellEvaluator {
             .map(|p| ProviderKey {
                 endpoint: p.url.as_str().to_owned(),
                 scope: p.scope.as_str().to_owned(),
+                alias: p.alias().to_owned(),
             })
             .collect();
 
@@ -295,13 +361,16 @@ impl BellEvaluator {
             let key = ProviderKey {
                 endpoint: provider_config.url.as_str().to_owned(),
                 scope: provider_config.scope.as_str().to_owned(),
+                alias: provider_config.alias().to_owned(),
             };
             let existing = slots.iter().position(|s| s.key == key);
             let provider = if let Some(idx) = existing {
                 slots[idx].provider.clone()
             } else {
-                let provider: Arc<dyn BellProvider> =
-                    Arc::new(MemoryMcpProvider::new(key.endpoint.clone()));
+                let provider: Arc<dyn BellProvider> = Arc::new(MemoryMcpProvider::new(
+                    key.endpoint.clone(),
+                    key.alias.clone(),
+                ));
                 slots.push(ProviderSlot {
                     key,
                     provider: provider.clone(),
@@ -1316,6 +1385,92 @@ mod tests {
             calls[0]["arguments"],
             json!({ "query": "query text", "scope": "fixture-scope", "limit": cfg.max_bells })
         );
+    }
+
+    #[tokio::test]
+    async fn connection_warnings_name_the_provider_and_not_its_address() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // The handshake runs in a spawned task, which this runtime polls on
+        // the same thread.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let refused = MemoryMcpProvider::new(
+            "http://127.0.0.1:1/mcp?key=query-canary".to_owned(),
+            "personal".to_owned(),
+        );
+        assert_eq!(
+            refused.ensure_connected().await,
+            Err(BellProviderError::Transport)
+        );
+
+        // Repeats the request line in its answer, as some servers do.
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                "Cannot POST /mcp?key=query-canary",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let echoing = MemoryMcpProvider::new(
+            format!("http://{address}/mcp?key=query-canary"),
+            "echoing".to_owned(),
+        );
+        assert_eq!(
+            echoing.ensure_connected().await,
+            Err(BellProviderError::Transport)
+        );
+
+        // Accepts the connection and never answers it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = MemoryMcpProvider::new(
+            format!(
+                "http://{}/mcp?key=query-canary",
+                listener.local_addr().unwrap()
+            ),
+            "shared".to_owned(),
+        );
+        tokio::time::pause();
+        assert_eq!(
+            hanging.ensure_connected().await,
+            Err(BellProviderError::TimedOut)
+        );
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        // rmcp logs under its own target, which Dione's default filter leaves out.
+        let warnings: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("bell provider"))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{log}");
+        assert!(warnings[0].contains("provider=personal"), "{log}");
+        assert!(warnings[0].contains("Connection refused"), "{log}");
+        assert!(warnings[1].contains("provider=echoing"), "{log}");
+        assert!(warnings[1].contains("HTTP 404"), "{log}");
+        assert!(warnings[2].contains("provider=shared"), "{log}");
+        for warning in warnings {
+            assert!(!warning.contains("query-canary"), "{warning}");
+            assert!(!warning.contains("://"), "{warning}");
+        }
     }
 
     #[tokio::test]
