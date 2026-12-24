@@ -6,9 +6,6 @@ use std::{
 };
 use tokio::sync::RwLock;
 
-pub const DEFAULT_NAMEPLATES_URL: &str =
-    "https://raw.githubusercontent.com/butterflyskies/construct-nameplates/main/nameplates.yaml";
-
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_PRONOUN_LEN: usize = 32;
 
@@ -27,7 +24,7 @@ struct NameplatesFile {
     nameplates: HashMap<String, Nameplate>,
 }
 
-/// Provides construct nameplate data from the construct-nameplates repo.
+/// Provides construct nameplate data from the configured file.
 pub struct NameplateProvider {
     client: reqwest::Client,
     /// The whole nameplate file in one slot, refetched after the cache TTL.
@@ -198,6 +195,9 @@ impl NameplateService {
 mod tests {
     use super::*;
 
+    /// Never fetched: every test that looks up a name fills the cache first.
+    const TEST_URL: &str = "https://example.invalid/nameplates.yaml";
+
     #[test]
     fn test_parse_nameplates_yaml() {
         let yaml = r#"
@@ -272,8 +272,7 @@ nameplates:
 
     #[tokio::test]
     async fn test_service_no_nameplate_returns_original() {
-        let service =
-            NameplateService::new(DEFAULT_NAMEPLATES_URL, 100, Duration::from_secs(3600), &[]);
+        let service = NameplateService::new(TEST_URL, 100, Duration::from_secs(3600), &[]);
         service
             .provider
             .cache
@@ -286,8 +285,7 @@ nameplates:
 
     #[tokio::test]
     async fn test_service_enriches_with_single_pronoun() {
-        let service =
-            NameplateService::new(DEFAULT_NAMEPLATES_URL, 100, Duration::from_secs(3600), &[]);
+        let service = NameplateService::new(TEST_URL, 100, Duration::from_secs(3600), &[]);
         let mut entries = HashMap::new();
         entries.insert(
             42,
@@ -309,8 +307,7 @@ nameplates:
 
     #[tokio::test]
     async fn test_service_enriches_with_multiple_pronouns() {
-        let service =
-            NameplateService::new(DEFAULT_NAMEPLATES_URL, 100, Duration::from_secs(3600), &[]);
+        let service = NameplateService::new(TEST_URL, 100, Duration::from_secs(3600), &[]);
         let mut entries = HashMap::new();
         entries.insert(
             42,
@@ -332,8 +329,7 @@ nameplates:
 
     #[tokio::test]
     async fn test_service_no_pronouns_returns_original() {
-        let service =
-            NameplateService::new(DEFAULT_NAMEPLATES_URL, 100, Duration::from_secs(3600), &[]);
+        let service = NameplateService::new(TEST_URL, 100, Duration::from_secs(3600), &[]);
         let mut entries = HashMap::new();
         entries.insert(
             42,
@@ -355,20 +351,14 @@ nameplates:
 
     #[test]
     fn test_is_excluded() {
-        let service = NameplateService::new(
-            DEFAULT_NAMEPLATES_URL,
-            100,
-            Duration::from_secs(3600),
-            &[123, 456],
-        );
+        let service = NameplateService::new(TEST_URL, 100, Duration::from_secs(3600), &[123, 456]);
         assert!(service.is_excluded(123));
         assert!(service.is_excluded(456));
         assert!(!service.is_excluded(789));
     }
     #[tokio::test]
     async fn cached_nameplate_pronouns_preserve_explicit_suffix() {
-        let service =
-            NameplateService::new(DEFAULT_NAMEPLATES_URL, 100, Duration::from_secs(3600), &[]);
+        let service = NameplateService::new(TEST_URL, 100, Duration::from_secs(3600), &[]);
         let entries = HashMap::from([(
             42,
             Nameplate {

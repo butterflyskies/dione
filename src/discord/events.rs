@@ -179,7 +179,7 @@ pub struct Handler {
     pub presence: SharedPresence,
     /// Pronoun resolution service (PronounDB v2 adapter with cache).
     pub pronoun_service: Option<Arc<crate::pronouns::PronounService>>,
-    /// Construct nameplate service (construct-nameplates repo adapter with cache).
+    /// Construct nameplate service (adapter for the configured file, with cache).
     pub nameplate_service: Option<Arc<crate::nameplates::NameplateService>>,
     /// Ingress ledger — records messages admitted by the gateway for egress verification.
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,

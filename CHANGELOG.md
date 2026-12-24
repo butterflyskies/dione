@@ -24,6 +24,15 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- **Upgrade note: nameplates are off until you set a source** (#374). Dione no
+  longer has a built-in address for the file that adds pronouns to bots' names.
+  The old one pointed at a GitHub copy that is no longer updated. To keep
+  nameplates, set `url` under `[nameplates]` to a file that can be read without
+  signing in, and restart. A config that already sets `url` works as before.
+  Without one, Dione logs once at startup that nameplates are off. Rust callers
+  of the library: `NameplateConfig::url` is now an `Option<String>`, and
+  `nameplates::DEFAULT_NAMEPLATES_URL` is gone.
+
 - Dione has a plugin interface, and Periapsis is the first plugin behind it
   (#1080). Configuration, messages and behaviour are unchanged. Rust callers of
   the library: `StartupErrorKind` replaces its `Periapsis*` variants with

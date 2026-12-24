@@ -251,16 +251,19 @@ pub async fn run() -> Result<(), StartupError> {
         None
     };
 
-    let nameplate_service = if config.raw.nameplates.enabled {
+    let nameplate_service = if let Some(url) = config.raw.nameplates.source() {
         Some(std::sync::Arc::new(
             crate::nameplates::NameplateService::new(
-                &config.raw.nameplates.url,
+                url,
                 config.raw.nameplates.deadline_ms,
                 std::time::Duration::from_secs(config.raw.nameplates.cache_ttl_seconds),
                 &config.raw.nameplates.exclude_for,
             ),
         ))
     } else {
+        if config.raw.nameplates.enabled {
+            tracing::info!("nameplates are off: [nameplates] url is not set");
+        }
         None
     };
 
