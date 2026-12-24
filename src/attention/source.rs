@@ -33,19 +33,17 @@ struct ResolvedSource {
     source: SourceVersion,
     message: serenity::model::channel::Message,
     thread_parent: Option<serenity::model::id::ChannelId>,
+    context: EventContext,
 }
 
 impl ResolvedSource {
+    /// The message this one replies to. A forward has none.
     fn reply(&self) -> Option<SourceKey> {
-        self.message
-            .message_reference
-            .as_ref()
-            .and_then(|reference| {
-                reference.message_id.map(|message_id| SourceKey {
-                    channel_id: reference.channel_id,
-                    message_id,
-                })
-            })
+        let reference = self.message.message_reference.as_ref()?;
+        Some(SourceKey {
+            channel_id: reference.channel_id,
+            message_id: crate::discord::events::reply_to_id(reference)?,
+        })
     }
 
     fn into_excerpt(self) -> SourceExcerpt {
@@ -321,6 +319,7 @@ impl SourceResolver {
             source,
             message,
             thread_parent: parent,
+            context,
         })
     }
 
@@ -353,6 +352,26 @@ impl SourceResolver {
         (excerpts, false)
     }
 
+    /// The author's nickname in the server, which a fetched message leaves out.
+    /// Without an answer the sender keeps their global name. A webhook has no
+    /// nickname: its own name is the one shown.
+    async fn nickname(&self, resolved: &ResolvedSource) -> Option<String> {
+        let EventContext::Guild(guild) = resolved.context else {
+            return None;
+        };
+        if resolved.message.webhook_id.is_some() {
+            return None;
+        }
+        let timeout = Duration::from_millis(
+            load_config(&self.state_dir)
+                .raw
+                .attention
+                .request_timeout_ms,
+        );
+        let member = self.http.get_member(guild, resolved.message.author.id);
+        tokio::time::timeout(timeout, member).await.ok()?.ok()?.nick
+    }
+
     /// Reconstructs an ambient event after revalidating its exact source and current authority.
     pub async fn recover_event(
         &self,
@@ -362,6 +381,7 @@ impl SourceResolver {
             .resolve_with_parent(source.key, Some(source), false)
             .await?;
         let reply = resolved.reply();
+        let nick = self.nickname(&resolved).await;
         let message = resolved.message;
         let is_voice_message = crate::discord::events::is_voice(&message);
         let config = load_config(&self.state_dir);
@@ -387,7 +407,7 @@ impl SourceResolver {
         Ok(crate::discord::events::MessageEvent {
             chat_id: source.key.channel_id,
             message_id: source.key.message_id,
-            user: format!("<@{}>", source.author_id),
+            user: crate::discord::events::fetched_sender_name(nick.as_deref(), &message.author),
             user_id: source.author_id,
             author_kind: source.author_kind,
             content: message.content,

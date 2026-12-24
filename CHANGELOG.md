@@ -310,6 +310,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - When Dione can't record a Discord message, edit or deletion, it logs an error
   with the IDs and says to restart (#355). As before, it doesn't deliver the
   event. It used to drop it without a word, and then every later one as well.
+- After a restart, a message that attention delivers again names its sender by
+  nickname, global name or username, as it would have the first time (#1032). It
+  showed `<@id>`. A forward from the same channel is no longer shown as a reply
+  (#1006).
 - With Codex, a Discord message that was still in the saved inbox when Dione
   restarted can be answered again (#355). Replies, reactions and the other
   message tools were refused in most channels, because Dione had lost its record
