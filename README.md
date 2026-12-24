@@ -305,8 +305,8 @@ The tools Dione lists to the harness. Several descriptions mark a tool admin
 only, which asks the agent to run it only at an admin's request. When
 `access.admin_only_mutations = true`, Dione itself refuses attention changes
 and these tools: `add_allow_from`, `remove_allow_from`, `update_dm_policy`,
-`add_channel`, `update_channel`, `remove_channel`, `reload_config`,
-`approve_access`, `deny_access`, and the three server-mute tools, read-only
+`add_channel`, `update_channel`, `remove_channel`, `update_delivery`,
+`reload_config`, `approve_access`, `deny_access`, and the three server-mute tools, read-only
 `list_muted_servers` included (`src/mcp/dispatch.rs`).
 
 | Group | Tools |
@@ -315,7 +315,7 @@ and these tools: `add_allow_from`, `remove_allow_from`, `update_dm_policy`,
 | History and search | `fetch_messages`, `fetch_new_since`, `fetch_pins`, `get_message`, `get_reactions`, `search_messages`, `download_attachment` |
 | Introspection | `list_guilds`, `list_channels`, `get_channel`, `can_view_channel`, `channel_effective_audience`, `get_user`, `get_member`, `list_roles`, `list_emojis` |
 | Management | `pin_message`, `unpin_message`, `create_thread`, `delete_message` |
-| Access and config | `list_access_requests`, `approve_access`, `deny_access`, `get_access_config`, `get_gate_policy`, `update_dm_policy`, `add_allow_from`, `remove_allow_from`, `list_config_channels`, `add_channel`, `update_channel`, `remove_channel`, `reload_config` |
+| Access and config | `list_access_requests`, `approve_access`, `deny_access`, `get_access_config`, `get_gate_policy`, `update_dm_policy`, `add_allow_from`, `remove_allow_from`, `list_config_channels`, `add_channel`, `update_channel`, `remove_channel`, `update_delivery`, `reload_config` |
 | Server mutes | `mute_server`, `unmute_server`, `list_muted_servers` |
 | Presence | `send_typing`, `set_presence`, `get_presence` |
 | Diagnostics | `get_version`, `set_trace_level`, `set_stderr_level` |

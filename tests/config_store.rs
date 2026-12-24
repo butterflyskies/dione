@@ -560,6 +560,61 @@ async fn test_update_dm_policy_invalid() {
     assert!(result.get("error").is_some());
 }
 
+// ── update_delivery ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_update_delivery_changes_only_what_is_named_and_keeps_comments() {
+    let (_dir, state_dir) = temp_state_dir();
+    let path = state_dir.join("config.toml");
+    std::fs::write(
+        &path,
+        "# how replies go out\n[delivery]\ntext_chunk_limit = 1500 # short\nchunk_mode = \"length\"\n",
+    )
+    .unwrap();
+
+    let result = call_config_tool(
+        &state_dir,
+        "update_delivery",
+        json!({ "text_chunk_limit": 1000 }),
+    )
+    .await;
+
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["old"]["text_chunk_limit"], 1500);
+    assert_eq!(result["new"]["text_chunk_limit"], 1000);
+    assert_eq!(result["new"]["chunk_mode"], "length");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# how replies go out\n[delivery]\ntext_chunk_limit = 1000 # short\nchunk_mode = \"length\"\n"
+    );
+}
+
+#[tokio::test]
+async fn test_update_delivery_refuses_bad_values_and_saves_nothing() {
+    let (_dir, state_dir) = temp_state_dir();
+    let path = state_dir.join("config.toml");
+    let saved = "[delivery]\ntext_chunk_limit = 1500\n";
+    std::fs::write(&path, saved).unwrap();
+
+    for arguments in [
+        json!({}),
+        json!({ "text_chunk_limit": 0 }),
+        json!({ "text_chunk_limit": 2001 }),
+        json!({ "reply_to_mode": "last" }),
+        json!({ "chunk_mode": 1 }),
+        json!({ "textChunkLimit": 1000 }),
+        json!({ "text_chunk_limit": 1000, "ack_reaction": "x" }),
+    ] {
+        let result = call_config_tool(&state_dir, "update_delivery", arguments.clone()).await;
+        assert!(result["error"].is_string(), "{arguments}: {result}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            saved,
+            "{arguments}"
+        );
+    }
+}
+
 // ── get_access_config ────────────────────────────────────────────────────────
 
 #[tokio::test]

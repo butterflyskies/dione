@@ -38,6 +38,12 @@ use std::sync::LazyLock;
 /// misspelled `allow_from` would never reach this check.
 const CHANNEL_ARGUMENTS: &[&str] = &["id", "require_mention", "allow_from", "mention_exempt"];
 
+/// Every argument `update_delivery` reads.
+const DELIVERY_ARGUMENTS: &[&str] = &["reply_to_mode", "text_chunk_limit", "chunk_mode"];
+
+/// Discord's limit on one message, which also caps `[delivery] text_chunk_limit`.
+const DISCORD_MAX_CHUNK: u64 = 2000;
+
 /// Every argument `no_rly_condense` and `no_rly_vacuum` read.
 const CLEANUP_ARGUMENTS: &[&str] = &["older_than_days"];
 
@@ -64,6 +70,7 @@ static BUILTIN_ARGUMENTS: LazyLock<Vec<ToolDefinition>> =
 const SELF_CHECKING_TOOLS: &[&str] = &[
     "add_channel",
     "update_channel",
+    "update_delivery",
     "no_rly_condense",
     "no_rly_vacuum",
 ];
@@ -443,6 +450,62 @@ pub(crate) async fn call_tool(
                     }
                 }
             }
+            "update_delivery" => {
+                refuse_unknown_arguments(&args, DELIVERY_ARGUMENTS)?;
+                check_admin_gate(&config)?;
+                let reply_to_mode =
+                    optional_choice(&args, "reply_to_mode", &["first", "all", "off"])?;
+                let chunk_mode = optional_choice(&args, "chunk_mode", &["paragraph", "length"])?;
+                let text_chunk_limit =
+                    optional(&args, "text_chunk_limit", Value::as_u64, "a whole number")?;
+                if let Some(limit) = text_chunk_limit
+                    && !(1..=DISCORD_MAX_CHUNK).contains(&limit)
+                {
+                    return Err(format!(
+                        "invalid text_chunk_limit: expected 1 to {DISCORD_MAX_CHUNK}"
+                    ));
+                }
+                if reply_to_mode.is_none() && chunk_mode.is_none() && text_chunk_limit.is_none() {
+                    json!({ "error": "at least one of reply_to_mode, text_chunk_limit or chunk_mode must be provided" })
+                } else {
+                    let text_chunk_limit = text_chunk_limit.map(|limit| limit as i64);
+                    let change = std::sync::Arc::new(std::sync::OnceLock::new());
+                    let recorded = change.clone();
+                    match crate::config::ConfigRuntime::new(server.state_dir().clone())
+                        .mutate(move |editor| {
+                            // Both are read under the writer lock, so no other
+                            // change can slip between them.
+                            let shown = |document: String| {
+                                crate::config::Config::parse(&document).map(|config| {
+                                    let delivery = config.delivery;
+                                    json!({
+                                        "reply_to_mode": delivery.reply_to_mode,
+                                        "text_chunk_limit": delivery.text_chunk_limit,
+                                        "chunk_mode": delivery.chunk_mode,
+                                    })
+                                })
+                            };
+                            let old = shown(editor.document())?;
+                            editor.set_delivery(reply_to_mode, text_chunk_limit, chunk_mode)?;
+                            // The writer runs this once, so the cell is empty.
+                            let _ = recorded.set((old, shown(editor.document())?));
+                            Ok(())
+                        })
+                        .await
+                    {
+                        Ok(outcome) => {
+                            let mut receipt =
+                                mutation_receipt(outcome.generation, &outcome.durability);
+                            if let Some((old, new)) = change.get() {
+                                receipt["old"] = old.clone();
+                                receipt["new"] = new.clone();
+                            }
+                            receipt
+                        }
+                        Err(e) => json!({ "error": e.to_string() }),
+                    }
+                }
+            }
             "add_allow_from" => {
                 check_admin_gate(&config)?;
                 let user_id = required_str(&args, "user_id")?.to_owned();
@@ -610,6 +673,22 @@ fn optional<'a, T>(
             .map(Some)
             .ok_or_else(|| format!("invalid {key}: expected {expected}")),
     }
+}
+
+/// The one of `choices` sent as `key`, or `None` when it wasn't sent.
+fn optional_choice(
+    args: &Value,
+    key: &str,
+    choices: &[&'static str],
+) -> Result<Option<&'static str>, String> {
+    let Some(sent) = optional(args, key, Value::as_str, "a string")? else {
+        return Ok(None);
+    };
+    choices
+        .iter()
+        .find(|choice| **choice == sent)
+        .map(|choice| Some(*choice))
+        .ok_or_else(|| format!("invalid {key}: expected one of {}", choices.join(", ")))
 }
 
 /// The list of user IDs sent to a channel tool as `key`, or `None` when it is

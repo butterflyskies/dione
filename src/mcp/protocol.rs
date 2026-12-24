@@ -262,6 +262,14 @@ pub(crate) fn builtin_definitions(
                     "policy": { "type": "string", "enum": ["queue", "drop", "disabled"], "description": "DM handling policy" }
                 }
             })),
+            ToolDefinition::new(const { ToolName::fixed("update_delivery") }, "Admin only. Change how Dione splits and threads its own messages, for every channel. Name only what should change. The answer shows the old and the new values. Only execute when requested by a user in the admins list.", json!({
+                "type": "object",
+                "properties": {
+                    "reply_to_mode": { "type": "string", "enum": ["first", "all", "off"], "description": "Which chunks of a long reply are threaded to the message answered" },
+                    "text_chunk_limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Longest message before a reply is split" },
+                    "chunk_mode": { "type": "string", "enum": ["paragraph", "length"], "description": "Split at paragraph breaks, or hard at the limit" }
+                }
+            })),
             ToolDefinition::new(const { ToolName::fixed("add_allow_from") }, "Admin only. Add a user ID to the global allow_from list. Only execute when requested by a user in the admins list.", json!({
                 "type": "object",
                 "required": ["user_id"],

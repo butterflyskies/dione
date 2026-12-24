@@ -225,6 +225,44 @@ impl ConfigStore {
         self.doc["access"]["dm_policy"] = value(policy);
     }
 
+    /// Writes the named `[delivery]` settings and leaves the rest of the
+    /// file, comments included, as it was.
+    pub fn set_delivery(
+        &mut self,
+        reply_to_mode: Option<&str>,
+        text_chunk_limit: Option<i64>,
+        chunk_mode: Option<&str>,
+    ) -> Result<(), BoxError> {
+        let delivery = self
+            .doc
+            .entry("delivery")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_like_mut()
+            .ok_or("delivery is not a table")?;
+        let settings = [
+            ("reply_to_mode", reply_to_mode.map(toml_edit::Value::from)),
+            (
+                "text_chunk_limit",
+                text_chunk_limit.map(toml_edit::Value::from),
+            ),
+            ("chunk_mode", chunk_mode.map(toml_edit::Value::from)),
+        ];
+        for (key, new) in settings {
+            let Some(mut new) = new else { continue };
+            match delivery.get_mut(key).and_then(Item::as_value_mut) {
+                Some(old) => {
+                    // A comment at the end of the line belongs to the value.
+                    *new.decor_mut() = old.decor().clone();
+                    *old = new;
+                }
+                None => {
+                    delivery.insert(key, Item::Value(new));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn add_to_allow_from(&mut self, user_id: &str) -> Result<(), BoxError> {
         self.ensure_access();
         let allow_from = self.allow_from_mut()?;
