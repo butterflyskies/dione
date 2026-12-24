@@ -354,7 +354,7 @@ impl AppServerClient {
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
         let mut receipt = None;
         let outcome = self
-            .deliver_transport(event, preamble, &mut receipt, false)
+            .deliver_transport(event, preamble, &mut receipt, None)
             .await;
         persist_attention_receipt(receipt, event).await;
         outcome
@@ -365,7 +365,7 @@ impl AppServerClient {
         event: &LeasedEvent,
         preamble: Option<&str>,
         pending_receipt: &mut Option<PendingAttentionReceipt>,
-        may_have_arrived: bool,
+        unanswered: Option<&mut Option<String>>,
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
         let descriptor =
             match super::legacy_delivery::decode_attention(&event.event, &self.config.legacy_scope)
@@ -399,15 +399,36 @@ impl AppServerClient {
             || format!("dione-{}", event.event_id),
             |attention| format!("dione-attention-{}", attention.record_id),
         );
-        if may_have_arrived {
+        if let Some(waiting_on) = unanswered {
             // Codex keeps a repeat of the same id, so look before sending.
             // Without a clear answer, send: a double beats a lost message.
-            match self.thread_has_input(&client_message_id, &input).await {
-                Ok(Some(true)) => return Ok(DeliveryOutcome::Dispatched),
-                Ok(Some(false)) if status == Some("active") => {
+            // The text ends with the event, whether or not a preamble led it.
+            match self
+                .thread_has_input(&client_message_id, &event.event.to_string())
+                .await
+            {
+                Ok(Some((true, _))) => {
+                    if let Some(descriptor) = descriptor.as_ref()
+                        && let Some(guard) = self.config.attention_guard.as_ref()
+                    {
+                        *pending_receipt = Some(PendingAttentionReceipt {
+                            guard: Arc::clone(guard),
+                            outcome: AttentionDeliveryReceipt::Accepted,
+                            record: descriptor.descriptor().record().clone(),
+                        });
+                    }
+                    return Ok(DeliveryOutcome::Dispatched);
+                }
+                // A steered message is recorded late, but by the time another
+                // turn runs, the one it was sent to has recorded it.
+                Ok(Some((false, newest)))
+                    if status == Some("active")
+                        && waiting_on.as_ref().is_none_or(|turn| *turn == newest) =>
+                {
+                    *waiting_on = Some(newest);
                     return Err(CodexDeliveryErrorKind::ArrivalUnknown.into());
                 }
-                Ok(Some(false)) => {}
+                Ok(Some((false, _))) => {}
                 Ok(None) => {
                     tracing::warn!(event_id = %event.event_id, "Codex listed no client ids; sending again");
                 }
@@ -509,11 +530,12 @@ impl AppServerClient {
 
     /// Whether one of the thread's newest turns holds this user message.
     /// `None` when they show no client id at all, so the answer says nothing.
+    /// Otherwise also the newest turn's id.
     async fn thread_has_input(
         &mut self,
         client_message_id: &str,
-        input: &Value,
-    ) -> Result<Option<bool>, CodexDeliveryError> {
+        body: &str,
+    ) -> Result<Option<(bool, String)>, CodexDeliveryError> {
         let turns = self
             .request(
                 "thread/turns/list",
@@ -537,11 +559,15 @@ impl AppServerClient {
         if items.iter().all(|item| item["clientId"].as_str().is_none()) {
             return Ok(None);
         }
-        Ok(Some(items.iter().any(|item| {
+        let found = items.iter().any(|item| {
             item["type"] == "userMessage"
                 && item["clientId"] == client_message_id
-                && item["content"][0]["text"] == input[0]["text"]
-        })))
+                && item["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.ends_with(body))
+        });
+        let newest = turns["data"][0]["id"].as_str().unwrap_or_default();
+        Ok(Some((found, newest.to_owned())))
     }
 
     async fn request(
@@ -801,9 +827,10 @@ impl Backoff {
 struct BindingSession {
     /// The disposable app-server connection.
     client: Option<AppServerClient>,
-    /// Events sent on this binding without an answer. Not saved: after a
-    /// restart they are sent again without looking.
-    unanswered: std::collections::HashSet<crate::durable::EventId>,
+    /// Events sent on this binding without an answer, each with the turn that
+    /// was running at the first look for it. Not saved: after a restart they
+    /// are sent again without looking.
+    unanswered: std::collections::HashMap<crate::durable::EventId, Option<String>>,
     /// A first-mode preamble was delivered on this binding. It survives
     /// reconnects, so it lives outside the client.
     preamble_sent: bool,
@@ -944,7 +971,7 @@ async fn run_resident_delivery_worker_with_lease(
                 continue;
             };
             let preamble = active_client.resolve_preamble(session.preamble_sent);
-            let may_have_arrived = session.unanswered.contains(&event.event_id);
+            let mut unanswered = session.unanswered.get(&event.event_id).cloned();
             let mut receipt = None;
             let delivery = tokio::select! {
                 biased;
@@ -960,9 +987,12 @@ async fn run_resident_delivery_worker_with_lease(
                     &event,
                     preamble.as_deref(),
                     &mut receipt,
-                    may_have_arrived,
+                    unanswered.as_mut(),
                 ) => delivery,
             };
+            if let Some(waiting_on) = unanswered {
+                session.unanswered.insert(event.event_id, waiting_on);
+            }
             // Once transport has produced a receipt, complete its durable write
             // before observing cancellation, rebinding, retrying, or acknowledging.
             persist_attention_receipt(receipt, &event).await;
@@ -1076,7 +1106,7 @@ async fn run_resident_delivery_worker_with_lease(
                 Err(error) => {
                     let class = failure_class(&error);
                     if class == FailureClass::Unknown {
-                        session.unanswered.insert(event.event_id);
+                        session.unanswered.entry(event.event_id).or_default();
                     }
                     tracing::warn!(event_id = %event.event_id, ?class, error = %error, "failed to deliver live Codex event; retrying before later events");
                     session.client = None;
@@ -4051,6 +4081,8 @@ mod tests {
         Refused,
         /// Lists the message without a client id.
         NoClientIds,
+        /// Never shows it, and another turn is running the second time.
+        NextTurn,
     }
 
     #[tokio::test]
@@ -4061,7 +4093,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unclear_look_up_sends_the_message_again() {
-        for lookup in [Lookup::Refused, Lookup::NoClientIds] {
+        for lookup in [Lookup::Refused, Lookup::NoClientIds, Lookup::NextTurn] {
             let sent = sends_after_a_lost_answer(lookup, 3).await;
             assert_eq!(
                 sent,
@@ -4098,7 +4130,12 @@ mod tests {
                         "thread/read" => {
                             reads += 1;
                             // The first look finds the turn still running.
-                            let status = if reads == 2 { "active" } else { "idle" };
+                            let again = lookup == Lookup::NextTurn && reads == 3;
+                            let status = if reads == 2 || again {
+                                "active"
+                            } else {
+                                "idle"
+                            };
                             json!({ "thread": { "status": { "type": status } } })
                         }
                         "thread/turns/list" if request["params"]["itemsView"] != "full" => {
@@ -4117,11 +4154,17 @@ mod tests {
                             };
                             let item = match lookup {
                                 Lookup::NoClientIds => message(Value::Null),
+                                Lookup::NextTurn => message(json!("someone-else")),
                                 // Another message first, then this one.
                                 _ if lists == 1 => message(json!("someone-else")),
                                 _ => message(params["clientUserMessageId"].clone()),
                             };
-                            json!({ "data": [{ "id": "turn", "items": [item] }] })
+                            let turn = if lookup == Lookup::NextTurn && lists > 1 {
+                                "next"
+                            } else {
+                                "turn"
+                            };
+                            json!({ "data": [{ "id": turn, "items": [item] }] })
                         }
                         "turn/start" | "turn/steer" => {
                             let params = request["params"].clone();
