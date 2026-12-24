@@ -25,6 +25,10 @@ pub enum DeliveryCause {
         #[source]
         source: Box<serenity::Error>,
     },
+    /// A held reply could not claim its target: another seat is answering it,
+    /// or the coordinator that refuses when unreachable could not be reached.
+    #[error("{0}")]
+    Claim(String),
     /// Fence-preserving chunking could not fit the message.
     #[error(transparent)]
     Chunking(#[from] FenceChunkError),
@@ -76,6 +80,7 @@ impl DeliveryCause {
             }
             Self::OutboundDenied(_)
             | Self::OutboundLookup { .. }
+            | Self::Claim(_)
             | Self::Chunking(_)
             | Self::SentexEndsChunk { .. }
             | Self::SlackUnavailable

@@ -174,6 +174,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   because the line starts with backticks. If it doesn't close the block, it
   is split like any other line. A split also no longer cuts off a run of
   backticks that would then close the block early (#852).
+- claim-once: a held reply released with `no_rly` or sent with `rephrase` now
+  claims the message it answers, so two seats no longer both answer it (#637).
+  If another seat has the claim, nothing is sent and the handle stays live.
 - Dione remembers its Discord DM channels across a restart, in
   `dm-channels.json` in the state directory. Before, replying to or reading a
   known DM by its channel id was refused until the person wrote again or
