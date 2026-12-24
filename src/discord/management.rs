@@ -1086,6 +1086,7 @@ mod tests {
     }
     #[tokio::test]
     async fn registered_management_preserves_http_and_reloads_authority() {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let (ctx, peer) = fixture(vec![
             ("204 No Content", Value::Null),
             ("204 No Content", Value::Null),

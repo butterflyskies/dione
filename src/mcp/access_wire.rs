@@ -123,6 +123,7 @@ mod tests {
         access: AccessCtx,
         queue: Arc<tokio::sync::Mutex<AccessQueue>>,
         state_dir: Utf8PathBuf,
+        _configuration: tokio::sync::MutexGuard<'static, ()>,
     }
 
     #[test]
@@ -169,7 +170,8 @@ mod tests {
         assert!(!shown.to_string().contains(system));
     }
 
-    fn access_fixture(config: &str) -> (TempDir, AccessFixture) {
+    async fn access_fixture(config: &str) -> (TempDir, AccessFixture) {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let dir = TempDir::new().unwrap();
         let state_dir = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
         std::fs::write(state_dir.join("config.toml"), config).unwrap();
@@ -183,6 +185,7 @@ mod tests {
             access,
             queue,
             state_dir,
+            _configuration,
         };
         (dir, ctx)
     }
@@ -205,7 +208,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_contract_list_preserves_zero_ids_timezone_and_tie_order() {
-        let (_dir, mut ctx) = access_fixture("");
+        let (_dir, mut ctx) = access_fixture("").await;
         assert_eq!(requests(ctx.access.list().await), json!({"requests":[]}));
         ctx.access = AccessCtx::new(
             ctx.queue.clone(),
@@ -238,7 +241,7 @@ mod tests {
     #[tokio::test]
     async fn access_contract_durable_approval_reloads_and_is_idempotent() {
         for config in ["", "[access]\nallow_from = [\"42\"]\n"] {
-            let (_dir, ctx) = access_fixture(config);
+            let (_dir, ctx) = access_fixture(config).await;
             assert!(ctx.queue.lock().await.enqueue(pending(42), 50));
             let mut receipt = approval(ctx.access.approve(UserId::new(42)).await);
             normalize_generation(&mut receipt);
@@ -272,7 +275,7 @@ mod tests {
         };
         let slack = |user: &str| crate::queue::AccessRequester::Slack(user.parse().unwrap());
         let config = "[slack]\nallowed_channels = ['C1']\n";
-        let (_dir, mut ctx) = access_fixture(config);
+        let (_dir, mut ctx) = access_fixture(config).await;
         ctx.access = AccessCtx::new(
             ctx.queue.clone(),
             Arc::new(LoadedConfig::try_from_raw(toml::from_str(config).unwrap()).unwrap()),
@@ -344,7 +347,8 @@ mod tests {
             "[slack]
 allowed_channels = ['C1']
 ",
-        );
+        )
+        .await;
         assert!(ctx.queue.lock().await.enqueue(request("UADA"), 50));
         assert!(ctx.queue.lock().await.enqueue(request("UBEA"), 50));
         assert_eq!(
@@ -379,7 +383,8 @@ turn_timeout = 30
 [slack]
 allowed_channels = ['C1']
 ",
-        );
+        )
+        .await;
         let user = || crate::queue::AccessRequester::Slack("UADA".parse().unwrap());
         let request = AccessRequest {
             user_id: user(),
@@ -398,7 +403,7 @@ allowed_channels = ['C1']
 
     #[tokio::test]
     async fn access_contract_missing_precedes_config_failure_and_failed_write_retains_request() {
-        let (_dir, ctx) = access_fixture("[access]\nallow_from = 7\n");
+        let (_dir, ctx) = access_fixture("[access]\nallow_from = 7\n").await;
         assert_eq!(
             approval(ctx.access.approve(UserId::new(42)).await),
             json!({"error":"no pending request for user 42"})
@@ -418,7 +423,7 @@ allowed_channels = ['C1']
 
     #[tokio::test]
     async fn access_contract_unknown_durability_retains_request_and_retry_completes() {
-        let (_dir, ctx) = access_fixture("");
+        let (_dir, ctx) = access_fixture("").await;
         assert!(ctx.queue.lock().await.enqueue(pending(42), 50));
         let failure =
             crate::config::fail_config_dir_fsync_for_test(ctx.state_dir.join("config.toml"));
@@ -464,7 +469,7 @@ allowed_channels = ['C1']
 
     #[tokio::test]
     async fn access_contract_denial_persists_and_repeat_is_missing() {
-        let (_dir, ctx) = access_fixture("");
+        let (_dir, ctx) = access_fixture("").await;
         assert!(ctx.queue.lock().await.enqueue(pending(42), 50));
         assert_eq!(
             denial(ctx.access.deny(UserId::new(42)).await),
@@ -484,7 +489,7 @@ allowed_channels = ['C1']
     #[tokio::test]
     async fn access_contract_queue_persistence_failure_is_best_effort() {
         for approve in [false, true] {
-            let (_dir, ctx) = access_fixture("");
+            let (_dir, ctx) = access_fixture("").await;
             assert!(ctx.queue.lock().await.enqueue(pending(42), 50));
             std::fs::create_dir(ctx.state_dir.join("queue.json.tmp")).unwrap();
             if approve {

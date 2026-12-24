@@ -53,6 +53,7 @@ struct Fixture {
     requests: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
+    _configuration: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Fixture {
@@ -63,6 +64,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(responses: Vec<(u16, String)>, slot: &str) -> Self {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -128,6 +130,7 @@ impl Fixture {
             requests,
             server,
             _directory: directory,
+            _configuration,
         }
     }
 

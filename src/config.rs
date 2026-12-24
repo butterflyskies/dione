@@ -2988,14 +2988,19 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-static CONFIG_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CONFIG_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Serializes tests that publish the process-wide configuration snapshot.
+/// Outside a runtime only; an async test takes [`config_cache_guard_async`].
 #[cfg(test)]
-pub(crate) fn config_cache_guard() -> std::sync::MutexGuard<'static, ()> {
-    CONFIG_CACHE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+pub(crate) fn config_cache_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    CONFIG_CACHE_LOCK.blocking_lock()
+}
+
+/// [`config_cache_guard`] for async tests, which hold it across `await`.
+#[cfg(test)]
+pub(crate) async fn config_cache_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
+    CONFIG_CACHE_LOCK.lock().await
 }
 
 #[cfg(test)]

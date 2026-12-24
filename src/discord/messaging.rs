@@ -6920,6 +6920,7 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn registered_reply_reloads_discovery_and_policy_and_preserves_options() {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
         std::fs::write(

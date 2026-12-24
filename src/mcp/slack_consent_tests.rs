@@ -30,9 +30,11 @@ struct Thread {
     reply_handle: Value,
     server_dir: tempfile::TempDir,
     state: tempfile::TempDir,
+    _configuration: tokio::sync::MutexGuard<'static, ()>,
 }
 
 async fn thread() -> Thread {
+    let _configuration = crate::config::config_cache_guard_async().await;
     let slack = FakeSlack::start().await;
     let ws = slack.socket_listener().await;
     let state = tempfile::TempDir::new().unwrap();
@@ -96,6 +98,7 @@ async fn thread() -> Thread {
         reply_handle,
         server_dir,
         state,
+        _configuration,
     }
 }
 
