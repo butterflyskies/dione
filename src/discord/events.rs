@@ -471,6 +471,14 @@ impl EventHandler for Handler {
                     .await;
                     Some(action)
                 };
+                // Before admission, so that a deletion meanwhile stops the message.
+                let thread_starter_message_id = thread_starter(
+                    &ctx.http,
+                    &self.state,
+                    msg.channel_id,
+                    thread_parent_id.map(ChannelId::new),
+                )
+                .await;
                 let Some(plan) = admit_verified_create_after_wait(
                     prepared.admission,
                     &delivery_msg,
@@ -517,13 +525,6 @@ impl EventHandler for Handler {
                 let user = self
                     .sender_name(&delivery_msg.author, &display_name(&delivery_msg))
                     .await;
-                let thread_starter_message_id = thread_starter(
-                    &ctx.http,
-                    &self.state,
-                    delivery_msg.channel_id,
-                    plan.admission.thread_parent_id(),
-                )
-                .await;
                 let event = build_message_event(
                     &plan.admission,
                     &delivery_msg,
@@ -596,6 +597,14 @@ impl EventHandler for Handler {
                         return;
                     }
                     let user = self.sender_name(&msg.author, &display_name(&msg)).await;
+                    // Before admission, so that a deletion meanwhile stops the message.
+                    let thread_starter_message_id = thread_starter(
+                        &ctx.http,
+                        &self.state,
+                        msg.channel_id,
+                        thread_parent_id.map(ChannelId::new),
+                    )
+                    .await;
                     let Some(admission) = admit_direct_message(
                         &self.ingress_ledger,
                         &msg,
@@ -603,13 +612,6 @@ impl EventHandler for Handler {
                     ) else {
                         return;
                     };
-                    let thread_starter_message_id = thread_starter(
-                        &ctx.http,
-                        &self.state,
-                        msg.channel_id,
-                        admission.thread_parent_id(),
-                    )
-                    .await;
                     let event = build_message_event(
                         &admission,
                         &msg,
@@ -2175,8 +2177,9 @@ const THREAD_STARTER_WAIT: std::time::Duration = std::time::Duration::from_secs(
 ///
 /// Such a thread has the message's own ID, but nothing in a thread's ID says
 /// whether it was started that way. So Discord is asked for the message, once
-/// for each thread. Only its ID is used: someone else wrote the text, and may
-/// be on the ignore list. Without an answer there is no starter to report.
+/// for each thread, or again a minute after a failure. Only its ID is used:
+/// someone else wrote the text, and may be on the ignore list. Without an
+/// answer there is no starter to report.
 pub(crate) async fn thread_starter(
     http: &serenity::http::Http,
     state: &crate::state::State,
@@ -2185,37 +2188,42 @@ pub(crate) async fn thread_starter(
 ) -> Option<MessageId> {
     let parent = parent?;
     let candidate = MessageId::new(thread.get());
-    let known = state.read().await.thread_starters.get(&thread).copied();
+    let now = std::time::Instant::now();
+    let known = state.write().await.thread_starter(thread, now);
     let started_from_message = match known {
         Some(known) => known,
         None => {
             let request = http.get_message(parent, candidate);
             let found = match tokio::time::timeout(THREAD_STARTER_WAIT, request).await {
                 // A thread started without a message leaves a notice in the parent.
-                Ok(Ok(message)) => {
+                Ok(Ok(message)) => Some(
                     message.id == candidate
                         && message.channel_id == parent
-                        && message.kind != MessageType::ThreadCreated
-                }
+                        && message.kind != MessageType::ThreadCreated,
+                ),
                 // Not there, a forum, or not ours to read.
                 Ok(Err(serenity::Error::Http(error)))
-                    if error
-                        .status_code()
-                        .is_some_and(|status| status.is_client_error()) =>
+                    if error.status_code().is_some_and(|status| {
+                        status.is_client_error() && status.as_u16() != 429
+                    }) =>
                 {
-                    false
+                    Some(false)
                 }
                 Ok(Err(error)) => {
                     tracing::debug!(%thread, %error, "couldn't look up a thread's starter message");
-                    return None;
+                    None
                 }
                 Err(_) => {
                     tracing::debug!(%thread, "looking up a thread's starter message took too long");
-                    return None;
+                    None
                 }
             };
-            state.write().await.record_thread_starter(thread, found);
-            found
+            let now = std::time::Instant::now();
+            state
+                .write()
+                .await
+                .record_thread_starter(thread, found, now);
+            found.unwrap_or(false)
         }
     };
     started_from_message.then_some(candidate)
@@ -3654,15 +3662,16 @@ mod tests {
         }
     }
 
+    /// An outage must not hold up every message in the thread.
     #[tokio::test]
-    async fn a_failed_starter_look_up_is_tried_again() {
+    async fn a_failed_starter_look_up_is_not_repeated_at_once() {
         let (answers, paths) = thread_starter_twice(
             axum::http::StatusCode::BAD_GATEWAY,
             serde_json::json!({"code": 0, "message": "bad gateway"}),
         )
         .await;
         assert_eq!(answers, [None; 2]);
-        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert_eq!(paths.len(), 1, "{paths:?}");
     }
 
     // ── reply_context tests ───────────────────────────────────────────────────
