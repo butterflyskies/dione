@@ -117,7 +117,7 @@ lightweight threat model in [threat-model.md](threat-model.md).
 | TC-71 | R-32 | Integration | Reaction on non-bot message → no notification | Yes |
 | TC-71a | R-32 | Unit | Reaction in an unconfigured channel, from outside the channel's allow_from, or in a DM from an unknown user → Drop | Yes |
 | TC-71b | R-32 | Unit | Reaction in a require_mention channel → Deliver | Yes |
-| TC-71c | R-32 | Unit | Reaction spends the user's message rate limit; the bot's own reactions don't | Yes |
+| TC-71c | R-32 | Unit | Reactions are rate-limited apart from the user's messages; the bot's own aren't limited | Yes |
 
 ### Voice Messages
 
