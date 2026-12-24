@@ -200,7 +200,7 @@ async fn codex_inbox_keeps_causes_and_commit_classification() {
 }
 
 #[tokio::test]
-async fn full_replay_retention_refuses_new_keys_and_keeps_duplicates() {
+async fn full_replay_retention_admits_new_keys_and_keeps_duplicates() {
     let directory = TempDir::new().unwrap();
     let queue = queue(&directory);
     let inbox = Inbox::new(queue.clone());
@@ -221,22 +221,20 @@ async fn full_replay_retention_refuses_new_keys_and_keeps_duplicates() {
             }
         })
         .await;
-    let rejected = inbox.admit(teams_event("new")).await.unwrap_err();
-    assert_eq!(rejected.kind, InboxErrorKind::ReplayCapacity);
     assert!(matches!(
-        rejected.source.downcast_ref::<CodexQueueError>(),
-        Some(CodexQueueError {
-            kind: CodexQueueErrorKind::Durable(QueueError {
-                kind: QueueErrorKind::ReplayCapacity,
-                ..
-            })
-        })
+        inbox.admit(teams_event("new")).await.unwrap(),
+        Admission::Committed
     ));
-    assert!(matches!(
-        inbox.admit(teams_event("activity-0")).await.unwrap(),
-        Admission::Duplicate
-    ));
-    assert_eq!(queue.status().await.queued, 0);
+    for known in ["activity-1", "activity-9999", "new"] {
+        assert!(
+            matches!(
+                inbox.admit(teams_event(known)).await.unwrap(),
+                Admission::Duplicate
+            ),
+            "{known}"
+        );
+    }
+    assert_eq!(queue.status().await.queued, 1);
 }
 
 #[tokio::test]

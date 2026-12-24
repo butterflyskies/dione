@@ -132,6 +132,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Dione keeps taking in Slack, Teams and Periapsis messages when the list that
+  recognises repeats is full (#1160). It now forgets the oldest entry for a
+  message your session already took; before, it refused new messages. A message
+  that still waits is never dropped. A list that is already full recovers by
+  itself.
 - Allow is refused on a permission request that was edited after Dione posted it
   (#1147). Deny still works. Until you upgrade, don't click Allow on a request
   that Discord marks as edited: answer in the session's terminal.

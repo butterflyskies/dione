@@ -406,8 +406,10 @@ activity.
   it. `docs/slack.md` says so.
 - **Dedupe.** The durable queue checks `ProviderEventKey` before it inserts
   (`src/durable/queue.rs:254-277`). It keeps acknowledged keys for the
-  retention window (`engine.rs:201-204`). A Slack redelivery after a Dione
-  restart returns `Duplicate`, and Slack acknowledges it.
+  retention window at most (`retained` in `src/durable/engine.rs`); when the
+  limit is reached, the oldest go earlier. A Slack redelivery after a Dione
+  restart returns `Duplicate` as long as its key is still kept, and Slack
+  acknowledges it; otherwise the session sees it again.
 - **Second process.** The lifetime store lock makes a second Dione on the same
   state directory fail at prepare time with `Locked`. Surface that failure as a
   startup error. Two Socket Mode connections would split Slack's events between

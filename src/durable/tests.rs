@@ -747,7 +747,7 @@ async fn rolling_receipts_evict_fifo_at_real_limit_without_limiting_queued_keys(
 }
 
 #[tokio::test]
-async fn timed_real_capacity_duplicates_then_exact_expiry_do_not_expire_queued_keys() {
+async fn a_full_timed_store_forgets_its_oldest_receipt_and_never_a_queued_key() {
     let dir = TempDir::new().unwrap();
     let state = QueueSnapshot {
         next_id: 1,
@@ -768,6 +768,57 @@ async fn timed_real_capacity_duplicates_then_exact_expiry_do_not_expire_queued_k
             .await
             .unwrap()
     );
+    assert!(
+        queue
+            .enqueue(admission(WorkKey::Reservation(10_000)))
+            .await
+            .unwrap()
+    );
+    let held = snapshot(&dir).acknowledged;
+    assert_eq!(held.len(), 9_998);
+    assert_eq!(held[0].key, WorkKey::Reservation(2));
+    for known in [0, 2, 9_999, 10_000] {
+        assert!(
+            !queue
+                .enqueue(admission(WorkKey::Reservation(known)))
+                .await
+                .unwrap(),
+            "{known} must still count as a duplicate"
+        );
+    }
+    assert!(
+        queue
+            .enqueue(admission(WorkKey::Batch(10_000)))
+            .await
+            .unwrap()
+    );
+    queue.test_set_now(now() + chrono::Duration::seconds(1));
+    assert!(
+        queue
+            .enqueue(admission(WorkKey::Reservation(2)))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !queue
+            .enqueue(admission(WorkKey::Reservation(0)))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_timed_store_full_of_queued_events_refuses_a_new_one() {
+    let dir = TempDir::new().unwrap();
+    let state = QueueSnapshot {
+        next_id: 10_000,
+        entries: (0..10_000)
+            .map(|n| entry(n, vec![WorkKey::Reservation(n)]))
+            .collect(),
+        ..Default::default()
+    };
+    seed(&dir, &state);
+    let queue = open(&dir);
     let before = bytes(&dir);
     assert!(matches!(
         queue
@@ -778,25 +829,6 @@ async fn timed_real_capacity_duplicates_then_exact_expiry_do_not_expire_queued_k
         QueueErrorKind::ReplayCapacity
     ));
     assert_eq!(bytes(&dir), before);
-    assert!(
-        queue
-            .enqueue(admission(WorkKey::Batch(10_000)))
-            .await
-            .unwrap()
-    );
-    queue.test_set_now(now() + chrono::Duration::seconds(1));
-    assert!(
-        queue
-            .enqueue(admission(WorkKey::Reservation(1)))
-            .await
-            .unwrap()
-    );
-    assert!(
-        !queue
-            .enqueue(admission(WorkKey::Reservation(0)))
-            .await
-            .unwrap()
-    );
 }
 
 #[tokio::test]

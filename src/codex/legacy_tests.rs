@@ -2920,7 +2920,7 @@ async fn live_enqueue_acknowledgement_uncertainty_retains_processed_replay_key()
 }
 
 #[tokio::test]
-async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
+async fn live_enqueue_at_replay_capacity_forgets_the_oldest_receipt() {
     let dir = TempDir::new().unwrap();
     let queue = CodexEventQueue::load(
         &temp_path(&dir),
@@ -2957,33 +2957,13 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
             .await,
         Ok(Admission::Duplicate)
     ));
-    let before = std::fs::read(temp_path(&dir).join(INBOX_FILE_NAME)).unwrap();
     assert!(matches!(
         queue
             .enqueue_live(message("2", "new"), teams_key("activity-new"))
             .await,
-        Err(CodexQueueError {
-            kind: CodexQueueErrorKind::Durable(QueueError {
-                kind: QueueErrorKind::ReplayCapacity,
-                ..
-            })
-        })
+        Ok(Admission::Committed)
     ));
-    assert_eq!(
-        std::fs::read(temp_path(&dir).join(INBOX_FILE_NAME)).unwrap(),
-        before
-    );
-    assert_eq!(queue.status().await.queued, 0);
-    {
-        queue
-            .test_mutate_snapshot(|snapshot| {
-                let expired =
-                    Utc::now() - duration_delta(PROCESSED_TEAMS_RETENTION) - TimeDelta::seconds(1);
-                snapshot.acknowledged[0].acknowledged_at = expired;
-            })
-            .await;
-        write_fixture_snapshot(&queue, &temp_path(&dir)).await;
-    }
+    assert_eq!(queue.status().await.queued, 1);
     let path = temp_path(&dir);
     drop(resident);
     drop(queue);
@@ -2995,12 +2975,17 @@ async fn live_enqueue_replay_capacity_fails_closed_but_allows_duplicates() {
         )),
     )
     .unwrap();
-    assert!(matches!(
-        reloaded
-            .enqueue_live(message("2", "after expiry"), teams_key("activity-new"))
-            .await,
-        Ok(Admission::Committed)
-    ));
+    for known in ["activity-new", "activity-1"] {
+        assert!(
+            matches!(
+                reloaded
+                    .enqueue_live(message("3", "again"), teams_key(known))
+                    .await,
+                Ok(Admission::Duplicate)
+            ),
+            "{known}"
+        );
+    }
     let snapshot = reloaded.test_snapshot().await;
     assert_eq!(
         snapshot

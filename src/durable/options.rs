@@ -16,8 +16,10 @@ pub struct QueueOptions<K> {
     pub replay_class: fn(&K) -> ReplayClass,
     /// Maximum acknowledged rolling keys; queued keys do not consume this limit.
     pub rolling_limit: usize,
-    /// Maximum queued plus acknowledged timed keys.
+    /// Maximum queued plus acknowledged timed keys. At the limit, a new event
+    /// takes the place of the oldest acknowledged key; it is refused only when
+    /// queued keys alone fill the limit.
     pub timed_limit: usize,
-    /// Acknowledged timed-key lifetime.
+    /// The longest an acknowledged timed key stays. `timed_limit` can end it earlier.
     pub timed_retention: Duration,
 }
