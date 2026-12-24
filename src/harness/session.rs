@@ -8,14 +8,14 @@ use super::{
 use crate::{
     attention::delivery::AttentionDeliveryGuard,
     codex::{CodexDeliveryError, CodexQueueError},
-    config::DeliveryConfig,
+    config::LoadedConfig,
     delivery::Inbox,
     ingress_ledger::QueuedMessage,
 };
 use camino::Utf8Path;
 use std::{error::Error, sync::Arc};
 use thiserror::Error;
-use tokio::task::JoinError;
+use tokio::{sync::watch, task::JoinError};
 use tokio_util::sync::CancellationToken;
 
 /// A prepared connection whose delivery worker has not started.
@@ -135,9 +135,10 @@ impl HarnessSession {
     }
 
     /// Starts delivery after the shared attention authority has been created.
+    /// The Codex worker reads its preamble settings from `published`.
     pub async fn start(
         self,
-        delivery: &DeliveryConfig,
+        published: watch::Receiver<Arc<LoadedConfig>>,
         attention: Arc<dyn AttentionDeliveryGuard>,
         process_shutdown: CancellationToken,
     ) -> Result<RunningHarnessSession, HarnessSessionError> {
@@ -149,9 +150,11 @@ impl HarnessSession {
             PreparedLifecycle::OmpResident(session) => RunningLifecycle::OmpResident(
                 session.start(self.connection.output().clone(), process_shutdown),
             ),
-            PreparedLifecycle::Codex(session) => {
-                RunningLifecycle::Codex(session.start(delivery, attention, process_shutdown).await?)
-            }
+            PreparedLifecycle::Codex(session) => RunningLifecycle::Codex(
+                session
+                    .start(published, attention, process_shutdown)
+                    .await?,
+            ),
         };
         Ok(RunningHarnessSession {
             connection: self.connection,

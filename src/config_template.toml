@@ -149,6 +149,7 @@ text_chunk_limit = 2000
 #   "always" (default) — every event gets the preamble
 #   "first"  — only the first event after session start
 #   "never"  — no preamble (advanced/unsupported)
+# An edit to these two settings takes effect with the next event.
 # preamble_mode = "always"
 # Template text prepended to event payloads. Capped at 1024 bytes;
 # oversized values are truncated at a character boundary.

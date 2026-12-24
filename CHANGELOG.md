@@ -268,6 +268,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   doesn't answer. If the list has any entry, a PluralKit message whose sender
   can't be confirmed is now dropped, and so are its edits. Without a list
   nothing changes (#639).
+- With Codex, an edit to `preamble_mode` or `preamble_template` under
+  `[delivery]` takes effect with the next message, without a restart (#372).
+  With `"first"`, a session that already had the preamble doesn't get it again,
+  even if its text changed. Rust callers of the library:
+  `CodexDeliveryConfig::resolve` and `HarnessSession::start` take the published
+  configuration, and `CodexDeliveryConfig` no longer implements `Debug`.
 - With Codex, a Discord message that was still in the saved inbox when Dione
   restarted can be answered again (#355). Replies, reactions and the other
   message tools were refused in most channels, because Dione had lost its record

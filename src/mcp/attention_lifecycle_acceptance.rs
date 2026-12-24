@@ -2183,8 +2183,12 @@ fn accepted_live_turn_is_not_replayed_after_real_receipt_write_failure() {
             }
         });
         let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut config =
-            crate::codex::CodexDeliveryConfig::resolve(Some(socket_path), scope).unwrap();
+        let mut config = crate::codex::CodexDeliveryConfig::resolve(
+            Some(socket_path),
+            scope,
+            crate::config::subscribe_config(),
+        )
+        .unwrap();
         config.attention_guard = Some(Arc::new(ReceiptObserver {
             runtime: fixture.attention.clone(),
             outcomes: outcomes.clone(),

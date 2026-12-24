@@ -117,13 +117,12 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
     let barrier = Arc::new(Notify::new());
     let (peer, mut received) = peer(listener, barrier.clone());
     let process = CancellationToken::new();
-    let delivery = DeliveryConfig {
-        preamble_mode: crate::config::PreambleMode::Always,
-        preamble_template: crate::config::PreambleTemplate::new("session preamble"),
-        ..DeliveryConfig::default()
-    };
+    let (_settings, published) = watch::channel(crate::config::test_preamble_config(
+        crate::config::PreambleMode::Always,
+        "session preamble",
+    ));
     let running = session
-        .start(&delivery, Arc::new(Guard), process.clone())
+        .start(published, Arc::new(Guard), process.clone())
         .await
         .unwrap();
     wait_for_worker(&connection).await;
@@ -245,7 +244,11 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
     let queue = codex.codex_admission();
     let process = CancellationToken::new();
     let running = session
-        .start(&DeliveryConfig::default(), Arc::new(Guard), process.clone())
+        .start(
+            crate::config::subscribe_config(),
+            Arc::new(Guard),
+            process.clone(),
+        )
         .await
         .unwrap();
     // The inbox is written through its pinned directory, so a renamed state
@@ -416,7 +419,11 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
     );
     let process = CancellationToken::new();
     let running = session
-        .start(&DeliveryConfig::default(), Arc::new(Guard), process.clone())
+        .start(
+            crate::config::subscribe_config(),
+            Arc::new(Guard),
+            process.clone(),
+        )
         .await
         .unwrap();
     assert!(!process.is_cancelled());

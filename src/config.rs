@@ -1933,8 +1933,24 @@ static CONFIG: std::sync::LazyLock<watch::Sender<Arc<LoadedConfig>>> =
     });
 
 /// Observe published configuration changes without polling or a second reader.
+///
+/// A long-lived task keeps this handle and reads a setting when it needs it.
+/// A copy made at startup would miss later edits.
 pub(crate) fn subscribe_config() -> watch::Receiver<Arc<LoadedConfig>> {
     CONFIG.subscribe()
+}
+
+/// A configuration that differs from the default only in its preamble settings.
+#[cfg(test)]
+pub(crate) fn test_preamble_config(mode: PreambleMode, template: &str) -> Arc<LoadedConfig> {
+    Arc::new(LoadedConfig::from_raw(Config {
+        delivery: DeliveryConfig {
+            preamble_mode: mode,
+            preamble_template: PreambleTemplate::new(template),
+            ..DeliveryConfig::default()
+        },
+        ..Config::default()
+    }))
 }
 
 #[cfg(test)]

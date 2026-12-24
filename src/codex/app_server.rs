@@ -33,7 +33,9 @@ const EVENT_LEASE: Duration = Duration::from_secs(5 * 60);
 const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 /// Connection, timeout, preamble, and attention settings for one delivery worker.
-#[derive(Debug, Clone)]
+///
+/// It has no `Debug`, because the published configuration holds the bot token.
+#[derive(Clone)]
 pub struct CodexDeliveryConfig {
     /// Explicit owner of legacy attention payloads.
     legacy_scope: super::LegacyDiscordScope,
@@ -41,10 +43,10 @@ pub struct CodexDeliveryConfig {
     pub socket_path: Utf8PathBuf,
     /// Deadline for each handshake or request exchange.
     pub request_timeout: Duration,
-    /// Policy controlling when a delivery preamble is included.
-    pub preamble_mode: crate::config::PreambleMode,
-    /// Template rendered for the configured preamble policy.
-    pub preamble_template: crate::config::PreambleTemplate,
+    /// The published configuration. The preamble settings are read from it for
+    /// each delivery, so an edit needs no restart (#372). Don't copy a value
+    /// that can be reloaded into this struct.
+    pub published: tokio::sync::watch::Receiver<Arc<crate::config::LoadedConfig>>,
     /// Optional authority guard for managed attention deliveries.
     pub attention_guard: Option<Arc<dyn AttentionDeliveryGuard>>,
 }
@@ -57,6 +59,7 @@ impl CodexDeliveryConfig {
     pub fn resolve(
         socket_path: Option<Utf8PathBuf>,
         legacy_scope: super::LegacyDiscordScope,
+        published: tokio::sync::watch::Receiver<Arc<crate::config::LoadedConfig>>,
     ) -> Result<Self, CodexDeliveryError> {
         let socket_path = socket_path
             .or_else(|| {
@@ -66,13 +69,11 @@ impl CodexDeliveryConfig {
             })
             .or_else(default_socket_path)
             .ok_or(CodexDeliveryErrorKind::MissingHome)?;
-        let defaults = crate::config::DeliveryConfig::default();
         Ok(Self {
             legacy_scope,
             socket_path,
             request_timeout: REQUEST_TIMEOUT,
-            preamble_mode: defaults.preamble_mode,
-            preamble_template: defaults.preamble_template,
+            published,
             attention_guard: None,
         })
     }
@@ -288,10 +289,12 @@ impl AppServerClient {
     /// for tracking and advancing that flag after a confirmed delivery.
     fn resolve_preamble(&self, preamble_sent: bool) -> Option<String> {
         use crate::config::PreambleMode;
-        match self.config.preamble_mode {
-            PreambleMode::Always => Some(self.config.preamble_template.as_str().to_owned()),
+        let published = self.config.published.borrow();
+        let delivery = &published.raw.delivery;
+        match delivery.preamble_mode {
+            PreambleMode::Always => Some(delivery.preamble_template.as_str().to_owned()),
             PreambleMode::First if !preamble_sent => {
-                Some(self.config.preamble_template.as_str().to_owned())
+                Some(delivery.preamble_template.as_str().to_owned())
             }
             PreambleMode::First => None,
             PreambleMode::Never => None,
@@ -1089,6 +1092,7 @@ mod tests {
         codex::{
             AttentionDelivery, AttentionScheduling, ConsumerId, DeliveryToken, PersistFailure,
         },
+        config::PreambleMode,
         delivery::ProviderEventKey,
     };
     use futures_util::future::BoxFuture;
@@ -1972,8 +1976,17 @@ mod tests {
         server.abort();
     }
 
+    fn publish(
+        mode: PreambleMode,
+        template: &str,
+    ) -> (
+        tokio::sync::watch::Sender<Arc<crate::config::LoadedConfig>>,
+        tokio::sync::watch::Receiver<Arc<crate::config::LoadedConfig>>,
+    ) {
+        tokio::sync::watch::channel(crate::config::test_preamble_config(mode, template))
+    }
+
     fn test_delivery_config(socket_path: Utf8PathBuf, timeout: Duration) -> CodexDeliveryConfig {
-        let defaults = crate::config::DeliveryConfig::default();
         CodexDeliveryConfig {
             legacy_scope: crate::codex::LegacyDiscordScope::new(
                 crate::core::ModuleInstanceId::new(
@@ -1983,8 +1996,7 @@ mod tests {
             ),
             socket_path,
             request_timeout: timeout,
-            preamble_mode: defaults.preamble_mode,
-            preamble_template: defaults.preamble_template,
+            published: publish(PreambleMode::Always, "test preamble").1,
             attention_guard: None,
         }
     }
@@ -2051,8 +2063,7 @@ mod tests {
             }
         });
         let mut config = test_delivery_config(socket_path, Duration::from_secs(5));
-        config.preamble_mode = crate::config::PreambleMode::First;
-        config.preamble_template = crate::config::PreambleTemplate::new("binding preamble");
+        config.published = publish(PreambleMode::First, "binding preamble").1;
         let gate = Arc::new(SettlementGate::default());
         config.attention_guard = Some(gate.clone());
         let queue = CodexEventQueue::open(&root, config.legacy_scope.clone())
@@ -4036,6 +4047,7 @@ mod tests {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             )),
+            crate::config::subscribe_config(),
         )
         .unwrap();
         let mut client =
@@ -4130,8 +4142,6 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_preamble_never_mode_returns_none() {
-        use crate::config::PreambleTemplate;
-
         let dir = TempDir::new().unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
@@ -4158,8 +4168,7 @@ mod tests {
         });
 
         let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
-        config.preamble_mode = crate::config::PreambleMode::Never;
-        config.preamble_template = PreambleTemplate::new("should never appear");
+        config.published = publish(PreambleMode::Never, "should never appear").1;
 
         let client =
             AppServerClient::connect(config, CodexThreadId::parse("thread-never").unwrap())
@@ -4173,8 +4182,6 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_preamble_first_mode_emits_once() {
-        use crate::config::PreambleTemplate;
-
         let dir = TempDir::new().unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
@@ -4201,8 +4208,7 @@ mod tests {
         });
 
         let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
-        config.preamble_mode = crate::config::PreambleMode::First;
-        config.preamble_template = PreambleTemplate::new("hello");
+        config.published = publish(PreambleMode::First, "hello").1;
 
         let client =
             AppServerClient::connect(config, CodexThreadId::parse("thread-first").unwrap())
@@ -4221,8 +4227,6 @@ mod tests {
     /// the second input omits the preamble.
     #[tokio::test]
     async fn first_mode_preamble_survives_reconnect() {
-        use crate::config::PreambleTemplate;
-
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
@@ -4297,8 +4301,7 @@ mod tests {
         let (_binding_tx, binding_rx) = thread_channel(Some(thread_id));
 
         let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
-        config.preamble_mode = crate::config::PreambleMode::First;
-        config.preamble_template = PreambleTemplate::new("preamble-text");
+        config.published = publish(PreambleMode::First, "preamble-text").1;
 
         let worker = tokio::spawn(run_delivery_worker_with_lease(
             queue.clone(),
@@ -4348,6 +4351,106 @@ mod tests {
             !second_input.contains("preamble-text"),
             "second delivery after reconnect should omit preamble, got: {second_input}"
         );
+
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    /// Edits to the preamble settings reach a running worker (#372).
+    #[tokio::test]
+    async fn a_running_worker_follows_edits_to_the_preamble_settings() {
+        let dir = TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let socket_path = root.join("app-server.sock");
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let (input_tx, mut inputs) = mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = request.get("id") else {
+                    continue;
+                };
+                let result = if request["method"] == "thread/read" {
+                    json!({"thread":{"status":{"type":"idle"},"turns":[]}})
+                } else {
+                    json!({})
+                };
+                if request["method"] == "turn/start" {
+                    let input = request["params"]["input"][0]["text"].as_str().unwrap();
+                    input_tx.send(input.to_owned()).unwrap();
+                }
+                websocket
+                    .send(Message::Text(json!({"id":id,"result":result}).to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (settings, published) = publish(PreambleMode::Never, "first text");
+        let mut config = test_delivery_config(socket_path, Duration::from_secs(5));
+        config.published = published;
+        let queue = CodexEventQueue::open(&root, config.legacy_scope.clone())
+            .await
+            .unwrap();
+        let thread_id = CodexThreadId::parse("thread-live-preamble").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread_id.clone()))
+            .await
+            .unwrap();
+        let (_binding, watched) = thread_channel(Some(thread_id));
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_delivery_worker(
+            queue.clone(),
+            config,
+            watched,
+            cancel.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for (index, (edit, expected)) in [
+            (None, None),
+            (
+                Some((PreambleMode::Always, "first text")),
+                Some("first text"),
+            ),
+            (
+                Some((PreambleMode::Always, "second text")),
+                Some("second text"),
+            ),
+            (Some((PreambleMode::Never, "second text")), None),
+            // This binding has already had a preamble.
+            (Some((PreambleMode::First, "third text")), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some((mode, template)) = edit {
+                settings.send_replace(crate::config::test_preamble_config(mode, template));
+            }
+            queue
+                .enqueue(json!({"params":{"content":format!("event {index}")}}))
+                .await
+                .unwrap();
+            let input = tokio::time::timeout(Duration::from_secs(5), inputs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(input.contains(&format!("event {index}")), "{input}");
+            for text in ["first text", "second text", "third text"] {
+                assert_eq!(input.contains(text), expected == Some(text), "{input}");
+            }
+        }
 
         cancel.cancel();
         worker.await.unwrap().unwrap();

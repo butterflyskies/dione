@@ -10,7 +10,7 @@ use crate::{
         CodexDeliveryConfig, CodexDeliveryError, CodexEventQueue, CodexThreadId,
         run_delivery_worker,
     },
-    config::DeliveryConfig,
+    config::LoadedConfig,
     durable::EndpointId,
 };
 use camino::{Utf8Path, Utf8PathBuf};
@@ -82,11 +82,11 @@ impl CodexSession {
 
     pub(super) async fn start(
         self,
-        delivery: &DeliveryConfig,
+        published: watch::Receiver<Arc<LoadedConfig>>,
         attention: Arc<dyn AttentionDeliveryGuard>,
         process_shutdown: CancellationToken,
     ) -> Result<RunningCodexSession, HarnessSessionError> {
-        self.start_with_thread_environment(delivery, attention, process_shutdown, || {
+        self.start_with_thread_environment(published, attention, process_shutdown, || {
             env::var("CODEX_THREAD_ID").ok()
         })
         .await
@@ -94,7 +94,7 @@ impl CodexSession {
 
     async fn start_with_thread_environment(
         self,
-        delivery: &DeliveryConfig,
+        published: watch::Receiver<Arc<LoadedConfig>>,
         attention: Arc<dyn AttentionDeliveryGuard>,
         process_shutdown: CancellationToken,
         environment_thread: impl FnOnce() -> Option<String>,
@@ -102,12 +102,11 @@ impl CodexSession {
         let mut config = CodexDeliveryConfig::resolve(
             self.options.socket_path,
             self.options.legacy_scope.clone(),
+            published,
         )
         .map_err(|source| HarnessSessionError {
             kind: HarnessSessionErrorKind::Configure(source),
         })?;
-        config.preamble_mode = delivery.preamble_mode;
-        config.preamble_template = delivery.preamble_template.clone();
         config.attention_guard = Some(attention);
         let initial_thread = match self.options.initial_thread {
             Some(thread) => Some(thread),
@@ -205,7 +204,7 @@ mod tests {
         let starting = tokio::spawn(async move {
             session
                 .start_with_thread_environment(
-                    &DeliveryConfig::default(),
+                    crate::config::subscribe_config(),
                     Arc::new(Guard),
                     process_shutdown,
                     || None,
@@ -307,7 +306,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let running = session
             .start_with_thread_environment(
-                &DeliveryConfig::default(),
+                crate::config::subscribe_config(),
                 Arc::new(Guard),
                 shutdown.clone(),
                 || None,
@@ -349,7 +348,7 @@ mod tests {
         let connection = session.connection();
         let running = session
             .start_with_thread_environment(
-                &DeliveryConfig::default(),
+                crate::config::subscribe_config(),
                 Arc::new(Guard),
                 CancellationToken::new(),
                 || None,
@@ -404,7 +403,7 @@ mod tests {
         .unwrap();
         let error = match session
             .start_with_thread_environment(
-                &DeliveryConfig::default(),
+                crate::config::subscribe_config(),
                 Arc::new(Guard),
                 CancellationToken::new(),
                 || Some("\n".into()),
@@ -560,7 +559,7 @@ mod tests {
             let running = timeout(
                 Duration::from_secs(5),
                 session.start_with_thread_environment(
-                    &DeliveryConfig::default(),
+                    crate::config::subscribe_config(),
                     Arc::new(Guard),
                     CancellationToken::new(),
                     || None,
