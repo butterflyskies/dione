@@ -1580,32 +1580,21 @@ mod tests {
 
     #[tokio::test]
     async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
-        // One provider connects (mock), one refuses → PartialError, not PartialTimeout.
-        let registry = BellEvaluator::default();
-        let cfg = BellRingsConfig {
-            enabled: true,
-            mode: crate::config::BellMode::Live,
-            providers: vec![BellProviderConfig {
-                url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
-                scope: BellScope::parse("error-scope").unwrap(),
-                alias: None,
-            }],
-            trigger: crate::config::BellTrigger::Directed,
-            channel_overrides: vec![],
-            max_semantic_distance: 0.3,
-            max_bells: 3,
-            deadline_ms: 2_000,
-        };
-        let providers = registry.providers_for(&cfg).await;
+        // One provider answers and one refuses the connection.
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_memory_mcp(recalled).await;
+        let mut cfg = fixture_config(url);
+        cfg.providers.push(BellProviderConfig {
+            url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
+            scope: BellScope::parse("error-scope").unwrap(),
+            alias: None,
+        });
+        let providers = BellEvaluator::default().providers_for(&cfg).await;
         let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
-        let (_, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
+        let (bells, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
 
-        // All providers errored (none connected) → Error, not Timeout
-        assert_eq!(
-            status,
-            BellStatus::Error,
-            "all-error (no timeouts) should produce Error, got {status:?}"
-        );
+        assert_eq!(bells.len(), 1);
+        assert_eq!(status, BellStatus::PartialError);
     }
 }
