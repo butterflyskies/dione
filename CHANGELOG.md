@@ -21,6 +21,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   reply, so it can be held for `no_rly` or `rephrase`. Text too long for one
   message is refused, not cut. `content` on any other channel is refused too.
   Threads without `content` work as before.
+- `get_gate_policy`, a read-only tool, shows each configured channel's policy as
+  the running gate enforces it, with the config generation that
+  `update_channel` also returns (#450). It says when a channel has more than one
+  config entry, and when a filter admits nobody because its IDs can't be read.
 - `mention_exempt` in a `[[channels]]` entry lists people whose messages arrive
   without a mention while `require_mention` is on (#190). It lifts only that
   rule: the ignore list, `allow_from`, mutes and the rule for bots still apply.

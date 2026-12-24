@@ -414,6 +414,19 @@ async fn test_mention_exempt_roundtrip() {
     assert_eq!(saved, file);
 }
 
+/// #450: the tool shows the policy in force after a change.
+#[tokio::test]
+async fn test_gate_policy_follows_a_change() {
+    let (_dir, state_dir) = temp_state_dir();
+    add_channel(&state_dir, "42", Some(true), None).await;
+    update_channel(&state_dir, "42", Some(false), Some(vec!["111".into()])).await;
+
+    let policy = call_config_tool(&state_dir, "get_gate_policy", json!({})).await;
+    assert!(policy["generation"].is_u64(), "{policy}");
+    assert_eq!(policy["channels"][0]["require_mention"], false);
+    assert_eq!(policy["channels"][0]["allow_from"], json!(["111"]));
+}
+
 #[tokio::test]
 async fn test_update_channel_not_found() {
     let (_dir, state_dir) = temp_state_dir();
