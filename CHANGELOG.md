@@ -154,6 +154,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `download_attachment` cleans it before saving: without `[`, `]`, `;` or line
   breaks, and only the part after the last `/`. Before, notifications showed
   the name exactly as Discord sent it (#983).
+- A Rook reply refused because its claim write may or may not have reached the
+  coordination server now also releases that claim. Before, the server could
+  hold it for the whole lease although this seat was not going to answer (#1078).
 
 ## [0.92.2]
 

@@ -40,6 +40,43 @@ fn fits_one_message(text: &str) -> bool {
     !text.is_empty() && text.encode_utf16().count() <= 2000
 }
 
+/// What a claim's outcome means for the send. `Ok(true)` leaves a claim to report
+/// once the send ends; `Err` refuses the send.
+async fn settle_claim(
+    coordinator: &Coordinator,
+    reference: &str,
+    outcome: ClaimOutcome,
+) -> Result<bool, PublicationRejection> {
+    match outcome {
+        ClaimOutcome::Unavailable {
+            progress: ClaimProgress::WriteUncertain,
+            ..
+        } => {
+            // The server may hold the claim for its whole lease. The refusal stays
+            // uncertain either way, and `release` logs its own failure.
+            coordinator.release(reference).await;
+            Err(PublicationRejection::CoordinationUncertain)
+        }
+        ClaimOutcome::Proceed { .. } => Ok(true),
+        ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
+            Ok(progress == ClaimProgress::Written)
+        }
+        ClaimOutcome::Unavailable {
+            progress: ClaimProgress::Written,
+            ..
+        } => Err(if coordinator.release_checked(reference).await.is_ok() {
+            PublicationRejection::Coordination
+        } else {
+            PublicationRejection::CoordinationUncertain
+        }),
+        ClaimOutcome::Wait { .. }
+        | ClaimOutcome::Unavailable {
+            progress: ClaimProgress::NotSent,
+            ..
+        } => Err(PublicationRejection::Coordination),
+    }
+}
+
 /// Failure constructing the private single-attempt HTTP transport.
 #[derive(Debug, Error)]
 pub enum DiscordPublicationInitError {
@@ -291,33 +328,10 @@ impl DiscordPublicationProvider {
             let outcome = coordinator
                 .claim_without_waiter(&channel.get().to_string(), reference)
                 .await;
-            match outcome {
-                ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::WriteUncertain,
-                    ..
-                } => return not_sent(PublicationRejection::CoordinationUncertain),
-                ClaimOutcome::Proceed { .. } => claimed = true,
-                ClaimOutcome::Unavailable { progress, .. } if coordinator.config().fail_open => {
-                    claimed = progress == ClaimProgress::Written
-                }
-                ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::Written,
-                    ..
-                } => {
-                    return not_sent(if coordinator.release_checked(reference).await.is_ok() {
-                        PublicationRejection::Coordination
-                    } else {
-                        PublicationRejection::CoordinationUncertain
-                    });
-                }
-                ClaimOutcome::Wait { .. }
-                | ClaimOutcome::Unavailable {
-                    progress: ClaimProgress::NotSent,
-                    ..
-                } => {
-                    return not_sent(PublicationRejection::Coordination);
-                }
-            }
+            claimed = match settle_claim(coordinator, reference, outcome).await {
+                Ok(claimed) => claimed,
+                Err(reason) => return not_sent(reason),
+            };
         }
         let current = (self.context)();
         let mut final_check = if current.config.generation() != payload.generation {
@@ -1114,6 +1128,35 @@ mod tests {
                 assert_eq!(coordinator.count("release"), 1);
                 assert_eq!(coordinator.count("done"), 0);
                 assert!(fixture.requests.lock().unwrap().is_empty());
+            }
+        }
+
+        /// The write may have reached the server, which would hold the claim for
+        /// its whole lease. A real socket won't time out on a line this short, so
+        /// the outcome is built here.
+        #[tokio::test]
+        async fn uncertain_claim_write_is_released_and_stays_uncertain() {
+            for (cleanup_ok, fail_open) in [(true, false), (false, false), (true, true)] {
+                let server = CoordinatorFixture::new(ClaimReply::Proceed, cleanup_ok).await;
+                let coordinator = Coordinator::shared(
+                    CoordinationConfig {
+                        addr: server.address.clone(),
+                        lease_ms: 10_000,
+                        connect_timeout_ms: 1000,
+                        fail_open,
+                    },
+                    Some("50".to_owned()),
+                );
+                let outcome = ClaimOutcome::Unavailable {
+                    reason: "claim write timed out".to_owned(),
+                    progress: ClaimProgress::WriteUncertain,
+                };
+                assert_eq!(
+                    settle_claim(&coordinator, "30", outcome).await,
+                    Err(PublicationRejection::CoordinationUncertain)
+                );
+                assert_eq!(server.count("release"), 1);
+                assert_eq!(server.count("done"), 0);
             }
         }
 
