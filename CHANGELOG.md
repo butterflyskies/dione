@@ -488,6 +488,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message now ignores whitespace around the message. A marker followed by a
   space or a line break got through, and a reader that trims the message could
   have taken it for one Dione attached (#684).
+- `get_channel` returns the `guild_id` of a guild channel, so a caller can
+  build a message link (#295).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
