@@ -941,6 +941,10 @@ async fn discord_query_registration_preserves_discovery_and_resident_authority()
         ("fetch_pins", json!(["channel_id"])),
         ("download_attachment", json!(["channel_id", "message_id"])),
         ("get_message", json!(["channel_id", "message_id"])),
+        (
+            "get_reactions",
+            json!(["channel_id", "message_id", "emoji"]),
+        ),
         ("search_messages", json!(["guild_id"])),
     ] {
         let found: Vec<_> = definitions

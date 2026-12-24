@@ -1148,6 +1148,10 @@ async fn test_tools_call_zero_snowflake_returns_error_across_tools() {
             json!({ "channel_id": "999999", "message_id": "0", "emoji": "x" }),
         ),
         (
+            "get_reactions",
+            json!({ "channel_id": "999999", "message_id": "0", "emoji": "x" }),
+        ),
+        (
             "pin_message",
             json!({ "channel_id": "999999", "message_id": "0" }),
         ),

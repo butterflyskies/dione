@@ -199,7 +199,7 @@ fn context_discovery_versions_only_the_two_read_tools() {
         .iter()
         .map(|tool| json!(tool.definition()))
         .collect();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for definition in tools {
         let version = &definition["inputSchema"]["properties"]["response_version"];
         if matches!(

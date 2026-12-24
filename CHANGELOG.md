@@ -11,6 +11,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Added
 
+- Messages read with `get_message`, `fetch_messages` and the other read tools
+  now carry `reactions` (emoji, count, and whether this bot reacted), and a new
+  `get_reactions` tool lists the IDs of everyone who reacted with one emoji
+  (#452, #933).
 - Dione now warns when another process on the machine already runs with its bot
   token, which splits messages and clicks between the two (#46). The newer
   process logs it and tells its seat; neither is stopped.

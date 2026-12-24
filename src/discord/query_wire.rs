@@ -24,7 +24,10 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use serenity::{http::HttpError, model::channel::Attachment};
+use serenity::{
+    http::HttpError,
+    model::{channel::Attachment, id::UserId},
+};
 
 /// Projects an exact read with explicit observation and receipt states.
 pub(crate) fn retrieved_v2(
@@ -260,6 +263,7 @@ fn context_message(
         "native": native(message.native()),
     });
     project_forwarded(&mut projected, message, &AttachmentProjection::Details);
+    project_reactions(&mut projected, message);
     Ok(projected)
 }
 
@@ -337,6 +341,25 @@ pub(crate) fn downloaded(result: Result<Downloaded, MessagingError>) -> Value {
         value["failed"] = json!(failed);
     }
     value
+}
+
+/// Adds `reactions`, only for a message that has some.
+fn project_reactions(projected: &mut Value, message: &MessageView) {
+    if !message.reactions().is_empty() {
+        projected["reactions"] = json!(message.reactions());
+    }
+}
+
+/// Projects everyone who reacted with one emoji.
+pub(crate) fn reactions(emoji: &str, result: Result<Vec<UserId>, MessagingError>) -> Value {
+    match result {
+        Ok(users) => json!({
+            "emoji": emoji,
+            "count": users.len(),
+            "user_ids": users.iter().map(|user| user.get().to_string()).collect::<Vec<_>>(),
+        }),
+        Err(error) => messaging_wire::error(error),
+    }
 }
 
 /// Projects a single observation and its optional evidence receipt.
@@ -420,6 +443,7 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
     }
     project_offered_sentexes(&mut projected, message.offered_sentexes());
     project_forwarded(&mut projected, message, &attachments);
+    project_reactions(&mut projected, message);
     projected
 }
 
