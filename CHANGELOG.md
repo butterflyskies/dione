@@ -24,6 +24,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR` (#1123). Its
+  link is plain WebSocket, so any other address sent the body token and the
+  speech across the network unencrypted. If yours listens on another address,
+  Dione now refuses to start: listen on `127.0.0.1` and reach it through an SSH
+  tunnel, or through a TLS proxy on the same machine.
+
 - Dione has a plugin interface, and Periapsis is the first plugin behind it
   (#1080). Configuration, messages and behaviour are unchanged. Rust callers of
   the library: `StartupErrorKind` replaces its `Periapsis*` variants with
