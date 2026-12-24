@@ -995,7 +995,8 @@ pub struct AccessConfig {
     /// their content filtered everywhere — every channel and DM, any message
     /// age — and a reply to one of their messages is filtered too. This is a
     /// blocklist: it overrides `allow_from`. It also covers messages from a
-    /// generic webhook the user made (#484). Mirrors `allow_from` structurally
+    /// generic webhook the user made (#484), and drops a forward whose original
+    /// author is on it or can't be found (#373). Mirrors `allow_from` structurally
     /// and rides the same ConfigRuntime reload path.
     #[serde(default)]
     pub ignore_from: Vec<String>,

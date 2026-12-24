@@ -3,11 +3,11 @@
 use crate::{
     attention::delivery::AttentionDirective,
     core::{
-        ActorRef, ConversationRef, MessageRef,
+        ActorRef, AttachmentSummary, ConversationRef, MessageRef,
         delivery::{Delivery, DeliveryKind, EvidenceVisibility, PresentationContext},
         events::{
-            ControlEvent, CoordinationNotice, MessageCreated, ObservedText, OrdinaryEvent,
-            PermissionDecision,
+            ControlEvent, CoordinationNotice, ForwardedContent, MessageCreated, ObservedText,
+            OrdinaryEvent, PermissionDecision,
         },
     },
     evidence::locators::SentexRole,
@@ -154,25 +154,7 @@ fn message_projection(
     }
     if !message.attachments().is_empty() {
         result.text("attachment_count", message.attachments().len());
-        result.text(
-            "attachments",
-            message
-                .attachments()
-                .iter()
-                .map(|attachment| {
-                    format!(
-                        "{} ({}, {}KB)",
-                        sanitize_filename(attachment.name()),
-                        attachment
-                            .media_type()
-                            .known()
-                            .map_or("unknown", String::as_str),
-                        attachment.size_bytes() / 1024
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; "),
-        );
+        result.text("attachments", attachment_list(message.attachments()));
     }
     if let Some(text) = message.bells().text() {
         result.text("bells", text);
@@ -180,8 +162,49 @@ fn message_projection(
     if let Some(status) = message.bells().status() {
         result.text("bells_status", status.as_str());
     }
+    if let Some(forwarded) = message.forwarded() {
+        result.flag("forwarded", true);
+        if !result.content.is_empty() && !result.content.ends_with('\n') {
+            result.content.push('\n');
+        }
+        result.content.push_str(&forwarded_block(forwarded));
+    }
     result.evidence(message.content(), message.author().reference(), evidence);
     result
+}
+/// The labelled lines that show a forward. Its text and file names are written
+/// by others, so they go only in the body, never in a meta attribute.
+fn forwarded_block(forwarded: &ForwardedContent) -> String {
+    let mut block = "[forwarded message]".to_owned();
+    let text = forwarded.text.trim_end_matches('\n');
+    if !text.is_empty() {
+        block.push('\n');
+        block.push_str(text);
+    }
+    if !forwarded.attachments.is_empty() {
+        block.push_str(&format!(
+            "\n[forwarded attachments: {}]",
+            attachment_list(&forwarded.attachments)
+        ));
+    }
+    block
+}
+fn attachment_list(attachments: &[AttachmentSummary]) -> String {
+    attachments
+        .iter()
+        .map(|attachment| {
+            format!(
+                "{} ({}, {}KB)",
+                sanitize_filename(attachment.name()),
+                attachment
+                    .media_type()
+                    .known()
+                    .map_or("unknown", String::as_str),
+                attachment.size_bytes() / 1024
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresentation {
     match event {
@@ -399,12 +422,16 @@ fn group(
         match event {
             OrdinaryEvent::Message(message) => {
                 let text = message.content().text().trim_end_matches('\n');
+                let forwarded = message.forwarded().map(forwarded_block);
                 content.push_str(&format!(
                     "{}|{}|{}|L={}",
                     message.source().local(),
                     format_compact(message.occurred_at(), context.timezone()),
                     message.author().name(),
                     text.lines().count()
+                        + forwarded
+                            .as_deref()
+                            .map_or(0, |block| block.lines().count())
                 ));
                 if let Some(reply) = message.reply().target() {
                     content.push_str(&format!("|>{}", reply.local()));
@@ -412,9 +439,16 @@ fn group(
                 if !message.attachments().is_empty() {
                     content.push_str(&format!("|+{}", message.attachments().len()));
                 }
+                if forwarded.is_some() {
+                    content.push_str("|fwd");
+                }
                 content.push('\n');
                 if !text.is_empty() {
                     content.push_str(text);
+                    content.push('\n');
+                }
+                if let Some(block) = forwarded {
+                    content.push_str(&block);
                     content.push('\n');
                 }
             }
@@ -599,6 +633,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -625,6 +660,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -653,6 +689,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -679,6 +716,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -705,6 +743,7 @@ mod single_tests {
             reply_to_content_preview: Some("original message".into()),
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -733,6 +772,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -761,6 +801,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -790,6 +831,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: Some("3s scope-b/person-example;2b scope-b/feedback-example".into()),
             bells_status: Some(BellStatus::Ok),
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -820,6 +862,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -846,6 +889,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -916,6 +960,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let json = event.fixture_notification();
         let meta = &json["params"]["meta"];
@@ -949,6 +994,7 @@ mod single_tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         let notification = event.fixture_notification();
         let meta = &notification["params"]["meta"];

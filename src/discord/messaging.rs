@@ -2791,7 +2791,7 @@ pub(crate) mod tests {
                 } else if request_line.starts_with("GET ")
                     // 7001 is a source message whose id no posted reply
                     // shares (posted ids start at 9001).
-                    && [7001, 9001, 9004, 9006, 9007, 9008]
+                    && [7001, 9001, 9004, 9006, 9007, 9008, 9017, 9018, 9019, 9020]
                         .iter()
                         .any(|id| path.ends_with(&format!("/channels/42/messages/{id}")))
                 {
@@ -2812,6 +2812,14 @@ pub(crate) mod tests {
                     if id == 9007 {
                         message["message_reference"] =
                             json!({"message_id":"9006", "channel_id":"42", "guild_id":"500"});
+                    }
+                    if id == 9018 {
+                        message["webhook_id"] = json!("40");
+                    }
+                    match id {
+                        9017 | 9019 => make_forward(&mut message, 9001),
+                        9020 => make_forward(&mut message, 8),
+                        _ => {}
                     }
                     ("200 OK", message.to_string())
                 } else if request_line.starts_with("GET ") && path.ends_with("/channels/42") {
@@ -2858,6 +2866,15 @@ pub(crate) mod tests {
                         }
                         message.to_string()
                     })
+                } else if request_line.starts_with("GET ") && path.ends_with("/messages?limit=7") {
+                    let page = [(9019, 9001), (9020, 8)].map(|(id, original)| {
+                        let mut message =
+                            wire_message(id, "", "2026-08-15T09:00:01.000000+00:00", json!([]));
+                        message["channel_id"] = json!("42");
+                        make_forward(&mut message, original);
+                        message
+                    });
+                    ("200 OK", json!(page).to_string())
                 } else if request_line.starts_with("GET ") && path.contains("/messages?") {
                     let mut message = wire_message(
                         9002,
@@ -5024,6 +5041,30 @@ pub(crate) mod tests {
     /// One message in the shape Discord's REST API returns from
     /// `GET /channels/{channel.id}/messages` (captured shape, trimmed to the
     /// fields serenity requires).
+    /// Turns a wire message into a forward of `original` from channel 42.
+    pub(crate) fn make_forward(message: &mut Value, original: u64) {
+        message["content"] = json!("");
+        message["message_reference"] = json!({
+            "type": 1, "message_id": original.to_string(), "channel_id": "42", "guild_id": "500",
+        });
+        message["message_snapshots"] = json!([{"message": {
+            "type": 0,
+            "content": "forwarded <@999> words",
+            "timestamp": "2026-08-15T08:00:00.000000+00:00",
+            "edited_timestamp": null,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [{
+                "id": "111", "filename": "notes.bin", "size": 2048,
+                "url": "https://cdn.discordapp.com/notes.bin",
+                "proxy_url": "https://media.discordapp.net/notes.bin",
+            }],
+            "embeds": [],
+            "flags": 0,
+            "components": [],
+        }}]);
+    }
+
     pub(super) fn wire_message(
         id: u64,
         content: &str,

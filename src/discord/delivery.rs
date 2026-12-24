@@ -53,6 +53,7 @@ pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> Message
         reply,
     )
     .with_bells(BellObservation::new(event.bells, event.bells_status))
+    .with_forwarded(event.forwarded)
 }
 
 pub(crate) fn convert(

@@ -667,6 +667,11 @@ impl ObservationIngress {
         if crate::gate::sender_ignored(config, message.author.id, provenance) {
             return DispatchOutcome::Filtered(Exclusion::Ignored);
         }
+        // Finding a forward's author needs a lookup this path can't wait for, and
+        // the observation has no forwarded text to lose (#373).
+        if !config.ignored_ids.is_empty() && super::events::is_forward(message) {
+            return DispatchOutcome::Filtered(Exclusion::Ignored);
+        }
         if message.guild_id.is_some_and(|id| {
             crate::mute_store::global().is_some_and(|store| store.is_guild_muted(id.get()))
         }) {

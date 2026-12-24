@@ -78,6 +78,10 @@ pub(crate) enum ReplyParentAction {
     /// Drop the whole reply — only reachable when the parent is unresolvable
     /// AND the flagged fail policy is fail-closed.
     DropUnresolved,
+    /// Drop a forward of a message an ignored person wrote (#373).
+    DropForwardIgnored,
+    /// Drop a forward whose original author can't be found (#373).
+    DropForwardUnresolved,
 }
 
 impl ReplyParentAction {
@@ -86,9 +90,30 @@ impl ReplyParentAction {
         matches!(self, Self::AdmitRedactPreview)
     }
 
-    /// Whether the handler must suppress the reply entirely.
+    /// Whether the handler must suppress the message entirely.
     pub(crate) fn drops(self) -> bool {
-        matches!(self, Self::DropUnresolved)
+        matches!(self, Self::DropUnresolved) || self.drops_forward()
+    }
+
+    /// Whether the message is dropped as a forward.
+    pub(crate) fn drops_forward(self) -> bool {
+        matches!(self, Self::DropForwardIgnored | Self::DropForwardUnresolved)
+    }
+}
+
+/// Decide what happens to a forward while the ignore list has entries (#373).
+///
+/// The one place that holds this choice, for live messages, reads and
+/// attention. A forward is its original author's own words, so an author that
+/// can't be found is treated as ignored, whatever
+/// [`IGNORE_REPLY_PARENT_FAIL_CLOSED`] says about replies.
+pub(crate) fn classify_forward(author: ReplyParentResolution) -> ReplyParentAction {
+    match author {
+        ReplyParentResolution::Clear => ReplyParentAction::Admit,
+        ReplyParentResolution::ParentIgnored => ReplyParentAction::DropForwardIgnored,
+        ReplyParentResolution::ParentBlockedBot | ReplyParentResolution::Unresolvable => {
+            ReplyParentAction::DropForwardUnresolved
+        }
     }
 }
 

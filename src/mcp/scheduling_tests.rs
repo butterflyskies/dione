@@ -266,6 +266,7 @@ fn golden_message(channel: u64, id: u64, content: &str) -> NotificationEvent {
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -541,6 +542,7 @@ mod buffer {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         })
     }
 
@@ -1071,6 +1073,7 @@ mod buffer {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
         assert!(matches!(
             offer(&mut buf, ch2_event, Duration::from_millis(500)),
@@ -1198,6 +1201,7 @@ mod buffer_proptests {
                     reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
                 }))
                 .collect();
 
@@ -1271,6 +1275,7 @@ mod buffer_proptests {
                     reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
                 });
                 let result = offer(&mut buf, event, delay);
                 prop_assert!(matches!(result, BufferResult::Buffered));
@@ -1320,6 +1325,7 @@ mod buffer_proptests {
                     reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
                 }))
                 .collect();
 
@@ -1406,6 +1412,7 @@ mod pipeline {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         })
     }
 
@@ -2152,6 +2159,7 @@ mod pipeline {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         });
 
         let result = pipeline_step(

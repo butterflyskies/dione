@@ -31,6 +31,17 @@ impl ObservedText {
     }
 }
 
+/// What a message carries of the message it forwards.
+///
+/// The words belong to the original author, not to the sender. They stay apart
+/// from the sender's own text, so they never count as a mention, a bell query
+/// or the sender's evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardedContent {
+    pub text: String,
+    pub attachments: Vec<AttachmentSummary>,
+}
+
 /// Retrieval status for one bell evaluation, independent of whether any bell rang.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BellStatus {
@@ -114,6 +125,7 @@ pub(crate) struct MessageCreated {
     thread_parent: Option<ConversationRef>,
     reply: ReplyObservation,
     bells: BellObservation,
+    forwarded: Option<ForwardedContent>,
 }
 impl MessageCreated {
     pub(crate) fn new(
@@ -132,6 +144,7 @@ impl MessageCreated {
             thread_parent: None,
             reply: ReplyObservation::default(),
             bells: BellObservation::default(),
+            forwarded: None,
         }
     }
     pub(crate) fn with_attachments(
@@ -155,6 +168,13 @@ impl MessageCreated {
     pub(crate) fn with_bells(mut self, bells: BellObservation) -> Self {
         self.bells = bells;
         self
+    }
+    pub(crate) fn with_forwarded(mut self, forwarded: Option<ForwardedContent>) -> Self {
+        self.forwarded = forwarded;
+        self
+    }
+    pub(crate) fn forwarded(&self) -> Option<&ForwardedContent> {
+        self.forwarded.as_ref()
     }
     pub(crate) fn source(&self) -> &MessageRef {
         &self.source

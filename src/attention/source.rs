@@ -187,6 +187,10 @@ impl SourceResolver {
         if for_provider && !message.attachments.is_empty() {
             return Err(SourceFailure::Unknown);
         }
+        // Forwarded words belong to someone else, and the request can't say so.
+        if for_provider && crate::discord::events::forwarded_snapshot(&message).is_some() {
+            return Err(SourceFailure::Unknown);
+        }
         let hash = content_hash(&message.content);
         if expected.is_some_and(|source| source.content_hash != hash) {
             return Err(SourceFailure::Invalidated);
@@ -360,7 +364,21 @@ impl SourceResolver {
         let reply = resolved.reply();
         let message = resolved.message;
         let is_voice_message = crate::discord::events::is_voice(&message);
-        let timestamp = load_config(&self.state_dir).localize_rfc3339(
+        let config = load_config(&self.state_dir);
+        let forwarded = crate::discord::events::forwarded_content(&message);
+        if forwarded.is_some()
+            && crate::discord::events::judge_forward(
+                &config,
+                &self.ledger,
+                &self.http,
+                message.message_reference.as_ref(),
+            )
+            .await
+            .drops()
+        {
+            return Err(SourceFailure::Access);
+        }
+        let timestamp = config.localize_rfc3339(
             &message
                 .timestamp
                 .to_rfc3339()
@@ -390,6 +408,7 @@ impl SourceResolver {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded,
         })
     }
 }

@@ -42,6 +42,7 @@ fn projects_real_rendered_message_reaction_config_and_trace() {
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let cases = [
         (
@@ -186,6 +187,7 @@ async fn identity_display_roundtrips_untrusted_names_without_changing_machine_id
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::MessageEdit {
             chat_id: ChannelId::new(10),

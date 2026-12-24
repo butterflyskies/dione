@@ -22,7 +22,7 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use camino::Utf8PathBuf;
 use serde_json::{Value, json};
-use serenity::http::HttpError;
+use serenity::{http::HttpError, model::channel::Attachment};
 
 /// Projects an exact read with explicit observation and receipt states.
 pub(crate) fn retrieved_v2(
@@ -237,7 +237,7 @@ fn context_message(
 ) -> Result<Value, crate::discord::messaging::queries::ObservationError> {
     let context = message.context(source)?;
     let sender = context.sender();
-    Ok(json!({
+    let mut projected = json!({
         "reference": message_reference(context.reference()),
         "workspace": availability(context.workspace(), workspace_reference),
         "sender": {"reference": actor_reference(sender.reference()), "name": sender.name(),
@@ -255,7 +255,9 @@ fn context_message(
         }, "local_truncation": match context.observation().local_truncation() { LocalTruncation::None => "none" },
         "provider_completeness": match context.observation().provider_completeness() { ProviderCompleteness::Unknown => "unknown" }},
         "native": native(message.native()),
-    }))
+    });
+    project_forwarded(&mut projected, message, &AttachmentProjection::Details);
+    Ok(projected)
 }
 
 fn page(page: &PageMetadata) -> Value {
@@ -357,6 +359,38 @@ pub(crate) fn message(message: &MessageView) -> Value {
     project_message(message, AttachmentProjection::Summary)
 }
 
+fn attachment(attachment: &Attachment, projection: &AttachmentProjection) -> Value {
+    match projection {
+        AttachmentProjection::Summary => json!({
+            "name": attachment.filename, "url": attachment.url, "size": attachment.size,
+        }),
+        AttachmentProjection::Details => json!({
+            "name": attachment.filename, "url": attachment.url, "size": attachment.size,
+            "content_type": attachment.content_type,
+        }),
+    }
+}
+
+/// Adds what a forward carries. Any other message gets no key, so its output is unchanged.
+fn project_forwarded(
+    projected: &mut Value,
+    message: &MessageView,
+    projection: &AttachmentProjection,
+) {
+    if let Some(forwarded) = message.forwarded() {
+        projected["forwarded"] = match forwarded.shown() {
+            Some((text, attachments)) => json!({
+                "content": text,
+                "attachments": attachments
+                    .iter()
+                    .map(|item| attachment(item, projection))
+                    .collect::<Vec<_>>(),
+            }),
+            None => json!({"withheld": true}),
+        };
+    }
+}
+
 fn project_message(message: &MessageView, attachments: AttachmentProjection) -> Value {
     let mut projected = json!({
         "id": message.id().get().to_string(),
@@ -364,15 +398,8 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
         "author_id": message.author_id().get().to_string(),
         "content": message.content(),
         "timestamp": message.timestamp(),
-        "attachments": message.attachments().iter().map(|attachment| match attachments {
-            AttachmentProjection::Summary => json!({
-                "name": attachment.filename, "url": attachment.url, "size": attachment.size,
-            }),
-            AttachmentProjection::Details => json!({
-                "name": attachment.filename, "url": attachment.url, "size": attachment.size,
-                "content_type": attachment.content_type,
-            }),
-        }).collect::<Vec<_>>(),
+        "attachments": message.attachments().iter()
+            .map(|item| attachment(item, &attachments)).collect::<Vec<_>>(),
     });
     if let Some(id) = message.reply_to_message_id() {
         projected["reply_to_message_id"] = json!(id.get().to_string());
@@ -381,6 +408,7 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
         projected["reply_to_user_id"] = json!(id.get().to_string());
     }
     project_offered_sentexes(&mut projected, message.offered_sentexes());
+    project_forwarded(&mut projected, message, &attachments);
     projected
 }
 

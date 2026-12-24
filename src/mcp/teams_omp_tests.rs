@@ -149,6 +149,7 @@ async fn authenticated_teams_replays_after_restart_and_replies_through_registere
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
     );
     assembled.harness.deliver(&discord).await.unwrap();

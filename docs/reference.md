@@ -80,6 +80,21 @@ system and member, and a filtered channel requires an allowed identity.
 behind it. For any other webhook, it covers both the webhook's own ID and the
 user who made the webhook, because they control what it posts.
 
+It also covers whoever wrote a forwarded message. Discord doesn't say who that
+is, so Dione looks up the original. While `ignore_from` has any entry, a live
+forward is dropped if its author is on the list or can't be found. **A seat with
+an ignore list therefore gets no forwards from outside:** nothing from a server
+or channel its bot can't read, no deleted original, no forward of a forward, and
+no webhook post that Dione didn't take in itself. In a server, replies to a
+dropped forward are dropped too, until Dione restarts or 1,024 newer drops in
+that channel push it out. With an empty list every forward arrives.
+
+A forwarded message arrives under a `[forwarded message]` line, with
+`forwarded` set when it is delivered alone and `|fwd` in a batch. Its words
+never count as a mention or ring a bell. Reads (`get_message`, `fetch_messages`,
+`fetch_new_since`, pins and search) put the text and attachments in `forwarded`,
+or `{"withheld": true}` where a live forward would be dropped.
+
 Attention settings are described in the [attention guide](attention.md).
 
 ## Codex event consumers

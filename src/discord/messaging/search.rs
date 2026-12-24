@@ -4,7 +4,7 @@ use crate::{
     discord::{
         messaging::{
             MessagingCtx,
-            queries::{MessageView, ObservationError},
+            queries::{MessageView, ObservationError, check_forwards},
         },
         search_wire::{deserialize_channel_ids, deserialize_timestamp, deserialize_user_ids},
     },
@@ -471,8 +471,13 @@ async fn execute_search(
             request.limit,
         ));
     };
-    let messages = filter_results(&ctx.config, &*ctx.state.read().await, raw_messages)
+    let mut messages = filter_results(&ctx.config, &*ctx.state.read().await, raw_messages)
         .map_err(|source| error(SearchErrorKind::Observation(source)))?;
+    check_forwards(
+        ctx,
+        messages.iter_mut().map(|hit| &mut hit.message).collect(),
+    )
+    .await;
     Ok(SearchPage::new(
         messages,
         request.offset,
