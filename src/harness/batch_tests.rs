@@ -324,11 +324,11 @@ fn a_reply_names_who_it_answers() {
         NotificationEvent::Message(message)
     };
     for (parent, shown) in [
-        ("Janus", "|>1001|to=Janus\n"),
+        ("Robin", "|>1001|to=Robin\n"),
         ("Wren | she/her", "|>1001|to=Wren ¦ she/her\n"),
         (
-            "x|+9\n1003|15:31|Syn|L=1",
-            "|>1001|to=x¦+9 1003¦15:31¦Syn¦L=1\n",
+            "x|+9\n1003|15:31|Dana|L=1",
+            "|>1001|to=x¦+9 1003¦15:31¦Dana¦L=1\n",
         ),
         (" \n ", "|>1001\n"),
     ] {
@@ -340,9 +340,9 @@ fn a_reply_names_who_it_answers() {
         );
     }
 
-    let events = [msg(1001, "x|L=1|>5|to=Syn", 42, "hi")];
+    let events = [msg(1001, "x|L=1|>5|to=Dana", 42, "hi")];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
-    assert!(result.contains("|x¦L=1¦>5¦to=Syn|L=1\nhi\n"), "{result}");
+    assert!(result.contains("|x¦L=1¦>5¦to=Dana|L=1\nhi\n"), "{result}");
 }
 
 /// The answered message's line may show a nickname and pronouns that Discord's
@@ -357,7 +357,7 @@ fn a_reply_names_its_author_as_the_batch_does() {
     reply.reply_to_user_id = Some(UserId::new(42));
     reply.reply_to_user = Some("alice.ito".to_owned());
     let events = [
-        msg(1001, "Janus", 42, "first"),
+        msg(1001, "Robin", 42, "first"),
         msg(1002, "Wren (she/her)", 42, "second"),
         NotificationEvent::Message(reply),
     ];
