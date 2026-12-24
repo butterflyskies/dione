@@ -1815,17 +1815,30 @@ async fn thread_parent(
 ///
 /// First checks the in-memory cache (including negative entries for channels
 /// confirmed not to be threads), then falls back to an API call. Caches
-/// the result either way. Returns `None` if the channel is not a thread.
+/// the result either way. Returns `None` if the channel is not a thread, or
+/// if the lookup failed.
 pub(super) async fn resolve_thread_parent(
     http: &serenity::http::Http,
     state: &crate::state::State,
     channel_id: u64,
 ) -> Option<u64> {
+    lookup_thread_parent(http, state, channel_id)
+        .await
+        .unwrap_or(None)
+}
+
+/// [`resolve_thread_parent`], keeping a failed lookup apart from a channel
+/// that is not a thread. A failure is not cached.
+pub(super) async fn lookup_thread_parent(
+    http: &serenity::http::Http,
+    state: &crate::state::State,
+    channel_id: u64,
+) -> Result<Option<u64>, Box<serenity::Error>> {
     // Check cache first — includes negative entries (Some(None)).
     {
         let state = state.read().await;
         if let Some(cached) = state.thread_parents.get(&channel_id) {
-            return *cached;
+            return Ok(*cached);
         }
     }
 
@@ -1834,7 +1847,7 @@ pub(super) async fn resolve_thread_parent(
         Ok(ch) => ch,
         Err(e) => {
             tracing::debug!(channel_id, error = %e, "failed to look up channel for thread detection");
-            return None;
+            return Err(Box::new(e));
         }
     };
 
@@ -1856,7 +1869,7 @@ pub(super) async fn resolve_thread_parent(
         state.record_thread_parent(channel_id, parent_id);
     }
 
-    parent_id
+    Ok(parent_id)
 }
 
 /// Returns the attributed reactor for a gateway reaction, or `None` when the

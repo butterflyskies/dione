@@ -195,7 +195,8 @@ fn map_error(error: MessagingError) -> ContextError {
     let kind = match &error.kind {
         MessagingErrorKind::OutboundDenied(_) => Some(ContextErrorKind::AccessDenied),
         MessagingErrorKind::Observation(_) => Some(ContextErrorKind::InvalidResponse),
-        MessagingErrorKind::Discord(cause) => match cause.as_ref() {
+        MessagingErrorKind::Discord(cause)
+        | MessagingErrorKind::OutboundLookup { source: cause, .. } => match cause.as_ref() {
             serenity::Error::Http(HttpError::UnsuccessfulRequest(response)) => {
                 match response.status_code.as_u16() {
                     401 | 403 => Some(ContextErrorKind::AccessDenied),
@@ -397,6 +398,7 @@ mod tests {
     #[tokio::test]
     async fn policy_revoked_during_read_prevents_disclosure() {
         let mut fixture = Fixture::new("200 OK", message()).await;
+        fixture.state.write().await.record_thread_parent(10, None);
         let factory = fixture.provider.context.clone();
         let config = fixture.config.clone();
         let calls = std::sync::atomic::AtomicUsize::new(0);

@@ -138,6 +138,15 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `send_dm` opened the channel. After a restart, a remembered channel works
   only while the person is in `access.allow_from`, isn't in
   `access.ignore_from`, and `dm_policy` isn't `disabled` (#47).
+- Dione can reply in, read, type in and manage a thread it hasn't seen since it
+  started, when the thread belongs to a configured channel (#308, #413). It
+  used to refuse until a message arrived there. Now it asks Discord for the
+  thread's parent once and remembers the answer. The refusal says which it was:
+  the channel isn't permitted, or the lookup at Discord failed. Every other
+  access rule is unchanged. `search_messages` still leaves out threads Dione
+  hasn't seen. Rust callers of the library: `MessagingErrorKind` and
+  `DeliveryCause` have a new `OutboundLookup` variant, and `TypingError` has
+  `Lookup`.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A

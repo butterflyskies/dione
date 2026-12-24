@@ -81,6 +81,7 @@ pub(crate) fn error(error: MessagingError) -> Value {
         MessagingErrorKind::Handle(handle) => rejected_handle_json(handle),
         MessagingErrorKind::HookHalted { reason, feedback } => hook_halted_json(&reason, &feedback),
         cause @ (MessagingErrorKind::OutboundDenied(_)
+        | MessagingErrorKind::OutboundLookup { .. }
         | MessagingErrorKind::Pipeline(_)
         | MessagingErrorKind::PipelineTask(_)
         | MessagingErrorKind::HooksNotRegistered
@@ -468,6 +469,14 @@ mod tests {
             )
             .into())),
             json!({"error":"channel 42 is not a permitted outbound target"})
+        );
+        assert_eq!(
+            reply(Err(MessagingErrorKind::OutboundLookup {
+                channel: serenity::model::id::ChannelId::new(42),
+                source: Box::new(serenity::Error::Other("fixture failure")),
+            }
+            .into())),
+            json!({"error":"could not look up channel 42 at Discord, so it stays refused: fixture failure"})
         );
         assert_eq!(
             reply(Ok(Report {

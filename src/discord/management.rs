@@ -2,8 +2,10 @@
 
 use crate::{
     config::LoadedConfig,
-    discord::messaging::{TargetError, TargetOperation, TargetPolicy, verify_message_target},
-    gate::OutboundGate,
+    discord::{
+        messaging::{TargetError, TargetOperation, TargetPolicy, verify_message_target},
+        outbound::{self, OutboundRefusal},
+    },
     ingress_ledger::IngressLedger,
     state::State,
 };
@@ -57,6 +59,8 @@ pub(crate) struct ManagementError {
 pub(crate) enum ManagementErrorKind {
     #[error("channel not in allowlist")]
     OutboundDenied,
+    #[error("could not look up channel at Discord, so it stays refused: {0}")]
+    OutboundLookup(#[source] Box<serenity::Error>),
     #[error(transparent)]
     Target(TargetError),
     #[error(transparent)]
@@ -69,12 +73,15 @@ async fn authorize(
     channel: ChannelId,
     target: Option<(MessageId, TargetOperation)>,
 ) -> Result<(), ManagementError> {
-    if !OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel.get()) {
-        return Err(ManagementError {
+    outbound::authorize(&ctx.http, &ctx.state, &ctx.config, channel)
+        .await
+        .map_err(|refusal| ManagementError {
             channel,
-            kind: ManagementErrorKind::OutboundDenied,
-        });
-    }
+            kind: match refusal {
+                OutboundRefusal::NotAllowed => ManagementErrorKind::OutboundDenied,
+                OutboundRefusal::Lookup(source) => ManagementErrorKind::OutboundLookup(source),
+            },
+        })?;
     let Some((message, operation)) = target else {
         return Ok(());
     };
@@ -200,6 +207,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_channel_is_denied() {
         let ctx = ctx(config_with_channel(100));
+        ctx.state.write().await.record_thread_parent(999, None);
         assert!(authorize(&ctx, ChannelId::new(999), None).await.is_err());
     }
 
@@ -494,9 +502,64 @@ mod tests {
         }
     }
 
+    /// The refusal says which it was: the lookup failed, or the parent is not
+    /// allowed. Neither reaches the message.
+    #[tokio::test]
+    async fn an_unseen_thread_is_looked_up_before_a_message_changes() {
+        for (status, body, expected, reaches_message) in [
+            (
+                "200 OK",
+                json!({"id":"200","guild_id":"7","name":"old","type":11,"parent_id":"42","position":0,"permission_overwrites":[]}),
+                json!({"ok":true}),
+                true,
+            ),
+            (
+                "200 OK",
+                json!({"id":"200","guild_id":"7","name":"old","type":11,"parent_id":"999","position":0,"permission_overwrites":[]}),
+                json!({"error":"channel not in allowlist"}),
+                false,
+            ),
+            (
+                "403 Forbidden",
+                json!({"code":50001,"message":"Missing Access"}),
+                json!({"error":"could not look up channel at Discord, so it stays refused: Missing Access"}),
+                false,
+            ),
+        ] {
+            let mut responses = vec![(status, body)];
+            let mut expected_lines = vec!["GET /api/v10/channels/200 HTTP/1.1"];
+            if reaches_message {
+                responses.push(("204 No Content", Value::Null));
+                expected_lines.push("PUT /api/v10/channels/200/pins/9001 HTTP/1.1");
+            }
+            let (ctx, server) = fixture(responses).await;
+            ctx.state.write().await.note_sent(9001);
+            let result = management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel: ChannelId::new(200),
+                        message: MessageId::new(9001),
+                        action: MessageAction::Pin,
+                    },
+                )
+                .await,
+            );
+            assert_eq!(result, expected);
+            let requests = server.await.unwrap();
+            let lines: Vec<_> = requests
+                .iter()
+                .map(|request| request.line.as_str())
+                .collect();
+            assert_eq!(lines, expected_lines);
+        }
+    }
+
     #[tokio::test]
     async fn management_contract_denial_precedes_target_checks_and_http() {
         let (ctx, server) = fixture(vec![("204 No Content", Value::Null)]).await;
+        // Known not to be a thread, so its refusal needs no lookup.
+        ctx.state.write().await.record_thread_parent(999, None);
         let channel = ChannelId::new(999);
         let message = MessageId::new(9001);
         for result in [
@@ -735,6 +798,7 @@ mod tests {
         }
         assert!(ctx.state.read().await.thread_parents.is_empty());
         assert!(ctx.state.read().await.is_own_send(9001));
+        ctx.state.write().await.record_thread_parent(200, None);
         assert_eq!(
             management_wire::mutation(
                 mutate_message(
@@ -936,7 +1000,11 @@ mod tests {
         .await;
         let dir = tempfile::TempDir::new().unwrap();
         let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
-        ctx.state.write().await.note_sent(9001);
+        {
+            let mut state = ctx.state.write().await;
+            state.note_sent(9001);
+            state.record_thread_parent(42, None);
+        }
         let server = crate::mcp::server::DioneServer::new(
             ctx.state.clone(),
             Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(

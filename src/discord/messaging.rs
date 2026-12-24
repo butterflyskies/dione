@@ -10,7 +10,9 @@ use crate::{
     contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     discord::{
-        chunk_preserving_fences, chunk_preserving_fences_with_context, events::NotificationEvent,
+        chunk_preserving_fences, chunk_preserving_fences_with_context,
+        events::NotificationEvent,
+        outbound::{self, OutboundRefusal},
     },
     evidence::{
         SentexHandles, SentexRole, append_markers, has_terminal_sentex_syntax, locator_metadata,
@@ -430,11 +432,15 @@ impl MessagingCtx {
 
 /// Check current outbound policy before delivery.
 async fn ensure_outbound(ctx: &MessagingCtx, channel_id: ChannelId) -> Result<(), DeliveryCause> {
-    if OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel_id.get()) {
-        Ok(())
-    } else {
-        Err(DeliveryCause::OutboundDenied(channel_id))
-    }
+    outbound::authorize(&ctx.http, &ctx.state, &ctx.config, channel_id)
+        .await
+        .map_err(|refusal| match refusal {
+            OutboundRefusal::NotAllowed => DeliveryCause::OutboundDenied(channel_id),
+            OutboundRefusal::Lookup(source) => DeliveryCause::OutboundLookup {
+                channel: channel_id,
+                source,
+            },
+        })
 }
 
 /// Check current outbound policy and retain a typed denial.
@@ -442,9 +448,18 @@ pub(crate) async fn check_outbound(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
 ) -> Result<(), MessagingError> {
-    ensure_outbound(ctx, channel_id)
+    outbound::authorize(&ctx.http, &ctx.state, &ctx.config, channel_id)
         .await
-        .map_err(|_| MessagingErrorKind::OutboundDenied(channel_id).into())
+        .map_err(|refusal| {
+            match refusal {
+                OutboundRefusal::NotAllowed => MessagingErrorKind::OutboundDenied(channel_id),
+                OutboundRefusal::Lookup(source) => MessagingErrorKind::OutboundLookup {
+                    channel: channel_id,
+                    source,
+                },
+            }
+            .into()
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2569,6 +2584,8 @@ pub(crate) mod tests {
             ledger,
         );
 
+        // Known not to be a thread, so its refusal needs no lookup.
+        ctx.state.write().await.record_thread_parent(43, None);
         let mismatch = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(7), "✅").await,
         );
@@ -5020,6 +5037,8 @@ pub(crate) mod tests {
                 .with_mode(PipelineMode::Enforce);
         let mut after = messaging_ctx(config()).with_pre_send_pipeline(Arc::new(pipeline));
         after.state = restored_state(state_dir).await;
+        // Known not to be a thread, so its refusal needs no lookup.
+        after.state.write().await.record_thread_parent(4243, None);
         let result = crate::discord::messaging_wire::reply(
             reply(&after, ChannelId::new(4242), "text", None, ReplyPing::Allow).await,
         );
@@ -5036,6 +5055,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn channel_not_in_config_or_state_is_denied() {
         let ctx = messaging_ctx(test_config());
+        ctx.state.write().await.record_thread_parent(999, None);
         assert!(
             check_outbound(&ctx, ChannelId::new(999)).await.is_err(),
             "channel absent from config and state must be denied"
@@ -5956,6 +5976,7 @@ pub(crate) mod tests {
         .unwrap()
         .with_module_tools(Vec::new())
         .unwrap();
+        server.state().write().await.record_thread_parent(42, None);
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
         let initial = crate::mcp::server::test_helpers::dispatch_request(&server, list.clone())
             .await

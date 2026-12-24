@@ -278,6 +278,9 @@ impl OutboundGate {
     /// since startup, a remembered one with a person whose DMs the current
     /// config still delivers, an opted-in channel, or a cached thread of an
     /// opted-in parent.
+    ///
+    /// Asks nothing of Discord, so a thread that isn't cached is `false`.
+    /// Tool calls go through `discord::outbound::authorize`, which looks it up.
     pub fn allows(config: &LoadedConfig, state: &SharedState, channel_id: u64) -> bool {
         let parent = state.thread_parents.get(&channel_id).copied().flatten();
         state.dm_channel_ids.contains(&channel_id)
