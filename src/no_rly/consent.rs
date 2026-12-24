@@ -22,9 +22,9 @@
 //!   its own task: a panic there comes back as an error that counts as
 //!   interrupted, and a cancelled caller leaves the task posting, so the
 //!   journal can say expired for a message that posted;
-//! - a long message that stopped part-way on an error that may still have
-//!   posted the failed part kills the handle too, so the part is not sent
-//!   twice;
+//! - a long message with a part already posted, by this attempt or an earlier
+//!   one, that stops on an error that may still have posted the failed part
+//!   kills the handle too, so the part is not sent twice;
 //! - two concurrent actions on the same handle serialize on the reservation:
 //!   the second sees the entry in-flight and loses with a dead handle, so only
 //!   one send ever reaches the wire.
@@ -622,6 +622,9 @@ impl ConsentGate {
     /// the replacement as written ([`Replacement::written`]), so a release
     /// sends it verbatim; only a partial delivery, whose sent text is already
     /// in the room, keeps the remainder of the text that was sent.
+    ///
+    /// The exception: once any attempt has posted a part, a failure that may
+    /// have posted the next one kills the handle.
     pub async fn rephrase<'r, D: DeliverReply>(
         &self,
         deliver: &D,
@@ -1671,7 +1674,7 @@ mod tests {
         assert!(sent.iter().all(|request| request.suppress_embeds));
     }
 
-    /// Posts one part and is refused for the next, then loses the answer.
+    /// Posts one part and is refused for the next, then loses every answer.
     struct RefusedThenLost(StdMutex<u8>);
 
     impl DeliverReply for RefusedThenLost {
@@ -1699,42 +1702,49 @@ mod tests {
         }
     }
 
+    #[test_case::test_case(false, false; "release, then release")]
+    #[test_case::test_case(false, true; "release, then rephrase")]
+    #[test_case::test_case(true, false; "rephrase, then release")]
     #[tokio::test]
-    async fn a_doubtful_retry_of_the_remainder_kills_the_handle_on_both_paths() {
-        for rephrase in [false, true] {
-            let (_dir, gate) = gate();
-            let deliver = RefusedThenLost(StdMutex::new(0));
-            let now = Instant::now();
-            let ticket = gate
-                .bounce(
-                    request("the first half the second half"),
-                    reason(),
-                    TTL,
-                    MAX_PENDING,
-                    now,
-                )
-                .await;
-            assert!(matches!(
-                gate.release(&deliver, &ticket.handle, now).await,
-                Err(RejectedHandle::SendFailed { .. })
-            ));
+    async fn a_doubtful_retry_of_the_remainder_kills_the_handle(
+        rephrase_first: bool,
+        rephrase_next: bool,
+    ) {
+        let (_dir, gate) = gate();
+        let deliver = RefusedThenLost(StdMutex::new(0));
+        let now = Instant::now();
+        let text = "the first half the second half";
+        let ticket = gate
+            .bounce(request(text), reason(), TTL, MAX_PENDING, now)
+            .await;
+        let first = if rephrase_first {
+            gate.rephrase(&deliver, None, &ticket.handle, text, TTL, now)
+                .await
+                .err()
+        } else {
+            gate.release(&deliver, &ticket.handle, now).await.err()
+        };
+        assert!(
+            matches!(first, Some(RejectedHandle::SendFailed { .. })),
+            "{first:?}"
+        );
 
-            let error = if rephrase {
-                gate.rephrase(&deliver, None, &ticket.handle, "another half", TTL, now)
-                    .await
-                    .err()
-            } else {
-                gate.release(&deliver, &ticket.handle, now).await.err()
-            };
-            let Some(RejectedHandle::Unconfirmed { sent, .. }) = error else {
-                panic!("expected Unconfirmed, got {error:?}");
-            };
-            assert_eq!(sent.iter().collect::<Vec<_>>(), [MessageId::new(100)]);
-            assert!(matches!(
-                gate.release(&deliver, &ticket.handle, now).await,
-                Err(RejectedHandle::Unknown(_))
-            ));
-        }
+        let next = if rephrase_next {
+            gate.rephrase(&deliver, None, &ticket.handle, "another half", TTL, now)
+                .await
+                .err()
+        } else {
+            gate.release(&deliver, &ticket.handle, now).await.err()
+        };
+        let Some(RejectedHandle::Unconfirmed { sent, .. }) = next else {
+            panic!("expected Unconfirmed, got {next:?}");
+        };
+        assert_eq!(sent.iter().collect::<Vec<_>>(), [MessageId::new(100)]);
+        assert!(matches!(
+            gate.release(&deliver, &ticket.handle, now).await,
+            Err(RejectedHandle::Unknown(_))
+        ));
+        assert_eq!(*deliver.0.lock().unwrap(), 2, "nothing more is sent");
     }
 
     #[tokio::test]

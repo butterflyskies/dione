@@ -71,14 +71,14 @@ pub(crate) fn builtin_definitions(
 ) -> Vec<ToolDefinition> {
     vec![
             ToolDefinition::new(const { ToolName::fixed("attention") }, "Recipient-local attention controls: status/configure, authorized source review/retrieval and feedback, offline replay/fitting, held-out evaluation and explicit digest promotion/rollback. Configure replaces settings from status. No command is accepted from Discord message text; this authenticated seat supplies recipient identity.", crate::attention::control::schema()),
-            ToolDefinition::new(const { ToolName::fixed("no_rly") }, "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry. Ordering: the message lands when released, not at its original position in the conversation.", json!({
+            ToolDefinition::new(const { ToolName::fixed("no_rly") }, "Release a message held by the contradictionary: sends the byte-identical held text with its original addressing. Handles are single-use — they die on release, rephrase, or expiry (default 3 minutes) and cannot be replayed; only a failed send leaves the handle live for a retry, and not when part of a long message has posted and the next part may have posted too. Ordering: the message lands when released, not at its original position in the conversation.", json!({
                 "type": "object",
                 "required": ["handle"],
                 "properties": {
                     "handle": { "type": "string", "description": "The hold handle returned by the bounced send (e.g. nr-3f92-7)" }
                 }
             })),
-            ToolDefinition::new(const { ToolName::fixed("rephrase") }, "Replace a held message with new text. The replacement is re-checked by the contradictionary: a clean verdict sends it (original addressing preserved) and journals the (original, reason, replacement) triple; a re-bounce kills the old handle and returns a NEW handle chained to it. An auto-tier match in the replacement is rewritten before the check, and the result lists each rewrite under auto_rewrites (`auto: <match> → <replace>`); if the send fails, the handle holds the replacement as written. Like no_rly, the sent text lands when released, not at its original conversation position.", json!({
+            ToolDefinition::new(const { ToolName::fixed("rephrase") }, "Replace a held message with new text. The replacement is re-checked by the contradictionary: a clean verdict sends it (original addressing preserved) and journals the (original, reason, replacement) triple; a re-bounce kills the old handle and returns a NEW handle chained to it. An auto-tier match in the replacement is rewritten before the check, and the result lists each rewrite under auto_rewrites (`auto: <match> → <replace>`). A failed send keeps the replacement as written, or only the unsent remainder after a partial send. If any attempt posted a part and another part may have posted, the handle is retired. Like no_rly, the sent text lands when released, not at its original conversation position.", json!({
                 "type": "object",
                 "required": ["handle", "content"],
                 "properties": {
