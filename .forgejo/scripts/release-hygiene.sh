@@ -66,6 +66,15 @@ has_develop=false
 if git show-ref --verify --quiet "$develop"; then has_develop=true; fi
 old_version="$(package_version "$VERSION_BASE")"
 new_version="$(package_version "$AFTER")"
+# Versions come from files a pull request controls and are printed in workflow
+# commands, so refuse any character SemVer has no use for before that.
+for version in "$old_version" "$new_version"; do
+  case "$version" in
+    *[!0-9A-Za-z.+-]*)
+      echo "::error::Cargo.toml versions must be valid SemVer."
+      exit 2 ;;
+  esac
+done
 
 # A change that leaves the package version where its own base had it is a
 # feature change (#1035): if it touches src/, it adds an entry under
@@ -174,5 +183,20 @@ if [ "$target" = main ]; then
     echo "::error::Release ${new_version} was cut from an empty '## [Unreleased]' section; there is nothing to release."
     exit 1
   fi
+fi
+# The root package's lockfile entry names the same version as its manifest.
+if git cat-file -e "${AFTER}:Cargo.lock" 2>/dev/null; then
+  package="$(git show "${AFTER}:Cargo.toml" | sed -n 's/^name = "\(.*\)"$/\1/p' | head -1)"
+  locked="$(git show "${AFTER}:Cargo.lock" | PACKAGE="$package" awk '
+    found { if ($0 ~ /^version = "/) { gsub(/^version = "|"$/, ""); print }; exit }
+    $0 == "name = \"" ENVIRON["PACKAGE"] "\"" { found = 1 }
+  ')"
+  if [ "$locked" != "$new_version" ]; then
+    echo "::error::Version bumped to ${new_version} but Cargo.lock does not give the root package that version."
+    exit 1
+  fi
+elif git cat-file -e "${VERSION_BASE}:Cargo.lock" 2>/dev/null; then
+  echo "::error::Version bumped to ${new_version} but Cargo.lock is gone; a release can't remove Cargo.lock."
+  exit 1
 fi
 echo "Version ${old_version} -> ${new_version} with a matching changelog entry. ✅"

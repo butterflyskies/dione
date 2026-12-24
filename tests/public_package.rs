@@ -1129,6 +1129,26 @@ fn github_native_build_rejects_targeted_or_moved_build_steps() {
     assert!(!github_native_build_contract(&commented_msrv));
 }
 
+/// #623: a pull request can't change what checks its release metadata.
+#[test]
+fn release_metadata_is_checked_by_the_base_branch() {
+    let workflow = include_str!("../.forgejo/workflows/release-metadata.yml");
+    assert!(workflow.contains("on:\n  pull_request_target:\n"));
+    assert!(!workflow.contains("\n  pull_request:\n"));
+    assert!(workflow.contains("ref: ${{ forgejo.event.pull_request.base.ref }}"));
+    assert_eq!(workflow.matches("uses: ").count(), 1);
+    assert_eq!(workflow.matches("run: ").count(), 1);
+    assert!(workflow.contains("run: sh .forgejo/scripts/release-metadata.sh"));
+
+    let script = include_str!("../.forgejo/scripts/release-metadata.sh");
+    for command in ["git checkout", "git switch", "git reset", "git worktree"] {
+        assert!(
+            !script.contains(command),
+            "the head must stay data: {command}"
+        );
+    }
+}
+
 #[test]
 fn forgejo_workflows_reject_ignored_permissions_fields() {
     for entry in fs::read_dir(".forgejo/workflows").expect("Forgejo workflows must be readable") {
@@ -1776,6 +1796,34 @@ fn release_prs_into_main_move_unreleased_and_feature_prs_leave_the_version() {
             .success(),
         "the release push to main passes"
     );
+    // The lockfile has to stay and give the root package the new version.
+    for (name, lockfile, refusal) in [
+        (
+            "stale-lockfile",
+            Some("version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n"),
+            "does not give the root package that version",
+        ),
+        (
+            "deleted-lockfile",
+            None,
+            "a release can't remove Cargo.lock",
+        ),
+    ] {
+        checkout(name, &release);
+        match lockfile {
+            Some(text) => fs::write(root.join("Cargo.lock"), text),
+            None => fs::remove_file(root.join("Cargo.lock")),
+        }
+        .expect("fixture lockfile must change");
+        let head = commit_fixture(root, name);
+        let output = run_release_hygiene_into_main(root, &feature, &head);
+        assert_eq!(output.status.code(), Some(1), "{name}: {}", stdout(&output));
+        assert!(
+            stdout(&output).contains(refusal),
+            "{name}: {}",
+            stdout(&output)
+        );
+    }
     for refused in ["0.2.0", "0.1.5", "v0.3.0", "banana"] {
         assert!(
             !run_prepare_release(root, refused).status.success(),
