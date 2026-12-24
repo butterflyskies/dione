@@ -211,6 +211,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   They were JSON numbers, which JavaScript clients round to another ID. A caller
   that reads them as numbers has to read strings now (#1077).
 
+- Test the Periapsis `OutcomeUnknown` say path: a bridge lost after the
+  `say` frame is written leaves the answer's outcome unknown, and the spent
+  handle is then refused (#1075). No behaviour change.
+
 ### Removed
 
 - `gaie_archive reconcile`. The subcommand now fails at argument parsing.
