@@ -222,6 +222,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- When PluralKit doesn't know a message yet, Dione asks twice more within a
+  second before giving up (#639). PluralKit saves a proxied message after
+  posting it, and with an ignore list an unknown sender's message is dropped.
 - Dione no longer holds up other work while it writes two files (#1005). The
   `no_rly` journal is written off the async workers, still one record at a time
   and in order. The attention status file syncs without holding the lock that
