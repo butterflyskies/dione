@@ -138,6 +138,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   admin would allow a command they never saw. Putting the text back doesn't
   help. Deny still works. Until you upgrade, don't click Allow on a request that
   Discord marks as edited: answer in the session's terminal.
+- A permission request shows its whole text (#1147). The description was read as
+  formatting, and a command could close its own code block, so a part could be
+  hidden behind a spoiler. Both are now in code blocks they can't close.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
