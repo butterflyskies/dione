@@ -1,0 +1,75 @@
+diff --git a/src/codex.rs b/src/codex.rs
+index b6cfc34..7d55dfc 100644
+--- a/src/codex.rs
++++ b/src/codex.rs
+@@ -1341,6 +1341,70 @@ mod tests {
+             .consumer_id
+     }
+ 
++
++    /// Scratch-only generator for lacuna/dione#473 upgrade fixtures. Drives
++    /// the shipped v0.46.5 writer with a pinned clock and copies the inbox.
++    async fn write_upgrade_fixture(out: &str, register_as_live_worker: bool) {
++        let t0: DateTime<Utc> = "2099-12-31T00:00:00Z".parse().unwrap();
++        let dir = TempDir::new().unwrap();
++        let path = temp_path(&dir);
++        let queue = CodexEventQueue::load(&path).unwrap();
++        let thread = CodexThreadId::parse("019a4b2c-0465-7000-8000-0000000c0de5").unwrap();
++        queue.bind_live_thread(Some(thread.clone())).await.unwrap();
++        let consumer = {
++            let mut inbox = queue.inbox.lock().await;
++            if register_as_live_worker {
++                inbox.register_live_consumer(t0).unwrap()
++            } else {
++                inbox
++                    .register_consumer(LIVE_CONSUMER_LABEL.to_owned(), t0, MAX_CONSUMER_TTL, true, true)
++                    .unwrap()
++                    .consumer_id
++            }
++        };
++        queue
++            .enqueue(message("1424000000000000001", "delivered before upgrade"))
++            .await
++            .unwrap();
++        {
++            let mut inbox = queue.inbox.lock().await;
++            let leased = inbox
++                .lease_next(&consumer, t0 + TimeDelta::seconds(1), DEFAULT_LEASE, Some(&thread))
++                .unwrap()
++                .event
++                .unwrap();
++            inbox
++                .acknowledge(&consumer, &leased.delivery_token, t0 + TimeDelta::seconds(2))
++                .unwrap();
++        }
++        queue
++            .enqueue(message("1424000000000000002", "leased by the dead predecessor"))
++            .await
++            .unwrap();
++        queue
++            .enqueue(message("1424000000000000003", "pending across upgrade"))
++            .await
++            .unwrap();
++        {
++            let mut inbox = queue.inbox.lock().await;
++            inbox
++                .lease_next(&consumer, t0 + TimeDelta::seconds(3), MAX_LEASE, Some(&thread))
++                .unwrap()
++                .event
++                .unwrap();
++        }
++        drop(queue);
++        std::fs::copy(path.join(INBOX_FILE_NAME), out).unwrap();
++    }
++
++    #[tokio::test]
++    #[ignore = "fixture generator"]
++    async fn generate_upgrade_fixtures() {
++        let out = std::env::var("FIXTURE_OUT").unwrap();
++        write_upgrade_fixture(&format!("{out}/live-resident.codex-inbox.json"), true).await;
++        write_upgrade_fixture(&format!("{out}/same-label-pull.codex-inbox.json"), false).await;
++    }
++
+     #[tokio::test]
+     async fn durable_payload_migrates_legacy_evidence_projection_to_citations() {
+         let dir = TempDir::new().unwrap();
