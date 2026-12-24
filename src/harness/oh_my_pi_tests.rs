@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    attention::types::SourceAuthorKind,
     discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
     harness::test_support,
     timestamp::Timestamp,
@@ -29,7 +30,7 @@ fn projects_real_rendered_message_reaction_config_and_trace() {
         message_id: MessageId::new(20),
         user: "author".into(),
         user_id: UserId::new(30),
-        author_kind: Default::default(),
+        author_kind: SourceAuthorKind::DirectHuman,
         content: "hello".into(),
         targeting: MessageTargeting::DirectMessage,
         timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
@@ -176,7 +177,7 @@ async fn identity_display_roundtrips_untrusted_names_without_changing_machine_id
             message_id: MessageId::new(20),
             user: name.into(),
             user_id: UserId::new(30),
-            author_kind: Default::default(),
+            author_kind: SourceAuthorKind::DirectHuman,
             content: "hello".into(),
             targeting: MessageTargeting::DirectMessage,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
