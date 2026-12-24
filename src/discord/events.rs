@@ -592,39 +592,25 @@ impl EventHandler for Handler {
         let channel_id = reaction.channel_id;
         let bot_id = self.bot_user_id.load(Ordering::Relaxed);
 
-        // Guild mute check — suppress reaction delivery for muted guilds.
-        if let Some(gid) = reaction.guild_id
-            && guild_muted(gid.get())
-        {
-            tracing::debug!(guild_id = gid.get(), "reaction dropped: guild muted");
-            return;
-        }
-
         // Discard reactions with no user attribution or from the bot itself
         // before the potentially-expensive message authorship lookup.
         let Some(user_id) = gateway_reactor(reaction.user_id, bot_id) else {
             return;
         };
 
-        // #400: an identity-ignored user's reaction must drop, exactly as their
-        // messages do. Reactions were the one inbound ingress the ignore never
-        // closed — the guild-mute check above suppressed muted-guild reactions,
-        // but nothing consulted the reactor's identity. Checked here, before the
-        // authorship lookup, so an ignored reactor costs no network fetch.
-        //
-        // The DECISION (check_reaction) is unit-tested in gate.rs; this call
-        // site — the wiring — is NOT integration-testable (reaction_add needs a
-        // live serenity Context), same residual class as #334. Do not delete or
-        // reorder this block without an integration harness for reaction_add:
-        // no unit test will catch its removal.
+        // The access rules come before the authorship lookup, so a refused
+        // reaction never fetches the message.
+        let thread_parent_id = match reaction.guild_id {
+            Some(_) => resolve_thread_parent(&ctx.http, &self.state, channel_id.get()).await,
+            None => None,
+        };
         let config = crate::config::load_config(&self.state_dir);
-        if matches!(
-            crate::gate::InboundGate::check_reaction(&config, user_id.get()),
-            crate::gate::GateDecision::Drop
-        ) {
+        if reaction_decision(&config, &reaction, user_id, thread_parent_id) != GateDecision::Deliver
+        {
             tracing::debug!(
+                channel_id = channel_id.get(),
                 user_id = user_id.get(),
-                "reaction dropped: reactor on identity ignore list (#400)"
+                "reaction dropped by gate"
             );
             return;
         }
@@ -1133,10 +1119,8 @@ const IGNORE_PARENT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// ledger is consulted ONLY to learn WHO authored the parent — an immutable
 /// fact — never as the ignore authority.
 ///
-/// NOTE(#369/#400): this path is the *message*-ingress ignore. Reaction ignore
-/// is separate and has landed — see [`crate::gate::InboundGate::check_reaction`],
-/// consulted in `reaction_add` (#400). "Everywhere" below refers to every
-/// *message* ingress path; reactions are gated in their own handler, not here.
+/// NOTE(#369/#400): this path is the *message*-ingress ignore. Reactions are
+/// gated in their own handler by [`crate::gate::InboundGate::check_reaction`].
 async fn resolve_reply_parent_ignore(
     config: &crate::config::LoadedConfig,
     bot_user_id: u64,
@@ -1885,6 +1869,30 @@ pub(super) async fn lookup_thread_parent(
 /// `crate::discord::messaging`.
 fn gateway_reactor(user_id: Option<UserId>, bot_id: u64) -> Option<UserId> {
     user_id.filter(|id| id.get() != bot_id)
+}
+
+/// The access decision for a gateway reaction on one of the bot's messages:
+/// what a message from the same account in the same channel would get, with the
+/// reaction counting as a mention (#404).
+fn reaction_decision(
+    config: &crate::config::LoadedConfig,
+    reaction: &Reaction,
+    reactor: UserId,
+    thread_parent_id: Option<u64>,
+) -> GateDecision {
+    let is_bot = reaction
+        .member
+        .as_ref()
+        .is_some_and(|member| member.user.bot);
+    if bot_author_dropped(config, is_bot, reactor.get()) {
+        return GateDecision::Drop;
+    }
+    InboundGate::check_reaction(
+        config,
+        gate_channel(config, reaction.channel_id.get(), thread_parent_id),
+        reactor.get(),
+        reaction.guild_id.map(|guild| guild.get()),
+    )
 }
 
 fn is_direct_dm_transport(is_dm: bool, is_webhook: bool) -> bool {
@@ -3048,6 +3056,69 @@ mod tests {
     #[test]
     fn test_gateway_drops_unattributed_reactions() {
         assert_eq!(gateway_reactor(None, 42), None);
+    }
+
+    // ── Reaction access tests (#404) ──────────────────────────────────────────
+
+    /// A guild reaction as the gateway sends it.
+    fn guild_reaction(channel_id: u64, user_id: u64, bot: bool) -> Reaction {
+        let user_id = user_id.to_string();
+        serde_json::from_value(serde_json::json!({
+            "user_id": user_id,
+            "channel_id": channel_id.to_string(),
+            "message_id": "1",
+            "guild_id": "1",
+            "member": {
+                "user": {"id": user_id, "username": "reactor", "avatar": null, "bot": bot},
+                "roles": [], "joined_at": null, "deaf": false, "mute": false, "flags": 0
+            },
+            "emoji": {"id": null, "name": "👍"},
+            "burst": false,
+            "type": 0
+        }))
+        .unwrap()
+    }
+
+    fn reaction_config() -> LoadedConfig {
+        LoadedConfig::from_raw(Config {
+            access: AccessConfig {
+                allow_from: vec!["8".to_string()],
+                ..Default::default()
+            },
+            channels: vec![crate::config::ChannelConfig {
+                id: SCOPE.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// A thread is governed by its parent's entry, as it is for messages.
+    #[test]
+    fn a_reaction_in_a_thread_follows_the_parent_channel() {
+        let config = reaction_config();
+        let reaction = guild_reaction(21, 7, false);
+        let decide = |parent| reaction_decision(&config, &reaction, UserId::new(7), parent);
+        assert_eq!(decide(Some(SCOPE)), GateDecision::Deliver);
+        assert_eq!(decide(Some(22)), GateDecision::Drop);
+        assert_eq!(decide(None), GateDecision::Drop);
+    }
+
+    /// Another bot's reaction drops unless the bot is on `access.allow_from`.
+    #[test]
+    fn a_reaction_from_an_unlisted_bot_is_dropped() {
+        let config = reaction_config();
+        let decide = |user, bot| {
+            reaction_decision(
+                &config,
+                &guild_reaction(SCOPE, user, bot),
+                UserId::new(user),
+                None,
+            )
+        };
+        assert_eq!(decide(7, true), GateDecision::Drop);
+        assert_eq!(decide(8, true), GateDecision::Deliver);
+        assert_eq!(decide(7, false), GateDecision::Deliver);
     }
 
     // ── proxy bot constant tests ───────────────────────────────────────────────

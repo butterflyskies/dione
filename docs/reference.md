@@ -68,6 +68,14 @@ DM policy: `queue` holds a message from an unknown sender as an access request
 for admins to approve or deny; `drop` discards it; `disabled` drops all DMs,
 including from `allow_from`.
 
+Reactions on the bot's own messages follow the same rules as messages: the
+channel must be configured, the channel's identity filter and the DM policy
+apply, and another bot must be in `access.allow_from`. Such a reaction counts
+as a mention, so it passes `require_mention`. A reaction always comes from the
+Discord account itself, so PluralKit selectors never match it. A DM reaction
+from an unknown sender is dropped, never queued. Reactions spend the same rate
+limit as the user's messages.
+
 Channel identity filter: if any of a channel's `allow_from`,
 `allow_pk_systems` or `allow_pk_members` lists is non-empty, only matching
 identities pass, and the lists combine with OR. For webhook messages, a missing

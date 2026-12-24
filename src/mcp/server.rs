@@ -529,7 +529,7 @@ async fn run_with_input(
 
                     // MessageEvent.user_id is already the admitted effective
                     // participant, independent of transport.
-                    if let Some(key) = message_rate_limit_key(&event) {
+                    if let Some(key) = rate_limit_key(&event) {
                         match rate_limiter.admit_post(
                             cfg.rate_limit_runtime(),
                             &key.participant,
@@ -542,18 +542,18 @@ async fn run_with_input(
                                     user_id = key.user_id,
                                     chat_id = key.chat_id,
                                     remaining,
-                                    "rate limiter: message allowed"
+                                    "rate limiter: event allowed"
                                 );
                             }
                             RateLimitDecision::Denied { retry_after, overflow: _ } => {
-                                // All denied messages are dropped for now.
+                                // All denied events are dropped for now.
                                 // OverflowPolicy::Buffer is accepted by config but not
                                 // yet implemented — see #79 for sender class wiring.
                                 tracing::info!(
                                     user_id = key.user_id,
                                     chat_id = key.chat_id,
                                     retry_after_ms = %retry_after.as_millis(),
-                                    "rate limiter: message denied, dropping"
+                                    "rate limiter: event denied, dropping"
                                 );
                                 continue;
                             }
@@ -1138,23 +1138,29 @@ async fn deliver_flushed(
     }
 }
 
-struct MessageRateLimitKey {
+struct RateLimitKey {
     participant: ParticipantId,
     channel: ChannelRef,
     user_id: u64,
     chat_id: u64,
 }
 
-fn message_rate_limit_key(event: &NotificationEvent) -> Option<MessageRateLimitKey> {
-    let NotificationEvent::Message(MessageEvent {
-        user_id, chat_id, ..
-    }) = event
-    else {
-        return None;
+/// The bucket an inbound event spends from: messages and other people's
+/// reactions share one per user and channel. The bot's own reactions are free.
+fn rate_limit_key(event: &NotificationEvent) -> Option<RateLimitKey> {
+    let (user_id, chat_id) = match event {
+        NotificationEvent::Message(MessageEvent {
+            user_id, chat_id, ..
+        })
+        | NotificationEvent::Reaction {
+            user_id,
+            chat_id,
+            self_react: false,
+            ..
+        } => (user_id.get(), chat_id.get()),
+        _ => return None,
     };
-    let user_id = user_id.get();
-    let chat_id = chat_id.get();
-    Some(MessageRateLimitKey {
+    Some(RateLimitKey {
         participant: ParticipantId::new(user_id.to_string()),
         channel: ChannelRef::new(chat_id.to_string()),
         user_id,
@@ -1855,9 +1861,8 @@ mod tests {
         represented_message.message_id = MessageId::new(2);
         represented_message.user = "visible PK member".into();
 
-        let direct_key = message_rate_limit_key(&direct).expect("direct message key");
-        let represented_key =
-            message_rate_limit_key(&represented).expect("represented message key");
+        let direct_key = rate_limit_key(&direct).expect("direct message key");
+        let represented_key = rate_limit_key(&represented).expect("represented message key");
         let now = Instant::now();
 
         assert!(matches!(
@@ -1873,6 +1878,28 @@ mod tests {
             ),
             RateLimitDecision::Denied { .. }
         ));
+    }
+
+    /// Toggling an emoji re-sends the reaction, so it spends the same bucket as
+    /// the user's messages (#404).
+    #[test]
+    fn a_reaction_spends_the_users_message_bucket() {
+        let NotificationEvent::Message(message) = message_event(42) else {
+            unreachable!("message_event always builds a message")
+        };
+        let reaction = |self_react| NotificationEvent::Reaction {
+            chat_id: message.chat_id,
+            message_id: message.message_id,
+            user: message.user.clone(),
+            user_id: message.user_id,
+            emoji: "👍".into(),
+            self_react,
+        };
+        let spent = rate_limit_key(&reaction(false)).expect("reaction key");
+        let message = rate_limit_key(&message_event(42)).expect("message key");
+        assert_eq!(spent.participant, message.participant);
+        assert_eq!(spent.channel, message.channel);
+        assert!(rate_limit_key(&reaction(true)).is_none());
     }
 
     #[test]

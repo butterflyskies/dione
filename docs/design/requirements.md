@@ -107,7 +107,7 @@ phase: 2
 | R-27 | System shall expose `send_typing` tool for manual typing indicator | UC-23 |
 | R-28 | System shall expose `get_message` tool for single message lookup by ID | UC-24 |
 | R-29 | System shall shut down cleanly on stdin EOF, SIGTERM, or SIGINT, destroying the Discord client | All |
-| R-32 | System shall emit a channel notification when a user reacts to one of the bot's messages (emoji, user, message_id) | UC-26 |
+| R-32 | System shall emit a channel notification when a user reacts to one of the bot's messages (emoji, user, message_id) and a message from them there would pass R-03 or R-04, the reaction counting as a mention | UC-26 |
 | R-33 | System shall support sending voice messages (audio file with `IS_VOICE_MESSAGE` flag) via the reply tool | UC-27 |
 | R-34 | System shall detect inbound voice messages (attachment with voice flag) and include voice metadata in the notification | UC-28 |
 | R-35 | System shall require `GuildMessageReactions` and `GuildVoiceStates` gateway intents | UC-26, UC-29 |

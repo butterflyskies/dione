@@ -232,39 +232,29 @@ impl InboundGate {
         GateDecision::Deliver
     }
 
-    /// Decides what to do with an inbound reaction on the **identity-ignore
-    /// axis only**. O(1) ignore-list check: an identity-ignored reactor drops,
-    /// exactly as a message from them would ([`check_dm`] / [`check_guild`]);
-    /// everyone else delivers.
+    /// Decides what to do with a reaction on one of the bot's own messages,
+    /// under the rules a direct message from the same user would meet (#404).
     ///
-    /// #400: reactions were the one inbound ingress the identity ignore never
-    /// closed. `reaction_add` gated guild mutes but not the reactor's identity,
-    /// so an ignored user's reaction still reached the construct. Guild mute
-    /// stays in the caller (it reads the live mute store); this closes the
-    /// identity-ignore half symmetrically with the message path.
+    /// The bot's own message is the target, so the reaction counts as aimed at
+    /// it and satisfies `require_mention`. The caller confirms the authorship
+    /// before it delivers. `gate_channel` is the channel whose policy governs,
+    /// as for [`check_guild`]. A DM reaction has no text to hold for approval,
+    /// so an unknown user's drops where their message would queue.
     ///
-    /// SCOPE — deliberate, and narrower than the message gate: this consults
-    /// ONLY identity ignore. Channel opt-in, `require_mention`, `dm_policy`, and
-    /// per-channel `allow_from` are intentionally NOT checked, so a
-    /// non-ignored-but-unauthorized user (revoked from `allow_from`, or under
-    /// `dm_policy=drop`) can still surface a reaction on a bot-authored message.
-    /// Exposure is bounded because a reaction only reaches `reaction_add` for a
-    /// message the bot itself authored — but this is NOT full policy parity, and
-    /// reactions are not rate-limited (`message_rate_limit_key` covers only
-    /// `Message` events). Full reaction policy parity + rate-limiting is a
-    /// separate, larger scope outside #400.
-    ///
-    /// [`check_dm`]: Self::check_dm
     /// [`check_guild`]: Self::check_guild
-    pub(crate) fn check_reaction(config: &LoadedConfig, reactor_id: u64) -> GateDecision {
-        if author_ignored(config, reactor_id) {
-            tracing::debug!(
-                reactor_id,
-                "reaction dropped: reactor on identity ignore list"
-            );
-            return GateDecision::Drop;
+    pub(crate) fn check_reaction(
+        config: &LoadedConfig,
+        gate_channel: u64,
+        reactor_id: u64,
+        guild_id: Option<u64>,
+    ) -> GateDecision {
+        if guild_id.is_some() {
+            return Self::check_guild(config, gate_channel, reactor_id, true, guild_id);
         }
-        GateDecision::Deliver
+        match Self::check_dm(config, reactor_id) {
+            GateDecision::Queue => GateDecision::Drop,
+            decision => decision,
+        }
     }
 }
 
@@ -607,29 +597,85 @@ mod tests {
         );
     }
 
-    /// #400: a reaction from an identity-ignored user must drop, exactly as a
-    /// message from them would — reactions were the one inbound ingress the
-    /// ignore never closed.
+    // ── Reaction gate tests (#400, #404) ──────────────────────────────────────
+
+    const GUILD: Option<u64> = Some(1);
+
     #[test]
     fn ignored_reactor_reaction_dropped() {
-        let config = ignore_config(&["900"]);
+        let config = ignore_config(&["100", "900"]);
+        for guild_id in [GUILD, None] {
+            // 100 is on the DM allow list; the ignore list overrides it.
+            assert_eq!(
+                InboundGate::check_reaction(&config, 500, 100, guild_id),
+                GateDecision::Drop
+            );
+            assert_eq!(
+                InboundGate::check_reaction(&config, 500, 900, guild_id),
+                GateDecision::Drop
+            );
+        }
+    }
+
+    #[test]
+    fn reaction_in_an_unconfigured_channel_dropped() {
+        let config = loaded(base_config());
         assert_eq!(
-            InboundGate::check_reaction(&config, 900),
-            GateDecision::Drop,
-            "a reaction from an identity-ignored user must drop"
+            InboundGate::check_reaction(&config, 501, 100, GUILD),
+            GateDecision::Drop
         );
     }
 
-    /// A reaction from a non-ignored user is delivered — the ignore gate must
-    /// not over-drop.
     #[test]
-    fn non_ignored_reactor_reaction_delivered() {
-        let config = ignore_config(&["900"]);
+    fn reaction_from_outside_the_channel_allow_from_dropped() {
+        let mut raw = base_config();
+        raw.channels[0].allow_from = vec!["300".to_string()];
+        let config = loaded(raw);
         assert_eq!(
-            InboundGate::check_reaction(&config, 123),
-            GateDecision::Deliver,
-            "a reaction from a non-ignored user must be delivered"
+            InboundGate::check_reaction(&config, 500, 301, GUILD),
+            GateDecision::Drop
         );
+        assert_eq!(
+            InboundGate::check_reaction(&config, 500, 300, GUILD),
+            GateDecision::Deliver
+        );
+    }
+
+    /// A reaction is on the bot's own message, so it counts as a mention.
+    #[test]
+    fn reaction_satisfies_require_mention() {
+        let config = loaded(base_config());
+        assert_eq!(
+            InboundGate::check_guild(&config, 500, 123, false, GUILD),
+            GateDecision::Drop,
+            "channel 500 requires a mention"
+        );
+        assert_eq!(
+            InboundGate::check_reaction(&config, 500, 123, GUILD),
+            GateDecision::Deliver
+        );
+    }
+
+    #[test]
+    fn dm_reaction_follows_the_dm_policy() {
+        for (policy, allowed) in [
+            (DmPolicy::Queue, GateDecision::Deliver),
+            (DmPolicy::Drop, GateDecision::Deliver),
+            (DmPolicy::Disabled, GateDecision::Drop),
+        ] {
+            let mut raw = base_config();
+            raw.access.dm_policy = policy;
+            let config = loaded(raw);
+            assert_eq!(
+                InboundGate::check_reaction(&config, 700, 100, None),
+                allowed
+            );
+            assert_eq!(
+                InboundGate::check_reaction(&config, 700, 999, None),
+                GateDecision::Drop,
+                "an unknown user's reaction never queues"
+            );
+        }
     }
 
     /// #369 v2: a reply to an ignored PARENT is NOT dropped by the gate — only

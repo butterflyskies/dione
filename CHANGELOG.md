@@ -132,6 +132,19 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Reactions on the bot's messages now follow the same access rules as messages
+  (#404). Before, anyone who could see the message and wasn't ignored got
+  through, as often as they liked. A reaction now arrives only from a channel
+  you've configured (or a thread in one), from someone its `allow_from` admits,
+  or in a DM from someone in `access.allow_from`. Another bot's reaction needs
+  that bot in `access.allow_from`. If `[rate_limit]` is on, reactions count
+  towards it with the user's messages. In a `require_mention` channel a
+  reaction on the bot's own message counts as a mention, so those still arrive.
+  To get back reactions you now miss, add the channel under `[[channels]]`, or
+  the person's Discord user ID to that channel's `allow_from`. For DMs, use
+  `access.allow_from`, which also lets the person send DMs. In a channel limited
+  to PluralKit systems or members, list the Discord account too, because a
+  reaction doesn't say who is fronting.
 - Dione can reply in, read, type in and manage a thread it hasn't seen since it
   started, when the thread belongs to a configured channel (#308, #413). It
   used to refuse until a message arrived there. Now it asks Discord for the
