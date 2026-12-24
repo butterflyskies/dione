@@ -93,8 +93,16 @@ struct Raised {
 #[derive(Debug)]
 pub(crate) struct Page {
     pub(crate) text: String,
-    /// The calls this alarm tells about, to give back if it can't be posted.
-    pub(crate) tells: Untold,
+    pub(crate) sent: Sent,
+}
+
+/// What to give back about an alarm that can't be posted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sent {
+    /// Tells this alarm from a later one, whose window must stay.
+    at: Instant,
+    /// The calls it tells about.
+    tells: Untold,
 }
 
 pub(crate) struct PhantomAlarms(Mutex<RecentMap<Alarm, Raised>>);
@@ -138,18 +146,26 @@ impl PhantomAlarms {
                 now.saturating_duration_since(last).as_secs(),
             ),
         };
-        Some(Page { text, tells })
+        Some(Page {
+            text,
+            sent: Sent { at: now, tells },
+        })
     }
 
     /// Takes back an alarm that couldn't be posted: the next blocked call
-    /// raises it again, and tells about these calls too.
-    pub(crate) fn not_posted(&self, alarm: Alarm, tells: Untold, now: Instant) {
+    /// raises it again, and tells about these calls too. If a later alarm went
+    /// out meanwhile, its window goes on and these calls wait for the next one.
+    pub(crate) fn not_posted(&self, alarm: Alarm, sent: Sent, now: Instant) {
         let mut raised = self.lock();
-        let since = raised.get(&alarm, now).and_then(|raised| raised.untold);
-        let untold = Some(since.map_or(tells, |since| tells.and(since)));
+        let since = raised.get(&alarm, now).copied();
+        let untold = since
+            .and_then(|since| since.untold)
+            .map_or(sent.tells, |untold| sent.tells.and(untold));
         let refused = Raised {
-            sent_at: None,
-            untold,
+            sent_at: since
+                .and_then(|since| since.sent_at)
+                .filter(|sent_at| *sent_at != sent.at),
+            untold: Some(untold),
         };
         raised.insert(alarm, refused, now);
     }
@@ -250,7 +266,7 @@ mod tests {
         let refused = alarms.raise(alarm(), WINDOW, at(0)).unwrap();
         // Blocked again while the first alarm was still on its way.
         assert!(alarms.raise(alarm(), WINDOW, at(1)).is_none());
-        alarms.not_posted(alarm(), refused.tells, at(2));
+        alarms.not_posted(alarm(), refused.sent, at(2));
 
         let page = alarms.raise(alarm(), WINDOW, at(5)).unwrap();
         assert!(
@@ -260,6 +276,26 @@ mod tests {
             page.text
         );
         assert!(alarms.raise(alarm(), WINDOW, at(6)).is_none());
+    }
+
+    #[test]
+    fn an_older_alarm_that_fails_late_leaves_the_window_of_a_newer_one() {
+        let alarms = PhantomAlarms::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+
+        let older = alarms.raise(alarm(), WINDOW, at(0)).unwrap();
+        assert!(alarms.raise(alarm(), WINDOW, at(300)).is_some());
+        alarms.not_posted(alarm(), older.sent, at(301));
+
+        assert!(alarms.raise(alarm(), WINDOW, at(302)).is_none());
+        let page = alarms.raise(alarm(), WINDOW, at(600)).unwrap();
+        assert!(
+            page.text
+                .ends_with("without an alarm: 2 (first 600 s ago, last 298 s ago)"),
+            "{}",
+            page.text
+        );
     }
 
     #[test]

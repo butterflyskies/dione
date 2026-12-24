@@ -84,7 +84,7 @@ fn page_operator(
     alarm: Alarm,
 ) {
     let window = config.phantom_canary.repeat_window();
-    let Some(Page { text, tells }) = ledger.phantom_alarms.raise(alarm, window, Instant::now())
+    let Some(Page { text, sent }) = ledger.phantom_alarms.raise(alarm, window, Instant::now())
     else {
         return;
     };
@@ -94,7 +94,7 @@ fn page_operator(
         let message = CreateMessage::new().content(text);
         if let Err(e) = alarm.destination.send_message(&http, message).await {
             tracing::warn!(error = %e, "failed to send phantom canary alert");
-            alarms.not_posted(alarm, tells, Instant::now());
+            alarms.not_posted(alarm, sent, Instant::now());
         }
     });
 }
