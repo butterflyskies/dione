@@ -678,7 +678,9 @@ async fn run_with_input(
                                     .pointer("/params/name")
                                     .and_then(Value::as_str)
                                     .map(str::to_owned);
-                                let resp = match input.run(handle_request(&server, req)).await {
+                                let call = handle_request(&server, req);
+                                let refuse = |line| answer_unrun(&stdout, line, REFUSED_BUSY);
+                                let resp = match input.run(call, refuse).await {
                                     Some(resp) => resp,
                                     None => {
                                         tracing::warn!(?tool, "stopping before a request finished");
@@ -728,6 +730,10 @@ async fn run_with_input(
                 }
             }
         }
+    }
+
+    for line in input.unstarted() {
+        answer_unrun(&stdout, line, REFUSED_STOPPING).await;
     }
 
     if let Err(error) = server.harness.protocol().stdio_disconnected().await {
@@ -947,6 +953,37 @@ fn cut_off_response(id: Value) -> Value {
             "message": "Dione stopped before this request finished; whether it took effect is unknown"
         }
     })
+}
+
+const REFUSED_BUSY: &str =
+    "not run: too many requests are waiting for an earlier one; send it again later";
+const REFUSED_STOPPING: &str = "not run: Dione stopped before this request started";
+
+/// Answers a line that was read and won't run. A notification has no id to
+/// answer, so it is only logged.
+async fn answer_unrun(stdout: &ProtocolOutput, line: String, reason: &'static str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let response = match serde_json::from_str::<Value>(line) {
+        Ok(request) => {
+            let Some(id) = request.get("id") else {
+                let method = request.get("method").and_then(Value::as_str);
+                tracing::warn!(?method, reason, "notification dropped");
+                return;
+            };
+            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": reason } })
+        }
+        Err(_) => json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32700, "message": "parse error" }
+        }),
+    };
+    if let Err(error) = stdout.write(&response).await {
+        tracing::error!(%error, "MCP response output failed");
+    }
 }
 
 async fn handle_request(server: &DioneServer, req: Value) -> Option<Value> {

@@ -11,7 +11,9 @@ use tokio_util::sync::CancellationToken;
 /// How long calls already received get to finish once Dione is told to stop or
 /// its client closes stdin.
 const STOP_GRACE: Duration = Duration::from_secs(5);
-/// Lines held while a call runs. Past this, stdin waits for the call.
+/// Lines held while a call runs. Past this, a transport that stops at the end
+/// of stdin refuses each further line, so that it still sees the end. A
+/// detaching one leaves stdin unread until the call finishes.
 const READ_AHEAD: usize = 64;
 
 /// How stdin ended.
@@ -52,9 +54,15 @@ impl<R: AsyncBufRead + Unpin> StdioInput<R> {
             return None;
         }
         if self.queued.is_empty() && self.ended.is_none() {
-            self.read().await;
+            let line = self.read().await;
+            self.queued.extend(line);
         }
         self.queued.pop_front()
+    }
+
+    /// The lines read and never handed out, once the request loop is over.
+    pub(super) fn unstarted(&mut self) -> impl Iterator<Item = String> {
+        self.queued.drain(..)
     }
 
     pub(super) fn ended(&self) -> Option<&Ended> {
@@ -62,12 +70,19 @@ impl<R: AsyncBufRead + Unpin> StdioInput<R> {
     }
 
     /// Runs one call, reading ahead meanwhile. `None` means it was cut off, so
-    /// it may or may not have taken effect.
-    pub(super) async fn run<T>(&mut self, call: impl Future<Output = T>) -> Option<T> {
-        tokio::pin!(call);
+    /// it may or may not have taken effect. A line there is no room for goes to
+    /// `refuse`, one at a time. Its write is always finished, since dropping it
+    /// halfway would poison the output.
+    pub(super) async fn run<T, W: Future<Output = ()>>(
+        &mut self,
+        call: impl Future<Output = T>,
+        refuse: impl Fn(String) -> W,
+    ) -> Option<T> {
+        let mut call = Box::pin(call);
+        let mut refusal = std::pin::pin!(None::<W>);
         let cancel = self.cancel.clone();
         let mut cancelled_at = None;
-        loop {
+        let output = loop {
             let deadline = cancelled_at
                 .into_iter()
                 .chain(self.stopping_since())
@@ -75,16 +90,36 @@ impl<R: AsyncBufRead + Unpin> StdioInput<R> {
                 .map(|at| at + STOP_GRACE);
             tokio::select! {
                 biased;
-                output = &mut call => return Some(output),
+                output = &mut call => break Some(output),
                 _ = cancel.cancelled(), if cancelled_at.is_none() => {
                     cancelled_at = Some(Instant::now());
                 }
                 _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                    return None;
+                    break None;
                 }
-                _ = self.read(), if self.ended.is_none() && self.queued.len() < READ_AHEAD => {}
+                () = async {
+                    if let Some(write) = refusal.as_mut().as_pin_mut() {
+                        write.await;
+                    }
+                }, if refusal.is_some() => refusal.set(None),
+                line = self.read(), if self.ended.is_none()
+                    && refusal.is_none()
+                    && (self.end_stops || self.queued.len() < READ_AHEAD) =>
+                {
+                    match line {
+                        Some(line) if self.queued.len() < READ_AHEAD => self.queued.push_back(line),
+                        Some(line) => refusal.set(Some(refuse(line))),
+                        None => {}
+                    }
+                }
             }
+        };
+        // The call first: it may be holding the output the refusal waits for.
+        drop(call);
+        if let Some(write) = refusal.as_pin_mut() {
+            write.await;
         }
+        output
     }
 
     /// When stdin ended, if that stops the process.
@@ -96,9 +131,9 @@ impl<R: AsyncBufRead + Unpin> StdioInput<R> {
     }
 
     /// Takes one line from stdin, or records its end. Cancel-safe.
-    async fn read(&mut self) {
+    async fn read(&mut self) -> Option<String> {
         match self.lines.next_line().await {
-            Ok(Some(line)) => self.queued.push_back(line),
+            Ok(Some(line)) => Some(line),
             ended => {
                 let error = ended.err();
                 self.ended = Some(Ended {
@@ -106,7 +141,26 @@ impl<R: AsyncBufRead + Unpin> StdioInput<R> {
                     error,
                     at: Instant::now(),
                 });
+                None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_detaching_input_holds_back_instead_of_refusing() {
+        let lines = "line\n".repeat(READ_AHEAD + 2);
+        let mut input = StdioInput::new(lines.as_bytes(), false, CancellationToken::new());
+        let call = tokio::time::sleep(Duration::from_secs(1));
+        let done = input
+            .run(call, |line| async move { panic!("refused {line}") })
+            .await;
+        assert_eq!(done, Some(()));
+        assert_eq!(input.queued.len(), READ_AHEAD);
+        assert!(input.ended().is_none());
     }
 }

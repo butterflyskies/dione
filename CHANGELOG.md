@@ -262,6 +262,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A hung tool call with 64 or more requests waiting behind it no longer hides
+  that the MCP client closed stdin (#46). A further request is answered at once
+  as not run, and requests still waiting when Dione stops are answered the same
+  way.
 - Dione keeps taking in Slack, Teams and Periapsis messages when the list that
   recognises repeats is full (#1160). It now forgets the oldest entry for a
   message your session already took; before, it refused new messages. A message

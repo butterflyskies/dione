@@ -1233,6 +1233,16 @@ async fn stop_during_a_call(
     delay: Duration,
     stop_after: Option<Duration>,
 ) -> (StdioEnd, Vec<Value>) {
+    stop_with_waiting(delay, stop_after, &[2]).await
+}
+
+/// [`stop_during_a_call`] with an `extension` request for each id in `waiting`
+/// behind the slow one.
+async fn stop_with_waiting(
+    delay: Duration,
+    stop_after: Option<Duration>,
+    waiting: &[u64],
+) -> (StdioEnd, Vec<Value>) {
     let (writer, reader) = tokio::io::duplex(64 * 1024);
     let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
     let (_dir, server) = server(harness).await;
@@ -1248,7 +1258,8 @@ async fn stop_during_a_call(
         .with_module_tools(vec![fake("extension", false), slow])
         .unwrap();
     let (mut client, stdin) = tokio::io::duplex(64 * 1024);
-    for (id, name) in [(1, "slow"), (2, "extension")] {
+    let behind = waiting.iter().map(|id| (*id, "extension"));
+    for (id, name) in std::iter::once((1, "slow")).chain(behind) {
         let mut call = request(name, json!({"message": "next"}));
         call["id"] = json!(id);
         client
@@ -1305,10 +1316,42 @@ async fn a_hung_call_is_cut_off_with_an_unknown_outcome(
 ) {
     let (end, responses) = stop_during_a_call(Duration::from_secs(3600), stop_after).await;
     assert_eq!(end, expected);
-    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses.len(), 2, "{responses:?}");
     assert_eq!(responses[0]["id"], json!(1));
     let message = responses[0]["error"]["message"].as_str().unwrap();
     assert!(message.contains("unknown"), "{message}");
+    assert_eq!(responses[1]["id"], json!(2));
+    let message = responses[1]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("not run"), "{message}");
+}
+
+/// The loop holds 64 lines behind a call. One fewer, exactly that many and one
+/// more must all see the end of stdin and answer every request once.
+#[test_case::test_case(63, 0; "below the read ahead limit")]
+#[test_case::test_case(64, 0; "at the limit")]
+#[test_case::test_case(65, 1; "past the limit")]
+#[tokio::test(start_paused = true)]
+async fn a_hung_call_with_a_full_read_ahead_still_sees_stdin_close(waiting: u64, busy: usize) {
+    let extra: Vec<u64> = (2..2 + waiting).collect();
+    let (end, responses) = stop_with_waiting(Duration::from_secs(3600), None, &extra).await;
+    assert_eq!(end, StdioEnd::ClientClosed);
+    let message = |response: &Value| response["error"]["message"].as_str().unwrap().to_owned();
+    let mut ids: Vec<u64> = responses
+        .iter()
+        .map(|response| response["id"].as_u64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..2 + waiting).collect::<Vec<_>>());
+    let refused = responses
+        .iter()
+        .filter(|response| message(response).contains("too many requests"))
+        .count();
+    assert_eq!(refused, busy, "{responses:?}");
+    let cut_off = responses
+        .iter()
+        .find(|response| response["id"] == json!(1))
+        .unwrap();
+    assert!(message(cut_off).contains("unknown"), "{cut_off}");
 }
 
 #[tokio::test(start_paused = true)]
