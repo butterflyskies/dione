@@ -88,6 +88,7 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::RedirectUnsupported(_)
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
+        | MessagingErrorKind::LiteralNewline
         | MessagingErrorKind::SentexInsideQuoteOrFence
         | MessagingErrorKind::SentexRequiresSingleMessage
         | MessagingErrorKind::SentexCannotBeHeld
