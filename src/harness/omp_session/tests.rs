@@ -136,13 +136,17 @@ async fn live_delivery_is_unbound_once_the_binding_is_gone() {
         ProtocolOutput::new(tokio::io::sink()),
         CancellationToken::new(),
     );
-    for fails in [false, true] {
+    // The last failure revokes the binding but keeps it recoverable, until the
+    // session names it to disconnect.
+    for failure in [
+        None,
+        Some(PersistFailure::BeforeWrite),
+        Some(PersistFailure::AfterRename),
+    ] {
         let binding = ready(&control, "saved-one").await;
         wait_for_live(&live, "running").await;
-        if fails {
-            queue
-                .test_set_persist_failure(Some(PersistFailure::BeforeWrite))
-                .await;
+        if failure.is_some() {
+            queue.test_set_persist_failure(failure).await;
             wait_for_live(&live, "retrying").await;
             queue.test_set_persist_failure(None).await;
         }

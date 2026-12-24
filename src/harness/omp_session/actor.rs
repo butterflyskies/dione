@@ -322,6 +322,10 @@ impl Owner {
     fn forget_recovery(&mut self) {
         self.recovery_predecessor = None;
         self.recovery_receipt = None;
+        // A failed poll was still reported as retried while it could recover.
+        if self.state.binding().is_none() {
+            self.live.unbound();
+        }
     }
     fn publish(&mut self, state: State) {
         self.state = state;
