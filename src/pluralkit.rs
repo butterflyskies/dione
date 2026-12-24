@@ -169,6 +169,11 @@ where
 
 // ── PK Client ───────────────────────────────────────────────────────────────
 
+/// Waits before asking again about a message PluralKit answered 404 for.
+/// Together they stay well inside the default request timeout.
+const NOT_FOUND_RETRY_WAITS: [Duration; 2] =
+    [Duration::from_millis(250), Duration::from_millis(750)];
+
 /// Configuration for the PK resolver.
 #[derive(Debug, Clone)]
 pub struct PkResolverConfig {
@@ -408,20 +413,36 @@ impl PkResolver {
             return Ok(facts);
         }
 
-        let _permit = self
-            .semaphore
-            .acquire()
-            .await
-            .map_err(|_| PkResolveError::SemaphoreClosed)?;
+        let mut waits = NOT_FOUND_RETRY_WAITS.iter();
+        let (_permit, response) = loop {
+            let permit = self
+                .semaphore
+                .acquire()
+                .await
+                .map_err(|_| PkResolveError::SemaphoreClosed)?;
 
-        // A caller ahead of us may have published complete facts while this
-        // action waited for a permit. Rechecking here bounds duplicate calls to
-        // the requests that actually acquired permits before publication.
-        if let Some(facts) = self.cached_verified_facts(key, binding).await? {
-            return Ok(facts);
-        }
+            // A caller ahead of us may have published complete facts while this
+            // action waited for a permit. Rechecking here bounds duplicate calls
+            // to the requests that actually acquired permits before publication.
+            if let Some(facts) = self.cached_verified_facts(key, binding).await? {
+                return Ok(facts);
+            }
 
-        let response = self.query_verified_pk_api(key.message_id).await?;
+            match self.query_verified_pk_api(key.message_id).await {
+                // PluralKit saves a proxied message only after posting it, so
+                // asking at once can miss it. A 404 stays a failure when the
+                // retries run out.
+                Err(PkResolveError::NotFound) => {
+                    let Some(wait) = waits.next() else {
+                        return Err(PkResolveError::NotFound);
+                    };
+                    // Other lookups must not queue behind this one's wait.
+                    drop(permit);
+                    tokio::time::sleep(*wait).await;
+                }
+                response => break (permit, response?),
+            }
+        };
         let facts = verified_facts_from_response(binding, &response)?;
 
         let mut cache = self.verified_facts_cache.write().await;
@@ -637,8 +658,10 @@ mod tests {
     #[tokio::test]
     async fn verified_resolution_does_not_treat_404_as_app_only() {
         let server = MockPkServer::start().await;
-        server.enqueue(404, "{}".to_string()).await;
-        let resolver = verified_test_resolver(&server.base_url(), Duration::from_secs(1), 1);
+        for _ in 0..3 {
+            server.enqueue(404, "{}".to_string()).await;
+        }
+        let resolver = verified_test_resolver(&server.base_url(), Duration::from_secs(5), 1);
 
         assert!(matches!(
             resolver
@@ -646,6 +669,33 @@ mod tests {
                 .await,
             Err(PkResolveError::NotFound)
         ));
+        assert_eq!(server.request_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn verified_resolution_asks_again_after_a_404() {
+        let server = MockPkServer::start().await;
+        server.enqueue(404, "{}".to_string()).await;
+        server
+            .enqueue(
+                200,
+                pk_message_json(
+                    5102,
+                    42,
+                    500,
+                    1,
+                    "a0000001-0000-0000-0000-000000000001",
+                    "b0000001-0000-0000-0000-000000000001",
+                ),
+            )
+            .await;
+        let resolver = verified_test_resolver(&server.base_url(), Duration::from_secs(5), 1);
+
+        resolver
+            .resolve_verified_facts_for(&guild_binding(5102))
+            .await
+            .expect("the second answer counts");
+        assert_eq!(server.request_count(), 2);
     }
 
     #[tokio::test]
