@@ -25,7 +25,7 @@ use crate::{
     },
     gate::{GateDecision, InboundGate, OutboundGate},
     ingress_ledger::{IngressLedger, TransitionResult, VerifyResult},
-    markdown::{BlockScanner, LineClass},
+    markdown::has_literal_newline,
     no_rly::{
         consent::{
             ConsentGate, DeliverError, DeliverReply, DeliveryCause, ForumPost, PostedMessages,
@@ -906,18 +906,8 @@ fn reject_raw_sentex_locators(content: &str) -> Result<(), MessagingError> {
 /// Refuses a literal backslash-n in prose. Code is left alone, and the text is
 /// never rewritten.
 fn reject_literal_newlines(content: &str) -> Result<(), MessagingError> {
-    let mut scanner = BlockScanner::block_scoped();
-    for line in content.split('\n') {
-        let mut spans = Vec::new();
-        let class = scanner.push_with_spans(line, |begin, end| spans.push((begin, end)));
-        let prose = matches!(class, LineClass::Content | LineClass::Quote);
-        if prose
-            && line
-                .match_indices(r"\n")
-                .any(|(at, _)| !spans.iter().any(|&(begin, end)| (begin..end).contains(&at)))
-        {
-            return Err(MessagingErrorKind::LiteralNewline.into());
-        }
+    if has_literal_newline(content) {
+        return Err(MessagingErrorKind::LiteralNewline.into());
     }
     Ok(())
 }
@@ -2306,6 +2296,13 @@ pub(crate) mod tests {
             r"> quoted\nline",
             r"saved to C:\new",
             r"`code` then\nprose",
+            // A backtick that nothing in its block closes is plain text.
+            r"it`s first\nsecond",
+            "it`s first\n\nnext\\nline",
+            "> it`s quoted\nnext\\nline",
+            "# it`s a heading\nnext\\nline",
+            r"`code` and ` then\nprose",
+            r"\`escaped\nprose`",
         ] {
             let error = reject_literal_newlines(text).unwrap_err();
             assert!(error.to_string().contains("backticks"), "{text}: {error}");
@@ -2316,6 +2313,11 @@ pub(crate) mod tests {
             r"saved to `C:\new`",
             "```\nprintf(\"a\\n\");\n```",
             "text\n\n    printf(\"a\\n\");",
+            "it`s first\n\nuse `\\n` here",
+            "it`s first\n```\na\\nb\n```",
+            r"a ` then ``\n`` here",
+            r"`` a ` and \n ``",
+            "`one\ntwo\\n`",
         ] {
             assert!(reject_literal_newlines(text).is_ok(), "{text}");
         }
