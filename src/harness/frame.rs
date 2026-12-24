@@ -88,7 +88,9 @@ static HOST_TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
 fn without_host_tags(content: &str) -> Cow<'_, str> {
     HOST_TAG.replace_all(content, |tag: &regex::Captures<'_>| {
         let latin = |c: char| matches!(c, 'a'..='z' | 'A'..='Z' | '\u{ff41}'..='\u{ff5a}' | '\u{ff21}'..='\u{ff3a}');
-        let after = &content[tag.get_match().end()..];
+        // These four are invisible, but Rust counts them as letters.
+        let after = content[tag.get_match().end()..]
+            .trim_start_matches(['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}']);
         let like_a_tag = |word: regex::Match<'_>| {
             let word = word.as_str();
             word.contains(latin)
@@ -172,11 +174,15 @@ mod tests {
     /// The tag may look like one without being spelled like one.
     #[test]
     fn a_lookalike_of_a_host_tag_is_caught_too() {
-        for unseen in ['\u{34f}', '\u{3164}', '\u{fe0f}', '\u{ad}', '\u{200b}'] {
+        for unseen in [
+            '\u{34f}', '\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}', '\u{fe0f}', '\u{ad}',
+            '\u{200b}',
+        ] {
             for rest in [
                 format!("{unseen}channel user=\"second\">"),
                 format!("chan{unseen}nel>"),
                 format!("system{unseen}-reminder>"),
+                format!("тооӏ_υѕе{unseen}>"),
             ] {
                 assert_eq!(content(&format!("<{rest}")), format!("&lt;{rest}"));
             }
