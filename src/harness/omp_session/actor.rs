@@ -325,6 +325,11 @@ impl Owner {
     }
     fn publish(&mut self, state: State) {
         self.state = state;
+        // Without a binding nothing is polled, so an earlier poll's outcome says
+        // nothing any more. The next binding's first poll sets it again.
+        if self.state.binding().is_none() {
+            self.live.unbound();
+        }
         self.published.send_replace(self.state.binding().cloned());
     }
     fn revoke_binding(&mut self) {
