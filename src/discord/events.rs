@@ -1794,7 +1794,8 @@ pub(super) fn is_forward(msg: &Message) -> bool {
 ///
 /// A reference can exist without a message ID (for example a channel-only
 /// forward or crosspost), so the inner `message_id` is itself optional.
-fn reply_to_id(reference: &MessageReference) -> Option<MessageId> {
+/// Live delivery and attention recovery both use it (#1006).
+pub(crate) fn reply_to_id(reference: &MessageReference) -> Option<MessageId> {
     is_reply_reference(reference)
         .then_some(reference.message_id)
         .flatten()
@@ -1841,10 +1842,23 @@ fn reply_context(
 /// For webhook messages (e.g. PluralKit), `author.name` is already the
 /// alter's display name, so the fallback is correct.
 fn display_name(msg: &Message) -> String {
-    match msg.member.as_ref().and_then(|m| m.nick.as_ref()) {
-        Some(nick) => strip_invisible(nick),
-        None => display_name_from_user(&msg.author),
-    }
+    author_display_name(
+        msg.member
+            .as_ref()
+            .and_then(|member| member.nick.as_deref()),
+        &msg.author,
+    )
+}
+
+fn author_display_name(nick: Option<&str>, author: &User) -> String {
+    nick.map_or_else(|| display_name_from_user(author), strip_invisible)
+}
+
+/// The sender's name as live delivery gives it, before nameplates and pronouns,
+/// for a message fetched again (#1032). Such a message doesn't carry the
+/// server nickname, so the caller looks it up.
+pub(crate) fn fetched_sender_name(nick: Option<&str>, author: &User) -> String {
+    resolve_user_identity(Some(&author_display_name(nick, author)), Some(&author.name))
 }
 
 /// Display name from a bare `User` (no guild member context).
