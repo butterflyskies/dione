@@ -1,5 +1,6 @@
 //! Tool dispatch: routes `tools/call` requests to the correct handler.
 use crate::{
+    config::EvidenceMarkerVersion,
     config_store::ConfigStore,
     discord::{
         ids::Snowflake,
@@ -17,8 +18,9 @@ use crate::{
     },
     mcp::{
         access_wire, presence_wire,
+        protocol::builtin_definitions,
         server::DioneServer,
-        tool_registry::required_str,
+        tool_registry::{RegisteredTool, ToolDefinition, required_str},
         tools::{
             diagnostics::{get_version, set_stderr_level, set_trace_level},
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
@@ -27,6 +29,7 @@ use crate::{
     no_rly::queue::HoldHandle,
 };
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 /// Every argument `add_channel` and `update_channel` read.
 ///
@@ -51,6 +54,69 @@ fn parse_cleanup_cutoff(args: &Value) -> Result<Option<u64>, String> {
         Value::as_u64,
         "a whole number of days",
     )
+}
+
+/// The built-in tools with every argument any configuration advertises.
+static BUILTIN_ARGUMENTS: LazyLock<Vec<ToolDefinition>> =
+    LazyLock::new(|| builtin_definitions(true, EvidenceMarkerVersion::default()));
+
+/// Tools that refuse unknown arguments themselves, under every harness.
+const SELF_CHECKING_TOOLS: &[&str] = &[
+    "add_channel",
+    "update_channel",
+    "no_rly_condense",
+    "no_rly_vacuum",
+];
+
+/// Refuses an argument the tool doesn't advertise, so that a misspelled one
+/// can't silently take the default. Claude Code, Codex and Oh My Pi send a
+/// tool only the arguments the model wrote.
+fn refuse_unadvertised_arguments(
+    server: &DioneServer,
+    name: &str,
+    args: &Value,
+) -> Result<(), String> {
+    if SELF_CHECKING_TOOLS.contains(&name) {
+        return Ok(());
+    }
+    let harness_tools = server.harness().protocol().tools();
+    let definition = server
+        .module_tools
+        .find(name)
+        .map(RegisteredTool::definition)
+        .or_else(|| {
+            harness_tools
+                .iter()
+                .chain(BUILTIN_ARGUMENTS.iter())
+                .find(|definition| definition.name().as_str() == name)
+        });
+    let (Some(expected), Some(args)) = (
+        definition.and_then(ToolDefinition::argument_names),
+        args.as_object(),
+    ) else {
+        return Ok(());
+    };
+    let expected: Vec<&str> = expected.collect();
+    // `reply` and `send_dm` refuse the removed `evidence_keys` with a message
+    // of their own that says what replaced it.
+    let unknown: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !expected.contains(key))
+        .filter(|key| !(*key == "evidence_keys" && matches!(name, "reply" | "send_dm")))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let expected = if expected.is_empty() {
+        "it takes no arguments".to_owned()
+    } else {
+        format!("expected only `{}`", expected.join("`, `"))
+    };
+    Err(format!(
+        "tool call failed: invalid arguments: unknown argument `{}`; {expected}",
+        unknown.join("`, `")
+    ))
 }
 
 /// The `user_id` of an access decision: a Discord user ID, which is all
@@ -119,6 +185,7 @@ pub(crate) async fn call_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
+    refuse_unadvertised_arguments(server, name, &args)?;
     let config = crate::config::load_config(server.state_dir());
 
     let result = if let Some(tool) = server.module_tools.find(name) {
@@ -844,15 +911,23 @@ mod tests {
         ] {
             assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), expected);
         }
+        // Refused before any request, as the request list below shows.
+        for (tool, args) in [
+            ("list_guilds", json!({"guild_id":false,"ignored":[1,2]})),
+            ("list_channels", json!({"guild_id":7,"ignored":true})),
+        ] {
+            let error = call_tool(&server, tool, args).await.unwrap_err();
+            assert!(error.contains("`ignored`"), "{tool}: {error}");
+        }
         for (tool, args, expected) in [
             (
                 "list_guilds",
-                json!({"guild_id":false,"ignored":[1,2]}),
+                json!({}),
                 json!({"content":[{"type":"text","text":"{\"guilds\":[]}"}]}),
             ),
             (
                 "list_channels",
-                json!({"guild_id":7,"ignored":true}),
+                json!({"guild_id":7}),
                 json!({"content":[{"type":"text","text":"{\"channels\":[]}"}]}),
             ),
             (
@@ -994,14 +1069,19 @@ mod tests {
             ] {
                 assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), expected);
             }
+            let mut args = json!({"channel_id":42,"message_id":"9001"});
+            if tool == "create_thread" {
+                args["name"] = json!("");
+            }
+            let mut extra = args.clone();
+            extra["extra"] = json!(true);
+            let error = call_tool(&server, tool, extra).await.unwrap_err();
+            assert!(
+                error.contains("unknown argument `extra`"),
+                "{tool}: {error}"
+            );
             assert_eq!(
-                call_tool(
-                    &server,
-                    tool,
-                    json!({"channel_id":42,"message_id":"9001","name":"","extra":true})
-                )
-                .await
-                .unwrap(),
+                call_tool(&server, tool, args).await.unwrap(),
                 json!({
                     "content":[{"type":"text","text":"{\"error\":\"channel not in allowlist\"}"}], "isError":true
                 })

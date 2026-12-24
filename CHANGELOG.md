@@ -24,6 +24,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- A tool call that carries an extra or misspelled field is now refused, and
+  nothing is done (#1088). The error names the unknown fields and the allowed
+  ones; before, most tools ignored them and used the default. Values of a wrong
+  type are not covered.
 - Dione has a plugin interface, and Periapsis is the first plugin behind it
   (#1080). Configuration, messages and behaviour are unchanged. Rust callers of
   the library: `StartupErrorKind` replaces its `Periapsis*` variants with
