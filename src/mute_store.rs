@@ -235,7 +235,13 @@ fn take_lock(mut lock: impl FnMut() -> io::Result<()>) -> io::Result<Option<io::
                 waits -= 1;
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(Some(error)),
+            // ENOTSUP is a code of its own on macOS.
+            Some(code)
+                if [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS]
+                    .contains(&code) =>
+            {
+                return Ok(Some(error));
+            }
             _ => return Err(error),
         }
     }
@@ -1337,6 +1343,7 @@ mod tests {
         assert_eq!(run(&[libc::ENOLCK]), Ok(None), "it passed");
         assert_eq!(run(&[libc::ENOLCK; 5]), Ok(Some(libc::ENOLCK)));
         assert_eq!(run(&[libc::EOPNOTSUPP]), Ok(Some(libc::EOPNOTSUPP)));
+        assert_eq!(run(&[libc::ENOTSUP]), Ok(Some(libc::ENOTSUP)));
         assert_eq!(run(&[libc::ENOSYS]), Ok(Some(libc::ENOSYS)));
         assert_eq!(run(&[libc::EIO]), Err(Some(libc::EIO)));
     }
