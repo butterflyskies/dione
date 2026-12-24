@@ -51,6 +51,9 @@ pub(crate) enum ReplyParentResolution {
     Clear,
     /// A reply whose parent author resolved to an id on the ignore list.
     ParentIgnored,
+    /// A reply whose parent was written by a blocked bot: one that
+    /// `access.allow_from` doesn't list, and not the construct itself (#1007).
+    ParentBlockedBot,
     /// A reply whose parent author could not be determined (not inlined, not in
     /// the ledger, and the bounded live fetch failed or timed out).
     Unresolvable,
@@ -62,13 +65,14 @@ pub(crate) enum ReplyParentResolution {
 /// an ignored *author* does (handled by [`InboundGate::check_dm`] /
 /// [`InboundGate::check_guild`]). A reply to an ignored parent is admitted with
 /// the quoted preview stripped, because that preview is the sole content-leak
-/// vector a reply carries from the ignored person.
+/// vector a reply carries from the ignored person. A reply to a blocked bot is
+/// treated the same way (#1007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplyParentAction {
     /// Deliver, keeping the quoted preview.
     Admit,
-    /// Deliver, but force `reply_to_content_preview = None` (parent ignored, or
-    /// unresolvable under fail-open).
+    /// Deliver, but force `reply_to_content_preview = None` (parent ignored or a
+    /// blocked bot, or unresolvable under fail-open).
     AdmitRedactPreview,
     /// Drop the whole reply — only reachable when the parent is unresolvable
     /// AND the flagged fail policy is fail-closed.
@@ -100,7 +104,9 @@ pub(crate) fn classify_reply_parent_ignore(
 ) -> ReplyParentAction {
     match resolution {
         ReplyParentResolution::Clear => ReplyParentAction::Admit,
-        ReplyParentResolution::ParentIgnored => ReplyParentAction::AdmitRedactPreview,
+        ReplyParentResolution::ParentIgnored | ReplyParentResolution::ParentBlockedBot => {
+            ReplyParentAction::AdmitRedactPreview
+        }
         ReplyParentResolution::Unresolvable => {
             if fail_closed {
                 ReplyParentAction::DropUnresolved
@@ -698,18 +704,18 @@ mod tests {
         assert!(!action.drops());
     }
 
-    /// An ignored parent ALWAYS redacts the preview and NEVER drops, regardless
-    /// of the fail policy.
-    #[test]
-    fn classify_ignored_parent_redacts_in_both_fail_directions() {
+    /// An ignored or blocked-bot parent ALWAYS redacts the preview and NEVER
+    /// drops, regardless of the fail policy.
+    #[test_case::test_case(ReplyParentResolution::ParentIgnored; "ignored parent")]
+    #[test_case::test_case(ReplyParentResolution::ParentBlockedBot; "blocked bot parent")]
+    fn classify_refused_parent_redacts_in_both_fail_directions(resolution: ReplyParentResolution) {
         for fail_closed in [false, true] {
-            let action =
-                classify_reply_parent_ignore(ReplyParentResolution::ParentIgnored, fail_closed);
+            let action = classify_reply_parent_ignore(resolution, fail_closed);
             assert_eq!(action, ReplyParentAction::AdmitRedactPreview);
             assert!(action.redacts_preview());
             assert!(
                 !action.drops(),
-                "an ignored parent must never drop the reply"
+                "a refused parent must never drop the reply"
             );
         }
     }

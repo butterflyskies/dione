@@ -159,6 +159,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message mentioned the bot, with one exception: a reply to an ignored
   person's message is now delivered without the quoted text, as it already was
   when their message mentioned the bot (#702).
+- A reply to a blocked bot's Discord message no longer carries the bot's words.
+  A blocked bot is one that `access.allow_from` doesn't list. Its own messages
+  are still dropped. A reply to one is still delivered under the channel's
+  rules, with the bot's name, its ID unless the message answered a slash
+  command, and the ID of its message, but without the quoted text. Replies to your bot's own messages, and to bots on
+  `access.allow_from`, keep the quote (#1007).
 - Dione exits non-zero when an internal failure stopped it: a failed owned
   worker or notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin
