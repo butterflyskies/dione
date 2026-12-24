@@ -5,6 +5,15 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Whether a `[[channels]]` entry is for the channel `id`, comparing numbers as
+/// the gate does.
+fn names_channel(entry: &Table, id: &str) -> bool {
+    entry.get("id").and_then(Item::as_str).is_some_and(|row| {
+        row == id
+            || matches!((row.parse::<u64>(), id.parse::<u64>()), (Ok(row), Ok(id)) if row == id)
+    })
+}
+
 /// Format-preserving editor over the on-disk `config.toml` document.
 ///
 /// `ConfigStore` only loads and edits the TOML document. It never persists and
@@ -91,13 +100,23 @@ impl ConfigStore {
     // ── Channel operations ───────────────────────────────────────────────────
 
     pub fn find_channel(&self, id: &str) -> Option<usize> {
+        self.channel_entries(id).first().copied()
+    }
+
+    /// Every entry for the channel `id`, in file order. A file edited by hand can
+    /// hold several, and the gate enforces the last.
+    fn channel_entries(&self, id: &str) -> Vec<usize> {
         self.doc
             .get("channels")
             .and_then(Item::as_array_of_tables)
-            .and_then(|aot| {
+            .map(|aot| {
                 aot.iter()
-                    .position(|t| t.get("id").and_then(Item::as_str) == Some(id))
+                    .enumerate()
+                    .filter(|(_, table)| names_channel(table, id))
+                    .map(|(index, _)| index)
+                    .collect()
             })
+            .unwrap_or_default()
     }
 
     pub fn ensure_channels(&mut self) {
@@ -119,7 +138,7 @@ impl ConfigStore {
         require_mention: bool,
         allow_from: Vec<String>,
     ) -> Result<(), BoxError> {
-        if self.find_channel(id).is_some() {
+        if !self.channel_entries(id).is_empty() {
             return Err(format!("channel {id} already exists in config").into());
         }
         let mut entry = Table::new();
@@ -133,10 +152,14 @@ impl ConfigStore {
     }
 
     pub fn remove_channel_entry(&mut self, id: &str) -> Result<(), BoxError> {
-        let idx = self
-            .find_channel(id)
-            .ok_or_else(|| format!("channel {id} not found in config"))?;
-        self.channels_mut()?.remove(idx);
+        let entries = self.channel_entries(id);
+        if entries.is_empty() {
+            return Err(format!("channel {id} not found in config").into());
+        }
+        let channels = self.channels_mut()?;
+        for index in entries.into_iter().rev() {
+            channels.remove(index);
+        }
         Ok(())
     }
 
@@ -146,21 +169,21 @@ impl ConfigStore {
         require_mention: Option<bool>,
         allow_from: Option<Vec<String>>,
     ) -> Result<(), BoxError> {
-        let entry = self
-            .channels_mut()
-            .ok()
-            .and_then(|aot| {
-                aot.iter_mut()
-                    .find(|t| t.get("id").and_then(Item::as_str) == Some(id))
-            })
-            .ok_or_else(|| format!("channel {id} not found in config"))?;
-
-        if let Some(rm) = require_mention {
-            entry.insert("require_mention", value(rm));
+        if self.channel_entries(id).is_empty() {
+            return Err(format!("channel {id} not found in config").into());
         }
-        if let Some(af) = allow_from {
-            let af_arr: Array = af.into_iter().collect();
-            entry.insert("allow_from", Item::Value(toml_edit::Value::Array(af_arr)));
+        // Every entry for the channel, so that the enforced one changes too.
+        for entry in self.channels_mut()?.iter_mut() {
+            if !names_channel(entry, id) {
+                continue;
+            }
+            if let Some(rm) = require_mention {
+                entry.insert("require_mention", value(rm));
+            }
+            if let Some(af) = &allow_from {
+                let af_arr: Array = af.iter().cloned().collect();
+                entry.insert("allow_from", Item::Value(toml_edit::Value::Array(af_arr)));
+            }
         }
         Ok(())
     }
