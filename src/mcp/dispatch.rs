@@ -259,14 +259,10 @@ pub(crate) async fn call_tool(
             // Config management — mutations (serialized through ConfigRuntime, admin-gated)
             "add_channel" => {
                 check_admin_gate(&config)?;
-                let id = required_str(&args, "id")?.to_owned();
+                let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
-                parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
-                let allow_from = parse_string_array(&args, "allow_from").unwrap_or_default();
-                for af in &allow_from {
-                    parse_snowflake(af)?;
-                }
+                let allow_from = parse_channel_allow_from(&args)?.unwrap_or_default();
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| {
                         editor.add_channel_entry(&id, require_mention.unwrap_or(true), allow_from)
@@ -279,9 +275,8 @@ pub(crate) async fn call_tool(
             }
             "remove_channel" => {
                 check_admin_gate(&config)?;
-                let id = required_str(&args, "id")?.to_owned();
+                let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
-                parse_snowflake(&id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.remove_channel_entry(&id))
                     .await
@@ -292,19 +287,13 @@ pub(crate) async fn call_tool(
             }
             "update_channel" => {
                 check_admin_gate(&config)?;
-                let id = required_str(&args, "id")?.to_owned();
+                let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
-                parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
-                let allow_from = parse_string_array(&args, "allow_from");
+                let allow_from = parse_channel_allow_from(&args)?;
                 if require_mention.is_none() && allow_from.is_none() {
                     json!({ "error": "at least one of require_mention or allow_from must be provided" })
                 } else {
-                    if let Some(ref af) = allow_from {
-                        for entry in af {
-                            parse_snowflake(entry)?;
-                        }
-                    }
                     match crate::config::ConfigRuntime::new(server.state_dir().clone())
                         .mutate(move |editor| {
                             editor.update_channel_entry(&id, require_mention, allow_from)
@@ -504,12 +493,26 @@ fn optional<'a, T>(
     }
 }
 
-fn parse_string_array(args: &Value, key: &str) -> Option<Vec<String>> {
-    args.get(key).and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect()
-    })
+/// The `allow_from` sent to a channel tool, or `None` when it is absent or null.
+///
+/// One bad entry refuses the whole list. Dropping it could leave the list
+/// empty, and a channel with an empty `allow_from` admits everyone.
+fn parse_channel_allow_from(args: &Value) -> Result<Option<Vec<String>>, String> {
+    let expected = "an array of user ID strings";
+    let Some(entries) = optional(args, "allow_from", Value::as_array, expected)? else {
+        return Ok(None);
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            let user_id = entry
+                .as_str()
+                .ok_or_else(|| format!("invalid allow_from: expected {expected}"))?;
+            parse_snowflake(user_id)?;
+            Ok(user_id.to_owned())
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map(Some)
 }
 
 #[cfg(test)]
@@ -517,6 +520,16 @@ mod tests {
     use super::*;
     use crate::{discord::tool_arguments::parse_optional_id, pre_send::HookName};
     use proptest::prelude::*;
+
+    /// Holds the lock on the process-wide config, which these tests change.
+    fn scenario<F: std::future::Future<Output = ()>>(run: impl FnOnce() -> F) {
+        let _configuration = crate::config::config_cache_guard();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run());
+    }
 
     #[tokio::test]
     async fn access_contract_dispatch_gate_parser_and_tool_error_envelopes() {
@@ -918,6 +931,149 @@ mod tests {
             );
         }
     }
+    /// Each channel's ID and `allow_from` as `config.toml` holds them.
+    fn saved_channels(server: &DioneServer) -> Vec<(String, Vec<String>)> {
+        let saved =
+            std::fs::read_to_string(server.state_dir().join("config.toml")).unwrap_or_default();
+        toml::from_str::<crate::config::Config>(&saved)
+            .unwrap()
+            .channels
+            .into_iter()
+            .map(|channel| (channel.id, channel.allow_from))
+            .collect()
+    }
+
+    #[test]
+    fn channel_tools_refuse_a_malformed_allow_from_and_save_nothing() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            call_tool(
+                &server,
+                "add_channel",
+                json!({"id":"42","allow_from":["111"]}),
+            )
+            .await
+            .unwrap();
+            let restricted = [("42".to_owned(), vec!["111".to_owned()])];
+            assert_eq!(saved_channels(&server), restricted);
+            for allow_from in [
+                json!([123]),
+                json!(["123", 4]),
+                json!([null]),
+                json!("123"),
+                json!(123),
+                json!({"123":true}),
+                json!(false),
+            ] {
+                for (tool, id) in [("add_channel", "43"), ("update_channel", "42")] {
+                    let error = call_tool(
+                        &server,
+                        tool,
+                        json!({"id":id,"require_mention":true,"allow_from":allow_from}),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        error.starts_with("invalid allow_from: "),
+                        "{tool} {allow_from}: {error}"
+                    );
+                    assert_eq!(saved_channels(&server), restricted, "{tool} {allow_from}");
+                }
+            }
+            // A string that is no user ID refuses the list too, with the ID check's own error.
+            for (tool, id) in [("add_channel", "43"), ("update_channel", "42")] {
+                let error = call_tool(
+                    &server,
+                    tool,
+                    json!({"id":id,"require_mention":true,"allow_from":["123","abc"]}),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.starts_with("invalid Discord ID: "), "{tool}: {error}");
+                assert_eq!(saved_channels(&server), restricted, "{tool}");
+            }
+        });
+    }
+
+    #[test]
+    fn update_channel_opens_to_everyone_only_on_an_explicit_empty_allow_from() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            for (tool, args, expected) in [
+                (
+                    "add_channel",
+                    json!({"id":"42","allow_from":["111","222"]}),
+                    vec!["111".to_owned(), "222".to_owned()],
+                ),
+                (
+                    "update_channel",
+                    json!({"id":"42","require_mention":false}),
+                    vec!["111".to_owned(), "222".to_owned()],
+                ),
+                (
+                    "update_channel",
+                    json!({"id":"42","require_mention":false,"allow_from":null}),
+                    vec!["111".to_owned(), "222".to_owned()],
+                ),
+                (
+                    "update_channel",
+                    json!({"id":"42","allow_from":[]}),
+                    Vec::new(),
+                ),
+            ] {
+                let response = call_tool(&server, tool, args).await.unwrap();
+                assert!(response.get("isError").is_none(), "{response}");
+                assert_eq!(
+                    saved_channels(&server),
+                    [("42".to_owned(), expected)],
+                    "{response}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn channel_tools_accept_a_numeric_id_and_name_a_bad_one() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            for (tool, args, expected) in [
+                (
+                    "add_channel",
+                    json!({"id":42}),
+                    vec![("42".to_owned(), Vec::new())],
+                ),
+                (
+                    "update_channel",
+                    json!({"id":42,"allow_from":["111"]}),
+                    vec![("42".to_owned(), vec!["111".to_owned()])],
+                ),
+                ("remove_channel", json!({"id":42}), Vec::new()),
+            ] {
+                let response = call_tool(&server, tool, args).await.unwrap();
+                assert!(response.get("isError").is_none(), "{tool}: {response}");
+                let receipt: Value =
+                    serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(receipt["id"], "42", "{tool}");
+                assert_eq!(saved_channels(&server), expected, "{tool}");
+            }
+            for tool in ["add_channel", "update_channel", "remove_channel"] {
+                for (args, error) in [
+                    (json!({}), "missing id"),
+                    (
+                        json!({"id":false}),
+                        "invalid id: expected a numeric or string ID",
+                    ),
+                    (
+                        json!({"id":0}),
+                        "invalid id: must be a nonzero Discord snowflake",
+                    ),
+                ] {
+                    assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), error);
+                }
+            }
+        });
+    }
+
     async fn presence_test_server() -> (tempfile::TempDir, DioneServer) {
         presence_test_server_with_http(std::sync::Arc::new(serenity::http::Http::new("fake"))).await
     }
