@@ -223,6 +223,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A test of a stopped Periapsis bridge allows a busy machine time to encode its
+  large message (#1053). Tests only.
 - When PluralKit doesn't know a message yet, Dione asks twice more within a
   second before giving up (#639). PluralKit saves a proxied message after
   posting it, and with an ignore list an unknown sender's message is dropped.
