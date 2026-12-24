@@ -265,16 +265,7 @@ async fn verify_message_target_with_mute_store(
                     }
                 },
             };
-            let parent_id = message
-                .message_reference
-                .as_ref()
-                .and_then(|reference| reference.message_id)
-                .or_else(|| {
-                    message
-                        .referenced_message
-                        .as_deref()
-                        .map(|parent| parent.id)
-                });
+            let parent_id = crate::discord::events::inherited_parent_id(&message);
             let drops = crate::drop_ledger::global();
             let guild_muted = match mute_store_override {
                 Some(store) => store.is_guild_muted(guild_id.get()),

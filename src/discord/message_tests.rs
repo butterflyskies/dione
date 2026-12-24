@@ -318,6 +318,25 @@ fn a_mentioning_reply_to_a_refused_person_stays_dropped(parent_text: &str) {
     });
 }
 
+/// Juno forwards a message that Dione refused from Wren. The forward is Juno's
+/// own message and answers nothing, so it arrives (#337).
+#[test]
+fn a_forward_of_a_refused_message_arrives() {
+    scenario(|| async move {
+        let mut room = Room::open("require_mention = false\nallow_from = [\"12\"]").await;
+        let parent = room.post(1, &person(11, "wren"), "I moved the bookshelf");
+        let mut forward = room.post(2, &person(12, "juno"), "");
+        crate::discord::messaging::tests::make_forward(&mut forward, 1);
+        forward["message_reference"]["channel_id"] = parent["channel_id"].clone();
+        forward["message_reference"]["guild_id"] = parent["guild_id"].clone();
+
+        assert_eq!(
+            room.deliver(&[&parent, &forward]).await,
+            [MessageId::new(2)]
+        );
+    });
+}
+
 /// The channel requires a mention and lists some people as exempt. Juno writes
 /// without a mention, and so do Wren and a bot (#190).
 #[test_case::test_case("", &[]; "nobody exempt")]
