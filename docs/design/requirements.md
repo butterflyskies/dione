@@ -301,8 +301,8 @@ admins = ["184695080709324800"]
 id = "846209781206941736"
 require_mention = true
 allow_from = []               # empty = any member (subject to require_mention)
-allow_pk_systems = []         # PK system UUIDs (8-4-4-4-12 hex or 5-char short ID)
-allow_pk_members = []         # PK member UUIDs — OR semantics with allow_from
+allow_pk_systems = []         # full PK system UUIDs (8-4-4-4-12 hex), no short IDs
+allow_pk_members = []         # full PK member UUIDs — OR semantics with allow_from
 
 [[channels]]
 id = "912345678901234567"
