@@ -26,7 +26,7 @@ const INBOX: &str = "codex-inbox.json";
 const LIVE_RESIDENT: &str = "live-resident.codex-inbox.json";
 const SAME_LABEL_PULL: &str = "same-label-pull.codex-inbox.json";
 /// Its consumer registration ran out on 2026-10-06.
-const EXPIRED_PROBE: &str = "ari-probe-original.codex-inbox.json";
+const EXPIRED_PROBE: &str = "expired-probe.codex-inbox.json";
 const LIMIT: Duration = Duration::from_secs(10);
 
 fn fixture(name: &str) -> Vec<u8> {
