@@ -452,7 +452,7 @@ mod tests {
             snapshot.consumers.is_empty(),
             "nothing may be delivered to the earlier thread"
         );
-        connection
+        let refused = connection
             .protocol()
             .call(
                 "bind_codex_session_start",
@@ -460,7 +460,12 @@ mod tests {
             )
             .await
             .unwrap()
-            .expect_err("Dione was started for another thread");
+            .expect_err("Dione was started for another thread")
+            .to_string();
+        assert!(
+            refused.contains("bound to another Codex session"),
+            "{refused}"
+        );
 
         queue.test_set_persist_failure(None).await;
         wait_for_state(&connection, "running").await;

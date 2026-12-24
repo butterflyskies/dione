@@ -254,17 +254,17 @@ tools when replay is intentional. `event_queue_status` inspects the queue
 without leasing.
 
 If live delivery fails, Dione and its MCP tools stay up and it keeps trying.
-`live_delivery` in `event_queue_status`, and in `get_version` in every mode with
-a saved inbox, gives the `state` (`starting`, `unbound`, `running`,
+`live_delivery` in `event_queue_status`, and in `get_version` in every mode
+with a saved inbox, gives the `state` (`starting`, `unbound`, `running`,
 `retrying` or `stopped`), and for the last two the `reason` and `since`.
-`unbound` means no Codex session is bound, so nothing is delivered. While delivery is down,
-every tool result also carries a second text item saying so. The answer of
-`bind_codex_session_start` carries it in its `additionalContext` instead. Another live
-consumer that is still primary counts as a failure: delivery starts by itself
-once that registration ends. Discord messages that arrive before then are saved
-for that consumer, and live delivery doesn't pick them up later: read them in
-Discord. `stopped` means the worker crashed, and only a
-restart brings it back.
+`unbound` means no Codex session is bound, so nothing is delivered. While
+delivery is down, every tool result also carries a second text item saying so.
+The answer of `bind_codex_session_start` carries it in its `additionalContext`
+instead. Another live consumer that is still primary counts as a failure:
+delivery starts by itself once that registration ends. Discord messages that
+arrive before then are saved for that consumer, and live delivery doesn't pick
+them up later: read them in Discord. `stopped` means the worker crashed, and
+only a restart brings it back.
 
 Attention-managed ambient deliveries wait for an idle turn and never steer or
 abort an active one. See the [attention guide](attention.md).
