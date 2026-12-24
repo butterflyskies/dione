@@ -5,7 +5,7 @@ use super::{
         events::{forwarded_snapshot, judge_forward},
         ids::{actor_ref, conversation_ref, message_ref},
     },
-    MessagingCtx, MessagingError, MessagingErrorKind, check_outbound,
+    MessagingCtx, MessagingError, MessagingErrorKind, check_outbound, parse_reaction_type,
 };
 use crate::{
     config::LoadedConfig,
@@ -27,13 +27,14 @@ use camino::{Utf8Path, Utf8PathBuf};
 use chrono::Utc;
 use serde::Serialize;
 use serenity::{
-    http::MessagePagination,
+    http::{LightMethod, MessagePagination, Request, Route},
     model::{
         channel::{Attachment, Message, MessageReference, MessageReferenceKind, MessageType},
         id::{ApplicationId, ChannelId, GuildId, MessageId, UserId, WebhookId},
+        user::User,
     },
 };
-use std::io;
+use std::{collections::BTreeSet, io};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
@@ -124,6 +125,18 @@ pub struct MessageView {
     native: DiscordNativeObservation,
     origin: ObservationOrigin,
     forwarded: Option<ForwardedView>,
+    reactions: Vec<ReactionCount>,
+}
+
+/// One emoji's reactions, as the message itself reports them.
+#[derive(Debug, Serialize)]
+pub struct ReactionCount {
+    /// A Unicode emoji, or `<:name:id>` for a custom one, as `react` takes it.
+    pub emoji: String,
+    /// How many reacted with it, super reactions included.
+    pub count: u64,
+    /// Whether this bot is one of them.
+    pub me: bool,
 }
 
 /// The copy of another message that a forward carries.
@@ -182,6 +195,15 @@ impl MessageView {
         Ok(Self {
             native: DiscordNativeObservation::capture(message),
             origin,
+            reactions: message
+                .reactions
+                .iter()
+                .map(|reaction| ReactionCount {
+                    emoji: reaction.reaction_type.to_string(),
+                    count: reaction.count,
+                    me: reaction.me || reaction.me_burst,
+                })
+                .collect(),
             // Withheld until `check_forwards` has looked up the original author.
             forwarded: forwarded_snapshot(message).map(|snapshot| ForwardedView {
                 text: snapshot.content.clone(),
@@ -196,6 +218,10 @@ impl MessageView {
                 Vec::new()
             },
         })
+    }
+    /// Returns the reactions on the message when it was read.
+    pub fn reactions(&self) -> &[ReactionCount] {
+        &self.reactions
     }
     /// Returns the message identity.
     pub fn id(&self) -> MessageId {
@@ -401,6 +427,53 @@ pub async fn fetch_pins(
     check_forwards(ctx, messages.iter_mut().collect()).await;
     Ok(messages)
 }
+
+/// The IDs of everyone who reacted to a message with `emoji`, in ID order.
+///
+/// The list is whole or the call fails: callers treat a reaction as an
+/// approval, so a missing name must not look like nobody reacted.
+pub async fn get_reactions(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    message_id: MessageId,
+    emoji: &str,
+) -> Result<Vec<UserId>, MessagingError> {
+    check_outbound(ctx, channel_id).await?;
+    let reaction = parse_reaction_type(emoji)?.as_data();
+    let mut users = BTreeSet::new();
+    // Discord lists normal (0) and super (1) reactions separately.
+    for kind in ["0", "1"] {
+        let mut after: Option<UserId> = None;
+        loop {
+            let mut params = vec![
+                ("limit", REACTION_PAGE.to_string()),
+                ("type", kind.to_owned()),
+            ];
+            if let Some(after) = after {
+                params.push(("after", after.to_string()));
+            }
+            let route = Route::ChannelMessageReactionEmoji {
+                channel_id,
+                message_id,
+                reaction: &reaction,
+            };
+            let page: Vec<User> = ctx
+                .http
+                .fire(Request::new(route, LightMethod::Get).params(Some(params)))
+                .await
+                .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
+            users.extend(page.iter().map(|user| user.id));
+            if page.len() < REACTION_PAGE {
+                break;
+            }
+            after = page.iter().map(|user| user.id).max();
+        }
+    }
+    Ok(users.into_iter().collect())
+}
+
+/// Discord's largest page of reacting users.
+const REACTION_PAGE: usize = 100;
 
 /// What a download saved, and what it could not.
 #[derive(Debug)]
@@ -1313,6 +1386,135 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    /// A fake Discord with 101 normal reactors and one super reactor, so the
+    /// whole list takes three requests.
+    async fn reaction_fixture() -> (
+        MessagingCtx,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut reader = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                }
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let ids: Vec<u64> = if path.contains("type=1") {
+                    vec![500]
+                } else if path.contains("after=100") {
+                    vec![101]
+                } else {
+                    (1..=100).collect()
+                };
+                captured.lock().unwrap().push(path);
+                let body = serde_json::Value::Array(
+                    ids.iter()
+                        .map(|id| {
+                            serde_json::json!({
+                                "id": id.to_string(), "username": "reactor",
+                                "discriminator": "0", "avatar": null,
+                            })
+                        })
+                        .collect(),
+                )
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let http = serenity::http::HttpBuilder::new("fake")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), Arc::new(http));
+        (ctx, requests, server)
+    }
+
+    #[tokio::test]
+    async fn reactions_list_every_page_and_super_reactions() {
+        let (ctx, requests, server) = reaction_fixture().await;
+
+        let users = get_reactions(&ctx, ChannelId::new(42), MessageId::new(1), "✅")
+            .await
+            .unwrap();
+
+        let ids: Vec<u64> = users.iter().map(|user| user.get()).collect();
+        assert_eq!(ids, (1..=101).chain([500]).collect::<Vec<_>>());
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reactions_in_an_unlisted_channel_are_refused_without_a_request() {
+        let (ctx, requests, server) = reaction_fixture().await;
+
+        let refused = get_reactions(&ctx, ChannelId::new(99), MessageId::new(1), "✅").await;
+
+        assert!(refused.is_err());
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|path| !path.contains("/reactions/"))
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn a_read_message_shows_its_reactions() {
+        let mut raw = wire_message(
+            1,
+            "ship it?",
+            "2026-08-15T09:00:00.000000+00:00",
+            serde_json::json!([]),
+        );
+        raw["reactions"] = serde_json::json!([{
+            "count": 2, "count_details": {"burst": 0, "normal": 2}, "me": true,
+            "me_burst": false, "emoji": {"id": null, "name": "✅"}, "burst_colors": [],
+        }]);
+        let message: Message = serde_json::from_value(raw).unwrap();
+        let config = LoadedConfig::from_raw(Config::default());
+        let view = MessageView::from_discord(&config, &message, ObservationOrigin::Exact).unwrap();
+
+        let shown = query_wire::pins(Ok(vec![view]));
+
+        assert_eq!(
+            shown["messages"][0]["reactions"],
+            serde_json::json!([{"emoji": "✅", "count": 2, "me": true}])
+        );
     }
 
     #[tokio::test]

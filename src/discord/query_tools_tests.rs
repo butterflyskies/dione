@@ -193,6 +193,7 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         "fetch_pins",
         "download_attachment",
         "get_message",
+        "get_reactions",
         "search_messages",
     ] {
         let error = registry
