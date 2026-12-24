@@ -124,6 +124,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - `set_trace_level` and `set_stderr_level` show only Dione's own log lines
   (#1157). A level alone means all of Dione. `RUST_LOG` and `--log-level` work
   as before.
+- In Claude Code, the text of a message can no longer pass for a message from
+  somebody else (#1159).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
