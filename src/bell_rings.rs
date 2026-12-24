@@ -72,6 +72,9 @@ pub enum BellProviderError {
     MalformedResponse,
 }
 
+/// Limit on one provider handshake, counted from when it starts.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Provider seam: memory-mcp in production, mocks in behavior tests.
 pub trait BellProvider: Send + Sync {
     /// Opens or reuses the provider session.
@@ -89,32 +92,52 @@ pub trait BellProvider: Send + Sync {
 /// initialization is never repeated per successful message.
 struct MemoryMcpProvider {
     endpoint: String,
-    client: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    client: Arc<Mutex<Option<RunningService<RoleClient, ClientConfig>>>>,
 }
 
 impl MemoryMcpProvider {
     fn new(endpoint: String) -> Self {
         Self {
             endpoint,
-            client: Mutex::new(None),
+            client: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Ensure the client is connected. Called outside the per-message deadline
-    /// so cold starts don't eat into recall time.
+    /// Ensures the client is connected.
+    ///
+    /// The handshake runs in its own task, so it continues for up to
+    /// `CONNECT_TIMEOUT` when the caller stops waiting at its message deadline.
+    /// Otherwise a provider slower than that deadline would never connect. The
+    /// task holds the client lock, so only one handshake runs at a time.
     async fn ensure_connected(&self) -> Result<(), BellProviderError> {
-        let mut client = self.client.lock().await;
-        if client.as_ref().is_none_or(RunningService::is_closed) {
-            let transport = StreamableHttpClientTransport::from_uri(self.endpoint.clone());
-            match ClientConfig::default().serve(transport).await {
-                Ok(connected) => *client = Some(connected),
-                Err(e) => {
-                    tracing::warn!(endpoint = %self.endpoint, error = ?e, "bell provider cold-start failed");
-                    return Err(BellProviderError::Transport);
+        let mut client = Arc::clone(&self.client).lock_owned().await;
+        if client.as_ref().is_some_and(|session| !session.is_closed()) {
+            return Ok(());
+        }
+        let endpoint = self.endpoint.clone();
+        let handshake = tokio::spawn(async move {
+            let transport = StreamableHttpClientTransport::from_uri(endpoint.clone());
+            let connecting = ClientConfig::default().serve(transport);
+            match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+                Ok(Ok(connected)) => {
+                    *client = Some(connected);
+                    Ok(())
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(endpoint = %endpoint, error = ?e, "bell provider cold-start failed");
+                    Err(BellProviderError::Transport)
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        endpoint = %endpoint,
+                        "bell provider connection timed out after {}s",
+                        CONNECT_TIMEOUT.as_secs()
+                    );
+                    Err(BellProviderError::TimedOut)
                 }
             }
-        }
-        Ok(())
+        });
+        handshake.await.map_err(|_| BellProviderError::Transport)?
     }
 
     async fn recall_inner(&self, request: RecallRequest) -> Result<Value, BellProviderError> {
@@ -303,41 +326,31 @@ fn should_ring(config: &BellRingsConfig, message: &MessageEvent) -> bool {
 
 /// Fans recall out to every provider concurrently and merges the results.
 ///
-/// Each provider connects within `CONNECT_TIMEOUT`, outside the per-message
-/// deadline, and then recalls within `deadline_ms`. A provider that fails or
-/// times out is skipped for this message and reported in the status.
+/// Each provider connects and recalls within one `deadline_ms`. A provider that
+/// fails or times out is skipped for this message and reported in the status.
 async fn evaluate_multi_provider(
     message: &MessageEvent,
     config: &BellRingsConfig,
     providers: &[(BellProviderConfig, Arc<dyn BellProvider>)],
 ) -> (Vec<Bell>, BellStatus) {
-    const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
     let deadline = Duration::from_millis(config.deadline_ms);
     let results = join_all(
         providers
             .iter()
             .map(|(provider_config, provider)| async move {
-                match tokio::time::timeout(CONNECT_TIMEOUT, provider.connect()).await {
-                    Ok(connected) => connected?,
-                    Err(_) => {
-                        tracing::warn!(
-                            endpoint = provider_config.url.as_str(),
-                            "bell provider connection timed out after {}s",
-                            CONNECT_TIMEOUT.as_secs()
-                        );
-                        return Err(BellProviderError::TimedOut);
-                    }
-                }
-                let request = RecallRequest {
-                    query: message.content.clone(),
-                    scope: provider_config.scope.as_str().to_owned(),
-                    limit: config.max_bells,
-                };
-                let response = tokio::time::timeout(deadline, provider.recall(request))
-                    .await
-                    .map_err(|_| BellProviderError::TimedOut)??;
-                parse_bells(response, provider_config, config.max_semantic_distance)
-                    .map_err(|()| BellProviderError::MalformedResponse)
+                tokio::time::timeout(deadline, async {
+                    provider.connect().await?;
+                    let request = RecallRequest {
+                        query: message.content.clone(),
+                        scope: provider_config.scope.as_str().to_owned(),
+                        limit: config.max_bells,
+                    };
+                    let response = provider.recall(request).await?;
+                    parse_bells(response, provider_config, config.max_semantic_distance)
+                        .map_err(|()| BellProviderError::MalformedResponse)
+                })
+                .await
+                .unwrap_or(Err(BellProviderError::TimedOut))
             }),
     )
     .await;
@@ -498,7 +511,9 @@ mod tests {
     use std::sync::{
         Mutex as StdMutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc as std_mpsc,
     };
+    use tokio::sync::{mpsc, oneshot};
 
     struct MockProvider {
         calls: AtomicUsize,
@@ -545,6 +560,33 @@ mod tests {
         }
     }
 
+    /// A provider whose connect and recall each take a set time.
+    struct SlowProvider {
+        connect: Duration,
+        recall: Duration,
+    }
+
+    impl BellProvider for SlowProvider {
+        fn connect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BellProviderError>> + Send + '_>> {
+            Box::pin(async {
+                tokio::time::sleep(self.connect).await;
+                Ok(())
+            })
+        }
+
+        fn recall(
+            &self,
+            _request: RecallRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, BellProviderError>> + Send + '_>> {
+            Box::pin(async {
+                tokio::time::sleep(self.recall).await;
+                Ok(envelope(vec![hit("a", "found", 0.1, "semantic")]))
+            })
+        }
+    }
+
     fn config() -> BellRingsConfig {
         BellRingsConfig {
             enabled: true,
@@ -585,8 +627,8 @@ mod tests {
     }
 
     /// Drives the production fan-out with one mock provider.
-    async fn ring(
-        provider: &Arc<MockProvider>,
+    async fn ring<P: BellProvider + 'static>(
+        provider: &Arc<P>,
         config: &BellRingsConfig,
         targeting: MessageTargeting,
     ) -> (Vec<Bell>, BellStatus) {
@@ -1007,10 +1049,100 @@ mod tests {
         assert_eq!(cfg.bell_rings.trigger, crate::config::BellTrigger::All);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn hung_connect_ends_at_the_total_deadline() {
+        let provider = Arc::new(SlowProvider {
+            connect: Duration::from_secs(3_600),
+            recall: Duration::ZERO,
+        });
+        let start = tokio::time::Instant::now();
+        let outcome = ring(&provider, &config(), MessageTargeting::DirectMessage).await;
+        let elapsed = start.elapsed();
+        assert_eq!(outcome, (vec![], BellStatus::Timeout));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "a 300 ms deadline must bound the connect, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_and_recall_share_one_deadline() {
+        let provider = Arc::new(SlowProvider {
+            connect: Duration::from_millis(200),
+            recall: Duration::from_millis(200),
+        });
+        let outcome = ring(&provider, &config(), MessageTargeting::DirectMessage).await;
+        assert_eq!(outcome, (vec![], BellStatus::Timeout));
+    }
+
+    /// Evaluates one message while `clock` moves time by the 300 ms deadline.
+    async fn ring_until_deadline(
+        evaluator: &BellEvaluator,
+        config: &BellRingsConfig,
+        clock: impl Future<Output = ()>,
+    ) {
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        let start = tokio::time::Instant::now();
+        let ((_, bells, status), ()) = tokio::join!(evaluator.evaluate(event, config), clock);
+        assert_eq!((bells, status), (vec![], Some(BellStatus::Timeout)));
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_provider_reconnects_under_steady_traffic_after_a_hang() {
+        // A running blocking task stops tokio from auto-advancing the clock
+        // while the sockets are busy, so only `advance` moves time. The limit
+        // makes a regression fail instead of waiting forever.
+        let (_frozen, thaw) = std_mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || thaw.recv_timeout(Duration::from_secs(30)));
+
+        let step = Duration::from_millis(300);
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel();
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let mut config = fixture_config(url);
+        config.deadline_ms = 300;
+        let evaluator = BellEvaluator::default();
+
+        // The first handshake starts at 0 s and hangs until its 5 s limit.
+        let mut hung = None;
+        ring_until_deadline(&evaluator, &config, async {
+            hung = handshakes.recv().await;
+            tokio::time::advance(step).await;
+        })
+        .await;
+        assert!(hung.is_some());
+        for _ in 0..15 {
+            ring_until_deadline(&evaluator, &config, tokio::time::advance(step)).await;
+        }
+
+        // The message that waits from 4.8 s to 5.1 s starts the second one.
+        let mut slow = None;
+        ring_until_deadline(&evaluator, &config, async {
+            tokio::time::advance(Duration::from_millis(250)).await;
+            slow = handshakes.recv().await;
+            tokio::time::advance(Duration::from_millis(50)).await;
+        })
+        .await;
+
+        // It stays the only one for 3 s of further messages, then succeeds.
+        for _ in 0..10 {
+            ring_until_deadline(&evaluator, &config, tokio::time::advance(step)).await;
+        }
+        assert!(handshakes.try_recv().is_err());
+        slow.unwrap().send(()).unwrap();
+
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        let (_, bells, status) = evaluator.evaluate(event, &config).await;
+        assert_eq!(status, Some(BellStatus::Ok));
+        assert_eq!(bells.len(), 1);
+        assert_eq!(bells[0].memory_name, "found");
+    }
+
     #[tokio::test]
     async fn multi_provider_hanging_connect_is_bounded() {
         // A provider pointing at a listener that never completes the MCP
-        // handshake must not stall the inbound loop. The 5s CONNECT_TIMEOUT
+        // handshake must not stall the inbound loop. The 300 ms deadline
         // should fire and the provider should be skipped.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1045,7 +1177,7 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(5),
             "hanging connect must be bounded, took {:?}",
             elapsed
         );
@@ -1063,6 +1195,15 @@ mod tests {
     /// Minimal Streamable HTTP MCP endpoint that answers with plain JSON
     /// responses and records every `tools/call` request it receives.
     async fn spawn_memory_mcp(recall_result: Value) -> (String, Arc<StdMutex<Vec<Value>>>) {
+        spawn_gated_memory_mcp(recall_result, None).await
+    }
+
+    /// Like `spawn_memory_mcp`, but with `handshakes` each `initialize` sends
+    /// a sender there and is answered only after that sender is used.
+    async fn spawn_gated_memory_mcp(
+        recall_result: Value,
+        handshakes: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    ) -> (String, Arc<StdMutex<Vec<Value>>>) {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
 
         let calls = Arc::new(StdMutex::new(Vec::new()));
@@ -1070,10 +1211,18 @@ mod tests {
         let handler = move |Json(request): Json<Value>| {
             let seen = Arc::clone(&seen);
             let recall_result = recall_result.clone();
+            let handshakes = handshakes.clone();
             async move {
                 let Some(id) = request.get("id").cloned() else {
                     return StatusCode::ACCEPTED.into_response();
                 };
+                if request["method"] == "initialize"
+                    && let Some(handshakes) = handshakes
+                {
+                    let (answer, answered) = oneshot::channel();
+                    handshakes.send(answer).unwrap();
+                    answered.await.unwrap();
+                }
                 let result = match request["method"].as_str() {
                     Some("initialize") => json!({
                         "protocolVersion": request["params"]["protocolVersion"],
@@ -1150,7 +1299,7 @@ mod tests {
             channel_overrides: vec![],
             max_semantic_distance: 0.3,
             max_bells: 3,
-            deadline_ms: 300,
+            deadline_ms: 2_000,
         };
         let providers = registry.providers_for(&cfg).await;
         let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
@@ -1181,7 +1330,7 @@ mod tests {
             channel_overrides: vec![],
             max_semantic_distance: 0.3,
             max_bells: 3,
-            deadline_ms: 300,
+            deadline_ms: 2_000,
         };
         let providers = registry.providers_for(&cfg).await;
         let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
