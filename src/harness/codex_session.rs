@@ -382,7 +382,7 @@ mod tests {
             .unwrap();
         let queue = session.codex_admission();
         let primary = queue
-            .register_consumer("public".into(), Duration::from_secs(5), true, false)
+            .register_consumer("public".into(), Duration::from_secs(3600), true, false)
             .await
             .unwrap();
         let connection = session.connection();
@@ -410,6 +410,11 @@ mod tests {
             .unwrap()
             .expect("status stays reachable while live delivery is down");
 
+        queue
+            .test_mutate_snapshot(|snapshot| {
+                snapshot.consumers[0].expires_at = chrono::Utc::now();
+            })
+            .await;
         wait_for_state(&connection, "running").await;
         assert_ne!(
             queue.test_snapshot().await.primary_consumer,
