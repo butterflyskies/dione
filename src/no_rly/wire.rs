@@ -38,6 +38,11 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
             }
             value
         }
+        RejectedHandle::Interrupted { .. } => {
+            let mut value = json!({ "error": error.to_string() });
+            mark_delivery_ambiguous(&mut value);
+            value
+        }
         RejectedHandle::Unknown(_) | RejectedHandle::Expired { .. } => {
             json!({ "error": error.to_string() })
         }

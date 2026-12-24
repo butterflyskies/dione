@@ -4,6 +4,7 @@ use crate::{
     contradictionary::DiaryRecord,
     discord::{FenceContext, chunker::FenceChunkError},
     oneshot::classify_rest_error,
+    slack::SlackRuntimeErrorKind,
 };
 use serde::{Serialize, Serializer};
 use serenity::model::id::{ChannelId, MessageId};
@@ -39,6 +40,12 @@ pub enum DeliveryCause {
 }
 
 impl DeliveryCause {
+    /// Whether the send stopped without reporting what it posted. The Slack
+    /// bridge posts from its own task, so a panic there arrives as an error.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Slack(error) if matches!(error.kind, SlackRuntimeErrorKind::ReplyTask(_)))
+    }
+
     /// True when a failed Discord send cannot prove that no message was
     /// created, so the sender has to look before sending again.
     pub(crate) fn may_have_posted(&self) -> bool {

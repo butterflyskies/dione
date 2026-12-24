@@ -127,6 +127,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - The access-request `queue.json` is synced to disk before it replaces the old
   file, and its directory after. A crash or power loss could leave it empty or
   cut short, losing pending requests (#1001).
+- A held message whose delivery panics or is cancelled no longer stays in
+  flight until a restart. Part of it may already be posted, so its handle can't
+  be used again: `no_rly` and `rephrase` answer that it is unknown or already
+  used. The next sweep, within about 15 s, logs a warning and journals it as
+  `expired`. A panic in a held Slack reply's send task counts too. Before, the
+  error said that the handle was still live, so the next `no_rly` could post
+  the reply twice (#1087).
 - A Discord reply that fails in a way that may still have posted it (timeout,
   5xx, HTTP 408, lost response) now says so: `delivery_ambiguous: true` and
   "reconcile before resending", as `dione-send` does, so the sender checks the
