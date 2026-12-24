@@ -197,6 +197,22 @@ impl TransitionResult {
     }
 }
 
+/// The operator's receipt for an event that can't be recorded and so isn't
+/// delivered (#355). A lock that a panic broke stays broken, so every later
+/// event is lost too, until a restart. IDs only, never the text.
+fn cannot_record(
+    message_id: MessageId,
+    channel_id: ChannelId,
+    reason: &'static str,
+) -> TransitionResult {
+    tracing::error!(
+        %message_id, %channel_id, reason,
+        "Dione can't record a Discord message, edit or deletion, and it delivers none that it \
+         can't record. Restart Dione, or it will miss later ones too"
+    );
+    TransitionResult::Unavailable
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceDeliveryFailure {
     Unavailable,
@@ -360,7 +376,7 @@ impl IngressLedger {
             context,
         };
         let Ok(mut state) = self.state.lock() else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, channel_id, "ledger-broken");
         };
         self.cleanup(&mut state, now);
         if let Some(tombstone) = state.tombstones.get(&message_id) {
@@ -383,7 +399,7 @@ impl IngressLedger {
             };
         }
         let Some(next_admission_order) = state.next_admission_order.checked_add(1) else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, channel_id, "ledger-out-of-numbers");
         };
         let admission_order = state.next_admission_order;
         state.next_admission_order = next_admission_order;
@@ -495,7 +511,7 @@ impl IngressLedger {
     ) -> TransitionResult {
         let now = Instant::now();
         let Ok(mut state) = self.state.lock() else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, binding.channel_id, "ledger-broken");
         };
         self.cleanup(&mut state, now);
         let Some(record) = state.active.get_mut(&message_id) else {
@@ -544,7 +560,7 @@ impl IngressLedger {
             context,
         };
         let Ok(mut state) = self.state.lock() else {
-            return TransitionResult::Unavailable;
+            return cannot_record(message_id, channel_id, "ledger-broken");
         };
         self.cleanup(&mut state, now);
         let Some(record) = state.active.get(&message_id) else {
@@ -1091,6 +1107,74 @@ mod tests {
             ledger.transition_delete(MessageId::new(10), ChannelId::new(100), guild),
             TransitionResult::Duplicate
         );
+    }
+
+    /// #355: an event that can't be recorded isn't delivered, and the log says so.
+    #[test]
+    fn a_broken_ledger_delivers_nothing_and_says_so_for_each_event() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ledger = IngressLedger::new();
+        std::thread::scope(|scope| {
+            let broken = scope.spawn(|| {
+                let _state = ledger.state.lock().unwrap();
+                panic!("break the ledger's lock");
+            });
+            assert!(broken.join().is_err());
+        });
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(
+                admit_direct(&ledger, 10, "text-canary")
+                    .admitted()
+                    .is_none()
+            );
+            assert!(
+                admit_direct(&ledger, 11, "text-canary")
+                    .admitted()
+                    .is_none()
+            );
+            assert!(
+                ledger
+                    .transition_delete(
+                        MessageId::new(12),
+                        ChannelId::new(100),
+                        EventContext::of(None),
+                    )
+                    .admitted()
+                    .is_none()
+            );
+        });
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let receipts: Vec<&str> = log.lines().collect();
+        assert_eq!(receipts.len(), 3, "{log}");
+        for (receipt, id) in receipts.iter().zip([10, 11, 12]) {
+            assert!(receipt.contains("ERROR"), "{log}");
+            assert!(
+                receipt.contains(&format!("message_id={id} channel_id=100")),
+                "{log}"
+            );
+            assert!(receipt.contains("ledger-broken"), "{log}");
+        }
+        assert!(!log.contains("text-canary"), "{log}");
     }
 
     #[test]
