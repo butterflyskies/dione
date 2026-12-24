@@ -188,7 +188,7 @@ impl DiscordPublicationProvider {
                 | MessagingErrorKind::ZeroEmojiId(_) => PublicationRejection::AccessUnavailable,
             })?;
         if let Some(reply) = reply {
-            let own = ctx.state.read().await.is_own_send(reply.get());
+            let own = ctx.state.read().await.own_authorship(reply);
             let mut policy = ctx.config.as_ref().clone();
             // Canary messages would escape this operation's one-message ledger.
             policy.phantom_canary_channel = None;

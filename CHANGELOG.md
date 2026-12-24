@@ -218,6 +218,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   doesn't answer. If the list has any entry, a PluralKit message whose sender
   can't be confirmed is now dropped, and so are its edits. Without a list
   nothing changes (#639).
+- After a restart, Dione can delete, pin, react to, reply to and start a thread
+  from messages it sent before (#486). It used to refuse them, because it only
+  knew what it had sent since it started. It now asks Discord who wrote the
+  message. Other people's messages are treated as before.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A

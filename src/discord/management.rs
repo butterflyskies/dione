@@ -85,7 +85,7 @@ async fn authorize(
     let Some((message, operation)) = target else {
         return Ok(());
     };
-    let own_send = ctx.state.read().await.is_own_send(message.get());
+    let own = ctx.state.read().await.own_authorship(message);
     verify_message_target(
         &ctx.ingress_ledger,
         &ctx.http,
@@ -93,7 +93,7 @@ async fn authorize(
         message,
         channel,
         operation,
-        TargetPolicy::IngressOrOwnSend(own_send),
+        TargetPolicy::IngressOrOwnMessage(own),
     )
     .await
     .map_err(|cause| ManagementError {
@@ -839,6 +839,52 @@ mod tests {
             ]
         );
     }
+    /// After a restart the bot's own message is on no record, so the author
+    /// Discord names decides (#486).
+    #[tokio::test]
+    async fn an_unrecorded_message_is_deleted_only_if_the_bot_wrote_it() {
+        const BOT: u64 = 77;
+        const GET: &str = "GET /api/v10/channels/42/messages/9001 HTTP/1.1";
+        const DELETE: &str = "DELETE /api/v10/channels/42/messages/9001 HTTP/1.1";
+        for (author, expected, requests) in [
+            (BOT, json!({"ok":true}), vec![GET, DELETE]),
+            (78, json!("ingress_required"), vec![GET]),
+        ] {
+            let mut target = crate::discord::messaging::tests::wire_message(
+                9001,
+                "before the restart",
+                "2026-08-15T09:00:00.000000+00:00",
+                json!([]),
+            );
+            target["channel_id"] = json!("42");
+            target["author"]["id"] = json!(author.to_string());
+            let mut responses = vec![("200 OK", target), ("204 No Content", Value::Null)];
+            responses.truncate(requests.len());
+            let (ctx, server) = fixture(responses).await;
+            ctx.state.write().await.set_own_bot(UserId::new(BOT));
+
+            let result = management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel: ChannelId::new(42),
+                        message: MessageId::new(9001),
+                        action: MessageAction::Delete,
+                    },
+                )
+                .await,
+            );
+
+            if author == BOT {
+                assert_eq!(result, expected);
+            } else {
+                assert_eq!(result["reason"], expected);
+            }
+            let sent: Vec<_> = server.await.unwrap().into_iter().map(|r| r.line).collect();
+            assert_eq!(sent, requests);
+        }
+    }
+
     #[tokio::test]
     async fn management_contract_mismatch_blocks_even_recorded_own_send() {
         let (ctx, server) = fixture(vec![("204 No Content", Value::Null)]).await;
