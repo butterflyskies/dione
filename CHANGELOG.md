@@ -78,21 +78,21 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   bot's own messages, ignored bots, muted servers and channels it isn't
   configured for.
 
-- `reply`, `edit_message` and `rephrase` now refuse content with a literal `\n`
-  outside code, and send nothing (#52). It reached the channel as two
-  characters. Use real newlines, or put an intended `\n`, such as the one in
+- **Breaking:** `reply`, `edit_message` and `rephrase` now refuse content with a
+  literal `\n` outside code, and send nothing (#52). It reached the channel as
+  two characters. Use real newlines, or put an intended `\n`, such as the one in
   `C:\new`, in backticks. Dione never rewrites the text. `rephrase` refuses it
   for held DMs and Slack replies too.
 
-- Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR` (#1123). Its
-  link is plain WebSocket, so any other address sent the body token and the
-  speech across the network unencrypted. If yours listens on another address,
-  such as `0.0.0.0` in a container, Dione now refuses to start and says
+- **Breaking:** Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR`
+  (#1123). Its link is plain WebSocket, so any other address sent the body token
+  and the speech across the network unencrypted. If yours listens on another
+  address, such as `0.0.0.0` in a container, Dione now refuses to start and says
   `PERIAPSIS_LISTEN_ADDR must be a loopback address`. Unset it, or set it to
   `127.0.0.1:3979`, and reach that from elsewhere through an SSH tunnel, or
   through a TLS proxy on the same machine or in the same network namespace.
 
-- **Upgrade note: nameplates are off until you set a source** (#374). Dione no
+- **Breaking: nameplates are off until you set a source** (#374). Dione no
   longer has a built-in address for the file that adds pronouns to bots' names.
   The old one pointed at a GitHub copy that is no longer updated. To keep
   nameplates, set `url` under `[nameplates]` to a file that can be read without
@@ -101,10 +101,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   of the library: `NameplateConfig::url` is now an `Option<String>`, and
   `nameplates::DEFAULT_NAMEPLATES_URL` is gone.
 
-- A tool call that carries an extra or misspelled field is now refused, and
-  nothing is done (#1088). The error names the unknown fields and the allowed
-  ones; before, most tools ignored them and used the default. Values of a wrong
-  type are not covered.
+- **Breaking:** a tool call that carries an extra or misspelled field is now
+  refused, and nothing is done (#1088). The error names the unknown fields and
+  the allowed ones; before, most tools ignored them and used the default. Values
+  of a wrong type are not covered.
 - Dione has a plugin interface, and Periapsis is the first plugin behind it
   (#1080). Configuration, messages and behaviour are unchanged. Rust callers of
   the library: `StartupErrorKind` replaces its `Periapsis*` variants with
@@ -290,17 +290,17 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `send_dm` opened the channel. After a restart, a remembered channel works
   only while the person is in `access.allow_from`, isn't in
   `access.ignore_from`, and `dm_policy` isn't `disabled` (#47).
-- Reactions on the bot's messages now follow the same access rules as messages
-  (#404). Before, anyone who could see the message and wasn't ignored got
-  through, as often as they liked. A reaction now arrives only from a channel
-  you've configured (or a thread in one), from someone its `allow_from` admits,
-  or in a DM from someone in `access.allow_from`. Another bot's reaction needs
-  that bot in `access.allow_from`. If `[rate_limit]` is on, it limits
-  reactions too. They're counted apart from messages, so reacting never costs
-  someone a message. In a `require_mention` channel a
-  reaction on the bot's own message counts as a mention, so those still arrive.
-  To get back reactions you now miss, add the channel under `[[channels]]`, or
-  the person's Discord user ID to that channel's `allow_from`. For DMs, use
+- **Breaking:** reactions on the bot's messages now follow the same access rules
+  as messages (#404). Before, anyone who could see the message and wasn't
+  ignored got through, as often as they liked. A reaction now arrives only from
+  a channel you've configured (or a thread in one), from someone its
+  `allow_from` admits, or in a DM from someone in `access.allow_from`. Another
+  bot's reaction needs that bot in `access.allow_from`. If `[rate_limit]` is on,
+  it limits reactions too. They're counted apart from messages, so reacting
+  never costs someone a message. In a `require_mention` channel a reaction on
+  the bot's own message counts as a mention, so those still arrive. To get back
+  reactions you now miss, add the channel under `[[channels]]`, or the person's
+  Discord user ID to that channel's `allow_from`. For DMs, use
   `access.allow_from`, which also lets the person send DMs. In a channel limited
   to PluralKit systems or members, list the Discord account too, because a
   reaction doesn't say who is fronting.
@@ -326,30 +326,31 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   mention or ring a bell, and a forward is not sent to the attention provider.
   Text that is only in a forwarded embed is not shown yet. Rust callers of the
   library: `MessageEvent` has a new `forwarded` field.
-- `access.ignore_from` now covers whoever wrote a forwarded message (#373). While
-  the list has entries, a forward from a person on it is dropped, and so is one
-  whose author can't be found, such as a message from a server or channel the
-  bot can't read. **A seat with an ignore list therefore gets no forwards from
-  outside.** Replies to a dropped forward are dropped too.
-- `access.ignore_from` now covers whoever made a webhook. A person on the list
-  could still reach the seat by posting through a webhook they made. Its new
-  messages and edits are now dropped, and a reply to one of its earlier
+- **Breaking:** `access.ignore_from` now covers whoever wrote a forwarded
+  message (#373). While the list has entries, a forward from a person on it is
+  dropped, and so is one whose author can't be found, such as a message from a
+  server or channel the bot can't read. **A seat with an ignore list therefore
+  gets no forwards from outside.** Replies to a dropped forward are dropped too.
+- **Breaking:** `access.ignore_from` now covers whoever made a webhook. A person
+  on the list could still reach the seat by posting through a webhook they made.
+  Its new messages and edits are now dropped, and a reply to one of its earlier
   messages carries no preview of it. PluralKit messages are still judged by the
   person behind them (#484).
-- `no_rly_condense` and `no_rly_vacuum` refuse a call with a misspelled or
-  unknown argument, or a cutoff that is not a whole number of days, and name it.
-  They used to take the default cutoff and delete records (#1088).
-- A click on Allow or Deny in a permission DM is no longer lost while the
-  message says "Allowed" (#98). The session gets the answer before Discord is
-  updated, so it arrives even if another process with the same bot token
-  responded to the click first, or if the click came before Discord confirmed
-  the DM. The message now says that the answer was sent to the session: Dione
-  isn't told whether the request was already answered in the terminal. If an
-  answer can't be used, the person who clicked is told and the log says why:
-  Dione restarted since, the request belongs to another process, it was already
-  answered, or the session isn't taking events. Buttons posted before the
-  upgrade can't be used; answer those in the terminal. Rust callers of the
-  library: `SharedState::pending_permissions` is keyed by request ID,
+- **Breaking:** `no_rly_condense` and `no_rly_vacuum` refuse a call with a
+  misspelled or unknown argument, or a cutoff that is not a whole number of
+  days, and name it. They used to take the default cutoff and delete records
+  (#1088).
+- **Breaking:** a click on Allow or Deny in a permission DM is no longer lost
+  while the message says "Allowed" (#98). The session gets the answer before
+  Discord is updated, so it arrives even if another process with the same bot
+  token responded to the click first, or if the click came before Discord
+  confirmed the DM. The message now says that the answer was sent to the
+  session: Dione isn't told whether the request was already answered in the
+  terminal. If an answer can't be used, the person who clicked is told and the
+  log says why: Dione restarted since, the request belongs to another process,
+  it was already answered, or the session isn't taking events. Buttons posted
+  before the upgrade can't be used; answer those in the terminal. Rust callers
+  of the library: `SharedState::pending_permissions` is keyed by request ID,
   `PendingPermission` lists its prompts, `remove_permissions_by_request_id` is
   gone, and `PermissionError` has a new `NotDelivered`.
 - A permission request too long for one Discord message now reaches the admins
@@ -510,20 +511,20 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   keeps running). A service unit with `Restart=on-failure` now restarts it.
   SIGINT, SIGTERM and the MCP client closing stdin still exit 0. Before, every
   stop exited 0 and the failure showed only in the log (#1023).
-- A failure in live delivery no longer stops Dione (#657). Its MCP tools stay up,
-  and it tries again after 1 to 30 seconds: when another consumer still holds
-  the Codex inbox, when the Codex or Claude inbox can't be saved, and when the
-  Codex thread can't be saved at startup. Before, the first two ended the
-  process, and the last refused to start. Oh My Pi already retried, but only the
-  log said so. While delivery is down, `event_queue_status` and
+- **Breaking:** a failure in live delivery no longer stops Dione (#657). Its MCP
+  tools stay up, and it tries again after 1 to 30 seconds: when another consumer
+  still holds the Codex inbox, when the Codex or Claude inbox can't be saved,
+  and when the Codex thread can't be saved at startup. Before, the first two
+  ended the process, and the last refused to start. Oh My Pi already retried,
+  but only the log said so. While delivery is down, `event_queue_status` and
   `get_version` give the reason and the time in a new `live_delivery` field,
   every tool result says it, and Claude also gets a channel message when
   delivery goes down and when it works again. A crashed delivery worker is
   reported the same way, but needs a restart. Discord messages that arrive while
   another consumer holds the Codex inbox are saved for that consumer and not
-  delivered later (#659). An inbox that can't be opened, and
-  settings that aren't valid, still stop the start. Watch `live_delivery` if you
-  relied on the process ending: a service manager no longer sees these failures.
+  delivered later (#659). An inbox that can't be opened, and settings that
+  aren't valid, still stop the start. Watch `live_delivery` if you relied on the
+  process ending: a service manager no longer sees these failures.
 - A panic in an MCP tool becomes that call's error, and the next call works.
   Before, it ended the stdio loop: Dione stayed up and messages still arrived,
   but the seat had no tools until a restart. The error says the call may have
