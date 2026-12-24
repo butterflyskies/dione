@@ -25,10 +25,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 ### Changed
 
 - `reply`, `edit_message` and `rephrase` now refuse content with a literal `\n`
-  outside code, and send nothing (#52). `rephrase` does so for held DMs and
-  Slack replies too. It reached the channel as two characters. Use
-  real newlines, or put an intended `\n`, such as the one in `C:\new`, in
-  backticks. Dione never rewrites the text.
+  outside code, and send nothing (#52). It reached the channel as two
+  characters. Use real newlines, or put an intended `\n`, such as the one in
+  `C:\new`, in backticks. Dione never rewrites the text. `rephrase` refuses it
+  for held DMs and Slack replies too.
 
 - Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR` (#1123). Its
   link is plain WebSocket, so any other address sent the body token and the
