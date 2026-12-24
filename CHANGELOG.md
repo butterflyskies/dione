@@ -226,7 +226,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message instead of the first one (#1012).
 - A half-written last line in `guild_mute_receipts.jsonl`, left by a crash
   during a guild mute, no longer stops Dione from starting. Dione logs a
-  warning and ignores that line, and the next mute change removes it.
+  warning and ignores that line, and the next mute change removes it. That
+  change locks the file, so a second Dione on the same state directory keeps
+  its receipts.
   Corruption anywhere else in the file still stops startup (#987).
 - The access-request `queue.json` is synced to disk before it replaces the old
   file, and its directory after. A crash or power loss could leave it empty or
