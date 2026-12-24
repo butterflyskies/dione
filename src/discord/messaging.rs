@@ -4,6 +4,7 @@
 pub mod queries;
 mod rook_publication;
 pub(crate) mod search;
+mod search_scope;
 mod types;
 use crate::{
     config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig, ReplyToMode},

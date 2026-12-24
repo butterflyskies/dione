@@ -168,10 +168,16 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   used to refuse until a message arrived there. Now it asks Discord for the
   thread's parent once and remembers the answer. The refusal says which it was:
   the channel isn't permitted, or the lookup at Discord failed. Every other
-  access rule is unchanged. `search_messages` still leaves out threads Dione
-  hasn't seen. Rust callers of the library: `MessagingErrorKind` and
+  access rule is unchanged. Rust callers of the library: `MessagingErrorKind` and
   `DeliveryCause` have a new `OutboundLookup` variant, and `TypingError` has
   `Lookup`.
+- `search_messages` no longer shows that a word was used in a channel the seat
+  can't read (#477). Such hits were left out, but `has_more` still counted them.
+  Dione now lists the server's channels first and asks Discord to search only
+  the configured ones and their threads. If you name channels, those it can't
+  read are left out, and if none is left, the search is refused instead of
+  finding nothing. So is a search over more than 500 channels: name fewer. A
+  thread Dione hasn't seen since it started is searched if you name it.
 - A forwarded message now arrives with its text and attachments, marked as
   forwarded (#337). Before, it arrived empty, because Dione never read the copy
   Discord sends with a forward. Live delivery, message reads, pins, search and

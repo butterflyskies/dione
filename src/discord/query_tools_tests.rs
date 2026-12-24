@@ -127,6 +127,8 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
                 "attachment bytes".to_owned()
             } else if path.starts_with("/api/v10/guilds/7/messages/search?") {
                 json!({"messages":[[message]]}).to_string()
+            } else if path == "/api/v10/guilds/7/channels" {
+                json!([{"id":"42","guild_id":"7","name":"fixture","type":0,"parent_id":null,"position":0,"permission_overwrites":[]}]).to_string()
             } else if path == "/api/v10/channels/42/messages/8" {
                 {
                     let mut message = observed_message(
@@ -284,11 +286,12 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         json!({"messages":[searched_message],"count":1,"offset":0,"has_more":false})
     );
     let observed = requests.lock().unwrap().clone();
-    assert_eq!(observed.len(), 7);
+    assert_eq!(observed.len(), 8);
     assert!(observed[0].contains("limit=20"));
     assert!(observed[1].contains("limit=1"));
     assert!(observed[1].contains("after=7"));
-    assert!(observed[6].contains("content=needle"));
+    assert!(observed[7].contains("content=needle"));
+    assert!(observed[7].contains("channel_id=42"));
     tokio::fs::write(
         state_dir.join("config.toml"),
         "channels = []\n[delivery]\nevidence_markers_enabled = false\n",
@@ -304,17 +307,23 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         .await
         .unwrap();
     assert!(denied["error"].as_str().unwrap().contains("42"));
-    assert_eq!(requests.lock().unwrap().len(), 7);
-    assert_eq!(
-        registry
-            .find("search_messages")
-            .unwrap()
-            .call(&json!({"guild_id":"7","content":"needle"}))
-            .await
-            .unwrap(),
-        json!({"messages":[],"count":0,"offset":0,"has_more":false})
-    );
     assert_eq!(requests.lock().unwrap().len(), 8);
+    let refused = registry
+        .find("search_messages")
+        .unwrap()
+        .call(&json!({"guild_id":"7","content":"needle"}))
+        .await
+        .unwrap();
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("nothing to search"),
+        "{refused}"
+    );
+    let observed = requests.lock().unwrap().clone();
+    assert_eq!(observed.len(), 9, "no search without a readable channel");
+    assert!(observed[8].contains("/guilds/7/channels"));
     server.abort();
 }
 

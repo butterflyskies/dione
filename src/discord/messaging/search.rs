@@ -2,13 +2,14 @@
 use crate::{
     config::LoadedConfig,
     discord::{
+        ids::Snowflake,
         messaging::{
             MessagingCtx,
             queries::{MessageView, ObservationError, check_forwards},
+            search_scope::{ScopeError, SearchScope},
         },
         search_wire::{deserialize_channel_ids, deserialize_timestamp, deserialize_user_ids},
     },
-    gate::OutboundGate,
     state::SharedState,
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ use serenity::model::{
     channel::Message,
     id::{ChannelId, GuildId, MessageId, UserId},
 };
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// A rejected search input, before HTTP execution.
@@ -222,10 +224,13 @@ fn wire_name(value: impl Serialize) -> String {
         .unwrap_or_default()
 }
 
-/// An executable guild search with a filter and prepared bounds.
+/// A guild search with a filter and prepared bounds. It isn't limited to
+/// readable channels until a [`SearchScope`] is added.
 #[derive(Debug)]
 pub(crate) struct SearchRequest {
     guild: GuildId,
+    /// The channels the caller named. Empty means every readable one.
+    channels: Vec<ChannelId>,
     query: Vec<(&'static str, String)>,
     limit: SearchLimit,
     offset: SearchOffset,
@@ -260,9 +265,6 @@ impl SearchRequest {
         if let Some(ref after) = arguments.after {
             query.push(("min_id", after.to_query_param()?));
         }
-        for id in &arguments.channel_ids {
-            query.push(("channel_id", id.get().to_string()));
-        }
         if let Some(pinned) = arguments.pinned {
             query.push(("pinned", pinned.to_string()));
         }
@@ -283,6 +285,7 @@ impl SearchRequest {
 
         Ok(Self {
             guild,
+            channels: arguments.channel_ids,
             query,
             limit,
             offset,
@@ -316,7 +319,7 @@ impl SearchHit {
     }
 }
 
-/// Ordered visible hits and continuation derived from the unfiltered Discord page.
+/// Ordered hits and continuation. Both count only messages the search covers.
 #[derive(Debug)]
 pub(crate) struct SearchPage {
     messages: Vec<SearchHit>,
@@ -328,13 +331,13 @@ impl SearchPage {
     fn new(
         messages: Vec<SearchHit>,
         offset: SearchOffset,
-        raw_count: usize,
+        covered: usize,
         limit: SearchLimit,
     ) -> Self {
         Self {
             messages,
             offset,
-            has_more: raw_count >= usize::from(limit.get()),
+            has_more: covered >= usize::from(limit.get()),
         }
     }
     pub(crate) fn messages(&self) -> &[SearchHit] {
@@ -363,9 +366,12 @@ impl SearchError {
     }
 }
 
-/// Transport, status, and decoding failures from an attempted search.
+/// Refusals before a search, and transport, status, and decoding failures from
+/// an attempted one.
 #[derive(Debug, Error)]
 pub(crate) enum SearchErrorKind {
+    #[error(transparent)]
+    Scope(#[from] ScopeError),
     #[error(transparent)]
     Observation(#[from] ObservationError),
     #[error("HTTP request failed: {0}")]
@@ -406,12 +412,18 @@ impl SearchTransport {
         Self { api_base }
     }
 
-    /// Executes a prepared search and filters observations through current policy.
+    /// Executes a prepared search over the channels the seat may read.
     pub(crate) async fn search_messages(
         &self,
         ctx: &MessagingCtx,
         request: SearchRequest,
     ) -> Result<SearchPage, SearchError> {
+        let scope = SearchScope::resolve(ctx, request.guild, &request.channels)
+            .await
+            .map_err(|refusal| SearchError {
+                guild: request.guild,
+                kind: refusal.into(),
+            })?;
         let url = format!(
             "{}/guilds/{}/messages/search",
             self.api_base,
@@ -426,13 +438,14 @@ impl SearchTransport {
             })?
             .get(&url)
             .header("Authorization", ctx.http.token());
-        execute_search(ctx, request, http).await
+        execute_search(ctx, request, &scope, http).await
     }
 }
 
 async fn execute_search(
     ctx: &MessagingCtx,
     request: SearchRequest,
+    scope: &SearchScope,
     http: reqwest::RequestBuilder,
 ) -> Result<SearchPage, SearchError> {
     let error = |kind| SearchError {
@@ -441,6 +454,7 @@ async fn execute_search(
     };
     let response = http
         .query(&request.query)
+        .query(&scope.query())
         .send()
         .await
         .map_err(|source| error(SearchErrorKind::Request(source)))?;
@@ -463,15 +477,8 @@ async fn execute_search(
         .map_err(|source| error(SearchErrorKind::Read(source)))?;
     let body: Value =
         serde_json::from_str(&text).map_err(|source| error(SearchErrorKind::Parse(source)))?;
-    let Some(raw_messages) = body["messages"].as_array() else {
-        return Ok(SearchPage::new(
-            Vec::new(),
-            request.offset,
-            0,
-            request.limit,
-        ));
-    };
-    let mut messages = filter_results(&ctx.config, &*ctx.state.read().await, raw_messages)
+    let covered = covered_messages(scope, &*ctx.state.read().await, &body);
+    let mut messages = parse_hits(&ctx.config, &covered)
         .map_err(|source| error(SearchErrorKind::Observation(source)))?;
     check_forwards(
         ctx,
@@ -481,43 +488,71 @@ async fn execute_search(
     Ok(SearchPage::new(
         messages,
         request.offset,
-        raw_messages.len(),
+        covered.len(),
         request.limit,
     ))
 }
-fn filter_results(
-    config: &LoadedConfig,
+
+/// The first message of each result in a channel the scope covers.
+///
+/// The scope is in the query already. This check keeps the answer free of
+/// other channels even if Discord reads that filter differently than expected.
+fn covered_messages<'a>(
+    scope: &SearchScope,
     state: &SharedState,
-    raw_messages: &[Value],
+    body: &'a Value,
+) -> Vec<&'a Value> {
+    let entries = |key: &str| body[key].as_array().into_iter().flatten();
+    let returned_parents: BTreeMap<ChannelId, ChannelId> = entries("threads")
+        .filter_map(|thread| {
+            Some((
+                wire_channel(&thread["id"])?,
+                wire_channel(&thread["parent_id"])?,
+            ))
+        })
+        .collect();
+    let parent = |channel: ChannelId| {
+        returned_parents.get(&channel).copied().or_else(|| {
+            let parent = state
+                .thread_parents
+                .get(&channel.get())
+                .copied()
+                .flatten()?;
+            Snowflake::new(parent).map(Snowflake::channel)
+        })
+    };
+    entries("messages")
+        .filter_map(|group| group.as_array()?.first())
+        .filter(|message| {
+            wire_channel(&message["channel_id"])
+                .is_some_and(|channel| scope.covers(channel, parent(channel)))
+        })
+        .collect()
+}
+
+/// A channel ID as Discord writes it, or as a number.
+fn wire_channel(id: &Value) -> Option<ChannelId> {
+    let id = id.as_u64().or_else(|| id.as_str()?.parse().ok())?;
+    Snowflake::new(id).map(Snowflake::channel)
+}
+
+/// Skips a message that can't be read, with a warning.
+fn parse_hits(
+    config: &LoadedConfig,
+    messages: &[&Value],
 ) -> Result<Vec<SearchHit>, ObservationError> {
-    let mut messages: Vec<SearchHit> = Vec::new();
-
-    for group in raw_messages {
-        let inner = match group.as_array() {
-            Some(arr) if !arr.is_empty() => &arr[0],
-            _ => continue,
-        };
-
-        let msg = match serde_json::from_value::<Message>(inner.clone()) {
-            Ok(msg) => msg,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    channel_id = %inner["channel_id"],
-                    "failed to deserialize search result message, skipping"
-                );
-                continue;
-            }
-        };
-
-        if !OutboundGate::allows(config, state, msg.channel_id.get()) {
-            continue;
+    let mut hits = Vec::new();
+    for &message in messages {
+        match Message::deserialize(message) {
+            Ok(message) => hits.push(SearchHit::from_discord(config, &message)?),
+            Err(error) => tracing::warn!(
+                %error,
+                channel_id = %message["channel_id"],
+                "failed to deserialize search result message, skipping"
+            ),
         }
-
-        messages.push(SearchHit::from_discord(config, &msg)?);
     }
-
-    Ok(messages)
+    Ok(hits)
 }
 
 #[cfg(test)]
@@ -614,6 +649,7 @@ mod tests {
         let result = execute_search(
             &search_context(),
             search_wire::parse_request(GuildId::new(7), &arguments).unwrap(),
+            &SearchScope::of(&[42]),
             fixture.request,
         )
         .await;
@@ -622,11 +658,14 @@ mod tests {
         (search_wire::result(result), received)
     }
 
-    fn filtered_wire(config: &LoadedConfig, state: &SharedState, raw: &[Value]) -> Vec<Value> {
+    /// The hits of a search that covers channel 42.
+    fn filtered_wire(state: &SharedState, raw: &[Value]) -> Vec<Value> {
+        let body = json!({"messages": raw});
+        let covered = covered_messages(&SearchScope::of(&[42]), state, &body);
         let page = SearchPage::new(
-            filter_results(config, state, raw).unwrap(),
+            parse_hits(&LoadedConfig::from_raw(Config::default()), &covered).unwrap(),
             SearchOffset::default(),
-            raw.len(),
+            covered.len(),
             SearchLimit::default(),
         );
         search_wire::result(Ok(page))["messages"]
@@ -659,7 +698,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_contract_raw_pagination_order_duplicates_and_first_member() {
+    async fn search_contract_pagination_order_duplicates_and_first_member() {
         let mut numeric_channel = wire_search_message("40", "42");
         numeric_channel["channel_id"] = json!(42);
         let response = json!({"total_results": 900, "messages": [
@@ -673,7 +712,7 @@ mod tests {
             [wire_search_message("30", "42")]
         ]});
         let (actual, request) = search_exchange(
-            json!({"content":"x", "limit":8, "offset":16}),
+            json!({"content":"x", "limit":5, "offset":16}),
             http_response("200 OK", b"", &response.to_string()),
         )
         .await;
@@ -692,7 +731,9 @@ mod tests {
         );
         assert_eq!(
             request.lines().next(),
-            Some("GET /guilds/7/messages/search?content=x&limit=8&offset=16 HTTP/1.1")
+            Some(
+                "GET /guilds/7/messages/search?content=x&limit=5&offset=16&channel_id=42 HTTP/1.1"
+            )
         );
     }
 
@@ -727,58 +768,47 @@ mod tests {
         );
     }
 
+    /// #477: a word used only in a channel the seat can't read must look the
+    /// same as a word nobody used, `has_more` included.
     #[tokio::test]
-    async fn search_contract_reads_live_dm_and_thread_permissions_after_response() {
-        let ctx = search_context();
-        {
-            let mut state = ctx.state.write().await;
-            state.dm_channel_ids.insert(66);
-            state.thread_parents.insert(88, Some(42));
-        }
-        let fixture = SearchHttpFixture::new().await;
-        let search = execute_search(
-            &ctx,
-            search_wire::parse_request(GuildId::new(7), &json!({"content":"x"})).unwrap(),
-            fixture.request,
-        );
-        let change_permissions = async {
-            let request = fixture.received.await.unwrap();
-            assert_eq!(
-                request.lines().next(),
-                Some("GET /guilds/7/messages/search?content=x&limit=25 HTTP/1.1")
-            );
-            {
-                let mut state = ctx.state.write().await;
-                state.dm_channel_ids.remove(&66);
-                state.thread_parents.remove(&88);
-                state.dm_channel_ids.insert(55);
-                state.thread_parents.insert(77, Some(42));
-            }
-            fixture
-                .respond
-                .send(http_response(
-                    "200 OK",
-                    b"",
-                    &json!({"messages":[
-                        [wire_search_message("1", "55")], [wire_search_message("2", "77")],
-                        [wire_search_message("3", "66")], [wire_search_message("4", "88")]
-                    ]})
-                    .to_string(),
-                ))
-                .unwrap();
+    async fn a_hit_in_a_hidden_channel_answers_like_no_hit() {
+        let answer = async |messages: Value| {
+            let body = json!({"total_results": 1, "messages": messages,
+                "threads": [{"id": "78", "parent_id": "99"}]});
+            search_exchange(
+                json!({"content":"word", "limit":1}),
+                http_response("200 OK", b"", &body.to_string()),
+            )
+            .await
+            .0
         };
-        let (actual, ()) = tokio::join!(search, change_permissions);
-        let actual = search_wire::result(actual);
-        fixture.server.await.unwrap();
+        let nothing = answer(json!([])).await;
         assert_eq!(
-            actual,
-            json!({"messages":[
-            {"id":"1","author":"test","author_id":"1","content":"test message",
-             "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"55"},
-            {"id":"2","author":"test","author_id":"1","content":"test message",
-             "timestamp":"2024-01-01T00:00:00+00:00","attachments":[],"channel_id":"77"}
-        ],"count":2,"offset":0,"has_more":false})
+            nothing,
+            json!({"messages":[],"count":0,"offset":0,"has_more":false})
         );
+        for hidden in ["99", "78"] {
+            assert_eq!(
+                answer(json!([[wire_search_message("1", hidden)]])).await,
+                nothing,
+                "hit in {hidden}"
+            );
+        }
+    }
+
+    /// Discord names the parent of each thread it returns, so a thread Dione
+    /// hasn't seen counts as part of its channel.
+    #[tokio::test]
+    async fn a_hit_in_an_unseen_thread_of_a_searched_channel_is_returned() {
+        let body = json!({"messages": [[wire_search_message("1", "77")]],
+            "threads": [{"id": "77", "parent_id": "42"}]});
+        let (actual, _) = search_exchange(
+            json!({"content":"word", "limit":1}),
+            http_response("200 OK", b"", &body.to_string()),
+        )
+        .await;
+        assert_eq!(actual["messages"][0]["channel_id"], "77", "{actual}");
+        assert_eq!(actual["has_more"], true);
     }
 
     #[tokio::test]
@@ -840,6 +870,7 @@ mod tests {
         let actual = execute_search(
             &search_context(),
             search_wire::parse_request(GuildId::new(7), &json!({"content":"x"})).unwrap(),
+            &SearchScope::of(&[42]),
             reqwest::Client::new().get(format!("http://{address}/search")),
         )
         .await;
@@ -869,7 +900,7 @@ mod tests {
         assert_eq!(
             request.lines().next(),
             Some(
-                "GET /guilds/7/messages/search?content=&author_id=3&author_id=2&author_id=3&mentions=5&mentions=5&has=image&has=link&has=image&max_id=0&min_id=1&channel_id=42&channel_id=42&pinned=false&sort_by=timestamp&sort_order=asc&limit=2&offset=4 HTTP/1.1"
+                "GET /guilds/7/messages/search?content=&author_id=3&author_id=2&author_id=3&mentions=5&mentions=5&has=image&has=link&has=image&max_id=0&min_id=1&pinned=false&sort_by=timestamp&sort_order=asc&limit=2&offset=4&channel_id=42 HTTP/1.1"
             )
         );
         assert!(
@@ -884,7 +915,7 @@ mod tests {
         let (actual, request) = search_exchange(json!({"content":"", "author_id":null, "mentions":null, "channel_id":null, "limit":null,"offset":null}), http_response("200 OK", b"", "{}")).await;
         assert_eq!(
             request.lines().next(),
-            Some("GET /guilds/7/messages/search?content=&limit=25 HTTP/1.1")
+            Some("GET /guilds/7/messages/search?content=&limit=25&channel_id=42 HTTP/1.1")
         );
         assert_eq!(
             actual,
@@ -902,7 +933,7 @@ mod tests {
         assert_eq!(
             request.lines().next(),
             Some(
-                "GET /guilds/7/messages/search?max_id=8854241454852145152&min_id=0&limit=25 HTTP/1.1"
+                "GET /guilds/7/messages/search?max_id=8854241454852145152&min_id=0&limit=25&channel_id=42 HTTP/1.1"
             )
         );
         assert_eq!(
@@ -1001,13 +1032,6 @@ mod tests {
 
     #[test]
     fn filter_results_omits_unconfigured_channels() {
-        let mut raw = Config::default();
-        raw.channels.push(ChannelConfig {
-            id: "42".into(),
-            ..Default::default()
-        });
-        let config = crate::config::LoadedConfig::from_raw(raw);
-
         let configured_msg = json!({
             "id": "1",
             "type": 0,
@@ -1051,7 +1075,7 @@ mod tests {
 
         let state = SharedState::new();
 
-        let results = filtered_wire(&config, &state, &raw_messages);
+        let results = filtered_wire(&state, &raw_messages);
 
         assert_eq!(
             results.len(),
@@ -1063,37 +1087,15 @@ mod tests {
 
     #[test]
     fn filter_results_passes_thread_of_configured_channel() {
-        let mut raw = Config::default();
-        raw.channels.push(ChannelConfig {
-            id: "42".into(),
-            ..Default::default()
-        });
-        let config = crate::config::LoadedConfig::from_raw(raw);
-
         let thread_msg = wire_search_message("100", "77");
 
         let raw_messages = vec![json!([thread_msg])];
         let mut state = SharedState::new();
         state.thread_parents.insert(77, Some(42));
 
-        let results = filtered_wire(&config, &state, &raw_messages);
+        let results = filtered_wire(&state, &raw_messages);
 
         assert_eq!(results.len(), 1, "thread of configured channel should pass");
-    }
-
-    #[test]
-    fn filter_results_passes_dm_channel() {
-        let config = crate::config::LoadedConfig::from_raw(Config::default());
-
-        let dm_msg = wire_search_message("101", "55");
-
-        let raw_messages = vec![json!([dm_msg])];
-        let mut state = SharedState::new();
-        state.dm_channel_ids.insert(55);
-
-        let results = filtered_wire(&config, &state, &raw_messages);
-
-        assert_eq!(results.len(), 1, "known DM channel should pass");
     }
 
     fn wire_search_message(msg_id: &str, channel_id: &str) -> Value {
@@ -1120,7 +1122,6 @@ mod tests {
 
     #[test]
     fn query_contract_filter_results_preserves_complete_payloads_and_transport_order() {
-        let config = crate::config::LoadedConfig::from_raw(crate::config::Config::default());
         let raw_messages = vec![
             json!([
                 wire_search_message("30", "42"),
@@ -1132,9 +1133,8 @@ mod tests {
             json!([{"channel_id":"42","id":"invalid"}]),
             json!([wire_search_message("10", "42")]),
         ];
-        let mut state = SharedState::new();
-        state.dm_channel_ids.insert(42);
-        let results = filtered_wire(&config, &state, &raw_messages);
+        let state = SharedState::new();
+        let results = filtered_wire(&state, &raw_messages);
         assert_eq!(
             results,
             vec![
@@ -1198,13 +1198,6 @@ mod tests {
 
     #[test]
     fn filter_results_produces_distinct_messages() {
-        let mut raw = Config::default();
-        raw.channels.push(ChannelConfig {
-            id: "42".into(),
-            ..Default::default()
-        });
-        let config = crate::config::LoadedConfig::from_raw(raw);
-
         fn make_msg(id: &str) -> Value {
             json!({
                 "id": id,
@@ -1231,8 +1224,8 @@ mod tests {
 
         let state = SharedState::new();
 
-        let page1 = filtered_wire(&config, &state, &page1_raw);
-        let page2 = filtered_wire(&config, &state, &page2_raw);
+        let page1 = filtered_wire(&state, &page1_raw);
+        let page2 = filtered_wire(&state, &page2_raw);
 
         assert_eq!(page1.len(), 2);
         assert_eq!(page2.len(), 2);
