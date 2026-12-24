@@ -141,6 +141,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Memory bells no longer reject a provider's whole answer because one memory is
+  in a sub-scope of the provider's scope, such as `my-seat/persona` for
+  `my-seat` (#332). The message lost all of that provider's bells and showed
+  `partial_error` or `error`. A memory from any other scope still rejects the
+  answer.
 - Dione remembers its Discord DM channels across a restart, in
   `dm-channels.json` in the state directory. Before, replying to or reading a
   known DM by its channel id was refused until the person wrote again or
