@@ -53,7 +53,7 @@ struct Fixture {
     requests: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
-    _configuration: tokio::sync::MutexGuard<'static, ()>,
+    _configuration: crate::config::ConfigCacheGuard,
 }
 
 impl Drop for Fixture {

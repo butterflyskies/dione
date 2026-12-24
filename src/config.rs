@@ -3007,17 +3007,36 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
 #[cfg(test)]
 static CONFIG_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Serializes tests that publish the process-wide configuration snapshot.
-/// Outside a runtime only; an async test takes [`config_cache_guard_async`].
+/// A turn at the process-wide configuration snapshot. It puts the defaults
+/// back when dropped, so one test's settings don't reach the next (#1053).
 #[cfg(test)]
-pub(crate) fn config_cache_guard() -> tokio::sync::MutexGuard<'static, ()> {
-    CONFIG_CACHE_LOCK.blocking_lock()
+pub(crate) struct ConfigCacheGuard {
+    _turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ConfigCacheGuard {
+    fn drop(&mut self) {
+        CONFIG.send_replace(Arc::new(LoadedConfig::from_raw(Config::default())));
+    }
+}
+
+/// Serializes tests that publish the process-wide configuration snapshot, or
+/// that need the defaults in it. Outside a runtime only; an async test takes
+/// [`config_cache_guard_async`].
+#[cfg(test)]
+pub(crate) fn config_cache_guard() -> ConfigCacheGuard {
+    ConfigCacheGuard {
+        _turn: CONFIG_CACHE_LOCK.blocking_lock(),
+    }
 }
 
 /// [`config_cache_guard`] for async tests, which hold it across `await`.
 #[cfg(test)]
-pub(crate) async fn config_cache_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
-    CONFIG_CACHE_LOCK.lock().await
+pub(crate) async fn config_cache_guard_async() -> ConfigCacheGuard {
+    ConfigCacheGuard {
+        _turn: CONFIG_CACHE_LOCK.lock().await,
+    }
 }
 
 #[cfg(test)]

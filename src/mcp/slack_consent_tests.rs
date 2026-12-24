@@ -30,7 +30,7 @@ struct Thread {
     reply_handle: Value,
     server_dir: tempfile::TempDir,
     state: tempfile::TempDir,
-    _configuration: tokio::sync::MutexGuard<'static, ()>,
+    _configuration: crate::config::ConfigCacheGuard,
 }
 
 async fn thread() -> Thread {

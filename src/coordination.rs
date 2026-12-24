@@ -914,14 +914,25 @@ mod tests {
         Coordinator::shared(config(addr), Some(bot_id.to_owned()))
     }
 
+    /// The next event for `message`. The bus is shared by every test in a
+    /// process, so each test that listens claims an id of its own (#1053).
     async fn recv_event(
         rx: &mut broadcast::Receiver<CoordinationEvent>,
+        message: &str,
         within: Duration,
     ) -> CoordinationEvent {
-        tokio::time::timeout(within, rx.recv())
-            .await
-            .expect("event within deadline")
-            .expect("broadcast open")
+        let wanted = message.parse::<MessageId>().unwrap();
+        tokio::time::timeout(within, async {
+            loop {
+                match rx.recv().await {
+                    Ok(event) if event.message_id() == wanted => return event,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("bus closed"),
+                }
+            }
+        })
+        .await
+        .expect("event within deadline")
     }
 
     #[tokio::test]
@@ -954,23 +965,24 @@ mod tests {
 
     #[tokio::test]
     async fn waiter_receives_done_after_owner_reports() {
+        const MID: &str = "880101";
         let addr = spawn_server(10_000).await;
         let a = coordinator(&addr, BOT_A);
         let b = coordinator(&addr, BOT_B);
         let mut events = b.subscribe();
         assert!(matches!(
-            a.claim(CHANNEL, MSG).await,
+            a.claim(CHANNEL, MID).await,
             ClaimOutcome::Proceed { .. }
         ));
         assert!(matches!(
-            b.claim(CHANNEL, MSG).await,
+            b.claim(CHANNEL, MID).await,
             ClaimOutcome::Wait { .. }
         ));
-        a.done(MSG, REPLY).await;
+        a.done(MID, REPLY).await;
         assert_eq!(
-            recv_event(&mut events, Duration::from_secs(2)).await,
+            recv_event(&mut events, MID, Duration::from_secs(2)).await,
             CoordinationEvent::Done {
-                message_id: MSG.parse::<MessageId>().unwrap(),
+                message_id: MID.parse::<MessageId>().unwrap(),
                 channel_id: CHANNEL.parse::<ChannelId>().unwrap(),
                 bot_id: BOT_A.parse::<UserId>().unwrap(),
                 reply_message_id: REPLY.parse::<MessageId>().unwrap(),
@@ -980,23 +992,24 @@ mod tests {
 
     #[tokio::test]
     async fn waiter_is_promoted_after_owner_releases() {
+        const MID: &str = "880102";
         let addr = spawn_server(10_000).await;
         let a = coordinator(&addr, BOT_A);
         let b = coordinator(&addr, BOT_B);
         let mut events = b.subscribe();
         assert!(matches!(
-            a.claim(CHANNEL, MSG).await,
+            a.claim(CHANNEL, MID).await,
             ClaimOutcome::Proceed { .. }
         ));
         assert!(matches!(
-            b.claim(CHANNEL, MSG).await,
+            b.claim(CHANNEL, MID).await,
             ClaimOutcome::Wait { .. }
         ));
-        a.release(MSG).await;
+        a.release(MID).await;
         assert_eq!(
-            recv_event(&mut events, Duration::from_secs(2)).await,
+            recv_event(&mut events, MID, Duration::from_secs(2)).await,
             CoordinationEvent::Promoted {
-                message_id: MSG.parse::<MessageId>().unwrap(),
+                message_id: MID.parse::<MessageId>().unwrap(),
                 channel_id: CHANNEL.parse::<ChannelId>().unwrap(),
             }
         );
@@ -1055,22 +1068,23 @@ mod tests {
 
     #[tokio::test]
     async fn silent_owner_lease_expiry_promotes_waiter() {
+        const MID: &str = "880103";
         let addr = spawn_server(200).await;
         let a = coordinator(&addr, BOT_A);
         let b = coordinator(&addr, BOT_B);
         let mut events = b.subscribe();
         assert_eq!(
-            a.claim(CHANNEL, MSG).await,
+            a.claim(CHANNEL, MID).await,
             ClaimOutcome::Proceed { lease_ms: 200 }
         );
         assert!(matches!(
-            b.claim(CHANNEL, MSG).await,
+            b.claim(CHANNEL, MID).await,
             ClaimOutcome::Wait { .. }
         ));
         assert_eq!(
-            recv_event(&mut events, Duration::from_secs(2)).await,
+            recv_event(&mut events, MID, Duration::from_secs(2)).await,
             CoordinationEvent::Promoted {
-                message_id: MSG.parse::<MessageId>().unwrap(),
+                message_id: MID.parse::<MessageId>().unwrap(),
                 channel_id: CHANNEL.parse::<ChannelId>().unwrap(),
             }
         );
@@ -1184,26 +1198,27 @@ mod tests {
     /// `done: true`, then the `done` push at once, without holding a lease.
     #[tokio::test]
     async fn claim_after_done_waits_and_hears_done_at_once() {
+        const MID: &str = "880104";
         let addr = spawn_server(10_000).await;
         let a = coordinator(&addr, BOT_A);
         let b = coordinator(&addr, BOT_B);
         let mut events = b.subscribe();
         assert!(matches!(
-            a.claim(CHANNEL, MSG).await,
+            a.claim(CHANNEL, MID).await,
             ClaimOutcome::Proceed { .. }
         ));
-        a.done(MSG, REPLY).await;
+        a.done(MID, REPLY).await;
         assert_eq!(
-            b.claim(CHANNEL, MSG).await,
+            b.claim(CHANNEL, MID).await,
             ClaimOutcome::Wait {
                 ahead: vec![BOT_A.to_owned()],
                 lease_ms: 10_000,
             }
         );
         assert_eq!(
-            recv_event(&mut events, Duration::from_millis(500)).await,
+            recv_event(&mut events, MID, Duration::from_millis(500)).await,
             CoordinationEvent::Done {
-                message_id: MSG.parse::<MessageId>().unwrap(),
+                message_id: MID.parse::<MessageId>().unwrap(),
                 channel_id: CHANNEL.parse::<ChannelId>().unwrap(),
                 bot_id: BOT_A.parse::<UserId>().unwrap(),
                 reply_message_id: REPLY.parse::<MessageId>().unwrap(),
@@ -1312,22 +1327,36 @@ mod tests {
     /// forwarded as ours, and must not end the wait.
     #[tokio::test]
     async fn waiter_forwards_only_its_own_message_id() {
+        const MID: &str = "880105";
         let addr = spawn_scripted_server(vec![
             json!({ "status": "wait", "ahead": [BOT_A], "lease_ms": 10_000 }).to_string(),
             json!({ "event": "promoted", "message_id": "9999" }).to_string(),
-            json!({ "event": "promoted", "message_id": MSG }).to_string(),
+            json!({ "event": "promoted", "message_id": MID }).to_string(),
         ])
         .await;
         let b = coordinator(&addr, BOT_B);
         let mut events = b.subscribe();
         assert!(matches!(
-            b.claim(CHANNEL, MSG).await,
+            b.claim(CHANNEL, MID).await,
             ClaimOutcome::Wait { .. }
         ));
+        // Not `recv_event`: it would skip the push that must not get through.
+        let foreign = "9999".parse::<MessageId>().unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = events.recv().await.expect("broadcast open");
+                assert_ne!(event.message_id(), foreign, "another claim's push");
+                if event.message_id() == MID.parse::<MessageId>().unwrap() {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("event within deadline");
         assert_eq!(
-            recv_event(&mut events, Duration::from_secs(2)).await,
+            event,
             CoordinationEvent::Promoted {
-                message_id: MSG.parse::<MessageId>().unwrap(),
+                message_id: MID.parse::<MessageId>().unwrap(),
                 channel_id: CHANNEL.parse::<ChannelId>().unwrap(),
             }
         );
@@ -1566,27 +1595,28 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_coordinator_pushes_do_not_interrupt_subsequent_live_delivery() {
+        const MID: &str = "880106";
         let mut script =
             vec![json!({"status":"wait","ahead":[BOT_A],"lease_ms":10_000}).to_string()];
         for field in ["message_id", "bot_id", "reply_message_id"] {
             for invalid in ["0", "18446744073709551616", "99999999999999999999"] {
-                let mut push = json!({"event":"done","message_id":MSG,"bot_id":BOT_A,"reply_message_id":REPLY});
+                let mut push = json!({"event":"done","message_id":MID,"bot_id":BOT_A,"reply_message_id":REPLY});
                 push[field] = json!(invalid);
                 script.push(push.to_string());
             }
         }
         script.push(
-            json!({"event":"done","message_id":MSG,"bot_id":BOT_A,"reply_message_id":REPLY})
+            json!({"event":"done","message_id":MID,"bot_id":BOT_A,"reply_message_id":REPLY})
                 .to_string(),
         );
         let addr = spawn_scripted_server(script).await;
         let coordinator = coordinator(&addr, BOT_B);
         let mut events = coordinator.subscribe();
         assert!(matches!(
-            coordinator.claim(CHANNEL, MSG).await,
+            coordinator.claim(CHANNEL, MID).await,
             ClaimOutcome::Wait { .. }
         ));
-        let event = recv_event(&mut events, Duration::from_secs(2)).await;
+        let event = recv_event(&mut events, MID, Duration::from_secs(2)).await;
         let CoordinationEvent::Done {
             bot_id,
             reply_message_id,
@@ -1631,7 +1661,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             output,
-            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"claim-once: 111 answered message 1001 in channel 1550955234304466985 (reply 2001). Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, send your own voice without reply_to","meta":{"type":"coordination","event":"done","chat_id":CHANNEL,"message_id":MSG,"by":BOT_A,"reply_message_id":REPLY}}})
+            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"claim-once: 111 answered message 1001 in channel 1550955234304466985 (reply 2001). Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, send your own voice without reply_to","meta":{"type":"coordination","event":"done","chat_id":CHANNEL,"message_id":MID,"by":BOT_A,"reply_message_id":REPLY}}})
         );
     }
 }

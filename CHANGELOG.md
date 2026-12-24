@@ -223,6 +223,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Tests in one process no longer leave settings, coordination events or send
+  hooks for one another (#1053). Tests only.
 - A test of a stopped Periapsis bridge allows a busy machine time to encode its
   large message (#1053). Tests only.
 - When PluralKit doesn't know a message yet, Dione asks twice more within a
