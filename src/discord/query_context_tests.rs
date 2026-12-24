@@ -53,6 +53,10 @@ struct Fixture {
     requests: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
+    /// Held for the test's whole run: `new` publishes the process-wide
+    /// configuration, and a parallel test publishing its own would change
+    /// which channels this one may read.
+    _configuration: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Fixture {
@@ -62,7 +66,9 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    #[allow(clippy::await_holding_lock)]
     async fn new(responses: Vec<(u16, String)>, slot: &str) -> Self {
+        let configuration = crate::config::config_cache_guard();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -125,6 +131,7 @@ impl Fixture {
             requests,
             server,
             _directory: directory,
+            _configuration: configuration,
         }
     }
 

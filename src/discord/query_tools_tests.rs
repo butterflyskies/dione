@@ -174,7 +174,10 @@ async fn single_message_registry(
 
 /// TC-02: every v1 read shows a webhook's rich embed text.
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn v1_reads_project_rich_embed_text() {
+    // Held for the whole test: it publishes the process-wide configuration.
+    let _configuration = crate::config::config_cache_guard();
     let mut message = observed_message(json!([]));
     message["content"] = json!("");
     message["author"]["bot"] = json!(true);
@@ -225,7 +228,10 @@ async fn v1_reads_project_rich_embed_text() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn registered_queries_parse_execute_project_and_reload_policy() {
+    // Held for the whole test: it publishes the process-wide configuration.
+    let _configuration = crate::config::config_cache_guard();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let attachment_url = format!("{base}/bytes");
@@ -475,7 +481,10 @@ fn malformed_search_retains_field_path_and_concrete_cause() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn registered_queries_reject_wrong_observations_before_receipts_or_downloads() {
+    // Held for the whole test: it publishes the process-wide configuration.
+    let _configuration = crate::config::config_cache_guard();
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         wrong_observation_exchange(),
