@@ -96,6 +96,29 @@ fn fixtures_are_the_bytes_the_old_release_wrote() {
     }
 }
 
+/// v0.46.5 remembered delivered messages only in `processed_message_ids`. If
+/// that got lost, Discord repeating one would deliver it a second time.
+#[tokio::test]
+async fn a_message_delivered_before_the_upgrade_is_not_accepted_again() {
+    let (_dir, state) = installed(LIVE_RESIDENT);
+    let message = |id: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/claude/channel",
+            "params": { "content": "text", "meta": { "chat_id": "123", "message_id": id } }
+        })
+    };
+    let delivered = "1424000000000000001";
+
+    let queue = CodexEventQueue::load(&state, scope()).unwrap();
+    assert!(!queue.enqueue(message(delivered)).await.unwrap());
+    // Accepting a new message saves the inbox, and that must keep it too.
+    assert!(queue.enqueue(message("1424000000000000004")).await.unwrap());
+    drop(queue);
+    let queue = CodexEventQueue::load(&state, scope()).unwrap();
+    assert!(!queue.enqueue(message(delivered)).await.unwrap());
+}
+
 #[tokio::test]
 async fn unexpired_0465_primary_is_not_promoted_and_keeps_its_messages() {
     let (_dir, state) = installed(SAME_LABEL_PULL);

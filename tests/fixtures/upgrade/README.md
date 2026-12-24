@@ -15,6 +15,7 @@ these records:
 - Once it has expired, live delivery starts under a new consumer. The old
   messages stay in the inbox, undelivered. lacuna/dione#659 decides whether
   that is enough.
+- A message that was delivered before the upgrade is not accepted again.
 
 Starting the real binary on these files is not covered yet. It needs an
 offline executor and belongs with lacuna/dione#657. The closed pull request
