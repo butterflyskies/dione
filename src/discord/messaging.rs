@@ -16,6 +16,7 @@ use crate::{
         chunker::FenceChunk,
         events::NotificationEvent,
         outbound::{self, OutboundRefusal},
+        phantom_alarm::{Alarm, AlarmReason, Page},
         verified_action::EventContext,
     },
     evidence::{
@@ -54,7 +55,7 @@ use serenity::{
         id::{ChannelId, ForumTagId, MessageId, UserId},
     },
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 pub use types::{
     DeliveryReceipt, DmDeliveryRoute, DmOutcome, LinkPreviews, MessagingError, MessagingErrorKind,
@@ -74,27 +75,28 @@ static NO_SENTEX_HANDLES: SentexHandles = SentexHandles::empty();
 #[cfg(test)]
 const MESSAGE_FLAG_NOT_IN_SDK: u64 = 1 << 14;
 
-/// Fire-and-forget phantom canary alert to the configured alert channel.
-pub(crate) fn phantom_canary_alert(
+/// Posts a phantom canary alarm without waiting for it, unless it repeats a
+/// recent one.
+fn page_operator(
+    ledger: &IngressLedger,
     http: &Arc<serenity::http::Http>,
-    channel: ChannelId,
-    message: &str,
+    config: &LoadedConfig,
+    alarm: Alarm,
 ) {
+    let window = config.phantom_canary.repeat_window();
+    let Some(Page { text, tells }) = ledger.phantom_alarms.raise(alarm, window, Instant::now())
+    else {
+        return;
+    };
+    let alarms = Arc::clone(&ledger.phantom_alarms);
     let http = Arc::clone(http);
-    let content = message.to_owned();
     tokio::spawn(async move {
-        let msg = CreateMessage::new().content(content);
-        if let Err(e) = channel.send_message(&http, msg).await {
+        let message = CreateMessage::new().content(text);
+        if let Err(e) = alarm.destination.send_message(&http, message).await {
             tracing::warn!(error = %e, "failed to send phantom canary alert");
+            alarms.not_posted(alarm, tells, Instant::now());
         }
     });
-}
-
-/// Sends `text` through `alert` when a phantom canary channel is configured.
-fn canary_alert(config: &LoadedConfig, alert: impl FnOnce(ChannelId, String), text: String) {
-    if let Some(channel) = config.phantom_canary_channel {
-        alert(channel, text);
-    }
 }
 
 /// Canonical existence is sufficient for conversational targets, not for
@@ -224,15 +226,16 @@ async fn verify_message_target_with_mute_store(
                 operation = %operation,
                 "egress: unledgered management target blocked"
             );
-            canary_alert(
-                config,
-                |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
-                format!(
-                    "⚠️ PHANTOM CANARY: {operation} target message {} in channel {} absent from ingress ledger; management blocked",
-                    message_id.get(),
-                    channel_id.get()
-                ),
-            );
+            if let Some(destination) = config.phantom_canary_channel {
+                let alarm = Alarm {
+                    reason: AlarmReason::NotInLedger,
+                    operation,
+                    message: message_id,
+                    channel: channel_id,
+                    destination,
+                };
+                page_operator(ledger, http, config, alarm);
+            }
             return Err(TargetError::IngressRequired);
         }
         let unrestricted = config
@@ -300,7 +303,7 @@ async fn verify_message_target_with_mute_store(
         channel_id,
         operation,
         own_send,
-        |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
+        |alarm| page_operator(ledger, http, config, alarm),
     )
 }
 
@@ -415,7 +418,7 @@ fn verify_message_target_with_alert(
     channel_id: ChannelId,
     operation: TargetOperation,
     own_send: bool,
-    alert: impl FnOnce(ChannelId, String),
+    alert: impl FnOnce(Alarm),
 ) -> Result<(), TargetError> {
     match verdict {
         crate::ingress_ledger::VerifyResult::Admitted { .. } => Ok(()),
@@ -439,15 +442,15 @@ fn verify_message_target_with_alert(
                 operation = %operation,
                 "egress: Discord confirmed Unknown Message after ingress miss"
             );
-            canary_alert(
-                config,
-                alert,
-                format!(
-                    "⚠️ PHANTOM CANARY: {operation} target message {msg} in channel {ch} returned Discord Unknown Message (10008)",
-                    msg = message_id.get(),
-                    ch = channel_id.get(),
-                ),
-            );
+            if let Some(destination) = config.phantom_canary_channel {
+                alert(Alarm {
+                    reason: AlarmReason::UnknownMessage,
+                    operation,
+                    message: message_id,
+                    channel: channel_id,
+                    destination,
+                });
+            }
             Err(TargetError::NotFound {
                 message: message_id,
                 channel: channel_id,
@@ -2463,7 +2466,7 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             false,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a channel mismatch must be blocked");
@@ -2491,14 +2494,14 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             false,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("an unknown target must be blocked");
 
         assert_eq!(unknown["reason"], "target_not_found");
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].0, ChannelId::new(99));
+        assert_eq!(alerts[0].destination, ChannelId::new(99));
     }
 
     /// dione#334: the acting seat's own-authored targets are exempt from the
@@ -2520,7 +2523,7 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             true, // authenticated own-send
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect("an own-authored target must be exempt from the phantom canary");
@@ -2541,13 +2544,13 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             false, // no authenticated own-send record
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a target with no authenticated own-send record must be blocked");
         assert_eq!(spoof["reason"], "target_not_found");
         assert_eq!(alerts.len(), 1, "the spoof case must page exactly once");
-        assert_eq!(alerts[0].0, ChannelId::new(99));
+        assert_eq!(alerts[0].destination, ChannelId::new(99));
 
         // (3) scope: own_send must NOT rescue a channel mismatch — the exemption
         // is `Unknown`-only. Admitted in channel 41, claimed in 42, own_send=true
@@ -2566,7 +2569,7 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             true,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("own_send must not exempt a channel mismatch");
@@ -2706,6 +2709,44 @@ pub(crate) mod tests {
         assert!(seen[0].0.ends_with("/channels/99/messages"));
         assert!(seen[0].1.contains("absent from ingress ledger"));
         assert!(!seen[0].1.contains("Unknown Message"));
+        server.abort();
+    }
+
+    /// #356: the same blocked call posts one alarm, and is refused each time.
+    #[tokio::test]
+    async fn a_repeated_blocked_call_posts_one_alarm() {
+        let (http, requests, server) = fake_discord_http().await;
+        let config = configured_ingress_test_config();
+        let ledger = IngressLedger::new();
+        for id in [9001, 9001, 9002] {
+            let refused = verify_message_target(
+                &ledger,
+                &http,
+                &config,
+                MessageId::new(id),
+                ChannelId::new(42),
+                TargetOperation::DeleteMessage,
+                TargetPolicy::IngressOrOwnMessage(OwnAuthorship::Unknown),
+            )
+            .await;
+            assert!(matches!(refused, Err(TargetError::IngressRequired)));
+        }
+        let alarms_for = |id: &str| {
+            let requests = requests.lock().expect("request capture lock");
+            requests
+                .iter()
+                .filter(|(_, body)| body.contains(id))
+                .count()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while alarms_for("9001") == 0 || alarms_for("9002") == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both targets raise an alarm");
+        assert_eq!(alarms_for("9001"), 1);
+        assert_eq!(alarms_for("9002"), 1);
         server.abort();
     }
 

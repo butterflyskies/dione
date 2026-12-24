@@ -468,11 +468,32 @@ impl Config {
 }
 
 /// Configuration for the ingress ledger phantom canary alerts.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PhantomCanaryConfig {
     /// Channel ID to post phantom canary alerts to. Disabled if empty.
     pub alert_channel_id: String,
+    /// Seconds before the same alert may be posted again. Repeats until then
+    /// are counted, and the next alert says how many. 0 posts every one. A
+    /// day at most.
+    pub repeat_window_seconds: u64,
+}
+
+impl Default for PhantomCanaryConfig {
+    fn default() -> Self {
+        Self {
+            alert_channel_id: String::new(),
+            repeat_window_seconds: 300,
+        }
+    }
+}
+
+impl PhantomCanaryConfig {
+    /// `repeat_window_seconds`, a day at most.
+    pub(crate) fn repeat_window(&self) -> std::time::Duration {
+        const DAY: u64 = 24 * 60 * 60;
+        std::time::Duration::from_secs(self.repeat_window_seconds.min(DAY))
+    }
 }
 
 /// Configuration for the opt-in GAIE one-shot archive commands.

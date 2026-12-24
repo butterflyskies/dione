@@ -199,6 +199,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A phantom canary alert is posted once, not again for every repeat of the same
+  blocked call (#356). Repeats within five minutes are counted, and the next
+  alert says how many there were and when. Every call is still refused, and
+  every refusal is still logged. An alert that Discord didn't accept is posted
+  again at the next blocked call. Set `repeat_window_seconds` under
+  `[phantom_canary]` for a longer or shorter time, or to 0 for every alert.
+  Rust callers of the library: `PhantomCanaryConfig` has a new field.
 - An answered permission request keeps its DM, with the tool, description and
   input preview, and gains a line saying who answered (#8). It was replaced and
   then deleted. The other admins' copies are still deleted. A request close to

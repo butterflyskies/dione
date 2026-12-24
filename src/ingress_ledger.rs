@@ -14,8 +14,11 @@
 
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind, content_hash},
-    discord::verified_action::{
-        EventContext, LifecycleAdmissionFacts, LifecycleProvenance, effective_user_id,
+    discord::{
+        phantom_alarm::PhantomAlarms,
+        verified_action::{
+            EventContext, LifecycleAdmissionFacts, LifecycleProvenance, effective_user_id,
+        },
     },
     rate_limiter::ChannelRef,
 };
@@ -23,7 +26,11 @@ use serenity::model::{
     Timestamp,
     id::{ChannelId, MessageId, UserId, WebhookId},
 };
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::time::Instant;
 
 const ACTIVE_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -225,6 +232,8 @@ pub struct IngressLedger {
     tombstone_retention: Duration,
     max_active: usize,
     max_tombstones: usize,
+    /// Alarms about targets this ledger didn't know, so repeats can be counted.
+    pub(crate) phantom_alarms: Arc<PhantomAlarms>,
     #[cfg(test)]
     observed_verifications: Mutex<Vec<VerifyResult>>,
 }
@@ -237,6 +246,7 @@ impl Default for IngressLedger {
             tombstone_retention: TOMBSTONE_RETENTION,
             max_active: DEFAULT_MAX_ACTIVE,
             max_tombstones: DEFAULT_MAX_TOMBSTONES,
+            phantom_alarms: Arc::default(),
             #[cfg(test)]
             observed_verifications: Mutex::new(Vec::new()),
         }
@@ -816,6 +826,7 @@ mod tests {
             tombstone_retention: TOMBSTONE_RETENTION,
             max_active,
             max_tombstones: 2,
+            phantom_alarms: Arc::default(),
             observed_verifications: Mutex::new(Vec::new()),
         }
     }

@@ -98,6 +98,9 @@ deadline_ms = 300       # total evaluation deadline in ms (max 2000)
 # Set to a Discord channel ID to enable alerts. Empty = disabled.
 # [phantom_canary]
 # alert_channel_id = "1530112900818145300"
+# Seconds before the same alert is posted again. Repeats are counted, and the
+# next alert says how many. 0 posts every one; a day (86400) is the most.
+# repeat_window_seconds = 300
 
 [access]
 dm_policy = "queue"     # "queue", "drop", or "disabled"
