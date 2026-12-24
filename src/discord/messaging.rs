@@ -1334,7 +1334,7 @@ impl DeliverReply for MessagingCtx {
 
 /// The `no_rly` tool on Discord: release a held message, sending the
 /// byte-identical queued text. The handle dies on success; a failed send
-/// leaves it live until expiry.
+/// leaves it live until expiry, unless the send was interrupted.
 pub async fn release_held(
     ctx: &MessagingCtx,
     handle: &HoldHandle,

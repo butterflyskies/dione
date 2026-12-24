@@ -3,6 +3,7 @@
 use crate::{
     contradictionary::DiaryRecord,
     discord::{FenceContext, chunker::FenceChunkError},
+    slack::SlackRuntimeErrorKind,
 };
 use serde::{Serialize, Serializer};
 use serenity::model::id::{ChannelId, MessageId};
@@ -35,6 +36,14 @@ pub enum DeliveryCause {
     /// A Slack reply posted some chunks, and a later one failed.
     #[error(transparent)]
     SlackPartial(crate::slack::SlackPartialFailure),
+}
+
+impl DeliveryCause {
+    /// Whether the send stopped without reporting what it posted. The Slack
+    /// bridge posts from its own task, so a panic there arrives as an error.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        matches!(self, Self::Slack(error) if matches!(error.kind, SlackRuntimeErrorKind::ReplyTask(_)))
+    }
 }
 
 /// At least one message published by an attempt, in delivery order:

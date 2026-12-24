@@ -57,7 +57,9 @@ pub enum Outcome {
     /// up as a child record with `parent` set to this record's handle.
     Rephrased,
     /// The handle timed out (or the process shut down) with no decision —
-    /// the abandonment is data too.
+    /// the abandonment is data too. Also a delivery that never finished: one
+    /// that posted only some chunks, or one a panic or a cancellation
+    /// interrupted, whose posted chunks are unknown.
     Expired,
 }
 

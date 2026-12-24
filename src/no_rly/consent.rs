@@ -16,6 +16,12 @@
 //! - a *failed* send (outbound gate, Discord error) leaves the handle live
 //!   until its deadline, because consuming it would strand the message with
 //!   nothing sent and nothing retrievable;
+//! - an *interrupted* send (a panic or a cancellation) kills the handle,
+//!   because part of the message may already be posted. The next sweep or
+//!   drain journals it as [`Outcome::Expired`]. The Slack bridge posts from
+//!   its own task: a panic there comes back as an error that counts as
+//!   interrupted, and a cancelled caller leaves the task posting, so the
+//!   journal can say expired for a message that posted;
 //! - two concurrent actions on the same handle serialize on the reservation:
 //!   the second sees the entry in-flight and loses with a dead handle, so only
 //!   one send ever reaches the wire.
@@ -215,6 +221,15 @@ pub trait DeliverReply: Send + Sync {
     }
 }
 
+/// Why a held send returned no delivery.
+enum SendFailure {
+    /// The send stopped without reporting what it posted. The reservation must
+    /// stay in place, so that nothing sends the message again.
+    Interrupted(DeliveryCause),
+    /// The send reported what it posted, so a retry can finish it.
+    Retryable(HeldFailure),
+}
+
 /// Why a held reply did not land in full.
 enum HeldFailure {
     /// A Discord send failed, or a Slack send posted nothing.
@@ -239,22 +254,25 @@ impl HeldFailure {
 async fn deliver_held<D: DeliverReply>(
     deliver: &D,
     request: &HeldReply,
-) -> Result<Delivered, HeldFailure> {
+) -> Result<Delivered, SendFailure> {
     match request {
         HeldReply::Discord(request) => deliver
             .deliver(request)
             .await
             .map(Delivered::Discord)
-            .map_err(HeldFailure::Deliver),
+            .map_err(|failure| SendFailure::Retryable(HeldFailure::Deliver(failure))),
         HeldReply::Slack(request) => {
-            let receipt = deliver
-                .deliver_slack(request)
-                .await
-                .map_err(|cause| HeldFailure::Deliver(DeliverError::total(cause)))?;
+            let receipt = deliver.deliver_slack(request).await.map_err(|cause| {
+                if cause.is_interrupted() {
+                    SendFailure::Interrupted(cause)
+                } else {
+                    SendFailure::Retryable(HeldFailure::Deliver(DeliverError::total(cause)))
+                }
+            })?;
             let Some(unsent) = &receipt.unsent else {
                 return Ok(Delivered::Slack(receipt));
             };
-            Err(HeldFailure::SlackPartial {
+            Err(SendFailure::Retryable(HeldFailure::SlackPartial {
                 cause: DeliveryCause::SlackPartial(unsent.failure.clone()),
                 posted: receipt.chunk_ts.clone(),
                 remainder: Box::new(HeldReply::Slack(SlackReplyRequest {
@@ -264,7 +282,7 @@ async fn deliver_held<D: DeliverReply>(
                     }),
                     ..request.clone()
                 })),
-            })
+            }))
         }
     }
 }
@@ -358,6 +376,16 @@ pub enum RejectedHandle {
         progress: DeliveryProgress,
         /// Time remaining before the handle expires.
         expires_in: Duration,
+    },
+    /// Delivery stopped without reporting what it posted. The handle is dead,
+    /// because sending again could post the message twice.
+    #[error("send interrupted: {error} (handle {handle} can't be used again)")]
+    Interrupted {
+        /// The dead handle.
+        handle: HoldHandle,
+        /// The delivery error.
+        #[source]
+        error: DeliveryCause,
     },
 }
 
@@ -463,7 +491,13 @@ impl ConsentGate {
                     latency_ms,
                 })
             }
-            Err(failure) => {
+            // The reservation stays, and dropping the snapshot on return marks
+            // the entry interrupted for the next sweep.
+            Err(SendFailure::Interrupted(error)) => Err(RejectedHandle::Interrupted {
+                handle: handle.clone(),
+                error,
+            }),
+            Err(SendFailure::Retryable(failure)) => {
                 let progress = failure.progress();
                 let mut queue = self.queue.lock().await;
                 let full = entry
@@ -552,68 +586,75 @@ impl ConsentGate {
         // With no contradictionary configured, the replacement judges clear.
         let verdict = judge.map_or(Verdict::Clear, |judge| judge.judge(replacement.send));
         match verdict {
-            Verdict::Clear => match deliver_held(deliver, &request).await {
-                Ok(delivered) => {
-                    {
-                        let mut queue = self.queue.lock().await;
-                        queue.settle(handle);
+            Verdict::Clear => {
+                self.queue.lock().await.update_payload(handle, as_written);
+                match deliver_held(deliver, &request).await {
+                    Ok(delivered) => {
+                        {
+                            let mut queue = self.queue.lock().await;
+                            queue.settle(handle);
+                        }
+                        let latency_ms = entry.latency(now).as_millis() as u64;
+                        self.journal_rephrase(handle, &entry, replacement.send, latency_ms);
+                        Ok(Rephrased::Sent {
+                            delivered: delivered.after(&entry.sent_ids),
+                        })
                     }
-                    let latency_ms = entry.latency(now).as_millis() as u64;
-                    self.journal_rephrase(handle, &entry, replacement.send, latency_ms);
-                    Ok(Rephrased::Sent {
-                        delivered: delivered.after(&entry.sent_ids),
-                    })
-                }
-                Err(failure) => {
-                    let progress = failure.progress();
-                    let original = entry
-                        .withdrawn_original
-                        .clone()
-                        .unwrap_or_else(|| entry.payload.content().to_owned());
-                    let mut queue = self.queue.lock().await;
-                    queue.set_withdrawn_original(handle, original);
-                    let cause = match failure {
-                        HeldFailure::Deliver(DeliverError::Partial(failure)) => {
-                            let remainder_req = request.with_remainder(
-                                failure.remainder,
-                                failure.diary,
-                                failure.fence.map(|fence| *fence),
-                            );
-                            queue.record_partial(
-                                handle,
-                                remainder_req,
-                                failure.sent.iter().collect(),
-                                request.content().to_owned(),
-                            );
-                            failure.cause
-                        }
-                        HeldFailure::SlackPartial {
-                            cause, remainder, ..
-                        } => {
-                            queue.record_partial(
-                                handle,
-                                *remainder,
-                                Vec::new(),
-                                request.content().to_owned(),
-                            );
-                            cause
-                        }
-                        HeldFailure::Deliver(DeliverError::Total(failure)) => {
-                            queue.update_payload(handle, as_written);
-                            queue.release_reservation(handle);
-                            failure.cause
-                        }
-                    };
-                    queue.refresh_deadline(handle, now + ttl);
-                    drop(queue);
-                    Err(RejectedHandle::SendFailed {
+                    // As in `release`, the reservation stays.
+                    Err(SendFailure::Interrupted(error)) => Err(RejectedHandle::Interrupted {
                         handle: handle.clone(),
-                        error: cause,
-                        progress,
-                        expires_in: ttl,
-                    })
+                        error,
+                    }),
+                    Err(SendFailure::Retryable(failure)) => {
+                        let progress = failure.progress();
+                        let original = entry
+                            .withdrawn_original
+                            .clone()
+                            .unwrap_or_else(|| entry.payload.content().to_owned());
+                        let mut queue = self.queue.lock().await;
+                        queue.set_withdrawn_original(handle, original);
+                        let cause = match failure {
+                            HeldFailure::Deliver(DeliverError::Partial(failure)) => {
+                                let remainder_req = request.with_remainder(
+                                    failure.remainder,
+                                    failure.diary,
+                                    failure.fence.map(|fence| *fence),
+                                );
+                                queue.record_partial(
+                                    handle,
+                                    remainder_req,
+                                    failure.sent.iter().collect(),
+                                    request.content().to_owned(),
+                                );
+                                failure.cause
+                            }
+                            HeldFailure::SlackPartial {
+                                cause, remainder, ..
+                            } => {
+                                queue.record_partial(
+                                    handle,
+                                    *remainder,
+                                    Vec::new(),
+                                    request.content().to_owned(),
+                                );
+                                cause
+                            }
+                            HeldFailure::Deliver(DeliverError::Total(failure)) => {
+                                queue.release_reservation(handle);
+                                failure.cause
+                            }
+                        };
+                        queue.refresh_deadline(handle, now + ttl);
+                        drop(queue);
+                        Err(RejectedHandle::SendFailed {
+                            handle: handle.clone(),
+                            error: cause,
+                            progress,
+                            expires_in: ttl,
+                        })
+                    }
                 }
-            },
+            }
             Verdict::Bounce(new_reason) => {
                 let latency_ms = entry.latency(now).as_millis() as u64;
                 let new_handle = {
@@ -638,7 +679,8 @@ impl ConsentGate {
         }
     }
 
-    /// Sweep entries past their deadline, journaling each as expired.
+    /// Sweep entries past their deadline, and entries whose delivery was
+    /// interrupted, journaling each as expired.
     /// Returns how many expired. Run periodically by the server.
     pub async fn expire_due(&self, now: Instant) -> usize {
         let expired = self.queue.lock().await.sweep_expired(now);
@@ -734,10 +776,19 @@ impl ConsentGate {
     }
 
     fn journal_expired(&self, handle: &HoldHandle, entry: &Held<HeldReply>, now: Instant) {
+        if entry.is_interrupted() {
+            tracing::warn!(
+                %handle,
+                "no_rly delivery stopped before it reported what it posted; journaling it as expired"
+            );
+        }
         let latency_ms = entry.latency(now).as_millis() as u64;
         // Record the full held text that was abandoned — the replacement if a
         // rephrase moved consent, the remainder-preserving full text if a
-        // partial send shrank the payload.
+        // partial send shrank the payload. After an interrupted rephrase this
+        // is not always the text that was sent: an earlier partial send keeps
+        // its older full text here, and an `auto` rewrite keeps the
+        // replacement as written.
         let message = entry
             .original_message
             .as_deref()
@@ -1862,6 +1913,213 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    // ── A delivery that stops without reporting what it posted ───────────
+
+    /// Deliverer that posts and then panics before it can report the post.
+    struct PanickingDeliver;
+
+    impl DeliverReply for PanickingDeliver {
+        async fn deliver(&self, _request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
+            tokio::task::yield_now().await;
+            panic!("delivery panic sentinel");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicked_release_is_journaled_and_never_sent_again() {
+        let (_dir, gate) = gate();
+        let gate = Arc::new(gate);
+        let now = Instant::now();
+        let ticket = gate
+            .bounce(request("held text"), reason(), TTL, MAX_PENDING, now)
+            .await;
+
+        let release = tokio::spawn({
+            let gate = gate.clone();
+            let handle = ticket.handle.clone();
+            async move { gate.release(&PanickingDeliver, &handle, now).await }
+        });
+        assert!(release.await.unwrap_err().is_panic());
+
+        let retry = MockDeliver::ok();
+        assert!(matches!(
+            gate.release(&retry, &ticket.handle, now).await,
+            Err(RejectedHandle::Unknown(_))
+        ));
+        assert!(
+            retry.requests().is_empty(),
+            "the panicked send may have posted, so nothing may send it again"
+        );
+
+        assert_eq!(
+            gate.expire_due(now).await,
+            1,
+            "the next sweep takes the entry without waiting for its deadline"
+        );
+        assert_eq!(gate.pending().await, 0);
+        let bounces = journal_bounces(&gate).await;
+        assert_eq!(bounces.len(), 1);
+        assert_eq!(bounces[0].handle, ticket.handle);
+        assert_eq!(bounces[0].outcome, Outcome::Expired);
+        assert_eq!(bounces[0].message, "held text");
+    }
+
+    #[tokio::test]
+    async fn a_panicked_rephrase_journals_the_replacement_at_shutdown() {
+        let (_dir, gate) = gate();
+        let gate = Arc::new(gate);
+        let now = Instant::now();
+        let ticket = gate
+            .bounce(
+                request("a straightforward plan"),
+                reason(),
+                TTL,
+                MAX_PENDING,
+                now,
+            )
+            .await;
+
+        let rephrase = tokio::spawn({
+            let gate = gate.clone();
+            let handle = ticket.handle.clone();
+            async move {
+                gate.rephrase(
+                    &PanickingDeliver,
+                    Some(&judge()),
+                    &handle,
+                    "a solid plan",
+                    TTL,
+                    now,
+                )
+                .await
+            }
+        });
+        assert!(rephrase.await.unwrap_err().is_panic());
+
+        assert_eq!(gate.drain_shutdown().await, 1);
+        let bounces = journal_bounces(&gate).await;
+        assert_eq!(bounces.len(), 1);
+        assert_eq!(bounces[0].outcome, Outcome::Expired);
+        assert_eq!(
+            bounces[0].message, "a solid plan",
+            "with no earlier partial send, the record names the replacement as written"
+        );
+    }
+
+    /// Deliverer whose Slack send task panics, as the Slack bridge reports it.
+    #[derive(Default)]
+    struct PanickedSlackTask {
+        sends: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DeliverReply for PanickedSlackTask {
+        async fn deliver(&self, _request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
+            unreachable!("the held reply is a Slack one")
+        }
+
+        async fn deliver_slack(
+            &self,
+            _request: &SlackReplyRequest,
+        ) -> Result<SlackReplyReceipt, DeliveryCause> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let task: tokio::task::JoinHandle<()> =
+                tokio::spawn(async { panic!("Slack send task panic sentinel") });
+            let source = task.await.unwrap_err();
+            Err(DeliveryCause::Slack(Box::new(
+                crate::slack::SlackRuntimeErrorKind::ReplyTask(source).into(),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicked_slack_send_kills_the_handle_and_is_never_sent_again() {
+        for rephrased in [false, true] {
+            let (_dir, gate) = gate();
+            let deliver = PanickedSlackTask::default();
+            let now = Instant::now();
+            let held = SlackReplyRequest::new(
+                SlackReplyHandle::parse("slack-e30.AA").unwrap(),
+                "held text".into(),
+            );
+            let ticket = gate.bounce(held, reason(), TTL, MAX_PENDING, now).await;
+
+            let error = if rephrased {
+                gate.rephrase(&deliver, None, &ticket.handle, "new text", TTL, now)
+                    .await
+                    .unwrap_err()
+            } else {
+                gate.release(&deliver, &ticket.handle, now)
+                    .await
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(&error, RejectedHandle::Interrupted { handle, .. } if *handle == ticket.handle),
+                "{error:?}"
+            );
+            assert_eq!(
+                crate::no_rly::wire::rejected_handle_json(error),
+                serde_json::json!({"error": format!(
+                    "send interrupted: Slack reply failed: reply task failed; the reply may have posted (handle {} can't be used again)",
+                    ticket.handle
+                )})
+            );
+
+            assert!(matches!(
+                gate.release(&deliver, &ticket.handle, now).await,
+                Err(RejectedHandle::Unknown(_))
+            ));
+            assert_eq!(
+                deliver.sends.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the first send may have posted, so nothing may send it again"
+            );
+
+            assert_eq!(gate.expire_due(now).await, 1);
+            let bounces = journal_bounces(&gate).await;
+            assert_eq!(bounces.len(), 1);
+            assert_eq!(bounces[0].outcome, Outcome::Expired);
+            assert_eq!(
+                bounces[0].message,
+                if rephrased { "new text" } else { "held text" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_release_is_swept_only_after_its_send_stops() {
+        let (_dir, gate) = gate();
+        let gate = Arc::new(gate);
+        let now = Instant::now();
+        let ticket = gate
+            .bounce(request("held text"), reason(), TTL, MAX_PENDING, now)
+            .await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (_proceed, proceed_rx) = tokio::sync::oneshot::channel();
+        let deliver = BlockingDeliver {
+            entered: entered.clone(),
+            proceed: StdMutex::new(Some(proceed_rx)),
+        };
+        let release = tokio::spawn({
+            let gate = gate.clone();
+            let handle = ticket.handle.clone();
+            async move { gate.release(&deliver, &handle, now).await }
+        });
+        entered.notified().await;
+        assert_eq!(
+            gate.expire_due(now + TTL).await,
+            0,
+            "a running send keeps its entry even past the deadline"
+        );
+
+        release.abort();
+        assert!(release.await.unwrap_err().is_cancelled());
+
+        assert_eq!(gate.expire_due(now).await, 1);
+        let bounces = journal_bounces(&gate).await;
+        assert_eq!(bounces.len(), 1);
+        assert_eq!(bounces[0].outcome, Outcome::Expired);
     }
 
     // ── Concurrent-delivery witness (looped, with an in-flight counter) ──

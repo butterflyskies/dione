@@ -114,6 +114,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A held message whose delivery panics or is cancelled no longer stays in
+  flight until a restart. Part of it may already be posted, so its handle can't
+  be used again: `no_rly` and `rephrase` answer that it is unknown or already
+  used. The next sweep, within about 15 s, logs a warning and journals it as
+  `expired`. A panic in a held Slack reply's send task counts too. Before, the
+  error said that the handle was still live, so the next `no_rly` could post
+  the reply twice (#1087).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

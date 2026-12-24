@@ -33,7 +33,9 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
             }
             value
         }
-        RejectedHandle::Unknown(_) | RejectedHandle::Expired { .. } => {
+        RejectedHandle::Unknown(_)
+        | RejectedHandle::Expired { .. }
+        | RejectedHandle::Interrupted { .. } => {
             json!({ "error": error.to_string() })
         }
     }
