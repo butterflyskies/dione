@@ -365,6 +365,33 @@ fn a_reply_names_its_author_as_the_batch_does() {
     assert!(result.contains("|>1002|to=Wren (she/her)\n"), "{result}");
 }
 
+/// Discord can send a reply with the answered message's ID alone. Its line in
+/// the same batch still says who wrote it, unless nobody could verify that.
+#[test]
+fn a_reply_with_only_an_id_finds_the_name_in_the_batch() {
+    use crate::attention::types::SourceAuthorKind::{DirectHuman, Unknown, VerifiedWebhook};
+    for (author_kind, shown) in [
+        (DirectHuman, "|>1001|to=Wren ¦ she/her\n"),
+        (VerifiedWebhook, "|>1001|to=Wren ¦ she/her\n"),
+        (Unknown, "|>1001\n"),
+    ] {
+        let NotificationEvent::Message(mut answered) = msg(1001, "Wren | she/her", 42, "first")
+        else {
+            unreachable!()
+        };
+        answered.author_kind = author_kind;
+        let events = [
+            NotificationEvent::Message(answered),
+            msg_with_reply(1002, "bob", 99, "yes!", 1001),
+        ];
+        let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+        assert!(
+            result.contains(&format!("|bob|L=1{shown}yes!\n")),
+            "{result}"
+        );
+    }
+}
+
 /// A webhook can call itself anything, so an unverified name isn't shown as who
 /// was answered.
 #[test]

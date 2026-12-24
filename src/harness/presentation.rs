@@ -535,16 +535,19 @@ fn group(
                 ));
                 if let Some(reply) = message.reply().target() {
                     content.push_str(&format!("|>{}", reply.local()));
-                    // Without an author Dione couldn't tell who wrote it, and the
-                    // name is only what a webhook called itself. The answered
-                    // message's own line has the name the seat knows them by.
-                    let name = message.reply().author().and_then(|_| {
-                        messages
-                            .clone()
-                            .find(|answered| answered.source() == reply)
-                            .map(|answered| answered.author().name())
-                            .or(message.reply().name())
-                    });
+                    // The answered message's own line has the name the seat knows
+                    // them by. Without that line the reply says who it was, and if
+                    // it has no author, the name is only what a webhook called itself.
+                    let answered = messages.clone().find(|sent| sent.source() == reply);
+                    let name = match answered {
+                        Some(answered) => {
+                            answered.sender_verified().then(|| answered.author().name())
+                        }
+                        None => message
+                            .reply()
+                            .author()
+                            .and_then(|_| message.reply().name()),
+                    };
                     if let Some(name) = name.map(line_name)
                         && !name.trim().is_empty()
                     {
