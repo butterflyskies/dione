@@ -80,6 +80,12 @@ system and member, and a filtered channel requires an allowed identity.
 behind it. For any other webhook, it covers both the webhook's own ID and the
 user who made the webhook, because they control what it posts.
 
+While `ignore_from` has any entry, a PluralKit message is dropped if PluralKit
+can't say who sent it, because it could be someone on the list. During a
+PluralKit outage a seat with an ignore list therefore hears no PluralKit
+messages. Direct messages and other webhooks aren't affected, and with an empty
+list nothing changes.
+
 Attention settings are described in the [attention guide](attention.md).
 
 ## Codex event consumers

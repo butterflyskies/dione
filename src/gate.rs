@@ -145,18 +145,18 @@ pub(crate) fn author_ignored(config: &LoadedConfig, author_id: u64) -> bool {
 
 /// The ignore list for a message whose transport was verified. It covers the
 /// sender and, for a generic webhook, whoever made the webhook: they control
-/// what it posts (#484).
+/// what it posts (#484). A sender that couldn't be resolved, as when PluralKit
+/// doesn't answer, may be anyone, so any entry on the list covers it (#639).
 pub(crate) fn sender_ignored(
     config: &LoadedConfig,
     actor: UserId,
     provenance: Option<&LifecycleProvenance>,
 ) -> bool {
-    if let Some(LifecycleProvenance::AppOnly { creator }) = provenance
-        && config.is_ignored(creator.get())
-    {
-        return true;
+    match provenance {
+        Some(LifecycleProvenance::Unavailable) => !config.ignored_ids.is_empty(),
+        Some(LifecycleProvenance::AppOnly { creator }) if config.is_ignored(creator.get()) => true,
+        _ => config.is_ignored(effective_user_id(provenance, actor).get()),
     }
-    config.is_ignored(effective_user_id(provenance, actor).get())
 }
 
 // ── Inbound gate ──────────────────────────────────────────────────────────────
@@ -1182,6 +1182,7 @@ mod tests {
     #[test_case::test_case(300, Some(app_only(400)), false; "webhook of someone else")]
     #[test_case::test_case(300, Some(represented(500, None, None)), true; "represented user")]
     #[test_case::test_case(500, Some(represented(300, None, None)), false; "webhook of a represented user")]
+    #[test_case::test_case(300, Some(LifecycleProvenance::Unavailable), true; "sender that could not be resolved")]
     fn ignore_list_covers_whoever_controls_the_message(
         actor: u64,
         provenance: Option<LifecycleProvenance>,
