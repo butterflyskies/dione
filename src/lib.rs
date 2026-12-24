@@ -26,6 +26,7 @@ pub mod mute_store;
 pub mod nameplates;
 pub mod no_rly;
 pub mod oneshot;
+pub(crate) mod opened_file;
 pub(crate) mod owned_lane;
 pub mod periapsis;
 pub mod permissions;

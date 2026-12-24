@@ -118,7 +118,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#1147). Deny still works. Until you upgrade, don't click Allow on a request
   that Discord marks as edited: answer in the session's terminal.
 - A permission request always shows its whole text, in code blocks (#1147).
-- `send_file` refuses files that hold Dione's own secrets (#1155).
+- `send_file` refuses files that hold Dione's own secrets (#1155). It checks the
+  file that it opened, and knows the config file and its copies under any name
+  (#1168). Only regular files are sent.
 - `react` refuses an empty emoji, dots alone, and a custom emoji whose name
   Discord doesn't allow (#1156).
 - `set_trace_level` and `set_stderr_level` show only Dione's own log lines
@@ -126,7 +128,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   as before.
 - In Claude Code, the text of a message can no longer pass for a message from
   somebody else (#1159). A tag of joined words in a message, such as
-  `<my-tag>`, arrives as `&lt;my-tag>`.
+  `<my-tag>`, arrives as `&lt;my-tag>`. Tags with lookalike or invisible
+  characters count too (#1168).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
