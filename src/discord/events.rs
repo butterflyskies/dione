@@ -545,11 +545,7 @@ impl EventHandler for Handler {
             let config = crate::config::load_config(&self.state_dir);
             let gate_channel_id = gate_channel(&config, channel_id, thread_parent_id);
             let mention_kind = create_mention(bot_user_id, &msg, &config);
-            let reply_parent_id = msg
-                .message_reference
-                .as_ref()
-                .and_then(|r| r.message_id)
-                .or_else(|| msg.referenced_message.as_deref().map(|m| m.id));
+            let reply_parent_id = inherited_parent_id(&msg);
             let muted = msg.guild_id.is_some_and(|guild| guild_muted(guild.get()));
 
             // The single admission authority: delivery is possible only
@@ -1810,6 +1806,18 @@ pub(super) fn is_forward(msg: &Message) -> bool {
             .message_reference
             .as_ref()
             .is_some_and(is_forward_reference)
+}
+
+/// The message whose drop this one inherits. A forward answers nothing, so it
+/// inherits none (#337).
+pub(super) fn inherited_parent_id(msg: &Message) -> Option<MessageId> {
+    if is_forward(msg) {
+        return None;
+    }
+    msg.message_reference
+        .as_ref()
+        .and_then(|reference| reference.message_id)
+        .or_else(|| msg.referenced_message.as_deref().map(|parent| parent.id))
 }
 
 /// Extracts the replied-to message ID from a Discord message reference.
