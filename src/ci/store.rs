@@ -47,6 +47,11 @@ pub(super) struct Store {
 impl Store {
     pub(super) fn load(directory: &Utf8Path, scope: CiScope) -> Result<Self, StoreError> {
         let directory = PrivateDir::open(directory.as_std_path())?;
+        if !directory.is_exclusive()? {
+            return Err(StoreError {
+                kind: StoreErrorKind::UnsafeFile,
+            });
+        }
         let lock = directory.lock(LOCK_NAME, Legacy::Refuse)?;
         // Whatever stands there, safe or not, is left for the operator.
         match directory.existing(TEMP_NAME, Legacy::Refuse) {
@@ -392,6 +397,26 @@ mod tests {
         drop(first);
         let reopened = Store::load(&moved, scope()).unwrap();
         assert_eq!(reopened.find(&id()).unwrap().state, WaitState::Withdrawn);
+    }
+    #[test]
+    fn a_directory_others_can_write_to_is_refused_before_the_lock() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = root(&dir);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for mode in [0o1777, 0o775] {
+            set_mode(mode);
+            assert!(matches!(
+                Store::load(&root, scope()),
+                Err(StoreError {
+                    kind: StoreErrorKind::UnsafeFile
+                })
+            ));
+            assert!(!root.join(LOCK_NAME).exists(), "{mode:o}");
+        }
+        set_mode(0o755);
+        Store::load(&root, scope()).unwrap();
     }
     #[test]
     fn a_failed_write_freezes_the_store_until_it_is_opened_again() {

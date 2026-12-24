@@ -204,6 +204,14 @@ mod unix {
             Ok(owned_private(&self.directory.metadata()?))
         }
 
+        /// Whether the effective user owns this directory and is the only one
+        /// who can write to it. `open` also admits a root-owned or a sticky
+        /// shared directory.
+        pub(crate) fn is_exclusive(&self) -> Result<bool, StorageError> {
+            let metadata = self.directory.metadata()?;
+            Ok(metadata.uid() == effective_uid() && metadata.mode() & 0o022 == 0)
+        }
+
         /// Opens or creates the lock file `name` and takes its exclusive lock.
         pub(crate) fn lock(&self, name: &str, legacy: Legacy) -> Result<OwnerLock, StorageError> {
             let lock = self.open_file(name, libc::O_RDWR | libc::O_CREAT, legacy)?;
