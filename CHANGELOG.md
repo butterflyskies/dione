@@ -169,6 +169,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   the body no longer shows `away`. When the inbox is unavailable, the body still
   shows `away`, and Dione now closes the connection so that the bridge
   reconnects and the person can try again (#1080).
+- Hand-written evidence markers: the check that refuses one at the end of a
+  message now ignores whitespace around the message. A marker followed by a
+  space or a line break got through, and a reader that trims the message could
+  have taken it for one Dione attached (#684).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
