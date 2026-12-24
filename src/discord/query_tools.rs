@@ -66,7 +66,7 @@ impl ToolSet for QueryTool {
             Self::Download => "Download all attachments from a message to the inbox",
             Self::Message => "Retrieve a single message",
             Self::Search => {
-                "Search messages in a guild. At least one filter required. Results filtered to configured channels."
+                "Search messages in a guild. At least one filter required. Covers only configured channels and their threads; others named in channel_id are left out."
             }
         }
     }
