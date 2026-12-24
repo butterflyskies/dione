@@ -27,8 +27,8 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const EVENT_WAIT: Duration = Duration::from_secs(45);
 /// Looks that may find a running turn without an unanswered message before it
-/// is sent again, about 15 s with the retry delay. The turn may be waiting for
-/// that very message, so the wait has to end.
+/// is sent again, usually about 15 s with the retry delay. The turn may be
+/// waiting for that very message, so the wait has to end.
 const MAX_WAITING_LOOKS: u8 = 3;
 // Connection setup and the bounded idle or active request sequence can consume
 // several request-timeout windows. Keep the lease well beyond that sequence so
@@ -4152,6 +4152,8 @@ mod tests {
         turns: &'static [&'static str],
         /// How many of the first sends get no answer.
         lost: usize,
+        /// The first steer is refused: turn `b` has replaced turn `a`.
+        retarget: bool,
     }
 
     /// The first event's answer is lost on a `turn/start`, and a turn is
@@ -4161,6 +4163,7 @@ mod tests {
         status: &["idle", "active", "idle"],
         turns: &["a"],
         lost: 1,
+        retarget: false,
     };
 
     #[tokio::test]
@@ -4218,6 +4221,7 @@ mod tests {
             status: &["active"],
             turns: &["a", "b"],
             lost: 1,
+            retarget: false,
         };
         assert_eq!(
             sends_after_a_lost_answer(case, 3).await,
@@ -4236,6 +4240,7 @@ mod tests {
             status: &["active", "active", "active", "active", "idle"],
             turns: &["a", "a", "b"],
             lost: 2,
+            retarget: false,
         };
         // Attempt 4 waits for turn b; it does not steer it a second time.
         assert_eq!(
@@ -4249,12 +4254,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_retargeted_steer_waits_on_its_new_turn() {
+        let case = LostAnswer {
+            status: &["active", "active", "idle"],
+            turns: &["a", "b"],
+            lost: 2,
+            retarget: true,
+            ..LOST_START
+        };
+        // Attempt 2 finds turn b running, the one steered, and waits.
+        assert_eq!(
+            sends_after_a_lost_answer(case, 3).await,
+            [
+                "steer dione-0 a 1",
+                "steer dione-0 b 1",
+                "start dione-0 - 3"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn the_wait_for_a_running_turn_ends() {
         let case = LostAnswer {
             lookup: Lookup::Never,
             status: &["active"],
             turns: &["a"],
             lost: 1,
+            retarget: false,
         };
         assert_eq!(
             sends_after_a_lost_answer(case, 3).await,
@@ -4333,7 +4359,12 @@ mod tests {
                                 .unwrap();
                             first.get_or_insert(params);
                             sends += 1;
-                            if sends <= case.lost {
+                            if case.retarget && sends == 1 {
+                                error = Some(json!({
+                                    "code": -32600,
+                                    "message": "expected active turn id `a` but found `b`"
+                                }));
+                            } else if sends <= case.lost {
                                 // Taken, but the answer never arrives.
                                 break;
                             }
