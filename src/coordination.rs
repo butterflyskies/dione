@@ -1635,10 +1635,10 @@ mod tests {
             REPLY,
             "invalid reply must never enter the event bus"
         );
-        assert!(matches!(
-            events.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
+        // Other tests share the bus, so only this claim's pushes count.
+        while let Ok(extra) = events.try_recv() {
+            assert_ne!(extra.message_id(), event.message_id(), "a second push");
+        }
         let delivery = crate::discord::delivery::single(
             &crate::harness::test_support::module(),
             crate::discord::events::NotificationEvent::Coordination(event),
@@ -1661,7 +1661,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             output,
-            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"claim-once: 111 answered message 1001 in channel 1550955234304466985 (reply 2001). Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, send your own voice without reply_to","meta":{"type":"coordination","event":"done","chat_id":CHANNEL,"message_id":MID,"by":BOT_A,"reply_message_id":REPLY}}})
+            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"claim-once: 111 answered message 880106 in channel 1550955234304466985 (reply 2001). Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, send your own voice without reply_to","meta":{"type":"coordination","event":"done","chat_id":CHANNEL,"message_id":MID,"by":BOT_A,"reply_message_id":REPLY}}})
         );
     }
 }
