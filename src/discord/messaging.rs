@@ -1421,9 +1421,37 @@ async fn deliver_reply(
     Ok(sent_ids)
 }
 
+/// The send behind `no_rly` and `rephrase`. A held reply claims its target
+/// here, when it is about to go out, not when it was held (#637). A refusal is
+/// a failed send, so the handle stays live.
 impl DeliverReply for MessagingCtx {
     async fn deliver(&self, request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
-        deliver_reply(self, request).await
+        let channel_id = request.channel_id;
+        // A reply that has posted a part is already this seat's answer, and
+        // was reported done when that part posted.
+        let claimed = match request.reply_to_message_id {
+            Some(ref_id) if request.first_posted.is_none() => {
+                coordinate_reply(self, channel_id, ref_id)
+                    .await
+                    .map_err(|error| DeliverError::total(DeliveryCause::Claim(error.to_string())))?
+                    .then_some(ref_id)
+            }
+            _ => None,
+        };
+        let result = deliver_reply(self, request).await;
+        if let Some(ref_id) = claimed {
+            let report = match &result {
+                Ok(sent_ids) => sent_ids
+                    .first()
+                    .map_or(ClaimReport::Release, |first| ClaimReport::Done(*first)),
+                Err(DeliverError::Partial(failure)) => ClaimReport::Done(failure.sent.first()),
+                // Also when the first part may have posted: two answers are
+                // better than none (#1076).
+                Err(DeliverError::Total(_)) => ClaimReport::Release,
+            };
+            report_claim(self, channel_id, ref_id, report).await;
+        }
+        result
     }
 }
 
@@ -3037,6 +3065,14 @@ pub(crate) mod tests {
                     ("200 OK", json!([message]).to_string())
                 } else if request_line.starts_with("PUT ") && path.contains("/reactions/") {
                     ("204 No Content", String::new())
+                } else if request_line.starts_with("POST ")
+                    && path.ends_with("/messages")
+                    && body.contains("answer-lost")
+                {
+                    (
+                        "503 Service Unavailable",
+                        json!({ "message": "Service Unavailable", "code": 0 }).to_string(),
+                    )
                 } else if request_line.starts_with("POST ")
                     && path.ends_with("/messages")
                     && body.contains("force-delivery-failure")
@@ -5535,7 +5571,12 @@ pub(crate) mod tests {
     /// A `LoadedConfig` with channel 42 opted into a `claim-once` block at
     /// `addr`, identifying as `bot_id`.
     fn coordinated_config(addr: &str, bot_id: u64) -> LoadedConfig {
-        let mut raw = Config::default();
+        LoadedConfig::from_raw(coordinated(Config::default(), addr, bot_id))
+    }
+
+    /// `raw` with channel 42 set up as in [`coordinated_config`].
+    fn coordinated(mut raw: Config, addr: &str, bot_id: u64) -> Config {
+        raw.channels.clear();
         raw.pre_send.author_id = Some(UserId::new(bot_id));
         raw.coordination.insert(
             "claim-once".to_owned(),
@@ -5553,7 +5594,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         raw.phantom_canary.alert_channel_id = "99".into();
-        LoadedConfig::from_raw(raw)
+        raw
     }
 
     /// A thread under an opted-in channel resolves to its parent's policy (as
@@ -5688,6 +5729,95 @@ pub(crate) mod tests {
             "a refused reply must leave the message free for the other seat"
         );
         server.abort();
+    }
+
+    /// A held reply claims its target when it goes out, so it can't answer a
+    /// message another seat has answered since. It stays held (#637).
+    #[tokio::test]
+    async fn a_held_reply_does_not_answer_over_another_seats_claim() {
+        let (addr, log) = fake_claim_server().await;
+        let raw = coordinated(auto_test_config(), &addr, 111);
+        let (ctx_a, requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let ctx_b = messaging_ctx_with_http(coordinated_config(&addr, 222), ctx_a.http.clone());
+        let (channel, target) = (ChannelId::new(42), MessageId::new(9001));
+
+        let handle = held_reply(&ctx_a, target, "straightforward answer").await;
+        assert!(log.lock().unwrap().claimed.is_empty());
+        assert!(coordinate_reply(&ctx_b, channel, target).await.unwrap());
+
+        for attempt in 1..=2 {
+            let refused = release_held(&ctx_a, &handle).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(RejectedHandle::SendFailed {
+                        error: DeliveryCause::Claim(_),
+                        ..
+                    })
+                ),
+                "attempt {attempt}: {refused:?}"
+            );
+        }
+        assert!(posted_contents(&requests).is_empty());
+        server.abort();
+    }
+
+    /// A released held reply is this seat's answer, and is reported done.
+    #[tokio::test]
+    async fn a_released_held_reply_claims_and_reports_done() {
+        let (addr, log) = fake_claim_server().await;
+        let raw = coordinated(auto_test_config(), &addr, 111);
+        let (ctx_a, _requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let ctx_b = messaging_ctx_with_http(coordinated_config(&addr, 222), ctx_a.http.clone());
+        let (channel, target) = (ChannelId::new(42), MessageId::new(9001));
+
+        let handle = held_reply(&ctx_a, target, "straightforward answer").await;
+        release_held(&ctx_a, &handle).await.unwrap();
+
+        assert!(eventually(&log, |log| log.done.iter().any(|mid| mid == "9001")).await);
+        assert!(coordinate_reply(&ctx_b, channel, target).await.is_err());
+        server.abort();
+    }
+
+    /// A held reply whose first part fails frees the message, also when that
+    /// part may have posted (#1076).
+    #[tokio::test]
+    async fn a_failed_held_reply_releases_the_claim() {
+        for marker in ["force-delivery-failure", "answer-lost"] {
+            let (addr, log) = fake_claim_server().await;
+            let raw = coordinated(auto_test_config(), &addr, 111);
+            let (ctx_a, _requests, server, _dir) = auto_test_ctx_with(raw).await;
+            let ctx_b = messaging_ctx_with_http(coordinated_config(&addr, 222), ctx_a.http.clone());
+            let (channel, target) = (ChannelId::new(42), MessageId::new(9001));
+
+            let content = format!("straightforward {marker}");
+            let handle = held_reply(&ctx_a, target, &content).await;
+            assert!(release_held(&ctx_a, &handle).await.is_err());
+
+            assert!(eventually(&log, |log| log.released.iter().any(|mid| mid == "9001")).await);
+            assert!(
+                coordinate_reply(&ctx_b, channel, target).await.unwrap(),
+                "{marker}"
+            );
+            server.abort();
+        }
+    }
+
+    /// Replies to `target` with text the judge holds, and returns the handle.
+    async fn held_reply(ctx: &MessagingCtx, target: MessageId, content: &str) -> HoldHandle {
+        let report = reply(
+            ctx,
+            ChannelId::new(42),
+            content,
+            Some(target),
+            ReplyPing::Allow,
+        )
+        .await
+        .expect("reply is held");
+        match report.outcome {
+            ReplyOutcome::Held(ticket) => ticket.handle,
+            other => panic!("expected a hold, got {other:?}"),
+        }
     }
 
     /// A claimed reply whose delivery fails releases the claim so the next seat

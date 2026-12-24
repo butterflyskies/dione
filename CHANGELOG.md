@@ -163,6 +163,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `my-seat` (#332). The message lost all of that provider's bells and showed
   `partial_error` or `error`. A memory from any other scope still rejects the
   answer.
+- claim-once: a held reply released with `no_rly` or sent with `rephrase` now
+  claims the message it answers, so two seats no longer both answer it (#637).
+  If another seat has the claim, nothing is sent and the handle stays live.
 - Dione remembers its Discord DM channels across a restart, in
   `dm-channels.json` in the state directory. Before, replying to or reading a
   known DM by its channel id was refused until the person wrote again or
