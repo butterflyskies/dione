@@ -290,21 +290,28 @@ struct ProviderSlot {
 ///
 /// Format: `"3s scope-b/person-example@personal d=0.12 id=a rid=r_test;1l shared/foo@cc d=-1.00 id=b rid=r_test2"`
 /// — `{loudness}{timbre} {scope}/{name}@{provider_alias} d={distance} id={memory_id} rid={recall_id}`.
+/// The distance has at most three decimals. Each provider's `rid` is printed on
+/// its first hit only; a later hit without one has the `rid` of that alias.
 pub fn render_bells(bells: &[Bell]) -> String {
+    let mut printed = std::collections::HashSet::new();
     bells
         .iter()
         .map(|bell| {
-            format!(
-                "{}{} {}/{}@{} d={} id={} rid={}",
+            let mut hit = format!(
+                "{}{} {}/{}@{} d={} id={}",
                 bell.loudness,
                 bell.timbre.code(),
                 bell.scope,
                 bell.memory_name,
                 bell.provider_alias,
-                bell.distance,
+                (bell.distance * 1000.0).round() / 1000.0,
                 bell.memory_id,
-                bell.recall_id,
-            )
+            );
+            if printed.insert((&bell.provider_alias, &bell.recall_id)) {
+                hit.push_str(" rid=");
+                hit.push_str(&bell.recall_id);
+            }
+            hit
         })
         .collect::<Vec<_>>()
         .join(";")
@@ -1101,6 +1108,31 @@ mod tests {
             cfg.bell_rings.providers[0].alias(),
             "personal",
             "alias whitespace should be trimmed"
+        );
+    }
+
+    #[test]
+    fn render_bells_prints_each_provider_rid_once_and_rounds_distance() {
+        let hit = |alias: &str, id: &str, distance: f64| Bell {
+            provider_url: "http://localhost/mcp".to_owned(),
+            provider_alias: alias.to_owned(),
+            scope: "s".to_owned(),
+            recall_id: format!("r_{alias}"),
+            memory_id: id.to_owned(),
+            memory_name: "m".to_owned(),
+            timbre: BellTimbre::Semantic,
+            distance,
+            loudness: 1,
+            provider_rank: 0,
+        };
+        let bells = [
+            hit("one", "a", 0.123_456_789),
+            hit("two", "b", 0.5),
+            hit("one", "c", 0.25),
+        ];
+        assert_eq!(
+            render_bells(&bells),
+            "1s s/m@one d=0.123 id=a rid=r_one;1s s/m@two d=0.5 id=b rid=r_two;1s s/m@one d=0.25 id=c"
         );
     }
 
