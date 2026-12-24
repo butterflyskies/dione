@@ -12,6 +12,10 @@
 //! projection updated. If the receipt write fails, the operation fails and
 //! no state changes.
 //!
+//! A crash during an append can leave a torn last line. No caller was told
+//! that operation succeeded, so replay ignores the line and the next append
+//! removes it. Corruption anywhere else in the log fails the load.
+//!
 //! The read-only `is_guild_muted()` path is pure: it checks the projection
 //! and returns `false` for expired entries without emitting receipts.
 //! Explicit `reconcile_expiries()` runs under the writer lock to emit
@@ -30,7 +34,12 @@ use arc_swap::ArcSwap;
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, io::Write as _, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io::{Read as _, Write as _},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::Notify;
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -146,6 +155,21 @@ fn apply_receipt(state: &mut MuteState, receipt: &MuteReceipt) {
     }
 }
 
+/// Where the log's torn last line starts, if an interrupted append left one.
+///
+/// The GAIE events file uses the same rule: only a last line that lacks its
+/// newline and is not valid JSON is torn. A complete receipt that lacks only
+/// its newline still counts.
+fn torn_tail_start(log: &[u8]) -> Option<usize> {
+    let start = log
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let tail = &log[start..];
+    let torn = !tail.is_empty() && serde_json::from_slice::<serde_json::Value>(tail).is_err();
+    torn.then_some(start)
+}
+
 /// Replay every receipt line in the log to rebuild the projection.
 fn replay_receipt_log(
     contents: &str,
@@ -230,14 +254,26 @@ impl MuteStore {
     async fn replay_log(
         receipt_path: &camino::Utf8Path,
     ) -> Result<MuteState, Box<dyn std::error::Error + Send + Sync>> {
-        let log_contents = match tokio::fs::read_to_string(receipt_path).await {
-            Ok(c) => c,
+        let mut log = match tokio::fs::read(receipt_path).await {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!("no receipt log found, starting with empty mute state");
                 return Ok(MuteState::default());
             }
             Err(e) => return Err(e.into()),
         };
+
+        if let Some(start) = torn_tail_start(&log) {
+            tracing::warn!(
+                path = %receipt_path,
+                offset = start,
+                bytes = log.len() - start,
+                "ignoring a torn last line in the guild mute receipt log"
+            );
+            log.truncate(start);
+        }
+        let log_contents = std::str::from_utf8(&log)
+            .map_err(|e| format!("receipt log is not valid UTF-8: {e}"))?;
 
         if log_contents.trim().is_empty() {
             tracing::debug!("receipt log is empty, starting with empty mute state");
@@ -249,7 +285,7 @@ impl MuteStore {
             .filter(|l| !l.trim().is_empty())
             .count();
         tracing::info!(lines = line_count, "replaying receipt log");
-        replay_receipt_log(&log_contents)
+        replay_receipt_log(log_contents)
     }
 
     fn new(state: MuteState, receipt_path: Utf8PathBuf, clock: Arc<dyn Clock>) -> Self {
@@ -640,21 +676,31 @@ impl MuteCore {
 
     /// Append a receipt to the JSONL receipt log.
     ///
+    /// An unterminated last line is dealt with first, so the new receipt never
+    /// joins onto it: a torn one is cut off, a complete one gets its newline.
+    ///
     /// Flushes and fsyncs (`sync_data`) before returning so the receipt is
     /// durable on disk before the in-memory projection is updated.
     fn append_receipt(
         &self,
         receipt: &MuteReceipt,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let line = serde_json::to_string(receipt)?;
-        let mut with_newline = line;
-        with_newline.push('\n');
+        let mut line = serde_json::to_string(receipt)?;
+        line.push('\n');
 
         let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&self.receipt_path)?;
-        file.write_all(with_newline.as_bytes())?;
+        let mut log = Vec::new();
+        file.read_to_end(&mut log)?;
+        if let Some(start) = torn_tail_start(&log) {
+            file.set_len(start as u64)?;
+        } else if !log.is_empty() && !log.ends_with(b"\n") {
+            line.insert(0, '\n');
+        }
+        file.write_all(line.as_bytes())?;
         file.flush()?;
         file.sync_data()?;
 
@@ -1076,6 +1122,88 @@ mod tests {
         let listed = store.list_muted();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].cutoff_event_id, "cutoff-42");
+    }
+
+    /// One log line, without its newline, that mutes the guild for an hour.
+    fn mute_line(guild_id: u64) -> Vec<u8> {
+        let now = Utc::now();
+        serde_json::to_vec(&MuteReceipt {
+            timestamp: now,
+            guild_id,
+            operation: MuteOperation::Mute,
+            actor: "admin".into(),
+            reason: Some("café".into()),
+            muted_until: Some(now + chrono::Duration::minutes(60)),
+            cutoff_event_id: None,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn load_ignores_a_torn_last_line_and_later_receipts_survive() {
+        let torn = mute_line(2);
+        let inside_a_char = torn.iter().position(|byte| *byte == 0xc3).unwrap() + 1;
+        assert!(std::str::from_utf8(&torn[..inside_a_char]).is_err());
+
+        for cut in [1, torn.len() / 2, inside_a_char, torn.len() - 1] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = camino::Utf8Path::from_path(dir.path()).unwrap();
+            let log = [&mute_line(1)[..], b"\n", &torn[..cut]].concat();
+            std::fs::write(path.join("guild_mute_receipts.jsonl"), log).unwrap();
+
+            let store = MuteStore::load(path).await.expect("load should succeed");
+            assert!(store.is_guild_muted(1), "cut at {cut}");
+            assert!(!store.is_guild_muted(2), "cut at {cut}");
+            store.mute_guild(3, 60, "admin".into(), None).await.unwrap();
+
+            let reloaded = MuteStore::load(path).await.expect("reload should succeed");
+            assert!(reloaded.is_guild_muted(1), "cut at {cut}");
+            assert!(!reloaded.is_guild_muted(2), "cut at {cut}");
+            assert!(reloaded.is_guild_muted(3), "cut at {cut}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_complete_last_receipt_without_its_newline_is_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path()).unwrap();
+        std::fs::write(path.join("guild_mute_receipts.jsonl"), mute_line(1)).unwrap();
+
+        let store = MuteStore::load(path).await.expect("load should succeed");
+        assert!(store.is_guild_muted(1));
+        store.mute_guild(2, 60, "admin".into(), None).await.unwrap();
+
+        let reloaded = MuteStore::load(path).await.expect("reload should succeed");
+        assert!(reloaded.is_guild_muted(1));
+        assert!(reloaded.is_guild_muted(2));
+    }
+
+    #[tokio::test]
+    async fn load_fails_on_corruption_that_is_not_a_torn_last_line() {
+        let good = mute_line(1);
+        let half = &good[..good.len() / 2];
+        let logs = [
+            ("earlier line", [half, b"\n", &good[..], b"\n"].concat()),
+            (
+                "earlier line before a torn one",
+                [half, b"\n", half].concat(),
+            ),
+            (
+                "terminated last line",
+                [&good[..], b"\n", half, b"\n"].concat(),
+            ),
+            (
+                "earlier non-UTF-8",
+                [&b"\xff\n"[..], &good[..], b"\n"].concat(),
+            ),
+            ("complete JSON, not a receipt", b"{\"guild_id\":1}".to_vec()),
+        ];
+        for (case, log) in logs {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = camino::Utf8Path::from_path(dir.path()).unwrap();
+            std::fs::write(path.join("guild_mute_receipts.jsonl"), log).unwrap();
+            assert!(MuteStore::load(path).await.is_err(), "{case}");
+        }
     }
 
     #[tokio::test]
