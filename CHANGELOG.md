@@ -157,7 +157,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   "reconcile before resending", as `dione-send` does, so the sender checks the
   channel before sending again. `send_dm`, `no_rly` and `rephrase` report it
   too. The claim-once claim is still released. `dione-send` now treats HTTP 408
-  as ambiguous instead of as a plain refusal (#1076).
+  as ambiguous instead of as a plain refusal. A long reply whose later part
+  may have posted says so too, and a held one can't be released again, so
+  that part is not sent twice (#1076).
 - A saved inbox that holds an event from a plugin Dione doesn't have now loads
   (#1080). One such entry used to make the whole file unreadable, Teams and
   Slack messages included. Dione delivers the event with generic wording and
