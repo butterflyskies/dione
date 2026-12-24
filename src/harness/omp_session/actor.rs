@@ -227,6 +227,8 @@ impl OmpSession {
         output: ProtocolOutput,
         process_shutdown: CancellationToken,
     ) -> RunningOmpSession {
+        // Weak, so the forwarder doesn't keep the actor it is fed by running.
+        let commands = self.sender.downgrade();
         let stop = CancellationToken::new();
         let (published, binding) = watch::channel(None);
         let (frames, received_frames) = mpsc::channel(FRAME_CAPACITY);
@@ -251,7 +253,7 @@ impl OmpSession {
         let forwarder = tokio::spawn(supervise(
             stop.clone(),
             process_shutdown,
-            forward(output, binding, received_frames, stop.clone()),
+            forward(output, commands, binding, received_frames, stop.clone()),
         ));
         RunningOmpSession {
             stop,
@@ -668,6 +670,7 @@ fn notification(frame: Frame) -> Value {
 }
 async fn forward(
     output: ProtocolOutput,
+    commands: mpsc::WeakSender<Command>,
     mut binding: watch::Receiver<Option<OmpBinding>>,
     mut frames: mpsc::Receiver<Frame>,
     stop: CancellationToken,
@@ -682,12 +685,37 @@ async fn forward(
         if binding.borrow_and_update().as_ref() != Some(&frame.binding) {
             continue;
         }
+        // The extension acknowledges a core platform's event once its receipt
+        // is saved, and never a plugin's, so the write settles that one.
+        let settle =
+            matches!(frame.event.payload.key(), ProviderEventKey::Plugin { .. }).then(|| {
+                (
+                    frame.binding.binding_id.clone(),
+                    frame.event.delivery_token.clone(),
+                )
+            });
         let value = notification(frame);
         tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             changed = binding.changed() => { if changed.is_err() { return Ok(()); } },
-            result = output.write(&value) => result.map_err(OmpSessionErrorKind::Output)?,
+            result = output.write(&value) => {
+                result.map_err(OmpSessionErrorKind::Output)?;
+                if let Some((generation, token)) = settle
+                    && let Some(actor) = commands.upgrade()
+                {
+                    match request(&actor, |reply| Command::Ack(generation, token, reply)).await {
+                        Ok(true) => {}
+                        Ok(false) => tracing::warn!(
+                            "a written plugin event stays in the OMP inbox: its acknowledgement was refused"
+                        ),
+                        Err(error) => tracing::warn!(
+                            error = %error,
+                            "a written plugin event stays in the OMP inbox"
+                        ),
+                    }
+                }
+            }
         }
     }
 }

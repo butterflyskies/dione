@@ -255,6 +255,67 @@ async fn dual_legacy_replay_keys_acknowledge_both_families_across_restart() {
     drop(resident);
 }
 
+/// One entry from a plugin this build doesn't have used to make the whole
+/// file unreadable. Each entry loads, reaches the thread in turn, and leaves.
+#[tokio::test]
+async fn plugin_entries_load_beside_platform_entries_and_leave_the_queue() {
+    let directory = TempDir::new().unwrap();
+    let keys = [
+        json!({ "provider": "periapsis", "id": {
+            "body": "test-body", "conversation": "00000000-0000-4000-8000-000000000001",
+            "turn": 3, "kind": "heard"
+        }}),
+        json!({ "provider": "not_installed", "id": { "number": 1 } }),
+        json!({ "provider": "slack", "id": {
+            "team_id": "T1", "channel_id": "C1", "message_ts": "1700000000.000100",
+            "revision": { "kind": "posted" }
+        }}),
+    ];
+    let mut value = fixture();
+    value["consumers"][0]["kind"] = json!("live");
+    value["consumers"][0]["label"] = json!("dione-live-app-server");
+    value["live_thread_id"] = json!("thread-a");
+    value["next_id"] = json!(keys.len());
+    value["entries"] = keys
+        .iter()
+        .enumerate()
+        .map(|(id, key)| {
+            json!({
+                "id": id, "payload": { "order": id }, "provider_event_key": key,
+                "consumer_id": "codex-consumer-0", "live_thread_id": "thread-a"
+            })
+        })
+        .collect();
+    let (root, _) = write(&directory, &value);
+    let queue = CodexEventQueue::open(&root, scope()).await.unwrap();
+    let resident = queue.register_live_consumer().await.unwrap();
+    let thread = CodexThreadId::parse("thread-a").unwrap();
+    for order in 0..keys.len() {
+        let event = resident
+            .next_event(&thread, Duration::ZERO, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.event, json!({ "order": order }));
+        resident.acknowledge(&event.delivery_token).await.unwrap();
+    }
+    drop(resident);
+    drop(queue);
+
+    // The receipts hold plugin keys, and the file that holds them reloads.
+    let queue = CodexEventQueue::open(&root, scope()).await.unwrap();
+    assert_eq!(queue.status().await.queued, 0);
+    let _resident = queue.register_live_consumer().await.unwrap();
+    let key: ProviderEventKey = serde_json::from_value(keys[1].clone()).unwrap();
+    assert!(matches!(
+        queue
+            .enqueue_live(json!({"literal":"replayed"}), key)
+            .await
+            .unwrap(),
+        crate::delivery::Admission::Duplicate
+    ));
+}
+
 #[test]
 fn literal_teams_snapshot_retains_wire_fields_and_payload_extensions() {
     let bytes = include_bytes!("../../tests/fixtures/teams/codex-inbox-scoped-identities.json");
