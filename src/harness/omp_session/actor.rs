@@ -16,9 +16,9 @@ use crate::{
         BindingController, DeliveryToken, DurableQueue, LeasedEvent, QueueErrorKind, ResidentHandle,
     },
     harness::{
-        ProtocolOutput,
+        LiveDelivery, ProtocolOutput,
         inbox_codec::{RESIDENT_LEASE, resident_options},
-        supervise,
+        supervise_delivery,
     },
 };
 use camino::Utf8Path;
@@ -191,6 +191,7 @@ pub(crate) struct OmpSession {
     queue: Inbox,
     sender: mpsc::Sender<Command>,
     receiver: mpsc::Receiver<Command>,
+    live: LiveDelivery,
 }
 pub(crate) struct RunningOmpSession {
     stop: CancellationToken,
@@ -210,7 +211,11 @@ impl OmpSession {
             queue,
             sender,
             receiver,
+            live: LiveDelivery::default(),
         })
+    }
+    pub(crate) fn live_delivery(&self) -> LiveDelivery {
+        self.live.clone()
     }
     pub(crate) fn admission(&self) -> OmpAdmission {
         OmpAdmission {
@@ -242,17 +247,20 @@ impl OmpSession {
             published,
             receiver: self.receiver,
             frames,
+            live: self.live.clone(),
             #[cfg(test)]
             admission_pause: None,
         };
-        let actor = tokio::spawn(supervise(
+        let actor = tokio::spawn(supervise_delivery(
             stop.clone(),
             process_shutdown.clone(),
+            self.live.clone(),
             owner.run(stop.clone(), process_shutdown.clone()),
         ));
-        let forwarder = tokio::spawn(supervise(
+        let forwarder = tokio::spawn(supervise_delivery(
             stop.clone(),
             process_shutdown,
+            self.live,
             forward(output, commands, binding, received_frames, stop.clone()),
         ));
         RunningOmpSession {
@@ -305,6 +313,7 @@ struct Owner {
     published: watch::Sender<Option<OmpBinding>>,
     receiver: mpsc::Receiver<Command>,
     frames: mpsc::Sender<Frame>,
+    live: LiveDelivery,
     #[cfg(test)]
     admission_pause: Option<Pause>,
 }
@@ -602,6 +611,7 @@ impl Owner {
             return Ok(());
         };
         self.renew().await?;
+        self.live.running();
         let resident = self
             .resident
             .as_ref()
@@ -632,6 +642,7 @@ impl Owner {
                 _ = pump.tick() => {
                     if let Err(error) = self.poll().await {
                         self.revoke_if_uncertain(&error);
+                        self.live.failed(&error);
                         tracing::warn!(error = %error, "OMP inbox delivery remains pending");
                     }
                     pump.reset();

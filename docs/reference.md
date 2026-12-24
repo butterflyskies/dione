@@ -216,6 +216,15 @@ for future events but does not claim an old backlog; use the handoff and claim
 tools when replay is intentional. `event_queue_status` inspects the queue
 without leasing.
 
+If live delivery fails, Dione and its MCP tools stay up and it keeps trying.
+`live_delivery` in `event_queue_status`, and in `get_version` in every mode with
+a saved inbox, gives the `state` (`starting`, `running`, `retrying` or
+`stopped`), and for the last two the `reason` and `since`. While it is down,
+every tool result also carries a second text item saying so. Another live
+consumer that is still primary counts as a failure: delivery starts by itself
+once that registration ends. `stopped` means the worker crashed, and only a
+restart brings it back.
+
 Attention-managed ambient deliveries wait for an idle turn and never steer or
 abort an active one. See the [attention guide](attention.md).
 

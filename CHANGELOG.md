@@ -433,13 +433,25 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   also one from before a restart, one more than 7 days old, or one that didn't
   mention the bot where that is required. The reply itself still arrives, with
   the ID of the message it answers (#1133).
-- Dione exits non-zero when an internal failure stopped it: a failed owned
-  worker or notification loop, the last live platform ingress, a resident
+- Dione exits non-zero when an internal failure stopped it: a dead MCP output, a
+  failed notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin
   ending stops the process (Codex with resident control detaches instead and
   keeps running). A service unit with `Restart=on-failure` now restarts it.
   SIGINT, SIGTERM and the MCP client closing stdin still exit 0. Before, every
   stop exited 0 and the failure showed only in the log (#1023).
+- A failure in live delivery no longer stops Dione (#657). Its MCP tools stay up,
+  and it tries again after 1 to 30 seconds: when another consumer still holds
+  the Codex inbox, when the Codex or Claude inbox can't be saved, and when the
+  Codex thread can't be saved at startup. Before, the first two ended the
+  process, and the last refused to start. Oh My Pi already retried, but only the
+  log said so. While delivery is down, `event_queue_status` and
+  `get_version` give the reason and the time in a new `live_delivery` field,
+  every tool result says it, and Claude also gets a channel message when
+  delivery goes down and when it works again. A crashed delivery worker is
+  reported the same way, but needs a restart. An inbox that can't be opened, and
+  settings that aren't valid, still stop the start. Watch `live_delivery` if you
+  relied on the process ending: a service manager no longer sees these failures.
 - A panic in an MCP tool becomes that call's error, and the next call works.
   Before, it ended the stdio loop: Dione stayed up and messages still arrived,
   but the seat had no tools until a restart. The error says the call may have

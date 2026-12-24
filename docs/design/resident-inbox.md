@@ -585,10 +585,13 @@ them.
 
 ## What #797 built differently
 
-- **Every pump storage failure is fatal.** The plan names a failed
-  acknowledgement. The pump also stops the process when renewing the
-  resident or taking a lease fails. One rule keeps the order guarantee
-  simple, and the next process replays whatever is left.
+- **A pump storage failure is retried in place (#657).** The plan stopped the
+  process on a failed acknowledgement. The pump now treats a failed renewal,
+  lease or acknowledgement alike: it reports live delivery as down, waits 1 to
+  30 seconds, and calls `rebind_resident` before the next lease. That clears
+  its leases, so the same event comes first again, as it would in a new
+  process. An event whose acknowledgement failed is written twice. Only a dead
+  MCP output still stops the process.
 - **Admission does not renew the resident.** `rebind_resident` at open
   registers it for 24 hours, and the pump renews it before each lease.
   Events that arrive before `notifications/initialized` wait in the store.

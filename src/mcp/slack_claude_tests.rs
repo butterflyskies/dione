@@ -115,3 +115,45 @@ async fn slack_dm_reaches_claude_after_initialized_and_a_retry_writes_nothing() 
     running.shutdown().await.unwrap();
     assert!(!process_shutdown.is_cancelled());
 }
+
+#[tokio::test]
+async fn tool_results_say_when_live_delivery_is_down() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let path = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let inbox = ClaudeInbox::open(&path).await.unwrap();
+    let live = inbox.live_delivery();
+    let (writer, _reader) = tokio::io::duplex(1024);
+    let harness = HarnessConnection::claude_with_inbox_and_output(
+        Some(inbox.link()),
+        ProtocolOutput::new(writer),
+    )
+    .with_live_delivery(live.clone());
+    let (_server_dir, assembled) = server(harness).await;
+    let version = async || {
+        let response = handle_request(
+            &assembled,
+            json!({"id": 1, "method": "tools/call", "params": {"name": "get_version", "arguments": {}}}),
+        )
+        .await
+        .unwrap();
+        let content = response["result"]["content"].as_array().unwrap().clone();
+        let result: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        (result["live_delivery"].clone(), content)
+    };
+
+    live.running();
+    let (status, content) = version().await;
+    assert_eq!(status, json!({ "state": "running" }));
+    assert_eq!(content.len(), 1);
+
+    live.failed(&std::io::Error::other("disk full"));
+    let (status, content) = version().await;
+    assert_eq!(status["state"], "retrying");
+    assert_eq!(status["reason"], "disk full");
+    assert_eq!(content.len(), 2);
+    let notice = content[1]["text"].as_str().unwrap();
+    assert!(notice.contains("live delivery is down"), "{notice}");
+
+    live.running();
+    assert_eq!(version().await.1.len(), 1);
+}

@@ -9,6 +9,7 @@ use crate::{
         AttentionDeliveryGuard, AttentionDeliveryReceipt, AttentionGuardFailure,
     },
     durable::{EndpointId, QueueError, QueueErrorKind},
+    harness::LiveDelivery,
 };
 use camino::Utf8PathBuf;
 use futures_util::{SinkExt, StreamExt};
@@ -49,9 +50,15 @@ pub struct CodexDeliveryConfig {
     pub published: tokio::sync::watch::Receiver<Arc<crate::config::LoadedConfig>>,
     /// Optional authority guard for managed attention deliveries.
     pub attention_guard: Option<Arc<dyn AttentionDeliveryGuard>>,
+    /// Where the worker records whether delivery works.
+    live: LiveDelivery,
 }
 
 impl CodexDeliveryConfig {
+    /// Records whether delivery works in `live`.
+    pub(crate) fn report_to(&mut self, live: LiveDelivery) {
+        self.live = live;
+    }
     /// Resolves an explicit socket path, environment override, or home-directory default.
     ///
     /// # Errors
@@ -75,6 +82,7 @@ impl CodexDeliveryConfig {
             request_timeout: REQUEST_TIMEOUT,
             published,
             attention_guard: None,
+            live: LiveDelivery::default(),
         })
     }
 }
@@ -633,8 +641,12 @@ async fn run_delivery_worker_with_lease(
     let mut registration = Backoff::default();
     let consumer_id = loop {
         match queue.register_live_consumer().await {
-            Ok(consumer_id) => break consumer_id,
+            Ok(consumer_id) => {
+                config.live.running();
+                break consumer_id;
+            }
             Err(error) if storage_uncertain(&error) => {
+                config.live.failed(&error);
                 tracing::warn!(%error, "Codex live consumer registration awaits inbox directory sync");
                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, registration.current())
                     .await
@@ -704,6 +716,8 @@ async fn run_resident_delivery_worker_with_lease(
     event_lease: Duration,
 ) -> Result<(), CodexDeliveryError> {
     let mut session = BindingSession::default();
+    let mut inbox_unconfirmed = false;
+    let mut last_binding: Option<EndpointId> = None;
 
     loop {
         let binding = {
@@ -713,6 +727,11 @@ async fn run_resident_delivery_worker_with_lease(
             }
             binding.clone()
         };
+        // An unreachable app server was the former thread's problem.
+        if binding != last_binding && !inbox_unconfirmed {
+            config.live.running();
+        }
+        last_binding.clone_from(&binding);
         let Some(endpoint) = binding else {
             tokio::select! {
                 biased;
@@ -739,8 +758,17 @@ async fn run_resident_delivery_worker_with_lease(
             event = resident.next_event(&thread_id, EVENT_WAIT, event_lease) => event,
         };
         let event = match event {
-            Ok(event) => event,
+            Ok(event) => {
+                // Only the inbox failure is over. An unreachable app server
+                // stays reported until an event gets through.
+                if std::mem::take(&mut inbox_unconfirmed) {
+                    config.live.running();
+                }
+                event
+            }
             Err(error) if storage_uncertain(&error) => {
+                inbox_unconfirmed = true;
+                config.live.failed(&error);
                 tracing::error!(error = %error, "Codex inbox durability is unconfirmed; retrying before delivery");
                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, session.retry.current())
                     .await
@@ -799,6 +827,7 @@ async fn run_resident_delivery_worker_with_lease(
                         continue;
                     }
                     Err(error) => {
+                        config.live.failed(&error);
                         tracing::warn!(event_id = %event.event_id, error = %error, "failed to connect Codex live delivery");
                         match wait_to_retry_or_rebind(
                             &cancel,
@@ -843,6 +872,14 @@ async fn run_resident_delivery_worker_with_lease(
             // Once transport has produced a receipt, complete its durable write
             // before observing cancellation, rebinding, retrying, or acknowledging.
             persist_attention_receipt(receipt, &event).await;
+            match &delivery {
+                Ok(_) => {
+                    config.live.running();
+                }
+                Err(error) => {
+                    config.live.failed(error);
+                }
+            }
             match delivery {
                 Ok(DeliveryOutcome::Dispatched) => {
                     // A successful request is only an app-server acceptance,
@@ -850,7 +887,7 @@ async fn run_resident_delivery_worker_with_lease(
                     if preamble.is_some() {
                         session.preamble_sent = true;
                     }
-                    acknowledge_with_retry(&resident, &event, &cancel).await?;
+                    acknowledge_with_retry(&resident, &event, &config.live, &cancel).await?;
                     session.retry.reset();
                     if event.attention.is_some() {
                         session.attention_retry.reset();
@@ -867,11 +904,14 @@ async fn run_resident_delivery_worker_with_lease(
                     };
                     let delay = session.attention_retry.current();
                     let (resident, token) = (&resident, &event.delivery_token);
-                    let Some((deferral, uncertain)) =
-                        settle_with_retry("attention deferral", &event, &cancel, move || {
-                            resident.defer_attention(token, delay)
-                        })
-                        .await
+                    let Some((deferral, uncertain)) = settle_with_retry(
+                        "attention deferral",
+                        &event,
+                        &config.live,
+                        &cancel,
+                        move || resident.defer_attention(token, delay),
+                    )
+                    .await
                     else {
                         return Ok(());
                     };
@@ -913,11 +953,16 @@ async fn run_resident_delivery_worker_with_lease(
                         .into());
                     };
                     let (queue, record) = (&queue, &attention.record_id);
-                    let Some((invalidation, uncertain)) =
-                        settle_with_retry("attention invalidation", &event, &cancel, move || {
+                    let Some((invalidation, uncertain)) = settle_with_retry(
+                        "attention invalidation",
+                        &event,
+                        &config.live,
+                        &cancel,
+                        move || {
                             queue.invalidate_attention(super::AttentionInvalidation::Record(record))
-                        })
-                        .await
+                        },
+                    )
+                    .await
                     else {
                         return Ok(());
                     };
@@ -969,11 +1014,12 @@ async fn run_resident_delivery_worker_with_lease(
 async fn acknowledge_with_retry(
     resident: &CodexResidentHandle,
     event: &LeasedEvent,
+    live: &LiveDelivery,
     cancel: &CancellationToken,
 ) -> Result<(), CodexDeliveryError> {
     let token = &event.delivery_token;
     let Some((acknowledgement, _)) =
-        settle_with_retry("acknowledgement", event, cancel, move || {
+        settle_with_retry("acknowledgement", event, live, cancel, move || {
             resident.acknowledge(token)
         })
         .await
@@ -1003,6 +1049,7 @@ async fn acknowledge_with_retry(
 async fn settle_with_retry<T, F>(
     operation: &'static str,
     event: &LeasedEvent,
+    live: &LiveDelivery,
     cancel: &CancellationToken,
     mut settle: impl FnMut() -> F,
 ) -> Option<(Result<T, CodexQueueError>, bool)>
@@ -1016,6 +1063,7 @@ where
         match &result {
             Err(error) if storage_io(error) || storage_uncertain(error) => {
                 uncertain |= storage_uncertain(error);
+                live.failed(error);
                 tracing::warn!(event_id = %event.event_id, operation, %error, "retrying Codex inbox settlement after persistence failure");
                 wait_to_retry(cancel, backoff.current()).await;
                 if cancel.is_cancelled() {
@@ -1023,7 +1071,11 @@ where
                 }
                 backoff.next();
             }
-            Ok(_) | Err(_) => return Some((result, uncertain)),
+            // Even a refused settlement shows that the inbox answers again.
+            Ok(_) | Err(_) => {
+                live.running();
+                return Some((result, uncertain));
+            }
         }
     }
 }
@@ -1998,6 +2050,7 @@ mod tests {
             request_timeout: timeout,
             published: publish(PreambleMode::Always, "test preamble").1,
             attention_guard: None,
+            live: LiveDelivery::default(),
         }
     }
 
@@ -3955,8 +4008,9 @@ mod tests {
         queue
             .test_set_persist_failure(Some(PersistFailure::AfterRename))
             .await;
+        let live = LiveDelivery::default();
         let cancel = CancellationToken::new();
-        let retry = acknowledge_with_retry(&consumer, &event, &cancel);
+        let retry = acknowledge_with_retry(&consumer, &event, &live, &cancel);
         tokio::pin!(retry);
         tokio::select! {
             result = &mut retry => panic!("acknowledgement finished before directory sync recovered: {result:?}"),
@@ -4008,7 +4062,12 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_millis(100),
-            acknowledge_with_retry(&consumer_id, &stale, &CancellationToken::new()),
+            acknowledge_with_retry(
+                &consumer_id,
+                &stale,
+                &LiveDelivery::default(),
+                &CancellationToken::new(),
+            ),
         )
         .await
         .unwrap()

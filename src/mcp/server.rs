@@ -35,7 +35,9 @@ use crate::{
         messaging::MessagingCtx,
         presence::PresenceCapability,
     },
-    harness::{AttentionPolicy, CodexTool, HarnessConnection, HarnessError, ProtocolOutput},
+    harness::{
+        AttentionPolicy, CodexTool, HarnessConnection, HarnessError, LiveDelivery, ProtocolOutput,
+    },
     mcp::{
         dispatch::call_tool,
         harness_wire::{PRIVATE_CONTROL_TOOLS, RequestOrigin},
@@ -1048,7 +1050,19 @@ async fn dispatch(
                     .map_err(|error| error.to_string())?;
                 return Ok(super::dispatch::tool_result(&result));
             }
-            call_tool(server, tool_name, arguments).await
+            let mut response = call_tool(server, tool_name, arguments).await?;
+            // The seat may not see that events stopped, so each tool result
+            // says it. The result itself stays the first item.
+            if origin == RequestOrigin::Stdio
+                && let Some(notice) = server
+                    .harness
+                    .live_delivery()
+                    .and_then(LiveDelivery::notice)
+                && let Some(content) = response["content"].as_array_mut()
+            {
+                content.push(json!({ "type": "text", "text": notice }));
+            }
+            Ok(response)
         }
         "notifications/claude/channel/permission_request"
             if server.harness.protocol().permission_relay() =>
