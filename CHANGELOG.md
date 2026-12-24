@@ -132,6 +132,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A tool call that hangs no longer keeps Dione running after its session ends
+  or it is told to stop (#46). Calls already received get 5 seconds; one that is
+  still running then is answered as of unknown outcome, since it may have partly
+  taken effect. Before, the process stayed up and kept taking events.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A

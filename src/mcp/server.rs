@@ -40,6 +40,7 @@ use crate::{
         dispatch::call_tool,
         harness_wire::{PRIVATE_CONTROL_TOOLS, RequestOrigin},
         protocol::{builtin_resident, initialize_response, tools_list},
+        stdio_input::StdioInput,
         tool_registry::{RegisteredTool, RegistrationError, ToolRegistry},
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
@@ -58,8 +59,10 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
+#[cfg(test)]
+use tokio::io::AsyncBufReadExt;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncReadExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{Mutex, mpsc},
 };
@@ -638,7 +641,8 @@ async fn run_with_input(
 
     // Main request loop.
     let mut end = StdioEnd::Stopped;
-    let mut lines = stdin.lines();
+    let end_stops = stdio_exit_policy == StdioExitPolicy::ShutdownProcess;
+    let mut input = StdioInput::new(stdin, end_stops, cancel.clone());
     loop {
         tokio::select! {
             biased;
@@ -654,16 +658,27 @@ async fn run_with_input(
                 break;
             }
 
-            line = lines.next_line() => {
+            line = input.next_line() => {
                 match line {
-                    Ok(Some(text)) => {
+                    Some(text) => {
                         let trimmed = text.trim();
                         if trimmed.is_empty() {
                             continue;
                         }
                         match serde_json::from_str::<Value>(trimmed) {
                             Ok(req) => {
-                                let resp = handle_request(&server, req).await;
+                                let id = req.get("id").cloned();
+                                let tool = req
+                                    .pointer("/params/name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                let resp = match input.run(handle_request(&server, req)).await {
+                                    Some(resp) => resp,
+                                    None => {
+                                        tracing::warn!(?tool, "stopping before a request finished");
+                                        id.map(cut_off_response)
+                                    }
+                                };
                                 // A failed write poisons the output, so the
                                 // next turn takes the output-failure arm.
                                 if let Some(resp_value) = resp
@@ -690,11 +705,12 @@ async fn run_with_input(
                     // into the journal instead of parking until the timeout.
                     // Only a clean EOF that arrives before any other stop
                     // counts as the client's request.
-                    ended => {
-                        let error = ended.err();
-                        if stdio_exit_policy == StdioExitPolicy::ShutdownProcess {
+                    None => {
+                        let ended = input.ended();
+                        let error = ended.and_then(|ended| ended.error.as_ref());
+                        if end_stops {
                             tracing::info!(?error, "stdin ended, MCP server shutting down");
-                            if error.is_none() && !cancel.is_cancelled() {
+                            if ended.is_some_and(|ended| ended.client_closed) {
                                 end = StdioEnd::ClientClosed;
                             }
                             cancel.cancel();
@@ -913,6 +929,18 @@ pub async fn run_resident_control(
     accepted_tasks.wait().await;
     tokio::fs::remove_file(socket_path.as_std_path()).await?;
     Ok(())
+}
+
+/// The answer to a request that was still running when Dione stopped.
+fn cut_off_response(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32000,
+            "message": "Dione stopped before this request finished; whether it took effect is unknown"
+        }
+    })
 }
 
 async fn handle_request(server: &DioneServer, req: Value) -> Option<Value> {
