@@ -6,14 +6,10 @@
 //! so it adds no Web API call before the acknowledgement.
 
 use super::{SlackChannelId, SlackTeamId, SlackTs};
-use crate::{owned_lane::OwnedLane, recent_map::RecentMap};
-use camino::{Utf8Path, Utf8PathBuf};
+use crate::remembered::Remembered;
+use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{self, Write},
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::io;
 
 const FILE_NAME: &str = "slack-threads.json";
 /// The most threads kept. Posting in one more forgets the thread Dione
@@ -30,11 +26,7 @@ pub(crate) struct SlackThread {
 }
 
 /// The durable record, oldest post first.
-pub(crate) struct SlackThreads {
-    known: Arc<Mutex<RecentMap<SlackThread, ()>>>,
-    /// The record file's path, owned by the lane that writes it.
-    file: OwnedLane<Utf8PathBuf>,
-}
+pub(crate) type SlackThreads = Remembered<SlackThread>;
 
 impl SlackThreads {
     /// Loads the record from the state directory. A missing file is empty.
@@ -43,80 +35,8 @@ impl SlackThreads {
     }
 
     async fn load_keeping(state_dir: &Utf8Path, capacity: usize) -> io::Result<Self> {
-        let path = state_dir.join(FILE_NAME);
-        let oldest_first: Vec<SlackThread> = match tokio::fs::read(&path).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let mut known = RecentMap::new(Some(capacity), None);
-        let now = Instant::now();
-        for thread in oldest_first {
-            known.insert(thread, (), now);
-        }
-        Ok(Self {
-            known: Arc::new(Mutex::new(known)),
-            file: OwnedLane::new(path),
-        })
+        Self::load_file(state_dir.join(FILE_NAME), capacity).await
     }
-
-    /// Whether Dione has posted in this thread.
-    pub(crate) fn contains(&self, thread: &SlackThread) -> bool {
-        self.known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(thread, Instant::now())
-            .is_some()
-    }
-
-    /// Records a thread Dione posted in, and writes the record durably. Once
-    /// the lane accepts the write, it finishes even if the caller goes away.
-    pub(crate) async fn record(&self, thread: SlackThread) -> io::Result<()> {
-        let known = Arc::clone(&self.known);
-        self.file
-            .run(move |path| record_and_write(path, &known, thread))
-            .await
-            .map_err(io::Error::other)?
-    }
-}
-
-/// Writes the record with `thread` added to `path`, then notes it in memory.
-/// A write that fails before the rename leaves memory and file as they were;
-/// once the rename lands, memory matches the file even if the directory sync
-/// then fails. Only the owning lane calls this, so no other update can land
-/// between the copy and the swap.
-fn record_and_write(
-    path: &Utf8Path,
-    known: &Mutex<RecentMap<SlackThread, ()>>,
-    thread: SlackThread,
-) -> io::Result<()> {
-    let mut next = {
-        let known = known
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if known.iter().next_back().map(|(newest, ())| newest) == Some(&thread) {
-            return Ok(());
-        }
-        known.clone()
-    };
-    next.insert(thread, (), Instant::now());
-    let oldest_first: Vec<_> = next.iter().map(|(thread, ())| thread).collect();
-    let bytes = serde_json::to_vec(&oldest_first)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let temporary = path.with_extension("json.tmp");
-    let mut file = std::fs::File::create(&temporary)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temporary, path)?;
-    *known
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
-    if let Some(directory) = path.parent() {
-        std::fs::File::open(directory)?.sync_all()?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

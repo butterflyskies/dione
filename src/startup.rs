@@ -188,7 +188,7 @@ pub async fn run() -> Result<(), StartupError> {
     }
 
     let cancel = CancellationToken::new();
-    let state = Arc::new(RwLock::new(SharedState::new()));
+    let state = crate::state::restored_state(&state_dir).await;
     let queue = Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
         &state_dir,
     )));

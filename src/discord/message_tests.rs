@@ -9,7 +9,9 @@ use super::{
 };
 use crate::{
     codex::{LegacyDiscordScope, legacy_delivery},
+    gate::OutboundGate,
     harness::test_support,
+    state::restored_state,
 };
 use serde_json::{Value, json};
 use serenity::{
@@ -252,6 +254,27 @@ fn person(id: u64, name: &str) -> Value {
 
 fn bot(id: u64, name: &str) -> Value {
     json!({ "id": id.to_string(), "username": name, "discriminator": "0", "bot": true })
+}
+
+/// Wren's direct message arrives, then Dione restarts. The construct can still
+/// write to that channel, and to no other unknown one (#47).
+#[test]
+fn a_direct_message_can_still_be_answered_after_a_restart() {
+    scenario(|| async move {
+        let mut room = Room::open("[access]\nallow_from = [\"11\"]").await;
+        let state_dir = room.handler.state_dir.clone();
+        room.handler.state = restored_state(&state_dir).await;
+        let mut direct = room.post(1, &person(11, "wren"), "are you there?");
+        direct.as_object_mut().unwrap().remove("guild_id");
+        direct["channel_id"] = json!("900");
+        assert_eq!(room.deliver(&[&direct]).await, [MessageId::new(1)]);
+
+        let config = crate::config::load_config(&state_dir);
+        let restarted = restored_state(&state_dir).await;
+        let restarted = restarted.read().await;
+        assert!(OutboundGate::allows(&config, &restarted, 900));
+        assert!(!OutboundGate::allows(&config, &restarted, 901));
+    });
 }
 
 /// Wren posts and Juno replies to her. Whichever of the two messages mentions

@@ -31,7 +31,7 @@ use crate::{
         self, ChannelType as HookChannelType, ConstructId, Decided, HookContext, HookName,
         OutboundDestination, PipelineError, PreSendPipeline,
     },
-    state::State,
+    state::{State, remember_dm_channel},
 };
 use camino::Utf8PathBuf;
 pub use rook_publication::{DiscordPublicationInitError, DiscordPublicationProvider};
@@ -622,7 +622,7 @@ async fn prepare_outbound(
         OutboundDestination::DmRecipient(_) => HookChannelType::DirectMessage,
         OutboundDestination::Channel(channel_id) => {
             let state = ctx.state.read().await;
-            if state.dm_channel_ids.contains(&channel_id.get()) {
+            if state.is_dm_channel(channel_id) {
                 HookChannelType::DirectMessage
             } else if state
                 .thread_parents
@@ -1776,10 +1776,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
 
     let channel_id = channel.id;
 
-    {
-        let mut state = ctx.state.write().await;
-        state.record_dm_channel(channel_id.get());
-    }
+    remember_dm_channel(&ctx.state, channel_id, user_id).await;
 
     let result = deliver_prepared_reply(
         ctx,
@@ -1844,7 +1841,7 @@ pub(crate) mod tests {
             Assessment, AuditTrail, ConstructFeedback, HookContext, HookDecision, HookOutput,
             PipelineMode, PreSendHook, PreSendPipeline,
         },
-        state::new_state,
+        state::{new_state, restored_state},
     };
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4995,6 +4992,44 @@ pub(crate) mod tests {
                 .await
                 .is_ok(),
             "DM channel must be allowed after record_dm_channel"
+        );
+    }
+
+    /// `send_dm` opens channel 4242 with user 77, then Dione restarts. A reply
+    /// there still passes the gate, and the hooks still see a direct message,
+    /// not a public channel (#47).
+    #[tokio::test]
+    async fn a_dm_opened_by_send_dm_is_still_a_dm_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let config = || {
+            let mut raw = Config::default();
+            raw.access.allow_from = vec!["77".to_owned()];
+            LoadedConfig::from_raw(raw)
+        };
+        let (http, _requests, server) = fake_discord_http().await;
+        let mut before = messaging_ctx_with_http(config(), http);
+        before.state = restored_state(state_dir).await;
+        send_dm(&before, UserId::new(77), "hello").await.unwrap();
+        server.abort();
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let pipeline =
+            PreSendPipeline::new(vec![Box::new(ContextCaptureHook(Arc::clone(&captured)))])
+                .unwrap()
+                .with_mode(PipelineMode::Enforce);
+        let mut after = messaging_ctx(config()).with_pre_send_pipeline(Arc::new(pipeline));
+        after.state = restored_state(state_dir).await;
+        let result = crate::discord::messaging_wire::reply(
+            reply(&after, ChannelId::new(4242), "text", None, ReplyPing::Allow).await,
+        );
+
+        assert_eq!(result["error"], "captured");
+        let context = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(context.channel_type(), HookChannelType::DirectMessage);
+        assert!(
+            check_outbound(&after, ChannelId::new(4243)).await.is_err(),
+            "a channel nobody opened must stay denied"
         );
     }
 
