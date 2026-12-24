@@ -1028,9 +1028,9 @@ impl Default for PreSendConfig {
 pub struct AccessConfig {
     pub dm_policy: DmPolicy,
     pub allow_from: Vec<String>,
-    /// Identity-level (global) ignore list. A user whose ID appears here has
-    /// their content filtered everywhere — every channel and DM, any message
-    /// age — and a reply to one of their messages is filtered too. This is a
+    /// Identity-level (global) ignore list. Nothing by a user whose ID appears
+    /// here is delivered, in any channel or DM and at any message age, nor is a
+    /// reply to one of their messages. The read tools still show it. This is a
     /// blocklist: it overrides `allow_from`. It also covers messages from a
     /// generic webhook the user made (#484), and drops a forward whose original
     /// author is on it or can't be found (#373). Mirrors `allow_from` structurally
