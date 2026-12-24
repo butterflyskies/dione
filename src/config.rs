@@ -1552,7 +1552,8 @@ impl LoadedConfig {
                             } else {
                                 tracing::warn!(
                                     channel = %ch.id,
-                                    coordinate = %name,
+                                    field = "coordinate",
+                                    len = name.len(),
                                     "channel coordinate names an unknown [coordination] block; replies will not be coordinated"
                                 );
                                 None
@@ -6288,6 +6289,39 @@ action = "celebrate"
             config.bell_rings.channel_overrides[0].channel_id,
             "1517581372141867038"
         );
+    }
+
+    #[test]
+    fn an_unknown_coordinate_is_logged_without_its_text() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let raw: Config =
+            toml::from_str("[[channels]]\nid = \"42\"\ncoordinate = \"value-canary\"\n")
+                .expect("valid config");
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || LoadedConfig::from_raw(raw));
+
+        assert_eq!(config.channel_policies[&42].coordinate, None);
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("channel=42"), "{log}");
+        assert!(log.contains("unknown [coordination] block"), "{log}");
+        assert!(!log.contains("value-canary"), "{log}");
     }
 
     #[test]
