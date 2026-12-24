@@ -521,6 +521,16 @@ mod tests {
     use crate::{discord::tool_arguments::parse_optional_id, pre_send::HookName};
     use proptest::prelude::*;
 
+    /// Holds the lock on the process-wide config, which these tests change.
+    fn scenario<F: std::future::Future<Output = ()>>(run: impl FnOnce() -> F) {
+        let _configuration = crate::config::config_cache_guard();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run());
+    }
+
     #[tokio::test]
     async fn access_contract_dispatch_gate_parser_and_tool_error_envelopes() {
         let (_dir, server) = presence_test_server().await;
@@ -933,117 +943,135 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn channel_tools_refuse_a_malformed_allow_from_and_save_nothing() {
-        let (_dir, server) = presence_test_server().await;
-        call_tool(
-            &server,
-            "add_channel",
-            json!({"id":"42","allow_from":["111"]}),
-        )
-        .await
-        .unwrap();
-        let restricted = [("42".to_owned(), vec!["111".to_owned()])];
-        assert_eq!(saved_channels(&server), restricted);
-        for allow_from in [
-            json!([123]),
-            json!(["123", 4]),
-            json!([null]),
-            json!("123"),
-            json!(123),
-            json!({"123":true}),
-            json!(false),
-        ] {
+    #[test]
+    fn channel_tools_refuse_a_malformed_allow_from_and_save_nothing() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            call_tool(
+                &server,
+                "add_channel",
+                json!({"id":"42","allow_from":["111"]}),
+            )
+            .await
+            .unwrap();
+            let restricted = [("42".to_owned(), vec!["111".to_owned()])];
+            assert_eq!(saved_channels(&server), restricted);
+            for allow_from in [
+                json!([123]),
+                json!(["123", 4]),
+                json!([null]),
+                json!("123"),
+                json!(123),
+                json!({"123":true}),
+                json!(false),
+            ] {
+                for (tool, id) in [("add_channel", "43"), ("update_channel", "42")] {
+                    let error = call_tool(
+                        &server,
+                        tool,
+                        json!({"id":id,"require_mention":true,"allow_from":allow_from}),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        error.starts_with("invalid allow_from: "),
+                        "{tool} {allow_from}: {error}"
+                    );
+                    assert_eq!(saved_channels(&server), restricted, "{tool} {allow_from}");
+                }
+            }
+            // A string that is no user ID refuses the list too, with the ID check's own error.
             for (tool, id) in [("add_channel", "43"), ("update_channel", "42")] {
                 let error = call_tool(
                     &server,
                     tool,
-                    json!({"id":id,"require_mention":true,"allow_from":allow_from}),
+                    json!({"id":id,"require_mention":true,"allow_from":["123","abc"]}),
                 )
                 .await
                 .unwrap_err();
-                assert!(
-                    error.starts_with("invalid allow_from: "),
-                    "{tool} {allow_from}: {error}"
-                );
-                assert_eq!(saved_channels(&server), restricted, "{tool} {allow_from}");
+                assert!(error.starts_with("invalid Discord ID: "), "{tool}: {error}");
+                assert_eq!(saved_channels(&server), restricted, "{tool}");
             }
-        }
+        });
     }
 
-    #[tokio::test]
-    async fn update_channel_opens_to_everyone_only_on_an_explicit_empty_allow_from() {
-        let (_dir, server) = presence_test_server().await;
-        for (tool, args, expected) in [
-            (
-                "add_channel",
-                json!({"id":"42","allow_from":["111","222"]}),
-                vec!["111".to_owned(), "222".to_owned()],
-            ),
-            (
-                "update_channel",
-                json!({"id":"42","require_mention":false}),
-                vec!["111".to_owned(), "222".to_owned()],
-            ),
-            (
-                "update_channel",
-                json!({"id":"42","require_mention":false,"allow_from":null}),
-                vec!["111".to_owned(), "222".to_owned()],
-            ),
-            (
-                "update_channel",
-                json!({"id":"42","allow_from":[]}),
-                Vec::new(),
-            ),
-        ] {
-            let response = call_tool(&server, tool, args).await.unwrap();
-            assert!(response.get("isError").is_none(), "{response}");
-            assert_eq!(
-                saved_channels(&server),
-                [("42".to_owned(), expected)],
-                "{response}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn channel_tools_accept_a_numeric_id_and_name_a_bad_one() {
-        let (_dir, server) = presence_test_server().await;
-        for (tool, args, expected) in [
-            (
-                "add_channel",
-                json!({"id":42}),
-                vec![("42".to_owned(), Vec::new())],
-            ),
-            (
-                "update_channel",
-                json!({"id":42,"allow_from":["111"]}),
-                vec![("42".to_owned(), vec!["111".to_owned()])],
-            ),
-            ("remove_channel", json!({"id":42}), Vec::new()),
-        ] {
-            let response = call_tool(&server, tool, args).await.unwrap();
-            assert!(response.get("isError").is_none(), "{tool}: {response}");
-            let receipt: Value =
-                serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
-            assert_eq!(receipt["id"], "42", "{tool}");
-            assert_eq!(saved_channels(&server), expected, "{tool}");
-        }
-        for tool in ["add_channel", "update_channel", "remove_channel"] {
-            for (args, error) in [
-                (json!({}), "missing id"),
+    #[test]
+    fn update_channel_opens_to_everyone_only_on_an_explicit_empty_allow_from() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            for (tool, args, expected) in [
                 (
-                    json!({"id":false}),
-                    "invalid id: expected a numeric or string ID",
+                    "add_channel",
+                    json!({"id":"42","allow_from":["111","222"]}),
+                    vec!["111".to_owned(), "222".to_owned()],
                 ),
                 (
-                    json!({"id":0}),
-                    "invalid id: must be a nonzero Discord snowflake",
+                    "update_channel",
+                    json!({"id":"42","require_mention":false}),
+                    vec!["111".to_owned(), "222".to_owned()],
+                ),
+                (
+                    "update_channel",
+                    json!({"id":"42","require_mention":false,"allow_from":null}),
+                    vec!["111".to_owned(), "222".to_owned()],
+                ),
+                (
+                    "update_channel",
+                    json!({"id":"42","allow_from":[]}),
+                    Vec::new(),
                 ),
             ] {
-                assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), error);
+                let response = call_tool(&server, tool, args).await.unwrap();
+                assert!(response.get("isError").is_none(), "{response}");
+                assert_eq!(
+                    saved_channels(&server),
+                    [("42".to_owned(), expected)],
+                    "{response}"
+                );
             }
-        }
+        });
+    }
+
+    #[test]
+    fn channel_tools_accept_a_numeric_id_and_name_a_bad_one() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            for (tool, args, expected) in [
+                (
+                    "add_channel",
+                    json!({"id":42}),
+                    vec![("42".to_owned(), Vec::new())],
+                ),
+                (
+                    "update_channel",
+                    json!({"id":42,"allow_from":["111"]}),
+                    vec![("42".to_owned(), vec!["111".to_owned()])],
+                ),
+                ("remove_channel", json!({"id":42}), Vec::new()),
+            ] {
+                let response = call_tool(&server, tool, args).await.unwrap();
+                assert!(response.get("isError").is_none(), "{tool}: {response}");
+                let receipt: Value =
+                    serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(receipt["id"], "42", "{tool}");
+                assert_eq!(saved_channels(&server), expected, "{tool}");
+            }
+            for tool in ["add_channel", "update_channel", "remove_channel"] {
+                for (args, error) in [
+                    (json!({}), "missing id"),
+                    (
+                        json!({"id":false}),
+                        "invalid id: expected a numeric or string ID",
+                    ),
+                    (
+                        json!({"id":0}),
+                        "invalid id: must be a nonzero Discord snowflake",
+                    ),
+                ] {
+                    assert_eq!(call_tool(&server, tool, args).await.unwrap_err(), error);
+                }
+            }
+        });
     }
 
     async fn presence_test_server() -> (tempfile::TempDir, DioneServer) {
