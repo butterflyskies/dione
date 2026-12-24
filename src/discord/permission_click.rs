@@ -535,6 +535,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn somebody_who_is_not_an_admin_cannot_answer() {
+        let mut relay = Relay::posted(false).await;
+        let allow = relay.allow_id();
+        for button in [allow.clone(), allow.replace("allow", "deny")] {
+            let mut clicked = click(&button);
+            clicked.user.id = serenity::model::id::UserId::new(ADMIN + 1);
+            relay.answer_click(&clicked).await;
+        }
+        assert!(relay.answers().is_empty());
+        assert_eq!(relay.told(), [NOT_AUTHORIZED, NOT_AUTHORIZED]);
+
+        relay.answer(&allow).await;
+        assert_eq!(relay.answers(), [allowed()], "the request stays open");
+    }
+
+    #[tokio::test]
     async fn a_button_from_another_process_is_told_so_and_not_sent() {
         let mut relay = Relay::posted(false).await;
         relay.answer("perm:allow:elsewhere:abcde").await;
