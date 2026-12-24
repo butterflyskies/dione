@@ -1108,7 +1108,6 @@ impl Default for TrustedWebhookCreators {
 }
 
 /// How to handle DMs from users not in `allow_from`.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DmPolicy {
@@ -1174,7 +1173,6 @@ pub struct MentionConfig {
 }
 
 /// When to include the preamble in delivered events.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PreambleMode {
@@ -1284,7 +1282,6 @@ impl Default for DeliveryConfig {
 }
 
 /// Which messages to thread chunked replies to.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyToMode {
@@ -1298,7 +1295,6 @@ pub enum ReplyToMode {
 }
 
 /// How to split long messages.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ChunkMode {

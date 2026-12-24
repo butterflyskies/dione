@@ -18,7 +18,6 @@ use std::{
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct CaptureRoot {
     pub(crate) corpus_id: String,
     pub(crate) guild_id: String,
@@ -83,7 +82,6 @@ pub(crate) struct DiscoveryPage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct CaptureTarget {
     pub(crate) channel_id: String,
     pub(crate) thread_id: Option<String>,
@@ -115,7 +113,6 @@ pub(crate) enum BackfillContractError {
 }
 
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum BackfillRunError {
     #[error(transparent)]
     Discord(#[from] DiscordArchiveError),
@@ -141,7 +138,6 @@ pub enum BackfillRunError {
     AttachmentDownloadBudgetExceeded { total: u64, maximum: u64 },
 }
 
-#[non_exhaustive]
 pub struct BackfillOptions<'a> {
     corpus_id: &'a str,
     guild_id: &'a str,

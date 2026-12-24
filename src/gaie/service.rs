@@ -137,7 +137,6 @@ impl Default for DiscordArchiveClient {
 
 /// Errors from the lossless Discord archive HTTP boundary.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum DiscordArchiveError {
     #[error("archive request failed")]
     Request(#[source] reqwest::Error),

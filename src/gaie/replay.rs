@@ -5,7 +5,6 @@ use thiserror::Error;
 
 /// Errors that make a latest-state replay unsafe to continue.
 #[derive(Debug, Error, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ReplayError {
     /// A reaction-add event exceeded the representable aggregate count.
     #[error("reaction count overflow for message `{message_id}` and emoji `{emoji}`")]
