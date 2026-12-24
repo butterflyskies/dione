@@ -714,6 +714,9 @@ async fn run_resident_delivery_worker_with_lease(
     event_lease: Duration,
 ) -> Result<(), CodexDeliveryError> {
     let mut session = BindingSession::default();
+    // Events that have had their one immediate retry. Another event can be
+    // selected between two attempts of the same one.
+    let mut steer_retried = std::collections::HashSet::new();
 
     loop {
         let binding = {
@@ -764,7 +767,6 @@ async fn run_resident_delivery_worker_with_lease(
             Err(error) => return Err(error.into()),
         };
         let Some(mut event) = event else { continue };
-        let mut steer_retried = false;
 
         loop {
             if event.lease_expires_at <= chrono::Utc::now() {
@@ -954,12 +956,11 @@ async fn run_resident_delivery_worker_with_lease(
                     session.attention_retry.reset();
                     break;
                 }
-                Err(error) if !steer_retried && no_active_turn(&error) => {
+                Err(error) if no_active_turn(&error) && steer_retried.insert(event.event_id) => {
                     // The turn ended just before the steer, and Codex took no
                     // input. Go round once without backoff: the top of the loop
                     // takes an expired lease back before anything is sent.
                     tracing::debug!(event_id = %event.event_id, "Codex turn ended before the steer; delivering again");
-                    steer_retried = true;
                 }
                 Err(error) => {
                     tracing::warn!(event_id = %event.event_id, error = %error, "failed to deliver live Codex event; retrying before later events");
@@ -2001,6 +2002,7 @@ mod tests {
         /// Lets the first event's lease expire during the first steer, then
         /// has another consumer poll, which clears it.
         lose_lease: bool,
+        earlier_held: bool,
     }
 
     /// Runs the delivery worker over two queued events against an app-server
@@ -2039,6 +2041,7 @@ mod tests {
             rejection,
             later_steer_ok,
             lose_lease,
+            earlier_held,
         } = case;
         let server = tokio::spawn(async move {
             let (mut reads, mut steers) = (0, 0);
@@ -2061,7 +2064,12 @@ mod tests {
                     let response = match request["method"].as_str().unwrap() {
                         "thread/read" => {
                             reads += 1;
-                            let status = if reads == 1 { "active" } else { reread };
+                            let status = if reads == 1 || (earlier_held && [2, 4].contains(&reads))
+                            {
+                                "active"
+                            } else {
+                                reread
+                            };
                             json!({ "id": id, "result": { "thread": { "status": { "type": status } } } })
                         }
                         "thread/turns/list" => json!({
@@ -2123,7 +2131,31 @@ mod tests {
         })
         .await
         .unwrap();
-        for message_id in ["101", "102"] {
+        if earlier_held {
+            // Admitted first, but due only after the next one is leased.
+            queue
+                .enqueue_live_after(
+                    json!({
+                        "method": "notifications/claude/channel",
+                        "params": { "content": "100", "meta": { "message_id": "100" } }
+                    }),
+                    ProviderEventKey::teams(
+                        "tenant".parse().unwrap(),
+                        "bot".parse().unwrap(),
+                        "conversation".parse().unwrap(),
+                        "held".parse().unwrap(),
+                    ),
+                    Some(chrono::Utc::now() + chrono::Duration::milliseconds(500)),
+                )
+                .await
+                .unwrap();
+        }
+        let ids: &[&str] = if earlier_held {
+            &["102"]
+        } else {
+            &["101", "102"]
+        };
+        for message_id in ids {
             queue
                 .enqueue(json!({
                     "method": "notifications/claude/channel",
@@ -2191,6 +2223,7 @@ mod tests {
             rejection: NO_ACTIVE_TURN,
             later_steer_ok: false,
             lose_lease: true,
+            earlier_held: false,
         };
         // Without the lease taken back, the third entry repeats dione-0.
         let seen = refused_steer_sends(case, 3).await;
@@ -2205,12 +2238,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steer_retry_stays_with_its_event_while_another_is_selected() {
+        let case = RefusedSteer {
+            reread: "idle",
+            rejection: NO_ACTIVE_TURN,
+            later_steer_ok: false,
+            lose_lease: true,
+            earlier_held: true,
+        };
+        // A's lease expires during its first steer, and B, now due, goes first.
+        let seen = refused_steer_sends(case, 5).await;
+        assert_eq!(
+            sent_ids(&seen),
+            [
+                ("turn/steer", "dione-1"),
+                ("turn/steer", "dione-0"),
+                ("turn/start", "dione-0"),
+                ("turn/steer", "dione-1"),
+                ("turn/start", "dione-1"),
+            ]
+        );
+        let backoff = Duration::from_millis(900);
+        // B's first refusal is retried at once; A's second one waits.
+        assert!(seen[2].1 - seen[1].1 < backoff);
+        assert!(seen[4].1 - seen[3].1 >= backoff);
+    }
+
+    #[tokio::test]
     async fn steer_with_no_active_turn_is_retried_once_without_backoff() {
         let retried = |reread, rejection, later_steer_ok| RefusedSteer {
             reread,
             rejection,
             later_steer_ok,
             lose_lease: false,
+            earlier_held: false,
         };
         let backoff = Duration::from_millis(900);
 
