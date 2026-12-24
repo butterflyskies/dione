@@ -192,8 +192,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   A blocked bot is one that `access.allow_from` doesn't list. Its own messages
   are still dropped. A reply to one is still delivered under the channel's
   rules, with the bot's name, its ID unless the message answered a slash
-  command, and the ID of its message, but without the quoted text. Replies to your bot's own messages, and to bots on
-  `access.allow_from`, keep the quote (#1007).
+  command, and the ID of its message, but without the quoted text. Replies to
+  your bot's own messages, and to bots on `access.allow_from`, keep the quote
+  (#1007).
 - Dione exits non-zero when an internal failure stopped it: a failed owned
   worker or notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin
@@ -253,7 +254,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   the name exactly as Discord sent it (#983).
 - A Rook reply refused because its claim write may or may not have reached the
   coordination server now also releases that claim. Before, the server could
-  hold it for the whole lease although this seat was not going to answer (#1078).
+  hold it for the whole lease although this seat was not going to answer
+  (#1078).
 - claim-once: a `reply` whose claim write timed out or failed part way now
   counts as possibly claimed. Dione reports `done` once the reply posts, or
   releases the claim if it doesn't. Before, it treated the claim as never
