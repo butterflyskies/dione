@@ -82,16 +82,19 @@ static HOST_TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
 
 /// `content` without tags the agent could take for Claude Code's own, so that
 /// a message stays one message from its real sender. Claude Code puts the text
-/// into the tag as it is, except for a closing tag. Any other `<` stays, and so
-/// does a joined word without a Latin letter: that is Russian or Greek.
+/// into the tag as it is, except for a closing tag. Any other `<` stays. A joined
+/// word without a Latin letter can be Russian or Greek, which join with `-`. It
+/// counts only when it has a `_` and all its letters are [`lookalikes`].
 fn without_host_tags(content: &str) -> Cow<'_, str> {
     HOST_TAG.replace_all(content, |tag: &regex::Captures<'_>| {
-        let latin = |word: regex::Match<'_>| {
-            word.as_str().contains(
-                |c: char| matches!(c, 'a'..='z' | 'A'..='Z' | '\u{ff41}'..='\u{ff5a}' | '\u{ff21}'..='\u{ff3a}'),
-            )
+        let latin = |c: char| matches!(c, 'a'..='z' | 'A'..='Z' | '\u{ff41}'..='\u{ff5a}' | '\u{ff21}'..='\u{ff3a}');
+        let after = &content[tag.get_match().end()..];
+        let like_a_tag = |word: regex::Match<'_>| {
+            let word = word.as_str();
+            word.contains(latin)
+                || word.contains(['_', '\u{ff3f}']) && !after.starts_with(char::is_alphanumeric)
         };
-        if tag.name("joined").is_none_or(latin) {
+        if tag.name("joined").is_none_or(like_a_tag) {
             format!("&lt;{}", &tag["rest"])
         } else {
             tag[0].to_owned()
@@ -187,6 +190,8 @@ mod tests {
             "system\u{2010}reminder>",
             "\u{ff43}\u{ff48}\u{ff41}\u{ff4e}\u{ff4e}\u{ff45}\u{ff4c}>",
             "channel\u{ff1e}",
+            "тооӏ_υѕе_еггог>",
+            "/тооӏ\u{ff3f}υѕе>",
             "\u{ff4d}\u{ff59}\u{ff0d}\u{ff54}\u{ff41}\u{ff47}>",
         ] {
             assert_eq!(content(&format!("<{rest}")), format!("&lt;{rest}"));
@@ -221,7 +226,7 @@ mod tests {
     fn other_text_arrives_as_written() {
         let text = "<@123> in <#456>, <t:1:R>, <:my_emoji:7>: Vec<u8>, a < b, i < max_len {, <channels>, &lt; and <div></div>";
         assert_eq!(content(text), text);
-        let text = "<привет>, <как-то>, < кто-то, ＜重要＞, <3 ❤\u{fe0f}, <канал>, <\u{ff43}\u{ff41}\u{ff54}>";
+        let text = "<привет>, <как-то>, <кто_также>, <имя_файла>, < кто-то, ＜重要＞, <3 ❤\u{fe0f}, <канал>, <\u{ff43}\u{ff41}\u{ff54}>";
         assert_eq!(content(text), text);
     }
 }
