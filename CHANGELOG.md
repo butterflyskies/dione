@@ -138,6 +138,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
   thread as recorded that disk doesn't have (#1002).
+- `add_channel` and `update_channel` refuse an `allow_from` that is not an
+  array of user ID strings, and save nothing. Before, they dropped entries
+  that were not strings, so `[123456789]` was saved as an empty list and
+  opened the channel to everyone. An explicit `[]` still means everyone.
+  `add_channel`, `update_channel` and `remove_channel` also accept a numeric
+  channel `id`, which they used to report as `missing id` (#1011).
 
 ## [0.92.2]
 
