@@ -38,7 +38,7 @@ The core access and delivery settings:
 dm_policy = "queue"             # "queue" | "drop" | "disabled"
 allow_from = ["184695..."]      # user IDs allowed to reach the agent
 admins = ["184695..."]          # receive permission prompts and access requests
-ignore_from = []                # user IDs filtered everywhere; overrides allow_from
+ignore_from = []                # user IDs whose messages are never delivered; overrides allow_from
 admin_only_mutations = false    # true blocks config-changing and attention-changing tools
 trusted_webhook_creators = ["466378653216014359"]  # default: PluralKit
 
@@ -128,6 +128,11 @@ delivers only messages that mention your bot.
 `ignore_from` covers the sender. For a PluralKit message, that is the person
 behind it. For any other webhook, it covers both the webhook's own ID and the
 user who made the webhook, because they control what it posts.
+
+It decides what is delivered, not what can be read. `get_message`,
+`fetch_messages`, `search_messages` and the other reads still show messages by
+people on the list, though not their words in a forward, and `get_reactions`
+lists them. Check the IDs before you take a reaction as approval.
 
 While `ignore_from` has any entry, a PluralKit message is dropped if PluralKit
 can't say who sent it, because it could be someone on the list. During a
