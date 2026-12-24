@@ -8,10 +8,17 @@ use crate::{
 use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
-use tokio::task::JoinHandle;
+use std::{
+    pin::Pin,
+    sync::atomic::AtomicBool,
+    task::{Context, Poll, ready},
+};
+use tokio::{
+    io::{DuplexStream, ReadBuf},
+    task::JoinHandle,
+};
 use tokio_tungstenite::{
-    client_async,
+    accept_async, client_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue},
 };
 
@@ -175,11 +182,16 @@ impl Endpoint {
     }
 }
 
-pub(super) async fn send_frame(socket: &mut WebSocketStream<TcpStream>, frame: Value) {
+pub(super) async fn send_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    frame: Value,
+) {
     socket.send(Message::Text(frame.to_string())).await.unwrap();
 }
 
-pub(super) async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
+pub(super) async fn next_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Value {
     loop {
         match timeout(Duration::from_secs(15), socket.next())
             .await
@@ -195,7 +207,9 @@ pub(super) async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Value
 }
 
 /// Waits until the endpoint closes the connection.
-pub(super) async fn assert_closed(socket: &mut WebSocketStream<TcpStream>) {
+pub(super) async fn assert_closed<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) {
     loop {
         match timeout(Duration::from_secs(15), socket.next())
             .await
@@ -637,4 +651,99 @@ async fn a_bridge_that_stops_reading_cannot_park_a_say_or_shutdown() {
     );
     endpoint.stop().await;
     drop(socket);
+}
+
+/// A link to a bridge that fails every write after the one carrying a `say`.
+struct FailsAfterSay {
+    link: DuplexStream,
+    said: bool,
+}
+
+impl AsyncRead for FailsAfterSay {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.link).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for FailsAfterSay {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.said {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let written = ready!(Pin::new(&mut self.link).poll_write(context, bytes))?;
+        self.said = bytes[..written]
+            .windows(5)
+            .any(|window| window == br#""say""#);
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.link).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.link).poll_shutdown(context)
+    }
+}
+
+#[tokio::test]
+async fn an_answer_whose_say_went_out_before_a_failed_write_is_unknown_and_never_resent() {
+    let mut endpoint = Endpoint::start(settings(60, None), committed).await;
+    let (bridge_end, endpoint_end) = tokio::io::duplex(64 * 1024);
+    let (bridge, socket) = tokio::join!(
+        client_async("ws://voice/", bridge_end),
+        accept_async(FailsAfterSay {
+            link: endpoint_end,
+            said: false,
+        }),
+    );
+    let (mut bridge, socket) = (bridge.unwrap().0, socket.unwrap());
+    let voice = endpoint.voice.clone();
+    let connection = tokio::spawn(async move {
+        voice
+            .run_connection(u64::MAX, socket, CancellationToken::new())
+            .await
+    });
+    send_frame(
+        &mut bridge,
+        json!({"type": "hello", "protocol": 1, "body": "test-body"}),
+    )
+    .await;
+    assert_eq!(next_frame(&mut bridge).await["type"], "ready");
+    send_frame(&mut bridge, heard(1)).await;
+    let handle = handle_of(&endpoint.next_event().await);
+    assert_eq!(next_frame(&mut bridge).await, state("thinking", 1));
+
+    let answered = timeout(
+        Duration::from_secs(15),
+        endpoint.voice.say(&handle, "Once."),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answered, Err(SayRefusal::OutcomeUnknown));
+    assert_eq!(next_frame(&mut bridge).await["type"], "say");
+    assert_closed(&mut bridge).await;
+    timeout(Duration::from_secs(15), connection)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut next = endpoint.ready().await;
+    send_frame(&mut next, heard(2)).await;
+    endpoint.next_event().await;
+    // Nothing of the first answer comes before the new turn's state.
+    assert_eq!(next_frame(&mut next).await, state("thinking", 2));
+    assert_eq!(
+        endpoint.voice.say(&handle, "Once.").await,
+        Err(SayRefusal::UnknownHandle)
+    );
+    endpoint.stop().await;
 }

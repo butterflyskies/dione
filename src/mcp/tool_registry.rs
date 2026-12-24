@@ -162,6 +162,13 @@ impl RegisteredTool {
     ) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         self.handler.call(arguments)
     }
+    /// The same definition, answered by what `wrap` puts around this handler.
+    pub(crate) fn wrapped(self, wrap: impl FnOnce(Arc<dyn McpTool>) -> Arc<dyn McpTool>) -> Self {
+        Self {
+            definition: self.definition,
+            handler: wrap(self.handler),
+        }
+    }
 }
 
 #[derive(Debug, Error)]

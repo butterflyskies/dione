@@ -8,7 +8,7 @@ use crate::{
         HarnessSessionError, supervise,
     },
     mcp::server::{DioneServer, StdioEnd},
-    plugins::{Enabled, Environment, Loaded},
+    plugins::{Enabled, LoadEnvironment, Loaded, contain},
     slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
     teams::{
@@ -37,7 +37,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     sync::{RwLock, mpsc},
     task::{JoinError, JoinHandle},
-    time::interval,
+    time::{Instant, interval, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, prelude::*, reload};
@@ -230,7 +230,16 @@ pub async fn run() -> Result<(), StartupError> {
         |key| env::var(key),
     )
     .await?;
-    let plugins = load_plugins(&session, plugins, &|key| env::var(key))?;
+    let plugins = load_plugins(
+        &session,
+        plugins,
+        |key| env::var(key),
+        contain::Limits::DEFAULT,
+    )
+    .await?;
+    if token.is_none() && teams.is_none() && slack.is_none() && plugins.is_empty() {
+        return Err(StartupErrorKind::NoPlatformLoaded.into());
+    }
 
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(crate::pronouns::PronounService::new(
@@ -538,15 +547,20 @@ async fn drain_shutdown(
     replies: impl Future<Output = ()>,
     session: impl Future<Output = Result<(), HarnessSessionError>>,
 ) -> Result<StdioEnd, StartupError> {
+    // Every task was told to stop before this, so plugins have one deadline.
+    let plugin_deadline = Instant::now() + contain::STOP_LIMIT;
     let teams_result = join_owned(teams, StartupErrorKind::TeamsDrain).await;
     let slack_result = join_owned(slack, StartupErrorKind::SlackDrain).await;
     let mut plugin_results = Vec::new();
-    for (plugin, handle) in plugins {
-        plugin_results.push(
-            handle
-                .await
-                .map_err(|source| StartupErrorKind::PluginDrain { plugin, source }),
-        );
+    for (plugin, mut handle) in plugins {
+        match timeout_at(plugin_deadline, &mut handle).await {
+            Ok(joined) => plugin_results
+                .push(joined.map_err(|source| StartupErrorKind::PluginDrain { plugin, source })),
+            Err(_) => {
+                tracing::warn!(plugin, "plugin did not stop in time; abandoning it");
+                handle.abort();
+            }
+        }
     }
     let resident_result = join_owned(resident_control, StartupErrorKind::ResidentDrain).await;
     let (stdio, mcp_result) = match mcp.await {
@@ -583,9 +597,9 @@ async fn join_owned(
     }
 }
 
-/// The platform ingresses still running. A failure stays local while another
-/// platform is live; the failure of the last live one stops the process, so
-/// the supervisor restarts it.
+/// The platform ingresses still running. A failure or panic stays local while
+/// another platform is live; in the last live one it stops the process, so the
+/// supervisor restarts it.
 #[derive(Clone)]
 struct PlatformIngresses {
     live: Arc<AtomicUsize>,
@@ -635,8 +649,11 @@ impl IngressExit {
 
 impl Drop for IngressExit {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.leave();
+        // A panicked last ingress leaves Dione hearing nothing, so it stops
+        // for its supervisor to restart, as a failed one does.
+        if std::thread::panicking() && !self.leave() {
+            tracing::error!("last platform ingress panicked; stopping");
+            self.0.process_shutdown.cancel();
         }
     }
 }
@@ -809,20 +826,25 @@ async fn prepare_teams(
     Ok(Some(PreparedTeams { bridge, listen }))
 }
 
-/// Loads each enabled plugin over the seat inbox, paired with its name.
-fn load_plugins(
+/// Loads each enabled plugin over the seat inbox, paired with its name. One that
+/// panics or hangs while loading is left out; one that refuses its settings
+/// stops startup.
+async fn load_plugins(
     session: &HarnessSession,
     plugins: Vec<Enabled>,
-    environment: Environment<'_>,
+    environment: LoadEnvironment,
+    limits: contain::Limits,
 ) -> Result<Vec<(&'static str, Loaded)>, StartupError> {
-    plugins
-        .into_iter()
-        .map(|plugin| -> Result<_, StartupError> {
-            let inbox = session.resident_inbox()?;
-            let loaded = (plugin.load)(inbox, environment).map_err(StartupErrorKind::Plugin)?;
-            Ok((plugin.name, loaded))
-        })
-        .collect()
+    let mut loaded = Vec::new();
+    for plugin in plugins {
+        let name = plugin.name;
+        let inbox = session.resident_inbox()?;
+        let contained = contain::load(plugin, inbox, environment, limits)
+            .await
+            .map_err(StartupErrorKind::Plugin)?;
+        loaded.extend(contained.map(|plugin| (name, plugin)));
+    }
+    Ok(loaded)
 }
 
 /// Builds the Slack bridge when `SLACK_APP_TOKEN` enables Slack.

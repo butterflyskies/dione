@@ -3,11 +3,16 @@
 use super::*;
 use crate::{
     core::{MessageRef, delivery::Delivery},
+    discord::messaging::tests::fake_discord_http,
     mcp::{
         harness_wire::HarnessProtocol,
         tool_registry::{
             McpTool, RegisteredTool, RegistrationErrorKind, ToolCallError, ToolDefinition, ToolName,
         },
+    },
+    plugins::contain::{
+        self, Limits,
+        test_support::{looping, no_environment, no_inbox, serving, tool},
     },
     teams::{
         ReplyHandle,
@@ -19,10 +24,31 @@ use futures_util::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::AsyncWriteExt;
 
+/// Holds the lock on the process-wide config, which these tests change.
+fn scenario<F: std::future::Future<Output = ()>>(run: impl FnOnce() -> F) {
+    let _configuration = crate::config::config_cache_guard();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run());
+}
+
 struct FakeTool;
 impl McpTool for FakeTool {
     fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
         Box::pin(async move { Ok(json!({"echo": arguments["message"]})) })
+    }
+}
+/// Panics after its first suspension, as a tool does midway through its work.
+struct PanickingTool;
+impl McpTool for PanickingTool {
+    fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            let absent = arguments["absent"].as_str().expect("tool panic sentinel");
+            Ok(json!({"absent": absent}))
+        })
     }
 }
 fn fake(name: &str, resident: bool) -> RegisteredTool {
@@ -996,4 +1022,177 @@ async fn discord_management_registration_preserves_discovery_and_resident_author
         &server.module_tools,
         &json!({"method":"tools/list"})
     ));
+}
+
+#[tokio::test]
+async fn a_panicking_tool_returns_an_error_and_the_stdio_loop_serves_the_next_call() {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+    let (_dir, server) = server(harness).await;
+    let panicking = RegisteredTool::new(
+        ToolDefinition::new(
+            const { ToolName::fixed("panicking") },
+            "Test tool",
+            json!({"type":"object"}),
+        ),
+        Arc::new(PanickingTool),
+    );
+    let server = server
+        .with_module_tools(vec![fake("extension", false), panicking])
+        .unwrap();
+    let mut input = String::new();
+    for (id, name, message) in [
+        (1, "extension", "before"),
+        (2, "panicking", "during"),
+        (3, "extension", "after"),
+    ] {
+        let mut call = request(name, json!({"message": message}));
+        call["id"] = json!(id);
+        input.push_str(&format!("{call}\n"));
+    }
+    let (_events, receiver) = mpsc::channel(1);
+
+    let end = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            CancellationToken::new(),
+            StdioExitPolicy::ShutdownProcess,
+            input.as_bytes(),
+        ),
+    )
+    .await
+    .expect("the loop reads to the end of its input");
+    assert_eq!(end, StdioEnd::ClientClosed);
+
+    let mut lines = BufReader::new(reader).lines();
+    let mut responses = Vec::new();
+    for _ in 0..3 {
+        let line = lines.next_line().await.unwrap().unwrap();
+        responses.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    assert_eq!(
+        responses[0],
+        json!({"jsonrpc":"2.0", "id":1, "result":{"content":[{"type":"text","text":"{\"echo\":\"before\"}"}]}})
+    );
+    assert_eq!(responses[1]["id"], json!(2));
+    assert_eq!(responses[1]["error"]["code"], json!(-32000));
+    let message = responses[1]["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("tool panic sentinel"), "{message}");
+    assert_eq!(
+        responses[2],
+        json!({"jsonrpc":"2.0", "id":3, "result":{"content":[{"type":"text","text":"{\"echo\":\"after\"}"}]}})
+    );
+}
+
+/// Holds its thread without yielding, as a looping bug does.
+struct LoopingTool<F>(F);
+impl<F: Fn() + Send + Sync + 'static> McpTool for LoopingTool<F> {
+    fn call<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move {
+            (self.0)();
+            Ok(json!({}))
+        })
+    }
+}
+
+/// The tools of a plugin that has only `handler`, loaded as startup loads it.
+async fn plugin_tools(
+    name: &str,
+    handler: impl McpTool + 'static,
+    call: Duration,
+) -> Vec<RegisteredTool> {
+    let limits = Limits {
+        call,
+        ..Limits::DEFAULT
+    };
+    let plugin = serving("test", vec![tool(name, handler)]);
+    contain::load(plugin, no_inbox(), no_environment, limits)
+        .await
+        .unwrap()
+        .unwrap()
+        .tools
+}
+
+#[test]
+fn a_plugin_tool_that_never_returns_leaves_the_next_reply_working() {
+    scenario(|| async {
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let (http, _requests, discord) = fake_discord_http().await;
+        let (_dir, server) = server_with_http(harness, http).await;
+        std::fs::write(
+            server.state_dir().join("config.toml"),
+            "[[channels]]\nid = \"42\"\nrequire_mention = false\n[delivery]\nevidence_markers_enabled = false\n",
+        )
+        .unwrap();
+        assert!(
+            crate::config::reload_config(server.state_dir())
+                .await
+                .1
+                .is_none()
+        );
+        let (_release, spin) = looping();
+        let tools = plugin_tools("stuck", LoopingTool(spin), Duration::from_millis(500)).await;
+        let server = server.with_module_tools(tools).unwrap();
+        let mut input = String::new();
+        for (id, name, arguments) in [
+            (1, "stuck", json!({})),
+            (2, "reply", json!({"channel_id": "42", "content": "hello"})),
+        ] {
+            let mut call = request(name, arguments);
+            call["id"] = json!(id);
+            input.push_str(&format!("{call}\n"));
+        }
+        let (_events, receiver) = mpsc::channel(1);
+
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_with_input(
+                Arc::new(server),
+                receiver,
+                CancellationToken::new(),
+                StdioExitPolicy::ShutdownProcess,
+                input.as_bytes(),
+            ),
+        )
+        .await
+        .expect("the stuck call does not hold the loop");
+        assert_eq!(end, StdioEnd::ClientClosed);
+
+        let mut lines = BufReader::new(reader).lines();
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            responses.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        let message = responses[0]["error"]["message"].as_str().unwrap();
+        assert!(message.contains("outcome unknown"), "{message}");
+        assert_eq!(
+            result_value(&responses[1])["message_ids"],
+            json!([9001]),
+            "{}",
+            responses[1]
+        );
+        discord.abort();
+    });
+}
+
+#[tokio::test]
+async fn a_panic_in_a_plugin_tool_returns_an_error_and_its_thread_serves_the_next_call() {
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let tools = plugin_tools("crashing", PanickingTool, Duration::from_secs(5)).await;
+    let server = server.with_module_tools(tools).unwrap();
+    let failed = handle_request(&server, request("crashing", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(failed["error"]["code"], json!(-32000));
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("internal panic"), "{message}");
+    assert!(!message.contains("tool panic sentinel"), "{message}");
+    let served = handle_request(&server, request("crashing", json!({"absent": "no"})))
+        .await
+        .unwrap();
+    assert_eq!(result_value(&served), json!({"absent": "no"}));
 }

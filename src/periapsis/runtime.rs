@@ -26,6 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -225,10 +226,10 @@ impl PeriapsisVoice {
         tracing::info!(connection = id, ?reason, "Periapsis connection ended");
     }
 
-    async fn run_connection(
+    async fn run_connection<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         id: u64,
-        mut socket: WebSocketStream<TcpStream>,
+        mut socket: WebSocketStream<S>,
         cancel: CancellationToken,
     ) -> Ending {
         let mut session = Session::new(self.config.clone(), Instant::now());
@@ -397,8 +398,8 @@ fn log_admission(connection: u64, admission: &Admission) {
 /// Sends one frame, bounded by `bound`. On any error the connection must
 /// end, and the error is how: a write cut off by the bound may leave half a
 /// frame on the wire.
-async fn send(
-    socket: &mut WebSocketStream<TcpStream>,
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
     frame: &FromEndpoint,
     bound: Duration,
 ) -> Result<(), Ending> {
@@ -411,7 +412,10 @@ async fn send(
 
 /// Starts the closing handshake, bounded by `bound`. The caller drops the
 /// socket afterwards whatever the outcome.
-async fn close(socket: &mut WebSocketStream<TcpStream>, bound: Duration) {
+async fn close<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    bound: Duration,
+) {
     let _ = timeout(bound, socket.close(None)).await;
 }
 
