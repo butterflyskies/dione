@@ -21,6 +21,10 @@ free_response_channels = []
 allowed_users = []
 admins = []
 
+# Turn a plugin off and keep its settings. Changes need a restart.
+# [plugins]
+# off = ["periapsis"]
+
 [periapsis]
 # Used when PERIAPSIS_BODY_TOKEN enables the voice endpoint, which listens on
 # PERIAPSIS_LISTEN_ADDR (default 127.0.0.1:3979). Put TLS in front of it.

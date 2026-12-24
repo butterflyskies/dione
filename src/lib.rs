@@ -27,6 +27,7 @@ pub mod nameplates;
 pub mod no_rly;
 pub mod oneshot;
 pub(crate) mod owned_lane;
+#[cfg(feature = "periapsis")]
 pub mod periapsis;
 pub mod permissions;
 pub(crate) mod plugins;

@@ -1,7 +1,6 @@
 use super::{
     EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, StartupErrorKind, StopTrigger,
-    await_stop, drain_shutdown, load_plugins, prepare_slack, prepare_teams, stop_outcome,
-    validate_teams_control,
+    await_stop, drain_shutdown, prepare_slack, prepare_teams, stop_outcome, validate_teams_control,
 };
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
@@ -567,6 +566,7 @@ fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
     );
 }
 
+#[cfg(feature = "periapsis")]
 #[test]
 fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket() {
     let socket = Utf8Path::new("/private/control.sock");
@@ -846,12 +846,13 @@ id = 'C2'",
     }
 }
 
+#[cfg(feature = "periapsis")]
 #[tokio::test]
 async fn startup_refuses_a_plugin_without_a_resident_inbox() {
     let config: crate::config::Config =
         toml::from_str("[periapsis]\nbody = 'test-body'\nconstruct = 'TestConstruct'").unwrap();
     let plugins = crate::plugins::enabled(&config, &|_| Ok("token".to_owned()));
-    let error = load_plugins(&HarnessSession::claude(), plugins, &|key| {
+    let error = super::load_plugins(&HarnessSession::claude(), plugins, &|key| {
         panic!("{key} must not be read")
     })
     .err()

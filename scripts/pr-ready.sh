@@ -55,8 +55,11 @@ EVENT_NAME=pull_request PR_BASE=$base_commit PR_BASE_REF=$target_branch PR_HEAD=
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy --workspace --all-targets --locked --features oneshot-test-seam -- -D warnings
+cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
 cargo nextest run --workspace --locked --no-fail-fast --features oneshot-test-seam
 cargo nextest run --workspace --locked --no-fail-fast --test oneshot_send
+cargo nextest run --workspace --locked --no-fail-fast --no-default-features \
+  --lib --test startup_cli -E 'binary(startup_cli) | test(/^config::/) | test(plugin)'
 python3 -B -m unittest discover -s .forgejo/scripts -p 'test_*.py'
 cargo +1.98.0 check --workspace --all-targets --locked
 cargo package -p dione --locked

@@ -24,9 +24,12 @@ cannot run this gate.
    waits for the repository owner.
 
 The command requires Rust 1.98, `cargo-nextest`, `cargo-deny`, and Python 3.9 or newer. It
-fails if a tool is missing. It runs release hygiene, formatting, both Clippy feature
-sets, both Nextest runs, the minimum Rust version check, the public package
-boundary, review receipt tests, dependency policy, a release build, and a binary launch check. CI
+fails if a tool is missing. It runs release hygiene, formatting, Clippy with and
+without the test seam and again built without Periapsis, the full Nextest suite,
+the one-shot tests without the test seam, the startup, config and plugin tests
+built without Periapsis, the minimum Rust version check, the public package
+boundary, review receipt tests, dependency policy, a release build, and a binary
+launch check. CI
 remains the authoritative check because its PR base and build
 environment may differ from the local worktree.
 

@@ -82,6 +82,9 @@ cd dione
 cargo install --locked --path .
 ```
 
+To leave the [Periapsis voice](#periapsis-voice) plugin out of the binary, add
+`--no-default-features`.
+
 Build this checkout rather than relying on `cargo install dione`: the published
 crate can lag behind the interfaces described here. `--locked` uses the
 repository's reviewed dependency versions.
@@ -214,6 +217,29 @@ to repost them, and Dione enforces nothing with it. What was heard and played
 is written to the resident inbox on disk and stays there until the seat
 acknowledges it. Dione can run Periapsis without a Discord token.
 
+To turn Periapsis off and keep its settings and token, add this to the config
+file and restart Dione:
+
+```toml
+[plugins]
+off = ["periapsis"]
+```
+
+Dione then opens no listener, offers no `periapsis_say` and does not check
+the settings in `[periapsis]`; the file must still be valid TOML. Unsetting
+`PERIAPSIS_BODY_TOKEN` also turns it off, but the section is still checked. A
+name in `off` that Dione doesn't know is logged and ignored.
+
+A Dione built with `--no-default-features` has no Periapsis code. It starts
+with an old `[periapsis]` section and inbox, and logs one warning if the token
+is still set. In both cases, a voice event still waiting in the inbox can no
+longer be answered. On Claude Code, if Periapsis was the only platform with a
+saved inbox (no Teams or Slack), Dione leaves `claude-inbox.json` unopened and
+the event stays in it until such a platform is on.
+
+An older Dione ignores `[plugins]`. Before you go back to one, unset the token
+and check that `[periapsis]` is valid.
+
 ## Configuration
 
 Dione keeps its state in `DIONE_STATE_DIR`, default `~/.claude/channels/dione`,
@@ -232,6 +258,7 @@ The main sections:
 | `[delivery]` | Reply chunking and threading, coalescing delay, event preamble |
 | `[access_requests]` | Expiry, queue size and notification cooldown for unknown senders |
 | `[teams]` | Teams conversation allowlist |
+| `[plugins]` | Plugins to turn off (changes need a restart) |
 | `[periapsis]` | Voice body name, construct name, turn timeout and timeout notice |
 | `[attention]` | Optional ambient-message scoring; see the [attention guide](docs/attention.md) |
 
