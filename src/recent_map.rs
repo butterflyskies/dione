@@ -86,6 +86,17 @@ impl<K: Clone + Eq + Hash, V> RecentMap<K, V> {
     }
 }
 
+impl<K: Clone + Eq + Hash> RecentMap<K, ()> {
+    /// Records `key` and returns whether it was new.
+    pub(crate) fn first(&mut self, key: K, now: Instant) -> bool {
+        let first = self.get(&key, now).is_none();
+        if first {
+            self.insert(key, (), now);
+        }
+        first
+    }
+}
+
 fn expired(inserted_at: Instant, ttl: Duration, now: Instant) -> bool {
     now.saturating_duration_since(inserted_at) >= ttl
 }
