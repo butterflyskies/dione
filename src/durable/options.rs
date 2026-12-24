@@ -20,6 +20,6 @@ pub struct QueueOptions<K> {
     /// takes the place of the oldest acknowledged key; it is refused only when
     /// queued keys alone fill the limit.
     pub timed_limit: usize,
-    /// Acknowledged timed-key lifetime.
+    /// The longest an acknowledged timed key stays. `timed_limit` can end it earlier.
     pub timed_retention: Duration,
 }

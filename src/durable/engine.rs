@@ -157,7 +157,9 @@ pub(super) fn duplicate<P, K: Eq>(
             .iter()
             .any(|receipt| &receipt.key == key && retained(options, receipt, now))
 }
-/// Rolling receipts stay until FIFO eviction; timed receipts stay for the retention window.
+/// Whether a receipt's age still allows it. Rolling receipts stay until FIFO
+/// eviction; timed receipts stay for the retention window at most, as
+/// [`make_timed_room`] can forget them earlier.
 fn retained<K>(options: &QueueOptions<K>, receipt: &ReplayReceipt<K>, now: DateTime<Utc>) -> bool {
     (options.replay_class)(&receipt.key) == ReplayClass::Rolling
         || receipt.acknowledged_at > now - options.timed_retention
