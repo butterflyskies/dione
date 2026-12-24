@@ -1,7 +1,11 @@
 //! Shown text of inbound Discord embeds.
 
-use crate::core::events::{EmbedText, RichEmbeds};
-use serenity::model::channel::Embed;
+use crate::{
+    attention::types::content_hash,
+    core::events::{EmbedText, RichEmbeds},
+    harness::presentation::with_embeds,
+};
+use serenity::model::channel::{Embed, Message};
 
 /// The only embed type a sender composes; Discord generates every other type
 /// (link unfurls, media previews, poll results) from content it fetched itself.
@@ -43,6 +47,14 @@ impl RichEmbeds {
                 }),
         )
     }
+}
+
+/// Whether `message` still reads as it did when it was saved with this hash of
+/// its shown text. A new message is saved with its embeds, an edit without them.
+pub(crate) fn reads_as_saved(message: &Message, saved_hash: &str) -> bool {
+    let embeds = RichEmbeds::from_discord(&message.embeds);
+    let shown = with_embeds(&message.content, &embeds);
+    content_hash(&message.content) == saved_hash || content_hash(&shown) == saved_hash
 }
 
 #[cfg(test)]

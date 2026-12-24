@@ -246,7 +246,7 @@ fn attachment_list(attachments: &[AttachmentSummary]) -> String {
 const EMBED_LABEL: &str = "[embed]";
 
 /// Appends one labelled block per shown embed after the message text.
-fn with_embeds<'a>(text: &'a str, embeds: &RichEmbeds) -> Cow<'a, str> {
+pub(crate) fn with_embeds<'a>(text: &'a str, embeds: &RichEmbeds) -> Cow<'a, str> {
     if embeds.is_empty() {
         return Cow::Borrowed(text);
     }

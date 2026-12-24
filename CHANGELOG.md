@@ -654,7 +654,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   of the message. It now fetches the message and checks the sender and the
   channel under the current rules. If the message was deleted or its text has
   changed, or if it came through a webhook or is a forward, it gets no new
-  record and the error says why. This doesn't cover messages that were delivered
+  record and the error says why. A message saved with the text of its embeds is
+  compared with them too (#1180). This doesn't cover messages that were delivered
   together as one batch. Rust callers of the library: `TargetError` has a new
   `Queued` variant.
 - After a restart, Dione can delete, pin, react to, reply to and start a thread
