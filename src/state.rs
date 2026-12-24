@@ -87,6 +87,8 @@ pub struct SharedState {
     /// `None` means the channel was looked up and confirmed **not** to be a thread
     /// (negative cache), avoiding repeated HTTP calls.
     pub thread_parents: BTreeMap<u64, Option<u64>>,
+    /// Whether each thread was started from a message in its parent channel.
+    pub(crate) thread_starters: BTreeMap<ChannelId, bool>,
     /// Cache of webhook ID → the Discord user ID of the bot that created it.
     /// It stores an observed fact, not a classification verdict, so provider
     /// semantics are re-derived at use time under current policy (P3 —
@@ -136,6 +138,7 @@ impl SharedState {
             non_bot_message_ids: BTreeSet::new(),
             user_names: BTreeMap::new(),
             thread_parents: BTreeMap::new(),
+            thread_starters: BTreeMap::new(),
             webhook_creators: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(WEBHOOK_CREATOR_TTL)),
             refused_webhooks: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(REFUSED_WEBHOOK_TTL)),
             warned_webhooks: RecentMap::new(Some(WARNED_WEBHOOKS_CAP), None),
@@ -240,6 +243,15 @@ impl SharedState {
                 break;
             };
             self.thread_parents.remove(&oldest);
+        }
+    }
+
+    /// Records whether a thread was started from a message, dropping the oldest
+    /// threads over the cap.
+    pub(crate) fn record_thread_starter(&mut self, thread: ChannelId, from_message: bool) {
+        self.thread_starters.insert(thread, from_message);
+        while self.thread_starters.len() > THREAD_CACHE_CAP {
+            self.thread_starters.pop_first();
         }
     }
 

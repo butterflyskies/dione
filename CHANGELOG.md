@@ -11,6 +11,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Added
 
+- A message in a thread now says which message the thread was started from, as
+  `thread_starter_message_id` next to `thread_parent_id` (#11). The message is
+  in the parent channel. The field is left out when the thread was started
+  without a message, when it is a forum post, and when Discord doesn't show
+  Dione the message. Dione asks Discord once for each thread. Like
+  `thread_parent_id`, it isn't shown for messages that arrive as a batch. Rust
+  callers of the library: `MessageEvent` has a new field.
 - Messages read with `get_message`, `fetch_messages` and the other read tools
   now carry `reactions` (emoji, count, and whether this bot reacted), and a new
   `get_reactions` tool lists the IDs of everyone who reacted with one emoji

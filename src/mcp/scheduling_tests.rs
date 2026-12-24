@@ -260,6 +260,7 @@ fn golden_message(channel: u64, id: u64, content: &str) -> NotificationEvent {
         attachments: vec![],
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
@@ -537,6 +538,7 @@ mod buffer {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -1071,6 +1073,7 @@ mod buffer {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -1195,6 +1198,7 @@ mod buffer_proptests {
                     attachments: vec![],
                     is_voice_message: false,
                     thread_parent_id: None,
+                    thread_starter_message_id: None,
                     reply_to_message_id: if i % 2 == 0 {
                         None
                     } else {
@@ -1273,6 +1277,7 @@ mod buffer_proptests {
                     attachments: vec![],
                     is_voice_message: false,
                     thread_parent_id: None,
+                    thread_starter_message_id: None,
                     reply_to_message_id: reply_to,
                     reply_to_user_id: None,
                     reply_to_user: None,
@@ -1319,6 +1324,7 @@ mod buffer_proptests {
                     attachments: vec![],
                     is_voice_message: false,
                     thread_parent_id: None,
+                    thread_starter_message_id: None,
                     reply_to_message_id: if i % 2 == 0 {
                         None
                     } else {
@@ -1410,6 +1416,7 @@ mod pipeline {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
@@ -2158,6 +2165,7 @@ mod pipeline {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: Some(ChannelId::new(9001)),
+            thread_starter_message_id: None,
             reply_to_message_id: Some(MessageId::new(777)),
             reply_to_user_id: None,
             reply_to_user: None,
