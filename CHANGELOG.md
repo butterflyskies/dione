@@ -118,9 +118,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   thread before sending it again, so Codex is less likely to get it twice.
   While a turn is running and the message doesn't show yet, delivery waits
   for three looks at most, usually about 15 s, or less if the turn it was
-  steered into has ended, and then sends it again, which can give a double message. Dione also sends again
-  without that check if Codex refuses to list the thread or shows no message
-  ids, if listing breaks the connection, and after a restart (#178).
+  steered into has ended, and then sends it again, which can give a double
+  message. Dione also sends again without that check if Codex refuses to
+  list the thread or shows no message ids, if listing breaks the connection,
+  and after a restart (#178).
 - Codex: when a turn ends just before a message arrives, Dione reads the
   thread again and delivers the message at once. Before, the refused
   `turn/steer` waited out the retry delay, and later messages waited behind it
