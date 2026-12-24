@@ -1,12 +1,15 @@
 use crate::{
     config::{ChannelPolicy, DmPolicy, LoadedConfig},
     discord::verified_action::LifecycleProvenance,
+    opened_file::{OpenedFile, same_file},
     state::SharedState,
 };
 use camino::Utf8Path;
 use regex::RegexSet;
 use std::{
-    fs,
+    ffi::OsStr,
+    fs::{self, File, Metadata},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -289,18 +292,39 @@ impl OutboundGate {
 
     /// Returns `true` if `path` may be sent as a file attachment.
     pub fn check_file_send(path: &Utf8Path, state_dir: &Utf8Path) -> bool {
-        Self::resolve_file_send(path, state_dir).is_some()
+        let config_path = crate::config::config_path(state_dir);
+        Self::resolve_file_send_with(path, state_dir, &config_path).is_some()
     }
 
-    /// The real path of a file that may be sent as an attachment, with every
-    /// link followed, or `None` when it may not be sent. Open this path rather
-    /// than `path`, so that what is sent is what was checked.
+    /// Opens a file to send as an attachment, or returns `None` when it may not
+    /// be sent. Send what this opened, and don't open `path` again.
     ///
     /// Refused are the system's own folders (see [`SYSTEM_FOLDERS`]), the config
     /// file in use with its copies, and everything in `state_dir` except
     /// `state_dir/inbox/`.
-    pub(crate) fn resolve_file_send(path: &Utf8Path, state_dir: &Utf8Path) -> Option<PathBuf> {
-        Self::resolve_file_send_with(path, state_dir, &crate::config::config_path(state_dir))
+    pub(crate) fn open_file_send(
+        path: &Utf8Path,
+        state_dir: &Utf8Path,
+    ) -> io::Result<Option<File>> {
+        let config_path = crate::config::config_path(state_dir);
+        // Checked before the open too, because opening a device can do something.
+        match Self::resolve_file_send_with(path, state_dir, &config_path) {
+            Some(resolved) => Self::open_resolved(&resolved, state_dir, &config_path),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens `resolved` and checks the file that is open: a folder in the path
+    /// can have been swapped since `resolved` was checked.
+    fn open_resolved(
+        resolved: &Path,
+        state_dir: &Utf8Path,
+        config_path: &Utf8Path,
+    ) -> io::Result<Option<File>> {
+        let opened = OpenedFile::open(resolved)?;
+        let permitted =
+            Self::permits_file_send(&opened.path, &opened.metadata, state_dir, config_path);
+        Ok(permitted.then_some(opened.file))
     }
 
     fn resolve_file_send_with(
@@ -308,23 +332,36 @@ impl OutboundGate {
         state_dir: &Utf8Path,
         config_path: &Utf8Path,
     ) -> Option<PathBuf> {
-        let resolved = match fs::canonicalize(path.as_std_path()) {
-            Ok(resolved) => resolved,
+        let real = fs::canonicalize(path.as_std_path())
+            .and_then(|resolved| Ok((fs::metadata(&resolved)?, resolved)));
+        let (metadata, resolved) = match real {
+            Ok(real) => real,
             Err(e) => {
                 tracing::warn!(path = %path, error = %e, "file send rejected: cannot canonicalize");
                 return None;
             }
         };
+        Self::permits_file_send(&resolved, &metadata, state_dir, config_path).then_some(resolved)
+    }
+
+    /// Decides about a file by its real path and by what the file itself is.
+    fn permits_file_send(
+        resolved: &Path,
+        metadata: &Metadata,
+        state_dir: &Utf8Path,
+        config_path: &Utf8Path,
+    ) -> bool {
+        let path = resolved.display();
         if SYSTEM_FOLDERS
             .iter()
             .any(|folder| resolved.starts_with(folder))
         {
-            tracing::warn!(path = %path, "file send rejected: path is in a system folder");
-            return None;
+            tracing::warn!(%path, "file send rejected: path is in a system folder");
+            return false;
         }
-        if is_config_file(&resolved, config_path) {
-            tracing::warn!(path = %path, "file send rejected: path is Dione's config file");
-            return None;
+        if is_config_file(resolved, metadata, config_path) {
+            tracing::warn!(%path, "file send rejected: path is Dione's config file");
+            return false;
         }
 
         // A state dir that can't be resolved, such as one that doesn't exist
@@ -334,13 +371,13 @@ impl OutboundGate {
             && !resolved.starts_with(state_dir.join("inbox"))
         {
             tracing::warn!(
-                path = %path,
+                %path,
                 state_dir = %state_dir.display(),
                 "file send rejected: path is inside state dir"
             );
-            return None;
+            return false;
         }
-        Some(resolved)
+        true
     }
 }
 
@@ -348,10 +385,14 @@ impl OutboundGate {
 /// them is a file to share, and some of it is secret (#1155).
 const SYSTEM_FOLDERS: [&str; 3] = ["/proc", "/sys", "/dev"];
 
-/// Whether `resolved` is the config file, or one of the copies Dione keeps
-/// beside it under its name and a further ending. All of them can hold secrets.
-fn is_config_file(resolved: &Path, config_path: &Utf8Path) -> bool {
-    if fs::canonicalize(config_path.as_std_path()).is_ok_and(|config| config == resolved) {
+/// Whether a file is the config file, or one of the copies Dione keeps beside it
+/// under its name and a further ending. All of them can hold secrets. A hard
+/// link is the same file under another path, so the files are compared too.
+fn is_config_file(resolved: &Path, metadata: &Metadata, config_path: &Utf8Path) -> bool {
+    let same = |path: &Path| fs::metadata(path).is_ok_and(|found| same_file(&found, metadata));
+    if same(config_path.as_std_path())
+        || fs::canonicalize(config_path.as_std_path()).is_ok_and(|config| config == resolved)
+    {
         return true;
     }
     let Some(name) = config_path.file_name() else {
@@ -361,14 +402,20 @@ fn is_config_file(resolved: &Path, config_path: &Utf8Path) -> bool {
         Some(folder) if !folder.as_str().is_empty() => folder,
         _ => Utf8Path::new("."),
     };
-    let beside = resolved
-        .file_name()
-        .and_then(|file| file.to_str())
-        .and_then(|file| file.strip_prefix(name))
-        .is_some_and(|ending| ending.is_empty() || ending.starts_with('.'));
-    beside
+    let named_like_it = |file: &OsStr| {
+        file.to_str()
+            .and_then(|file| file.strip_prefix(name))
+            .is_some_and(|ending| ending.is_empty() || ending.starts_with('.'))
+    };
+    let beside = resolved.file_name().is_some_and(named_like_it)
         && fs::canonicalize(folder.as_std_path())
-            .is_ok_and(|folder| resolved.parent() == Some(folder.as_path()))
+            .is_ok_and(|folder| resolved.parent() == Some(folder.as_path()));
+    beside
+        || fs::read_dir(folder.as_std_path()).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| named_like_it(&entry.file_name()) && same(&entry.path()))
+        })
 }
 
 /// Detects whether a message constitutes a mention of the bot.
@@ -1138,6 +1185,68 @@ mod tests {
             let real = std::fs::canonicalize(folder.join(name)).unwrap();
             assert_eq!(resolve(name), Some(real));
         }
+    }
+
+    // A hard link is the config file under a name of its own.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_send_hard_link_to_config_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(dir.path()).unwrap();
+        let inbox = state_dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        for (name, linked) in [
+            ("config.toml", "notes.txt"),
+            ("config.toml.lkg", "copy.txt"),
+        ] {
+            std::fs::write(state_dir.join(name), b"text").unwrap();
+            std::fs::hard_link(state_dir.join(name), inbox.join(linked)).unwrap();
+        }
+        std::fs::write(inbox.join("report.md"), b"text").unwrap();
+
+        for (name, sent) in [
+            ("notes.txt", false),
+            ("copy.txt", false),
+            ("report.md", true),
+        ] {
+            assert_eq!(
+                OutboundGate::check_file_send(&inbox.join(name), state_dir),
+                sent,
+                "{name}"
+            );
+        }
+    }
+
+    // The path was checked, and then one of its folders became a link into the
+    // state dir. `open_resolved` is what runs after that check, so this needs no
+    // timing.
+    #[cfg(unix)]
+    #[test]
+    fn test_file_send_folder_swapped_after_the_check_rejected() {
+        let state = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(state.path()).unwrap();
+        std::fs::write(state_dir.join("notes.txt"), b"secret").unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let folder = Utf8Path::from_path(elsewhere.path()).unwrap();
+        std::fs::write(folder.join("notes.txt"), b"harmless").unwrap();
+        std::os::unix::fs::symlink(state_dir, folder.join("swapped")).unwrap();
+        let config = state_dir.join("config.toml");
+        let open = |path: &str| {
+            OutboundGate::open_resolved(folder.join(path).as_std_path(), state_dir, &config)
+                .unwrap()
+        };
+
+        assert!(open("swapped/notes.txt").is_none());
+        assert!(open("notes.txt").is_some());
+    }
+
+    #[test]
+    fn test_file_send_refuses_a_folder() {
+        let state = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(state.path()).unwrap();
+        let inbox = state_dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        assert!(OutboundGate::open_file_send(&inbox, state_dir).is_err());
     }
 
     // ── Thread-aware outbound gate tests ────────────────────────────────────

@@ -1650,18 +1650,19 @@ pub async fn send_file_with_hook_overrides(
     check_outbound(ctx, channel_id).await?;
 
     let utf8_path = camino::Utf8Path::new(file_path);
-    let Some(resolved) = OutboundGate::resolve_file_send(utf8_path, &ctx.state_dir) else {
-        return Err(MessagingErrorKind::FileNotPermitted.into());
+    let file = match OutboundGate::open_file_send(utf8_path, &ctx.state_dir) {
+        Ok(Some(file)) => tokio::fs::File::from_std(file),
+        Ok(None) => return Err(MessagingErrorKind::FileNotPermitted.into()),
+        Err(e) => {
+            return Err(MessagingErrorKind::ReadFile(Box::new(serenity::Error::Io(e))).into());
+        }
     };
-
-    let mut attachment = match CreateAttachment::path(&resolved).await {
+    // A link's file goes out under the name that was asked for.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let attachment = match CreateAttachment::file(&file, name).await {
         Ok(a) => a,
         Err(e) => return Err(MessagingErrorKind::ReadFile(e.into()).into()),
     };
-    // A link's file goes out under the name that was asked for.
-    if let Some(name) = path.file_name() {
-        attachment.filename = name.to_string_lossy().into_owned();
-    }
 
     send_attachment_with_hook_overrides(
         ctx,
