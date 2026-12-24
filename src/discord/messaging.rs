@@ -6,7 +6,7 @@ mod rook_publication;
 pub(crate) mod search;
 mod types;
 use crate::{
-    config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig},
+    config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig, ReplyToMode},
     contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     discord::{
@@ -1043,6 +1043,7 @@ async fn deliver_prepared_text(
         suppress_embeds: options.suppress_embeds.suppressed(),
         pending_diary_records,
         fence_context: None,
+        first_posted: None,
     };
 
     if let Some(ref judge) = ctx.config.contradictionary
@@ -1206,7 +1207,7 @@ async fn deliver_reply(
         chunk_preserving_fences_with_context(content, limit, mode, request.fence_context.clone())
             .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
     let mut sent_ids: Vec<MessageId> = Vec::new();
-    let mut first_msg_id: Option<MessageId> = None;
+    let mut first_posted = request.first_posted;
     let mut bot_author: Option<(UserId, BotDisplayName)> = None;
 
     for (i, chunk) in chunks.iter().enumerate() {
@@ -1215,21 +1216,13 @@ async fn deliver_reply(
             builder = builder.flags(MessageFlags::SUPPRESS_EMBEDS);
         }
 
-        // Reply threading.
-        let should_reply = match reply_mode {
-            crate::config::ReplyToMode::Off => false,
-            crate::config::ReplyToMode::First => i == 0,
-            crate::config::ReplyToMode::All => true,
+        let reply_target = match (reply_mode, first_posted) {
+            (ReplyToMode::Off, _) | (ReplyToMode::First, Some(_)) => None,
+            (ReplyToMode::First | ReplyToMode::All, None) => request.reply_to_message_id,
+            (ReplyToMode::All, Some(first)) => Some(first),
         };
-
-        if should_reply {
-            if i == 0 {
-                if let Some(mid) = request.reply_to_message_id {
-                    builder = builder.reference_message((ch, mid));
-                }
-            } else if let Some(prev_id) = first_msg_id {
-                builder = builder.reference_message((ch, prev_id));
-            }
+        if let Some(target) = reply_target {
+            builder = builder.reference_message((ch, target));
         }
 
         if request.suppress_ping {
@@ -1240,8 +1233,8 @@ async fn deliver_reply(
             Ok(msg) => {
                 let mid = msg.id.get();
                 sent_ids.push(msg.id);
+                first_posted.get_or_insert(msg.id);
                 if i == 0 {
-                    first_msg_id = Some(msg.id);
                     bot_author = Some((
                         msg.author.id,
                         BotDisplayName::from_discord(&msg.author.name),
@@ -1844,7 +1837,7 @@ fn parse_reaction_type(
 mod tests {
     use super::*;
     use crate::{
-        config::{ChannelConfig, Config, EvidenceMarkerVersion},
+        config::{ChannelConfig, Config, EvidenceMarkerVersion, ReplyToMode},
         contradictionary::{Action, Entry, MatchMode},
         mute_store::{GuildMute, MuteState, MuteStore},
         pre_send::{
@@ -3610,6 +3603,157 @@ mod tests {
                     .map(str::to_owned)
             })
             .collect()
+    }
+
+    /// A context that splits text into 24-byte chunks and threads them by
+    /// `mode`, in a channel where message 7001 can be replied to.
+    async fn threading_ctx(
+        mode: ReplyToMode,
+    ) -> (
+        MessagingCtx,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let mut raw = auto_test_config();
+        raw.channels[0].require_mention = false;
+        raw.delivery.text_chunk_limit = 24;
+        raw.delivery.reply_to_mode = mode;
+        auto_test_ctx_with(raw).await
+    }
+
+    /// Clears the captured requests and returns the message each posted chunk
+    /// replied to, in order. Chunks Discord refused are included.
+    fn take_reply_targets(requests: &std::sync::Mutex<Vec<(String, String)>>) -> Vec<Option<u64>> {
+        requests
+            .lock()
+            .expect("request capture lock")
+            .drain(..)
+            .filter(|(path, _)| path.ends_with("/channels/42/messages"))
+            .map(|(_, body)| {
+                let body: Value = serde_json::from_str(&body).expect("message body");
+                body["message_reference"]["message_id"]
+                    .as_str()
+                    .map(|id| id.parse::<u64>().expect("message id"))
+            })
+            .collect()
+    }
+
+    /// Sends a three-chunk reply to message 7001. The chunks post as 9001,
+    /// 9002 and 9003.
+    async fn three_chunk_reply_targets(mode: ReplyToMode) -> Vec<Option<u64>> {
+        let (ctx, requests, server, _dir) = threading_ctx(mode).await;
+        let report = reply(
+            &ctx,
+            ChannelId::new(42),
+            "first chunk goes out\n\nsecond chunk goes too\n\nthird chunk goes out",
+            Some(MessageId::new(7001)),
+            ReplyPing::Allow,
+        )
+        .await
+        .expect("reply sends");
+        assert!(matches!(report.outcome, ReplyOutcome::Delivered(_)));
+        server.abort();
+        take_reply_targets(&requests)
+    }
+
+    // TC-55: reply_to_mode=first threads only the first chunk.
+    #[tokio::test]
+    async fn reply_to_mode_first_threads_only_the_first_chunk() {
+        assert_eq!(
+            three_chunk_reply_targets(ReplyToMode::First).await,
+            [Some(7001), None, None]
+        );
+    }
+
+    // TC-56: reply_to_mode=all threads every chunk.
+    #[tokio::test]
+    async fn reply_to_mode_all_threads_every_chunk() {
+        assert_eq!(
+            three_chunk_reply_targets(ReplyToMode::All).await,
+            [Some(7001), Some(9001), Some(9001)]
+        );
+    }
+
+    // TC-57: reply_to_mode=off never threads.
+    #[tokio::test]
+    async fn reply_to_mode_off_never_threads() {
+        assert_eq!(
+            three_chunk_reply_targets(ReplyToMode::Off).await,
+            [None, None, None]
+        );
+    }
+
+    /// Holds a two-chunk reply to message 7001 and releases it. The first
+    /// chunk posts as 9001, and Discord refuses the second.
+    async fn hold_and_partly_release(ctx: &MessagingCtx) -> HoldHandle {
+        let report = reply(
+            ctx,
+            ChannelId::new(42),
+            "straightforward start\n\nforce-delivery-failure",
+            Some(MessageId::new(7001)),
+            ReplyPing::Allow,
+        )
+        .await
+        .expect("reply is held");
+        let ReplyOutcome::Held(ticket) = report.outcome else {
+            panic!("a blocked word must hold the reply");
+        };
+        assert!(matches!(
+            release_held(ctx, &ticket.handle).await,
+            Err(RejectedHandle::SendFailed { .. })
+        ));
+        ticket.handle
+    }
+
+    /// A resumed release continues the same reply, so its first chunk is not
+    /// the reply's first chunk.
+    #[tokio::test]
+    async fn resumed_held_reply_is_not_threaded_again_in_first_mode() {
+        let (ctx, requests, server, _dir) = threading_ctx(ReplyToMode::First).await;
+        let handle = hold_and_partly_release(&ctx).await;
+        assert_eq!(take_reply_targets(&requests), [Some(7001), None]);
+
+        assert!(release_held(&ctx, &handle).await.is_err());
+        assert_eq!(
+            take_reply_targets(&requests),
+            [None],
+            "the resumed chunk must not reply to the original message again"
+        );
+
+        rephrase_held(
+            &ctx,
+            &handle,
+            "third chunk goes out\n\nfourth chunk goes out",
+        )
+        .await
+        .expect("the rephrased remainder sends");
+        assert_eq!(take_reply_targets(&requests), [None, None]);
+        server.abort();
+    }
+
+    /// In `all` mode later chunks reply to the first chunk. That stays the
+    /// first chunk ever posted, however many attempts the reply takes.
+    #[tokio::test]
+    async fn resumed_held_reply_threads_to_its_first_chunk_in_all_mode() {
+        let (ctx, requests, server, _dir) = threading_ctx(ReplyToMode::All).await;
+        let handle = hold_and_partly_release(&ctx).await;
+        assert_eq!(take_reply_targets(&requests), [Some(7001), Some(9001)]);
+
+        assert!(
+            rephrase_held(
+                &ctx,
+                &handle,
+                "second chunk goes too\n\nforce-delivery-failure"
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(take_reply_targets(&requests), [Some(9001), Some(9001)]);
+
+        assert!(release_held(&ctx, &handle).await.is_err());
+        assert_eq!(take_reply_targets(&requests), [Some(9001)]);
+        server.abort();
     }
 
     /// The pre-send hooks judge the text that will be sent, so the rewrite

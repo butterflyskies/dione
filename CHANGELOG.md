@@ -162,6 +162,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   releases the claim if it doesn't. Before, it treated the claim as never
   sent, so the server could hold it for the whole lease and then promote a
   second seat to answer the same message (#1014).
+- A held Discord reply that resumes after posting only some of its chunks
+  follows `reply_to_mode` for the rest. In `first` mode the resumed chunks are
+  not threaded, and in `all` mode they reply to the reply's first chunk.
+  Before, the first resumed chunk replied to the original message again
+  (#1015).
 
 ## [0.92.2]
 

@@ -64,6 +64,9 @@ pub struct ReplyRequest {
     pub(crate) pending_diary_records: Vec<DiaryRecord>,
     /// Fence state active before `content`, retained across a partial retry.
     pub(crate) fence_context: Option<FenceContext>,
+    /// The reply's first posted chunk, set once a partial send has posted one.
+    /// A later attempt continues that reply instead of starting a new one.
+    pub(crate) first_posted: Option<MessageId>,
 }
 
 /// A held Slack reply: the sealed handle that names its thread, and the text.
@@ -126,6 +129,7 @@ impl HeldReply {
                 suppress_embeds: request.suppress_embeds,
                 pending_diary_records: diary,
                 fence_context: None,
+                first_posted: request.first_posted,
             }),
             Self::Slack(request) => Self::Slack(SlackReplyRequest {
                 handle: request.handle.clone(),
@@ -137,18 +141,21 @@ impl HeldReply {
     }
 
     /// What a partial send left to deliver. Discord keeps the fence state the
-    /// failure reported, so the retry renders the remainder the same way.
+    /// failure reported, so the retry renders the remainder the same way, and
+    /// the reply's first posted chunk, so the retry threads it the same way.
     fn with_remainder(
         &self,
         remainder: String,
         diary: Vec<DiaryRecord>,
         fence: Option<FenceContext>,
+        sent: &PostedMessages,
     ) -> Self {
         match self {
             Self::Discord(request) => Self::Discord(ReplyRequest {
                 content: remainder,
                 pending_diary_records: diary,
                 fence_context: fence,
+                first_posted: request.first_posted.or(Some(sent.first())),
                 ..request.clone()
             }),
             Self::Slack(_) => self.with_content(remainder, diary),
@@ -476,6 +483,7 @@ impl ConsentGate {
                             failure.remainder,
                             failure.diary,
                             failure.fence.map(|fence| *fence),
+                            &failure.sent,
                         );
                         queue.record_partial(
                             handle,
@@ -578,6 +586,7 @@ impl ConsentGate {
                                 failure.remainder,
                                 failure.diary,
                                 failure.fence.map(|fence| *fence),
+                                &failure.sent,
                             );
                             queue.record_partial(
                                 handle,
@@ -856,6 +865,7 @@ mod tests {
             content: content.into(),
             pending_diary_records: Vec::new(),
             fence_context: None,
+            first_posted: None,
             reply_to_message_id: Some(MessageId::new(7)),
             suppress_ping: true,
             suppress_embeds: true,
