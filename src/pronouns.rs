@@ -17,10 +17,13 @@ use tokio::sync::{Mutex, Semaphore};
 const PRONOUNDB_LOOKUP: &str = "https://pronoundb.org/api/v2/lookup";
 /// Largest answer read. An answer covers one user and is normally under 1 KiB.
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
-/// Users remembered at once. The oldest answer is dropped first.
+/// Answers remembered at once, and separately failures. The oldest goes first.
 const MAX_CACHED_USERS: usize = 1024;
 /// Requests to PronounDB open at the same time.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
+/// Users being looked up at the same time, those waiting for a free request
+/// included. Past this, a message from anyone else goes out without pronouns.
+const MAX_RUNNING_LOOKUPS: usize = 64;
 /// How long a failed lookup is not repeated. It is short so that one failure
 /// doesn't hide someone's pronouns for the whole cache TTL, and not zero so
 /// that an outage doesn't delay every message.
@@ -62,6 +65,8 @@ enum LookupError {
     Deadline(#[from] tokio::time::error::Elapsed),
     #[error(transparent)]
     Request(#[from] reqwest::Error),
+    #[error("status {0}")]
+    Status(reqwest::StatusCode),
     #[error(transparent)]
     Body(#[from] CappedReadError),
     #[error(transparent)]
@@ -111,7 +116,8 @@ impl PronounProvider {
     }
 
     /// Look up pronouns for a single Discord user ID.
-    /// Returns `None` if not found, not configured, provider error, or timeout.
+    /// Returns `None` if not found, not configured, provider error, timeout, or
+    /// too many other users being looked up.
     /// Callers asking about the same user at the same time share one request.
     pub async fn lookup(&self, user_id: u64) -> Option<String> {
         let running = {
@@ -123,11 +129,15 @@ impl PronounProvider {
             if lookups.failures.get(&user_id, now).is_some() {
                 return None;
             }
-            lookups
-                .running
-                .entry(user_id)
-                .or_insert_with(|| self.start(user_id))
-                .clone()
+            match lookups.running.get(&user_id).cloned() {
+                Some(running) => running,
+                None if lookups.running.len() >= MAX_RUNNING_LOOKUPS => return None,
+                None => {
+                    let running = self.start(user_id);
+                    lookups.running.insert(user_id, running.clone());
+                    running
+                }
+            }
         };
         running.await
     }
@@ -170,7 +180,11 @@ impl PronounProvider {
     /// The user's pronouns, or `Ok(None)` when PronounDB has none for them.
     async fn fetch_from_api(&self, user_id: u64) -> Result<Option<String>, LookupError> {
         let url = format!("{}?platform=discord&ids={user_id}", self.endpoint);
-        let response = self.client.get(&url).send().await?.error_for_status()?;
+        let response = self.client.get(&url).send().await?;
+        // A redirect that can't be followed arrives here as an answer too.
+        if !response.status().is_success() {
+            return Err(LookupError::Status(response.status()));
+        }
         let body = read_capped(response, MAX_RESPONSE_BYTES).await?;
         let body: serde_json::Value = serde_json::from_slice(&body)?;
 
@@ -391,8 +405,12 @@ mod tests {
     }
 
     fn sized(body: String) -> String {
+        with_status("200 OK", &body)
+    }
+
+    fn with_status(status: &str, body: &str) -> String {
         format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     }
@@ -410,9 +428,12 @@ mod tests {
         format!("{json:<width$}", width = usize::try_from(bytes).unwrap())
     }
 
+    /// How the fake answers, and what is expected of it.
+    type Case<T> = (fn(String) -> String, T);
+
     #[tokio::test]
     async fn an_answer_over_the_size_limit_is_refused() {
-        let respond: [(fn(String) -> String, Option<&str>); 4] = [
+        let respond: [Case<Option<&str>>; 4] = [
             (
                 |json| sized(padded(json, MAX_RESPONSE_BYTES)),
                 Some("she/her"),
@@ -428,6 +449,34 @@ mod tests {
             let fake = FakePronounDb::open(respond).await;
             let answer = fake.provider(10_000).lookup(7).await;
             assert_eq!(answer.as_deref(), expected, "case {case}");
+        }
+    }
+
+    /// Only a 2xx answer counts, whatever its body says. Anything else is a
+    /// failure and is forgotten after a minute, unlike a real "none".
+    #[tokio::test]
+    async fn only_a_successful_answer_is_remembered_for_the_cache_ttl() {
+        let respond: [Case<bool>; 4] = [
+            (|_| with_status("200 OK", "{}"), true),
+            (|json| with_status("302 Found", &json), false),
+            (|_| with_status("300 Multiple Choices", "{}"), false),
+            (
+                |json| with_status("500 Internal Server Error", &json),
+                false,
+            ),
+        ];
+        for (case, (respond, is_answer)) in respond.into_iter().enumerate() {
+            let fake = FakePronounDb::open(respond).await;
+            let provider = fake.provider(10_000);
+            assert_eq!(provider.lookup(7).await, None, "case {case}");
+
+            let mut lookups = provider.lookups.lock().await;
+            let (now, later) = (Instant::now(), Instant::now() + FAILURE_TTL);
+            let failed = lookups.failures.get(&7, now).is_some();
+            assert_eq!(failed, !is_answer, "case {case}");
+            assert_eq!(lookups.failures.get(&7, later), None, "case {case}");
+            let answered = lookups.answers.get(&7, later).is_some();
+            assert_eq!(answered, is_answer, "case {case}");
         }
     }
 
@@ -463,6 +512,33 @@ mod tests {
 
         assert_eq!(answers.len(), MAX_CONCURRENT_REQUESTS + 3);
         assert!(answers.iter().all(|answer| answer.is_some()));
+    }
+
+    #[tokio::test]
+    async fn past_the_limit_only_users_already_being_looked_up_get_an_answer() {
+        let fake = FakePronounDb::start(sized).await;
+        let provider = fake.provider(10_000);
+        let (first, newcomer) = (1, MAX_RUNNING_LOOKUPS as u64 + 1);
+        let lookups =
+            futures_util::future::join_all((first..newcomer).map(|user| provider.lookup(user)));
+
+        let (answers, ()) = tokio::join!(lookups, async {
+            fake.settle_at(MAX_CONCURRENT_REQUESTS).await;
+            assert_eq!(provider.lookup(newcomer).await, None);
+            let running = provider.lookups.lock().await.running.len();
+            assert_eq!(running, MAX_RUNNING_LOOKUPS);
+
+            let (shared, ()) = tokio::join!(provider.lookup(first), async {
+                fake.gate.add_permits(1000);
+            });
+            assert_eq!(shared.as_deref(), Some("she/her"));
+        });
+        assert!(answers.iter().all(|answer| answer.is_some()));
+        assert_eq!(fake.received(), MAX_RUNNING_LOOKUPS);
+
+        // Being turned away is not remembered as a failure.
+        let answer = provider.lookup(newcomer).await;
+        assert_eq!(answer.as_deref(), Some("she/her"));
     }
 
     #[tokio::test]
