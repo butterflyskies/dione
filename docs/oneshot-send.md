@@ -52,7 +52,13 @@ the last one.
    fence-preserving chunker as `reply`; more than one chunk refuses
    (`would_chunk`) unless `--allow-multi-chunk`.
 6. Pre-send pipeline (when `pre_send.enabled`) and the contradictionary
-   judge, in-process (`contradictionary_bounce`).
+   judge, in-process (`contradictionary_bounce`). The pipeline runs the same
+   hooks as Dione. They only log, at `info`, so set `RUST_LOG=info` to see what
+   they found.
+7. No part may end in a hand-written evidence marker such as
+   `[🔍=v3:claim:DA]` (`contradictionary_bounce`), as with `reply`. Every part
+   is checked before the first is posted. A marker in backticks, in a quote or
+   in the middle of a part is fine.
 
 ## Output
 
