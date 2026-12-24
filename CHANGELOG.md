@@ -11,6 +11,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Added
 
+- `mention_exempt` in a `[[channels]]` entry lists people whose messages arrive
+  without a mention while `require_mention` is on (#190). It lifts only that
+  rule: the ignore list, `allow_from`, mutes and the rule for bots still apply.
+  For a PluralKit message, the person behind it counts; other webhooks are never
+  exempt. `add_channel` and `update_channel` can set it, and
+  `list_config_channels` shows it. An older release ignores the list, so those
+  people need a mention again after going back.
 - Dione now warns when another process on the machine already runs with its bot
   token, which splits messages and clicks between the two (#46). The newer
   process logs it and tells its seat; neither is stopped.

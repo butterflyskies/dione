@@ -257,7 +257,8 @@ impl InboundGate {
         let muted = guild_id.is_some_and(|gid| {
             crate::mute_store::global().is_some_and(|store| store.is_guild_muted(gid))
         });
-        let policy = match channel_envelope(config, channel_id, muted, is_mentioned) {
+        let mention = MentionCheck::new(is_mentioned, sender_id, None);
+        let policy = match channel_envelope(config, channel_id, muted, mention) {
             Ok(policy) => policy,
             Err(reason) => {
                 tracing::debug!(channel_id, sender_id, ?reason, "guild message dropped");
@@ -494,19 +495,62 @@ pub(crate) enum GuildPreflight {
     NotOptedIn,
     /// The guild is muted.
     GuildMuted,
-    /// The channel requires a mention and the message carries none.
+    /// The channel requires a mention, the message carries none, and its sender
+    /// isn't exempt.
     MentionRequired,
     /// No preflight drop applies; continue to the full gate.
     Proceed,
 }
 
+/// What `require_mention` judges: whether the message mentions the construct,
+/// and who sent it.
+#[derive(Clone, Copy)]
+pub(crate) struct MentionCheck {
+    mentioned: bool,
+    /// The person known to have sent it. `None` for a webhook that isn't a
+    /// verified proxy: anyone can type the name on such a message.
+    person: Option<u64>,
+}
+
+impl MentionCheck {
+    pub(crate) fn new(
+        mentioned: bool,
+        actor_id: u64,
+        provenance: Option<&LifecycleProvenance>,
+    ) -> Self {
+        let person = match provenance {
+            None => Some(actor_id),
+            Some(LifecycleProvenance::Represented {
+                discord_user_id, ..
+            }) => Some(discord_user_id.get()),
+            Some(
+                LifecycleProvenance::AppOnly { .. }
+                | LifecycleProvenance::Unavailable
+                | LifecycleProvenance::Unverified,
+            ) => None,
+        };
+        Self { mentioned, person }
+    }
+
+    /// Whether `require_mention` is met: by a mention, or because the channel's
+    /// `mention_exempt` lists the sender (#190). An exempt sender's message
+    /// still doesn't count as a mention anywhere else.
+    fn passes(self, policy: &ChannelPolicy) -> bool {
+        !policy.require_mention
+            || self.mentioned
+            || self
+                .person
+                .is_some_and(|person| policy.mention_exempt.contains(&person))
+    }
+}
+
 /// The guild envelope, checked in order: the gate channel is opted in, the
-/// guild is not muted, and a required mention is present.
+/// guild is not muted, and a required mention is present or waived.
 pub(crate) fn channel_envelope(
     config: &LoadedConfig,
     gate_channel: u64,
     muted: bool,
-    mentioned: bool,
+    mention: MentionCheck,
 ) -> Result<&ChannelPolicy, GuildPreflight> {
     let policy = config
         .channel_policy(gate_channel)
@@ -514,7 +558,7 @@ pub(crate) fn channel_envelope(
     if muted {
         return Err(GuildPreflight::GuildMuted);
     }
-    if policy.require_mention && !mentioned {
+    if !mention.passes(policy) {
         return Err(GuildPreflight::MentionRequired);
     }
     Ok(policy)
@@ -1321,6 +1365,31 @@ mod tests {
             sender_ignored(&loaded(raw), UserId::new(actor), provenance.as_ref()),
             ignored
         );
+    }
+
+    #[test_case::test_case(500, None, true; "exempt direct author")]
+    #[test_case::test_case(300, None, false; "another direct author")]
+    #[test_case::test_case(300, Some(represented(500, None, None)), true; "exempt person behind a proxy")]
+    #[test_case::test_case(500, Some(represented(300, None, None)), false; "another person behind a proxy")]
+    #[test_case::test_case(500, Some(app_only(500)), false; "webhook")]
+    #[test_case::test_case(500, Some(LifecycleProvenance::Unavailable), false; "sender that could not be resolved for a mention")]
+    #[test_case::test_case(500, Some(LifecycleProvenance::Unverified), false; "webhook of an unknown maker")]
+    fn only_a_confirmed_person_is_exempt_from_the_mention(
+        actor: u64,
+        provenance: Option<LifecycleProvenance>,
+        exempt: bool,
+    ) {
+        let mut raw = base_config();
+        raw.channels[0].mention_exempt = vec!["500".to_string()];
+        let config = loaded(raw);
+        let judge = |mentioned, muted| {
+            let mention = MentionCheck::new(mentioned, actor, provenance.as_ref());
+            channel_envelope(&config, 500, muted, mention).err()
+        };
+        let required = (!exempt).then_some(GuildPreflight::MentionRequired);
+        assert_eq!(judge(false, false), required);
+        assert_eq!(judge(true, false), None);
+        assert_eq!(judge(false, true), Some(GuildPreflight::GuildMuted));
     }
 
     #[test_case::test_case(100, None, true; "listed direct author")]

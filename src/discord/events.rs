@@ -14,9 +14,10 @@ use crate::{
         verified_action_runtime::{resolve, update_binding},
     },
     gate::{
-        GateDecision, GuildPreflight, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
-        ReplyParentResolution, bot_author_dropped, channel_admits, channel_envelope,
-        classify_forward, classify_reply_parent_ignore_default, gate_channel, sender_ignored,
+        GateDecision, GuildPreflight, InboundGate, MentionCheck, MentionDetector, MentionKind,
+        ReplyParentAction, ReplyParentResolution, bot_author_dropped, channel_admits,
+        channel_envelope, classify_forward, classify_reply_parent_ignore_default, gate_channel,
+        sender_ignored,
     },
     ingress_ledger::LifecycleSnapshot,
     mute_store::guild_muted,
@@ -1072,13 +1073,13 @@ fn guild_message_preflight(
     message_id: MessageId,
     reply_parent_id: Option<MessageId>,
     guild_muted: bool,
-    mentioned: bool,
+    mention: MentionCheck,
 ) -> GuildPreflight {
     if ledger.reply_inherits_drop(gate_scope, reply_parent_id) {
         ledger.record(gate_scope, message_id);
         return GuildPreflight::InheritedDrop;
     }
-    match channel_envelope(config, gate_scope.get(), guild_muted, mentioned) {
+    match channel_envelope(config, gate_scope.get(), guild_muted, mention) {
         Ok(_) => GuildPreflight::Proceed,
         Err(reason @ (GuildPreflight::NotOptedIn | GuildPreflight::MentionRequired)) => reason,
         Err(reason) => {
@@ -1433,7 +1434,7 @@ fn admit_direct_guild_message(
         message_id,
         reply_parent_id,
         guild_muted,
-        mention_kind.is_some(),
+        MentionCheck::new(mention_kind.is_some(), author_id, None),
     ) {
         GuildPreflight::Proceed => false,
         GuildPreflight::MentionRequired => true,
@@ -1557,10 +1558,16 @@ where
     let muted = msg
         .guild_id
         .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
-    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
+    // First, because only this says whose message it is.
+    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, msg.author.id)?;
+    let mention = MentionCheck::new(
+        mention_kind.is_some(),
+        msg.author.id.get(),
+        Some(lifecycle.provenance()),
+    );
+    if channel_envelope(&config, gate_channel_id, muted, mention).is_err() {
         return None;
     }
-    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, msg.author.id)?;
     let webhook_id = msg.webhook_id?;
     let admission = ledger
         .admit_verified_create(
@@ -1621,10 +1628,16 @@ where
     let muted = event
         .guild_id
         .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
-    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
+    // First, because only this says whose message it is.
+    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, author.id)?;
+    let mention = MentionCheck::new(
+        mention_kind.is_some(),
+        author.id.get(),
+        Some(lifecycle.provenance()),
+    );
+    if channel_envelope(&config, gate_channel_id, muted, mention).is_err() {
         return None;
     }
-    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, author.id)?;
     let admission = ledger
         .transition_verified_edit(
             lifecycle,
@@ -1711,7 +1724,12 @@ pub(crate) fn passive_edit_policy_allows(
         return false;
     }
     let muted = guild_id.is_some_and(guild_muted);
-    channel_envelope(config, gate_channel_id, muted, mention_kind.is_some())
+    let mention = MentionCheck::new(
+        mention_kind.is_some(),
+        lineage.actor_id().get(),
+        lineage.provenance(),
+    );
+    channel_envelope(config, gate_channel_id, muted, mention)
         .is_ok_and(|policy| channel_admits(policy, lineage.actor_id().get(), lineage.provenance()))
 }
 
@@ -2202,7 +2220,7 @@ mod tests {
             message_id,
             reply_parent_id,
             guild_muted,
-            mentioned,
+            MentionCheck::new(mentioned, 500, None),
         )
     }
 
@@ -2695,7 +2713,7 @@ mod tests {
                 &after_wait,
                 gate_channel(&after_wait, 20, Some(30)),
                 false,
-                mention.is_some(),
+                MentionCheck::new(mention.is_some(), 500, None),
             )
             .is_ok()
         );
@@ -2736,6 +2754,47 @@ mod tests {
             system_id: None,
             member_id: None,
         }
+    }
+
+    /// #190: `mention_exempt` counts the person PluralKit confirms. The webhook's
+    /// own ID (500) never does, and neither does whoever made another webhook.
+    #[test_case::test_case(TEST_PK_CREATOR, "42", true; "the person behind the proxy")]
+    #[test_case::test_case(TEST_PK_CREATOR, "500", false; "the proxy's webhook")]
+    #[test_case::test_case(7, "500", false; "another webhook")]
+    #[test_case::test_case(7, "7", false; "whoever made another webhook")]
+    #[tokio::test]
+    async fn a_webhook_message_needs_no_mention_only_for_a_confirmed_person(
+        creator: u64,
+        exempt: &str,
+        arrives: bool,
+    ) {
+        let mut raw = Config::default();
+        raw.channels.push(crate::config::ChannelConfig {
+            id: "20".to_owned(),
+            require_mention: true,
+            mention_exempt: vec![exempt.to_owned()],
+            ..Default::default()
+        });
+        let config = Arc::new(LoadedConfig::from_raw(raw));
+        let msg = verified_message(190, "the kettle is on", Some(60));
+        let resolution = crate::discord::verified_action_runtime::resolve_test_create_with_sources(
+            msg.clone(),
+            std::future::ready(Some(creator)),
+            std::future::ready(Ok(represented_test_facts(42))),
+        );
+        let plan = admit_verified_create_after_wait(
+            PreparedAdmission::Unobserved,
+            &msg,
+            999,
+            &crate::ingress_ledger::IngressLedger::new(),
+            resolution,
+            std::future::ready(None),
+            move || config,
+            |_, _| false,
+        )
+        .await;
+        assert_eq!(plan.is_some(), arrives);
+        assert!(plan.is_none_or(|plan| plan.targeting == MessageTargeting::Ambient));
     }
 
     #[tokio::test]

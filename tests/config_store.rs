@@ -369,6 +369,51 @@ async fn test_update_channel_roundtrip() {
     assert_eq!(config.raw.channels[0].allow_from, vec!["999"]);
 }
 
+/// #190: the channel tools save `mention_exempt` and show it, leave it alone
+/// when it isn't sent, and clear it with an empty list.
+#[tokio::test]
+async fn test_mention_exempt_roundtrip() {
+    let (_dir, state_dir) = temp_state_dir();
+    for (tool, args, expected) in [
+        (
+            "add_channel",
+            json!({ "id": "42", "mention_exempt": ["111"] }),
+            json!(["111"]),
+        ),
+        (
+            "update_channel",
+            json!({ "id": "42", "mention_exempt": ["222", "333"] }),
+            json!(["222", "333"]),
+        ),
+        (
+            "update_channel",
+            json!({ "id": "42", "require_mention": true }),
+            json!(["222", "333"]),
+        ),
+        (
+            "update_channel",
+            json!({ "id": "42", "mention_exempt": [] }),
+            json!([]),
+        ),
+    ] {
+        let result = call_config_tool(&state_dir, tool, args).await;
+        assert_eq!(result["ok"], true, "{result}");
+        let saved = load_config_from_disk(&state_dir);
+        assert_eq!(json!(saved.raw.channels[0].mention_exempt), expected);
+    }
+
+    let file = "[[channels]]\nid = \"42\"\nmention_exempt = [\"111\"]\n";
+    std::fs::write(state_dir.join("config.toml"), file).unwrap();
+    let list = list_config_channels(&state_dir).await;
+    assert_eq!(list["channels"][0]["mention_exempt"], json!(["111"]));
+
+    let args = json!({ "id": "42", "mention_exempt": ["bad-id"] });
+    let result = call_config_tool(&state_dir, "update_channel", args).await;
+    assert!(result.get("error").is_some(), "{result}");
+    let saved = std::fs::read_to_string(state_dir.join("config.toml")).unwrap();
+    assert_eq!(saved, file);
+}
+
 #[tokio::test]
 async fn test_update_channel_not_found() {
     let (_dir, state_dir) = temp_state_dir();
