@@ -181,8 +181,9 @@ pub async fn run() -> Result<(), StartupError> {
     let platforms = EnabledPlatforms::read(|key| env::var(key));
     let teams_or_slack_enabled =
         platforms.teams_app_id.is_some() || platforms.slack_app_token.is_some();
+    let ci_enabled = config.raw.ci.is_some();
     let plugins = crate::plugins::enabled(&config.raw, &|key| env::var(key));
-    let resident_enabled = teams_or_slack_enabled || !plugins.is_empty();
+    let resident_enabled = teams_or_slack_enabled || ci_enabled || !plugins.is_empty();
     let token = crate::config::resolve_token(&config);
     if token.is_none() && !resident_enabled {
         return Err(StartupErrorKind::DiscordToken.into());
@@ -198,7 +199,7 @@ pub async fn run() -> Result<(), StartupError> {
 
     validate_teams_control(
         cli.mode,
-        teams_or_slack_enabled,
+        teams_or_slack_enabled || ci_enabled,
         plugins.first().map(|plugin| plugin.switch),
         cli.resident_control_socket.as_deref(),
     )?;
@@ -214,6 +215,10 @@ pub async fn run() -> Result<(), StartupError> {
             resident_enabled,
         )
         .await?;
+    let ci = prepare_ci(&session, &state_dir, config.raw.ci.as_ref(), |key| {
+        env::var(key)
+    })
+    .await?;
     let teams = prepare_teams(
         &session,
         &state_dir,
@@ -238,7 +243,7 @@ pub async fn run() -> Result<(), StartupError> {
         contain::Limits::DEFAULT,
     )
     .await?;
-    if token.is_none() && teams.is_none() && slack.is_none() && plugins.is_empty() {
+    if token.is_none() && ci.is_none() && teams.is_none() && slack.is_none() && plugins.is_empty() {
         return Err(StartupErrorKind::NoPlatformLoaded.into());
     }
 
@@ -356,6 +361,13 @@ pub async fn run() -> Result<(), StartupError> {
         crate::slack::mcp_tools(slack.clone(), server.no_rly().clone(), &state_dir)
             .map_err(StartupErrorKind::ModuleToolDefinition)?,
     );
+    if let Some(prepared) = &ci {
+        tools.extend(
+            prepared
+                .tools()
+                .map_err(StartupErrorKind::ModuleToolDefinition)?,
+        );
+    }
     let mut plugin_tasks = Vec::new();
     for (name, loaded) in plugins {
         tools.extend(loaded.tools);
@@ -371,6 +383,21 @@ pub async fn run() -> Result<(), StartupError> {
             .with_module_tools(tools)
             .map_err(StartupErrorKind::ModuleToolRegistration)?,
     );
+
+    // CI is an owned worker, not a platform ingress: it only reports jobs a seat
+    // asked about, so it doesn't count as a live platform. Its failure or panic
+    // stops the process.
+    let ci_handle = ci.map(|prepared| {
+        let process_shutdown = cancel.clone();
+        tokio::spawn(async move {
+            let work = prepared.run(process_shutdown.clone());
+            if let Err(error) =
+                supervise(process_shutdown.child_token(), process_shutdown, work).await
+            {
+                tracing::error!(%error, "CI listener failed");
+            }
+        })
+    });
 
     let ingresses = PlatformIngresses::new(
         [teams.is_some(), slack.is_some(), discord_client.is_some()]
@@ -495,6 +522,11 @@ pub async fn run() -> Result<(), StartupError> {
         resident_control_handle,
         mcp_handle,
         async {
+            if let Some(handle) = ci_handle
+                && let Err(error) = handle.await
+            {
+                tracing::error!(%error, "CI listener drain failed");
+            }
             if let Some(prepared) = teams {
                 prepared.bridge.drain_replies().await;
             }
@@ -795,8 +827,8 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
 ///
 /// A plugin is refused under Oh My Pi whatever the socket: the extension
 /// cannot consume voice events yet (lacuna/dione#929). Dione would drop each
-/// one once written, with no receipt that the seat got it. Teams and Slack
-/// under Oh My Pi need the control socket.
+/// one once written, with no receipt that the seat got it. Teams, Slack, and
+/// CI under Oh My Pi need the control socket.
 fn validate_teams_control(
     mode: HarnessSelection,
     teams_or_slack_enabled: bool,
@@ -812,6 +844,21 @@ fn validate_teams_control(
         return Err(StartupErrorKind::OmpControlRequired.into());
     }
     Ok(())
+}
+
+async fn prepare_ci(
+    session: &HarnessSession,
+    state_dir: &Utf8Path,
+    config: Option<&crate::config::CiConfig>,
+    environment: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<Arc<crate::ci::PreparedCi>>, StartupError> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    crate::ci::PreparedCi::prepare(state_dir, session.resident_inbox()?, config, environment)
+        .await
+        .map(|prepared| Some(Arc::new(prepared)))
+        .map_err(|source| StartupErrorKind::Ci(source).into())
 }
 
 async fn prepare_teams(

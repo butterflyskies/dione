@@ -34,6 +34,9 @@ impl From<HarnessSessionError> for StartupError {
 /// Exhaustive startup and offline-command failures.
 #[derive(Debug, Error)]
 pub enum StartupErrorKind {
+    /// The explicit CI informational endpoint could not be prepared.
+    #[error("failed to prepare CI endpoint")]
+    Ci(#[source] crate::ci::PrepareError),
     /// A configured Teams identity violates its wire constraints.
     #[error("invalid Teams configuration identity")]
     TeamsIdentity(#[source] crate::teams::IdentityError),
@@ -87,9 +90,9 @@ pub enum StartupErrorKind {
         "teams.allowed_conversations must contain at least one native conversation ID when TEAMS_APP_ID is set"
     )]
     TeamsConversationsRequired,
-    /// Teams or Slack delivery to OMP needs the private saved-session control
+    /// Teams, Slack, or CI delivery to OMP needs the private saved-session control
     /// channel. A plugin is refused under OMP before this is checked.
-    #[error("--resident-control-socket is required for Teams or Slack in --mode oh-my-pi")]
+    #[error("--resident-control-socket is required for Teams, Slack, or CI in --mode oh-my-pi")]
     OmpControlRequired,
     /// A plugin was enabled under OMP, whose extension cannot consume its
     /// events yet. Holds the setting that enabled it.

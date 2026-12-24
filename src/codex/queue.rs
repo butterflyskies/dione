@@ -430,16 +430,27 @@ impl ResidentInbox for CodexEventQueue {
     }
 }
 
-/// Classifies one Codex live admission refusal, keeping the cause. A queue
-/// refusal takes the shared classification; an adapter refusal is storage.
-fn admission(result: Result<Admission, CodexQueueError>) -> Result<Admission, InboxError> {
-    result.map_err(|error| {
+/// Classifies one Codex live admission, keeping the cause. A queue refusal
+/// takes the shared classification, except one that may hold a commit; an
+/// adapter refusal is storage.
+pub(super) fn admission(
+    result: Result<Admission, CodexQueueError>,
+) -> Result<Admission, InboxError> {
+    result.or_else(|error| {
         let kind = match &error.kind {
-            CodexQueueErrorKind::Durable(queue) => InboxErrorKind::from(&queue.kind),
+            CodexQueueErrorKind::Durable(queue) => match &queue.kind {
+                QueueErrorKind::DurabilityUncertain(_) => {
+                    return Ok(Admission::CommittedDurabilityUncertain(Box::new(error)));
+                }
+                QueueErrorKind::CompletionUnknown(_) => {
+                    return Ok(Admission::CompletionUnknown(Box::new(error)));
+                }
+                kind => InboxErrorKind::from(kind),
+            },
             CodexQueueErrorKind::LegacyAttention(_) | CodexQueueErrorKind::InvalidThreadId => {
                 InboxErrorKind::Storage
             }
         };
-        InboxError::new(kind, error)
+        Err(InboxError::new(kind, error))
     })
 }

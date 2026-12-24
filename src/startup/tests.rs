@@ -617,6 +617,48 @@ fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
     );
 }
 
+#[test]
+fn ci_only_omp_control_boundary_names_ci_in_its_display() {
+    let config: crate::config::Config =
+        toml::from_str("[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'")
+            .unwrap();
+    let teams_enabled = false;
+    let slack_enabled = false;
+    let resident_ingress = teams_enabled || slack_enabled || config.ci.is_some();
+    let absent = super::Cli::try_parse_from(["dione", "--mode", "oh-my-pi"]).unwrap();
+    let error = validate_teams_control(
+        absent.mode,
+        resident_ingress,
+        None,
+        absent.resident_control_socket.as_deref(),
+    )
+    .unwrap_err();
+    assert!(matches!(error.kind, StartupErrorKind::OmpControlRequired));
+    assert_eq!(
+        error.to_string(),
+        "--resident-control-socket is required for Teams, Slack, or CI in --mode oh-my-pi"
+    );
+    let present = super::Cli::try_parse_from([
+        "dione",
+        "--mode",
+        "oh-my-pi",
+        "--resident-control-socket",
+        "/private/control.sock",
+    ])
+    .unwrap();
+    assert!(
+        validate_teams_control(
+            present.mode,
+            resident_ingress,
+            None,
+            present.resident_control_socket.as_deref(),
+        )
+        .is_ok()
+    );
+    let omitted = crate::config::Config::default();
+    assert!(validate_teams_control(absent.mode, omitted.ci.is_some(), None, None).is_ok());
+}
+
 #[cfg(feature = "periapsis")]
 #[test]
 fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket() {
@@ -990,4 +1032,95 @@ async fn startup_stops_for_a_plugin_that_refuses_its_settings() {
     .unwrap();
     assert!(matches!(error.kind, StartupErrorKind::Plugin(_)));
     assert_eq!(error.to_string(), "its settings are wrong");
+}
+
+#[tokio::test]
+async fn omitted_ci_config_never_requests_a_resident_secret_or_ci_store() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let config: crate::config::Config = toml::from_str("").unwrap();
+    let prepared = super::prepare_ci(
+        &HarnessSession::claude(),
+        &state,
+        config.ci.as_ref(),
+        |_| panic!("omitted config must not read even legacy static or secret environment"),
+    )
+    .await
+    .unwrap();
+    assert!(prepared.is_none());
+    assert!(!state.join("ci-selected-waits.lock").exists());
+    assert!(!state.join("ci-selected-waits.json").exists());
+}
+
+#[tokio::test]
+async fn ci_startup_uses_validated_toml_and_reads_only_protected_secret_environment() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let config: crate::config::Config=toml::from_str("[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'\nlisten_addr='127.0.0.1:0'").unwrap();
+    let session = HarnessSession::codex(
+        &state,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .await
+    .unwrap();
+    let reads = std::sync::Mutex::new(Vec::new());
+    let prepared = super::prepare_ci(&session, &state, config.ci.as_ref(), |name| {
+        reads.lock().unwrap().push(name.to_owned());
+        match name {
+            "DIONE_CI_READ_TOKEN" => Ok("synthetic-read-token".into()),
+            "DIONE_CI_WEBHOOK_SECRET" => Ok("a".repeat(32)),
+            _ => panic!("static settings must not be sourced from environment"),
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        *reads.lock().unwrap(),
+        vec!["DIONE_CI_READ_TOKEN", "DIONE_CI_WEBHOOK_SECRET"]
+    );
+    assert_eq!(prepared.tools().unwrap().len(), 2);
+    assert!(state.join("ci-selected-waits.lock").is_file());
+    assert!(
+        !state.join("ci-selected-waits.json").exists(),
+        "preparation does not register a wait"
+    );
+}
+
+#[tokio::test]
+async fn configured_ci_with_missing_secrets_refuses_before_ci_store_creation() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let config: crate::config::Config =
+        toml::from_str("[ci]\nsource_url='https://forgejo.test/'\nrepository='owner/repo'")
+            .unwrap();
+    let session = HarnessSession::codex(
+        &state,
+        CodexSessionOptions::new(
+            None,
+            None,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        ),
+    )
+    .await
+    .unwrap();
+    let error = super::prepare_ci(&session, &state, config.ci.as_ref(), |_| {
+        Err(VarError::NotPresent)
+    })
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(error.kind, StartupErrorKind::Ci(_)));
+    assert!(!state.join("ci-selected-waits.lock").exists());
+    assert!(!state.join("ci-selected-waits.json").exists());
 }

@@ -315,3 +315,29 @@ async fn a_reopened_inbox_lists_its_discord_messages() {
         ]
     );
 }
+
+#[tokio::test]
+async fn raw_ambiguous_queue_errors_never_flatten_into_precommit_refusals() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let lost = task.await.unwrap_err();
+    for kind in [
+        crate::durable::QueueErrorKind::DurabilityUncertain(std::io::Error::other(
+            "synthetic sync fault",
+        )),
+        crate::durable::QueueErrorKind::CompletionUnknown(lost),
+    ] {
+        let visible = matches!(
+            &kind,
+            crate::durable::QueueErrorKind::DurabilityUncertain(_)
+        );
+        let error = crate::durable::QueueError::new("synthetic admission boundary", kind);
+        let result = super::queue::admission(Err(CodexQueueError::from(error)));
+        let cause = match result {
+            Ok(Admission::CommittedDurabilityUncertain(cause)) if visible => cause,
+            Ok(Admission::CompletionUnknown(cause)) if !visible => cause,
+            other => panic!("ambiguous admission flattened: {other:?}"),
+        };
+        assert!(cause.downcast_ref::<CodexQueueError>().is_some());
+    }
+}

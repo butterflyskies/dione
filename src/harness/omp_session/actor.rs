@@ -64,6 +64,13 @@ enum Command {
     #[cfg(test)]
     FaultedRenew(PersistFailure, Reply<()>),
     #[cfg(test)]
+    FaultedAdmit(
+        Box<InboxEvent>,
+        AdmissionFault,
+        Arc<AtomicUsize>,
+        Reply<Admission>,
+    ),
+    #[cfg(test)]
     KeepBusy(mpsc::Sender<Command>, Arc<AtomicUsize>),
 }
 #[cfg(test)]
@@ -72,6 +79,13 @@ struct Pause {
     controls: oneshot::Sender<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
 }
 
+#[cfg(test)]
+enum AdmissionFault {
+    RenewPersist,
+    RenewLost(Pause),
+    EnqueuePersist,
+    EnqueueLost(Pause),
+}
 #[derive(Clone)]
 pub(crate) struct OmpAdmission {
     sender: mpsc::Sender<Command>,
@@ -125,10 +139,22 @@ fn admission(result: Result<Admission, OmpSessionError>) -> Result<Admission, In
     match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
+            if let OmpSessionErrorKind::Queue(queue) = &error.kind {
+                if matches!(&queue.kind, QueueErrorKind::DurabilityUncertain(_)) {
+                    return Ok(Admission::CommittedDurabilityUncertain(Box::new(error)));
+                }
+                if matches!(&queue.kind, QueueErrorKind::CompletionUnknown(_)) {
+                    return Ok(Admission::CompletionUnknown(Box::new(error)));
+                }
+            }
             let kind = match &error.kind {
                 OmpSessionErrorKind::CompletionUnknown(_) => {
                     return Ok(Admission::CompletionUnknown(Box::new(error)));
                 }
+                OmpSessionErrorKind::BeforeEnqueue(refused) => match &refused.kind {
+                    OmpSessionErrorKind::Queue(queue) => InboxErrorKind::from(&queue.kind),
+                    _ => InboxErrorKind::Storage,
+                },
                 OmpSessionErrorKind::Queue(queue) => InboxErrorKind::from(&queue.kind),
                 OmpSessionErrorKind::Unavailable
                 | OmpSessionErrorKind::StaleBinding
@@ -250,6 +276,10 @@ impl OmpSession {
             live: self.live.clone(),
             #[cfg(test)]
             admission_pause: None,
+            #[cfg(test)]
+            enqueue_counter: None,
+            #[cfg(test)]
+            enqueue_failure: None,
         };
         let actor = tokio::spawn(supervise_delivery(
             stop.clone(),
@@ -316,6 +346,10 @@ struct Owner {
     live: LiveDelivery,
     #[cfg(test)]
     admission_pause: Option<Pause>,
+    #[cfg(test)]
+    enqueue_counter: Option<Arc<AtomicUsize>>,
+    #[cfg(test)]
+    enqueue_failure: Option<PersistFailure>,
 }
 impl Owner {
     /// Drops what a retried `recover` would need; only uncertainty recovery keeps it.
@@ -459,7 +493,9 @@ impl Owner {
         deliver_after: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Admission, OmpSessionError> {
         if self.state.binding().is_some() {
-            self.renew().await?;
+            self.renew()
+                .await
+                .map_err(|error| OmpSessionErrorKind::BeforeEnqueue(Box::new(error)))?;
         }
         let bound = self.state.binding().is_some();
         let key = event.key().clone();
@@ -467,6 +503,15 @@ impl Owner {
         if let Some(pause) = self.admission_pause.take() {
             let controls = self.queue.test_pause_owned_completion(pause.lose_response);
             let _ = pause.controls.send(controls);
+        }
+        #[cfg(test)]
+        {
+            if let Some(counter) = &self.enqueue_counter {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(failure) = self.enqueue_failure.take() {
+                self.queue.test_set_persist_failure(Some(failure)).await;
+            }
         }
         let result = self
             .queue
@@ -605,6 +650,29 @@ impl Owner {
                 let _ = reply.send(result);
             }
             #[cfg(test)]
+            Command::FaultedAdmit(event, fault, counter, reply) => {
+                self.enqueue_counter = Some(counter);
+                match fault {
+                    AdmissionFault::RenewPersist => {
+                        self.queue
+                            .test_set_persist_failure(Some(PersistFailure::AfterRename))
+                            .await
+                    }
+                    AdmissionFault::RenewLost(pause) => {
+                        let controls = self.queue.test_pause_owned_completion(true);
+                        let _ = pause.controls.send(controls);
+                    }
+                    AdmissionFault::EnqueuePersist => {
+                        self.enqueue_failure = Some(PersistFailure::AfterRename)
+                    }
+                    AdmissionFault::EnqueueLost(pause) => self.admission_pause = Some(pause),
+                }
+                let result = self.admit(*event, None).await;
+                self.queue.test_set_persist_failure(None).await;
+                self.enqueue_counter = None;
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
             Command::KeepBusy(sender, handled) => {
                 handled.fetch_add(1, Ordering::Relaxed);
                 let _ = sender.try_send(Command::KeepBusy(sender.clone(), handled));
@@ -705,15 +773,18 @@ async fn forward(
         if binding.borrow_and_update().as_ref() != Some(&frame.binding) {
             continue;
         }
-        // The extension acknowledges a core platform's event once its receipt
-        // is saved, and never a plugin's, so the write settles that one.
-        let settle =
-            matches!(frame.event.payload.key(), ProviderEventKey::Plugin { .. }).then(|| {
-                (
-                    frame.binding.binding_id.clone(),
-                    frame.event.delivery_token.clone(),
-                )
-            });
+        // The extension acknowledges a Teams or Slack event once its receipt is
+        // saved, and never a plugin's or a CI notice, so the write settles those.
+        let settle = matches!(
+            frame.event.payload.key(),
+            ProviderEventKey::Plugin { .. } | ProviderEventKey::ForgejoCi { .. }
+        )
+        .then(|| {
+            (
+                frame.binding.binding_id.clone(),
+                frame.event.delivery_token.clone(),
+            )
+        });
         let value = notification(frame);
         tokio::select! {
             biased;
@@ -727,11 +798,11 @@ async fn forward(
                     match request(&actor, |reply| Command::Ack(generation, token, reply)).await {
                         Ok(true) => {}
                         Ok(false) => tracing::warn!(
-                            "a written plugin event stays in the OMP inbox: its acknowledgement was refused"
+                            "a written event stays in the OMP inbox: its acknowledgement was refused"
                         ),
                         Err(error) => tracing::warn!(
                             error = %error,
-                            "a written plugin event stays in the OMP inbox"
+                            "a written event stays in the OMP inbox"
                         ),
                     }
                 }

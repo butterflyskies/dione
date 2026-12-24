@@ -271,11 +271,20 @@ A Dione built with `--no-default-features` has no Periapsis code. It starts
 with an old `[periapsis]` section and inbox, and logs one warning if the token
 is still set. In both cases, a voice event still waiting in the inbox can no
 longer be answered. On Claude Code, if Periapsis was the only platform with a
-saved inbox (no Teams or Slack), Dione leaves `claude-inbox.json` unopened and
+saved inbox (no Teams, Slack or CI), Dione leaves `claude-inbox.json` unopened and
 the event stays in it until such a platform is on.
 
 An older Dione ignores `[plugins]`. Before you go back to one, unset the token
 and check that `[periapsis]` is valid.
+
+### Selected-job CI waits
+
+An optional Forgejo adapter lets this Dione seat explicitly wait for one native
+CI job/task at a pinned PR head and base. Signed action hooks trigger current
+read-only observations and the existing durable resident inbox. Results mean
+**selected job finished**, never all-required-green or merge ready. It is disabled
+by default; an optional startup-only `[ci]` TOML table supplies its static settings,
+while credentials remain in the environment. See [scope, limits, and activation](docs/ci-selected-job-waits.md).
 
 ## Configuration
 
@@ -296,6 +305,7 @@ The main sections:
 | `[access_requests]` | Expiry, queue size and notification cooldown for unknown senders |
 | `[teams]` | Teams conversation allowlist |
 | `[plugins]` | Plugins to turn off (changes need a restart) |
+| `[ci]` | Optional startup-only Forgejo source, repository and listener; credentials stay in environment |
 | `[periapsis]` | Voice body name, construct name, turn timeout and timeout notice |
 | `[attention]` | Optional ambient-message scoring; see the [attention guide](docs/attention.md) |
 

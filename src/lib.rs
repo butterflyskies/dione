@@ -2,6 +2,7 @@ pub(crate) mod access;
 pub mod attention;
 pub(crate) mod audit;
 pub mod bell_rings;
+pub(crate) mod ci;
 pub(crate) mod clock;
 pub mod codex;
 pub mod config;

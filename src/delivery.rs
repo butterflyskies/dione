@@ -320,7 +320,7 @@ impl Inbox {
 }
 
 /// The providers whose keys core types. Any other provider name is a plugin's.
-const CORE_PROVIDERS: [&str; 2] = ["teams", "slack"];
+const CORE_PROVIDERS: [&str; 3] = ["forgejo_ci", "teams", "slack"];
 
 /// The dedupe identity, stored as `{"provider": <name>, "id": {..}}`.
 ///
@@ -334,6 +334,11 @@ const CORE_PROVIDERS: [&str; 2] = ["teams", "slack"];
     rename_all = "snake_case"
 )]
 pub(crate) enum ProviderEventKey {
+    /// One explicit selected-job wait on the configured Forgejo source.
+    ForgejoCi {
+        scope: crate::ci::CiScope,
+        request: crate::ci::WaitId,
+    },
     Teams {
         tenant_id: TenantId,
         bot_id: BotId,
@@ -359,7 +364,9 @@ pub(crate) enum ProviderEventKey {
 impl Serialize for ProviderEventKey {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Teams { .. } | Self::Slack { .. } => Self::serialize(self, serializer),
+            Self::ForgejoCi { .. } | Self::Teams { .. } | Self::Slack { .. } => {
+                Self::serialize(self, serializer)
+            }
             Self::Plugin { provider, id } => {
                 let mut key = serializer.serialize_struct("ProviderEventKey", 2)?;
                 key.serialize_field("provider", provider)?;
@@ -503,6 +510,13 @@ mod tests {
     /// One key of every variant core types.
     fn core_keys() -> Vec<ProviderEventKey> {
         vec![
+            ProviderEventKey::ForgejoCi {
+                scope: "a".repeat(64).try_into().unwrap(),
+                request: "a68e0022-3afe-414b-9e02-e5c7e9fad701"
+                    .to_owned()
+                    .try_into()
+                    .unwrap(),
+            },
             teams_key(),
             ProviderEventKey::Slack {
                 team_id: "T1".parse().unwrap(),
@@ -522,7 +536,7 @@ mod tests {
         let error = ProviderEventKey::deserialize(json!({ "provider": "nobody", "id": {} }))
             .unwrap_err()
             .to_string();
-        // "unknown variant `nobody`, expected `teams` or `slack`"
+        // "unknown variant `nobody`, expected one of `forgejo_ci`, `teams`, `slack`"
         let derived: Vec<&str> = error.split('`').skip(3).step_by(2).collect();
         let mut sampled = Vec::new();
         for key in core_keys() {

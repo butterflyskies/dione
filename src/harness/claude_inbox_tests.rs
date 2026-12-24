@@ -228,6 +228,116 @@ async fn restart_delivers_a_never_written_event_once() {
     third.stop().await;
 }
 
+async fn assert_shutdown_drains_pump_operation(abort_pump: bool) {
+    let directory = TempDir::new().unwrap();
+    let inbox = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    let queue = inbox.queue.clone();
+    let admission = inbox.admission();
+    let link = inbox.link();
+    let (entered, release) = queue.test_pause_owned_completion(false);
+    let running = inbox.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    link.initialized();
+    timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    if abort_pump {
+        running.pump.abort();
+    }
+    let mut shutdown = tokio::spawn(running.shutdown());
+    timeout(Duration::from_secs(5), link.stopped.cancelled())
+        .await
+        .unwrap();
+    let pending = timeout(Duration::from_millis(100), &mut shutdown)
+        .await
+        .is_err();
+    let refused = admission
+        .admit(event("late", false), None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, InboxErrorKind::Unavailable);
+    release.send(()).unwrap();
+    let result = if pending {
+        timeout(Duration::from_secs(5), shutdown)
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        // The completed join result was consumed by the discriminator above.
+        Ok(())
+    };
+    queue.drain_owned().await;
+    drop(admission);
+    drop(queue);
+    let reopened = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    assert!(reopened.queue.test_snapshot().await.entries.is_empty());
+    assert!(
+        pending,
+        "shutdown returned while accepted pump work still held its completion gate"
+    );
+    if abort_pump {
+        assert!(matches!(result, Err(ClaudeInboxError::Worker(error)) if error.is_cancelled()));
+    } else {
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_drains_accepted_pump_work_before_returning() {
+    assert_shutdown_drains_pump_operation(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_accepted_pump_work_before_returning_worker_error() {
+    assert_shutdown_drains_pump_operation(true).await;
+}
+
+#[tokio::test]
+async fn canceling_shutdown_does_not_cancel_accepted_admission() {
+    let directory = TempDir::new().unwrap();
+    let inbox = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    let queue = inbox.queue.clone();
+    let admission = inbox.admission();
+    let (entered, release) = queue.test_pause_owned_completion(false);
+    let running = inbox.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    let request = tokio::spawn(async move { admission.admit(event("kept", false), None).await });
+    timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut shutdown = tokio::spawn(running.shutdown());
+    let pending = timeout(Duration::from_millis(100), &mut shutdown)
+        .await
+        .is_err();
+    if pending {
+        shutdown.abort();
+        assert!(shutdown.await.unwrap_err().is_cancelled());
+    }
+    release.send(()).unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Admission::Committed
+    ));
+    queue.drain_owned().await;
+    drop(queue);
+    let reopened = ClaudeInbox::open(&path(&directory)).await.unwrap();
+    assert_eq!(reopened.queue.test_snapshot().await.entries.len(), 1);
+    assert!(
+        pending,
+        "shutdown returned before the accepted admission completed"
+    );
+}
+
 #[tokio::test]
 async fn a_retried_event_is_a_duplicate_and_writes_nothing() {
     let directory = TempDir::new().unwrap();
@@ -447,4 +557,30 @@ async fn plugin_events_reload_beside_platform_events_and_leave_the_inbox() {
     }
     client.drained().await;
     client.stop().await;
+}
+
+#[tokio::test]
+async fn raw_ambiguous_queue_errors_never_flatten_into_precommit_refusals() {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let lost = task.await.unwrap_err();
+    for kind in [
+        crate::durable::QueueErrorKind::DurabilityUncertain(std::io::Error::other(
+            "synthetic sync fault",
+        )),
+        crate::durable::QueueErrorKind::CompletionUnknown(lost),
+    ] {
+        let visible = matches!(
+            &kind,
+            crate::durable::QueueErrorKind::DurabilityUncertain(_)
+        );
+        let error = crate::durable::QueueError::new("synthetic admission boundary", kind);
+        let result = admission(Err(error));
+        let cause = match result {
+            Ok(Admission::CommittedDurabilityUncertain(cause)) if visible => cause,
+            Ok(Admission::CompletionUnknown(cause)) if !visible => cause,
+            other => panic!("ambiguous admission flattened: {other:?}"),
+        };
+        assert!(cause.downcast_ref::<QueueError>().is_some());
+    }
 }

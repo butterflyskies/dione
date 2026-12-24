@@ -83,6 +83,16 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   PR that changes CI workflows or scripts. A push to `develop` now refreshes
   the statuses of PRs into `develop`, as a push to `main` does for PRs into
   `main`. See docs/pr-ready.md.
+- Disabled-by-default informational Forgejo CI adapter. An explicit selected-job
+  wait pins an open PR head/base and native job/task identity to this Dione seat.
+  Signed native action hints trigger bounded fresh reads and existing durable
+  inbox admission; success/recover hints and registration retries deduplicate.
+  Pending waits may be withdrawn; admitted or uncertain work cannot be retracted.
+  This does not determine required checks, merge readiness, or recipient roles.
+  Activation requires separately configured read credentials and webhook/service
+  setup; an optional validated startup-only `[ci]` TOML table enables it. Without
+  that table no listener, CI tools, or wait-store effects occur. Credentials stay
+  in the environment.
 
 ### Changed
 
@@ -717,6 +727,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   longer posts a false `PHANTOM CANARY` alert (#815). The reply or reaction is
   refused with reason `target_deleted`, and Dione makes no Discord request for
   it. Without a current deletion record, the usual target checks still apply.
+- Claude resident inbox shutdown waits for accepted durable operations after
+  joining the delivery pump, including when the pump fails. Ingress must finish
+  before shutdown; canceling shutdown does not promise quiescence.
 
 ## [0.92.2]
 
