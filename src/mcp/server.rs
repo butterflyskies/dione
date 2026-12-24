@@ -48,10 +48,12 @@ use crate::{
     slack::outbound::SlackHeld,
 };
 use camino::Utf8PathBuf;
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     ops::ControlFlow,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    panic::AssertUnwindSafe,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -926,7 +928,19 @@ async fn handle_request_from(
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!({}));
 
-    let result = dispatch(server, method, params, origin).await;
+    // A panic here would end the loop that serves every later request. It is
+    // caught in place, not in a spawned task, so that dropping the loop still
+    // cancels the call.
+    let result = AssertUnwindSafe(dispatch(server, method, params, origin))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| {
+            let tool = req.pointer("/params/name").and_then(Value::as_str);
+            tracing::error!(method, tool, "MCP request panicked");
+            Err(format!(
+                "{method} failed: internal panic; it may have partly taken effect"
+            ))
+        });
 
     let id = id?;
     Some(match result {
