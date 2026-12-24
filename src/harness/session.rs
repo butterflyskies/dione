@@ -64,7 +64,8 @@ impl HarnessSession {
                 kind: HarnessSessionErrorKind::Claude(Box::new(source)),
             })?;
         Ok(Self {
-            connection: HarnessConnection::claude_with_inbox(inbox.link()),
+            connection: HarnessConnection::claude_with_inbox(inbox.link())
+                .with_live_delivery(inbox.live_delivery()),
             lifecycle: PreparedLifecycle::Claude(Some(Box::new(inbox))),
         })
     }
@@ -85,7 +86,8 @@ impl HarnessSession {
             .map_err(|source| HarnessSessionError {
                 kind: HarnessSessionErrorKind::Omp(Box::new(source)),
             })?;
-        let connection = HarnessConnection::oh_my_pi_with_control(session.control());
+        let connection = HarnessConnection::oh_my_pi_with_control(session.control())
+            .with_live_delivery(session.live_delivery());
         Ok(Self {
             connection,
             lifecycle: PreparedLifecycle::OmpResident(Box::new(session)),
@@ -217,9 +219,6 @@ pub enum HarnessSessionErrorKind {
     /// The environment fallback contained an invalid thread identifier.
     #[error("invalid CODEX_THREAD_ID")]
     EnvironmentThread(#[source] CodexQueueError),
-    /// The initial thread binding could not be durably committed.
-    #[error("failed to persist initial Codex thread binding")]
-    InitialBinding(#[source] CodexQueueError),
     /// This session has no durable inbox for resident platforms.
     #[error("resident Teams or Slack ingress requires a prepared Codex or OMP session")]
     ResidentUnavailable,

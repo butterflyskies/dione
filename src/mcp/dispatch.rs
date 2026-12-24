@@ -195,7 +195,7 @@ pub(crate) async fn call_tool(
     refuse_unadvertised_arguments(server, name, &args)?;
     let config = crate::config::load_config(server.state_dir());
 
-    let result = if let Some(tool) = server.module_tools.find(name) {
+    let mut result = if let Some(tool) = server.module_tools.find(name) {
         tool.call(&args).await.map_err(|error| error.to_string())?
     } else if let Some(result) = server.harness().protocol().call(name, &args).await {
         result.map_err(|error| error.to_string())?
@@ -632,6 +632,12 @@ pub(crate) async fn call_tool(
             unknown => return Err(format!("unknown tool: {unknown}")),
         }
     };
+    if matches!(name, "get_version" | "event_queue_status")
+        && let Some(live) = server.harness().live_delivery()
+        && let Some(fields) = result.as_object_mut()
+    {
+        fields.insert("live_delivery".to_owned(), live.status());
+    }
 
     Ok(tool_result(&result))
 }
