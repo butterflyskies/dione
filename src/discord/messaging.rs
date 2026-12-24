@@ -5716,9 +5716,9 @@ pub(crate) mod tests {
     async fn send_file_caption_hooks_gate_transport_and_honor_overrides() {
         let halt = HookName::parse("surface-halt").unwrap();
         for (caption, overrides, delivered, expected_surfaces) in [
-            (None, no_tags, true, no_tags),
-            (Some(""), std::slice::from_ref(&halt), true, no_tags),
-            (Some("caption"), no_tags, false, &["send-file-caption"][..]),
+            (None, &[][..], true, &[][..]),
+            (Some(""), std::slice::from_ref(&halt), true, &[][..]),
+            (Some("caption"), &[][..], false, &["send-file-caption"][..]),
         ] {
             let (http, requests, server) = fake_discord_http().await;
             let (ctx, _dir, file) = send_file_fixture(http, b"attachment body");

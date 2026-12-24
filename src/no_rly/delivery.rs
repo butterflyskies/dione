@@ -43,7 +43,7 @@ pub enum DeliveryCause {
     },
     /// A forum post opens with one message, and this text doesn't make one.
     #[error(
-        "a forum post opens with one Discord message, and this text makes {parts}, so nothing was posted: shorten it, and add the rest as replies in the post"
+        "a forum post opens with one Discord message, and this text makes {parts}, so nothing was posted: it needs some text, and what doesn't fit can go in replies in the post"
     )]
     ForumPostSize {
         /// How many messages the text makes.
