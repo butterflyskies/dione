@@ -134,8 +134,11 @@ python3 -B .forgejo/scripts/review_packet.py --repo lacuna/dione --pull 123 --pr
 The versioned JSON binds the PR head and base, hashes the named base repository
 rules, lists changed rule files, and records changed-file statistics, outgoing
 commits, Forgejo signature observations, statuses and review metadata.
-`base.sha` is the current target-branch tip, not the Git merge base. The merge
-base is explicitly not collected. File statistics are attributed to Forgejo's
+`pins.base` is the current target-branch tip. `pins.merge_base` is the merge base
+as Forgejo reports it, and that is the commit the
+[review receipt](#review-before-opening-a-pr) calls `Base`. If Forgejo doesn't
+report one, or reports something that isn't a commit ID, the packet says so and
+never uses the tip instead. File statistics are attributed to Forgejo's
 PR changed-files endpoint, not asserted to be a diff against that target tip.
 The comparison link is Forgejo's comparison view, not a measured diff basis.
 Exact status contexts stay separate, including event job contexts and the stable
@@ -153,8 +156,9 @@ not just the command's zero exit status. A core identity/read failure or invalid
 previous packet exits nonzero without a packet. Each request has a deadline and
 byte cap, and a collection has a two-minute request budget. Identical evidence
 produces identical bytes; there is no collection-time freshness certificate.
-`--previous` accepts a bounded local v1 packet for evidence-digest comparisons
-only; its authenticity is unverified and no prior verdict is carried forward.
+`--previous` accepts a bounded local v2 packet for evidence-digest comparisons
+only; its authenticity is unverified and no prior verdict is carried forward. A
+v1 packet, which has no merge base, is refused: collect a new one.
 
 **A packet is evidence, not review, approval or merge readiness.** Independently
 review the exact final artifact, verify outgoing signatures locally, and have
