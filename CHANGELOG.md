@@ -434,8 +434,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   delivery. A refused reload keeps the last-known-good config. **Before you
   upgrade, fix these values:** a seat that has one, such as `max_tokens = 0`
   with the limiter disabled, will not start after the upgrade until it is
-  fixed. Last-known-good does not help there, because it holds the same value
-  (#1021).
+  fixed. Last-known-good does not help there, because it holds the same value.
+  `dione-send` stops too: it reads the settings before it builds the request,
+  so it refuses every send, `--dry-run` included (#1021).
 
 ## [0.92.2]
 
