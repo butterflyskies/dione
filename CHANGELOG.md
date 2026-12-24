@@ -353,7 +353,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   second seat to answer the same message (#1014).
 - A held Discord reply that resumes after posting only some of its chunks
   follows `reply_to_mode` for the rest. In `first` mode the resumed chunks are
-  not threaded, and in `all` mode they reply to the reply's first chunk.
+  not threaded, and in `all` mode they reply to the reply's first chunk, or
+  post without a reference if that chunk has been deleted.
   Before, the first resumed chunk replied to the original message again
   (#1015).
 - Attention: losing a reviewed source to revalidation now also removes the
