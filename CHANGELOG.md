@@ -50,9 +50,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `list_config_channels` shows it. An older release ignores the list, so those
   people need a mention again after going back.
 - Dione now warns when another process on the machine already runs with its bot
-  token (#46). Both can then answer the same message, and a button click counts
-  for whichever answers it first. The newer process logs it and tells its seat;
-  neither is stopped. A Dione older than this release isn't noticed.
+  token (#46). Both can then answer the same message. The newer process logs it
+  and tells its seat; neither is stopped. A Dione older than this release isn't
+  noticed.
 - A notification for a message with files now says, in an `attachment_retrieval`
   field, that the files aren't included and that `download_attachment` saves
   them to the inbox. A batch says it once (#351).

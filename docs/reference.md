@@ -188,11 +188,11 @@ Attention settings are described in the [attention guide](attention.md).
 ## One process per bot token
 
 Two processes that connect with the same bot token can both answer the same
-message, and a button click counts for whichever answers it first. Give each
-seat its own token. A process that starts while another one on the machine has
-its token logs a warning and tells its seat at `initialize`; it stops neither.
-The check uses empty lock files in `~/.dione-instances`, so it sees only
-processes that share that home directory, and no Dione from before this check.
+message. Give each seat its own token. A process that starts while another one
+on the machine has its token logs a warning and tells its seat at `initialize`;
+it stops neither. The check uses empty lock files in `~/.dione-instances`, so it
+sees only processes that share that home directory, and no Dione from before
+this check.
 
 ## Binding a Codex session
 
