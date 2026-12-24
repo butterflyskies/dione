@@ -33,6 +33,8 @@ Before provider context is built, both `dione-event` and `dione.teams.receipt` c
 
 For the generic event path, `sendMessage` returns void. Submission proves neither model receipt nor completion. There is no acknowledgement, retry, replay, durable queue, or ordering guarantee. Disconnects, upstream buffer overflow, and session changes can lose events. The external-data label is provenance guidance, not a prompt-injection guarantee. ACP and collaboration guest turn behavior are not supported by this verification.
 
+A plugin's event that Dione saved in `omp-inbox.json` also takes this path. Dione removes it from the inbox once the write succeeds, because the extension never acknowledges it.
+
 ## Saved-session Teams delivery
 
 > **Upgrading from Dione 0.88 or earlier:** `DIONE_TEAMS_CONTROL_SOCKET` and `DIONE_TEAMS_SESSION_STORAGE` are now `DIONE_RESIDENT_CONTROL_SOCKET` and `DIONE_RESIDENT_SESSION_STORAGE`, and Dione's private controls are `resident_*` instead of `teams_*`. There are no aliases. An OMP host that still sets only the old names loads this extension with delivery inactive and no error, so Teams events wait undelivered in Dione's inbox. Rename both variables in the OMP host environment and upgrade Dione and this extension together.

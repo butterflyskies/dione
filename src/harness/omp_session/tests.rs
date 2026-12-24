@@ -1217,3 +1217,39 @@ async fn omp_inbox_refuses_unbound_and_closed_sessions_as_unavailable() {
         })
     ));
 }
+
+/// The extension acknowledges a Teams event once its receipt is saved, and
+/// never a plugin's, so a plugin's event must leave the inbox once written.
+#[tokio::test]
+async fn a_plugins_event_leaves_the_inbox_once_written_and_a_teams_event_waits() {
+    let directory = TempDir::new().unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let admission = session.admission();
+    let control = session.control();
+    let queue = session.queue.clone();
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let running = session.start(ProtocolOutput::new(writer), CancellationToken::new());
+    let mut lines = BufReader::new(reader).lines();
+    ready(&control, "saved-one").await;
+    let plugin: InboxEvent = serde_json::from_value(json!({
+        "key": { "provider": "not_installed", "id": { "number": 1 } },
+        "content": "words from a plugin",
+        "meta": { "provider": "not_installed" }
+    }))
+    .unwrap();
+    admission.enqueue(plugin).await.unwrap();
+    admission.enqueue(event("teams")).await.unwrap();
+    for content in ["words from a plugin", "external conversation"] {
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["params"]["content"], content);
+    }
+    let pending = queue.test_snapshot().await.entries;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].payload, event("teams"));
+    running.shutdown().await.unwrap();
+}

@@ -114,6 +114,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A saved inbox that holds an event from a plugin Dione doesn't have now loads
+  (#1080). One such entry used to make the whole file unreadable, Teams and
+  Slack messages included. Dione delivers the event with generic wording and
+  then removes it, on Oh My Pi too. A malformed Teams or Slack entry is still
+  refused. Periapsis events keep their stored values, so older releases still
+  read them. Older releases still refuse a file that holds an event under a new
+  plugin's name.
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

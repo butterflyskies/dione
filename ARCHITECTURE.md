@@ -82,6 +82,8 @@ with a durable inbox and private Unix controls. The
 session and acknowledges only an exact receipt synchronized to its file-backed
 transcript. Pending events can replay; native event identities deduplicate them.
 This receipt records durable assistant admission, not inference or reply success.
+The extension has no receipt for a plugin's event, so Dione settles that one once
+it is written.
 The [operator guide](extensions/oh-my-pi/README.md#saved-session-teams-delivery)
 defines conversation admission, file storage, and socket requirements.
 

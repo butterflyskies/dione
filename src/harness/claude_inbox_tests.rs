@@ -32,6 +32,14 @@ fn event(activity: &str, is_admin: bool) -> InboxEvent {
     InboxEvent::new(key, format!("body {activity}"), meta).unwrap()
 }
 
+fn stored_event(name: &str) -> InboxEvent {
+    let path = format!(
+        "{}/tests/fixtures/resident-inbox/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
 /// The Claude Code end of one Dione process.
 struct Client {
     lines: Lines<BufReader<DuplexStream>>,
@@ -356,4 +364,37 @@ async fn a_storage_failure_stops_the_process_and_the_next_one_replays() {
     next.link.initialized();
     assert_eq!(next.message_id().await, "kept");
     next.stop().await;
+}
+
+/// A plugin's event, one from a plugin this build doesn't have included,
+/// reloads from disk beside Slack's, arrives in turn, and leaves the inbox.
+#[tokio::test]
+async fn plugin_events_reload_beside_platform_events_and_leave_the_inbox() {
+    let directory = TempDir::new().unwrap();
+    let stored = [
+        stored_event("periapsis-event.json"),
+        serde_json::from_value(json!({
+            "key": { "provider": "not_installed", "id": { "number": 1 } },
+            "content": "words from a plugin",
+            "meta": { "provider": "not_installed" }
+        }))
+        .unwrap(),
+        stored_event("slack-event.json"),
+    ];
+    let first = Client::start(&path(&directory)).await;
+    for event in &stored {
+        assert!(matches!(
+            first.admission.admit(event.clone(), None).await.unwrap(),
+            Admission::Committed
+        ));
+    }
+    first.stop().await;
+
+    let mut client = Client::start(&path(&directory)).await;
+    client.link.initialized();
+    for event in &stored {
+        assert_eq!(client.frame().await["params"]["content"], event.content());
+    }
+    client.drained().await;
+    client.stop().await;
 }
