@@ -78,8 +78,13 @@ reactions with the same numbers as messages, but counts them apart.
 
 Channel identity filter: if any of a channel's `allow_from`,
 `allow_pk_systems` or `allow_pk_members` lists is non-empty, only matching
-identities pass, and the lists combine with OR. For webhook messages, a missing
-or failed observation of the webhook's creator drops the message. A creator
+identities pass, and the lists combine with OR. For webhook messages, Dione asks
+Discord who made the webhook. If it can't find out, the message is dropped on a
+channel with an identity filter, and everywhere while `ignore_from` has any
+entry. Otherwise it arrives marked as unverified: `sender_verified` is `false`
+when it is delivered alone, and its line has `|unverified` in a batch. Treat the
+name on such a message as a claim. Its edits arrive only while the creator is
+still unknown. A creator
 not listed in `trusted_webhook_creators` is treated as an app, admitted only
 on channels with no identity filter. A PluralKit message is resolved to its
 system and member, and a filtered channel requires an allowed identity.
@@ -98,8 +103,8 @@ user who made the webhook, because they control what it posts.
 While `ignore_from` has any entry, a PluralKit message is dropped if PluralKit
 can't say who sent it, because it could be someone on the list. During a
 PluralKit outage a seat with an ignore list therefore hears no PluralKit
-messages. Direct messages and other webhooks aren't affected, and with an empty
-list nothing changes.
+messages. The same goes for any webhook whose creator Discord doesn't name, for
+example where the bot lacks Manage Webhooks. Direct messages aren't affected.
 
 It also covers whoever wrote a forwarded message. Discord doesn't say who that
 is, so Dione looks up the original. While `ignore_from` has any entry, a live

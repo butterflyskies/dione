@@ -56,6 +56,12 @@ impl ChannelPresentation {
             self.meta.insert(key, Value::Bool(true));
         }
     }
+    /// Marks only a sender that isn't verified; no mark says nothing.
+    fn sender_verified(&mut self, verified: bool) {
+        if !verified {
+            self.meta.insert("sender_verified", Value::Bool(false));
+        }
+    }
     fn source(&mut self, source: &MessageRef) {
         self.text("chat_id", source.conversation().local());
         self.text("message_id", source.local());
@@ -136,6 +142,7 @@ fn message_projection(
     let mut result = ChannelPresentation::new(message.content().text().to_owned());
     result.source(message.source());
     result.actor(message.author().reference(), message.author().name());
+    result.sender_verified(message.sender_verified());
     result.text("ts", message.occurred_at());
     result.flag("is_voice_message", message.is_voice());
     result.parent(message.thread_parent());
@@ -213,6 +220,7 @@ fn single(event: &OrdinaryEvent, evidence: EvidenceVisibility) -> ChannelPresent
             let mut result = ChannelPresentation::new(edit.content().text().to_owned());
             result.source(edit.source());
             result.actor(edit.author(), edit.author_name());
+            result.sender_verified(edit.sender_verified());
             result.text("type", "message_edit");
             result.text("ts", edit.occurred_at());
             result.parent(edit.thread_parent());
@@ -442,6 +450,9 @@ fn group(
                 if forwarded.is_some() {
                     content.push_str("|fwd");
                 }
+                if !message.sender_verified() {
+                    content.push_str("|unverified");
+                }
                 content.push('\n');
                 if !text.is_empty() {
                     content.push_str(text);
@@ -455,11 +466,16 @@ fn group(
             OrdinaryEvent::MessageEdited(edit) => {
                 let text = edit.content().text().trim_end_matches('\n');
                 content.push_str(&format!(
-                    "!edit|{}|{}|{}|L={}\n",
+                    "!edit|{}|{}|{}|L={}{}\n",
                     edit.source().local(),
                     format_compact(edit.occurred_at(), context.timezone()),
                     edit.author_name(),
-                    text.lines().count()
+                    text.lines().count(),
+                    if edit.sender_verified() {
+                        ""
+                    } else {
+                        "|unverified"
+                    }
                 ));
                 if !text.is_empty() {
                     content.push_str(text);
@@ -512,6 +528,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited text".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: Some(ChannelId::new(400)),
@@ -530,6 +547,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited text".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -547,6 +565,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: new_content.into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -575,6 +594,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited [🔍=v1:AAAAAAAAAAw]".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -905,6 +925,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited reply".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,
@@ -922,6 +943,7 @@ mod single_tests {
             message_id: MessageId::new(200),
             user: "alice".into(),
             user_id: UserId::new(300),
+            sender_verified: true,
             new_content: "edited non-reply".into(),
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,

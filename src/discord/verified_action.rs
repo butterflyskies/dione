@@ -176,6 +176,7 @@ enum ResolvedState {
     AppOnly { creator: UserId },
     Represented(RepresentedPrincipal),
     Unavailable,
+    Unverified,
 }
 
 /// One verified, resolved app action. Linear: no `Clone`, private fields,
@@ -223,6 +224,16 @@ impl VerifiedAppAction {
         }
     }
 
+    /// Discord didn't say who made the webhook, so its provider is unknown too.
+    /// It counts as generic, which never carries a represented principal.
+    pub(super) fn unverified(binding: EventBinding) -> Self {
+        Self {
+            provider: TransportProvider::GenericWebhook,
+            binding,
+            state: ResolvedState::Unverified,
+        }
+    }
+
     /// Returns the immutable event binding carried by this action.
     pub(crate) fn binding(&self) -> &EventBinding {
         &self.binding
@@ -267,6 +278,7 @@ impl VerifiedActionGate {
                 member_id: principal.member_id,
             },
             ResolvedState::Unavailable => LifecycleProvenance::Unavailable,
+            ResolvedState::Unverified => LifecycleProvenance::Unverified,
         };
         if !admits(&provenance) {
             return VerifiedGateVerdict::Deny;
@@ -284,27 +296,42 @@ impl VerifiedActionGate {
 pub(crate) enum LifecycleProvenance {
     /// A generic webhook. `creator` controls what it posts, so
     /// `access.ignore_from` applies to them. They are never shown as the sender.
-    AppOnly {
-        creator: UserId,
-    },
+    AppOnly { creator: UserId },
     Represented {
         discord_user_id: UserId,
         system_id: Option<Uuid>,
         member_id: Option<Uuid>,
     },
+    /// PluralKit posted it, but couldn't say for whom.
     Unavailable,
+    /// Who made the webhook is unknown, so it may be anyone's (#639).
+    Unverified,
+}
+
+impl LifecycleProvenance {
+    /// Whether it is known who controls the message. If not, it could be
+    /// someone that access policy refuses.
+    pub(crate) fn sender_known(&self) -> bool {
+        match self {
+            Self::AppOnly { .. } | Self::Represented { .. } => true,
+            Self::Unavailable | Self::Unverified => false,
+        }
+    }
 }
 
 /// The participant a message speaks for: the represented user when one was
-/// verified, otherwise the observed author (direct, app-only and unavailable).
+/// verified, otherwise the observed author.
 pub(crate) fn effective_user_id(provenance: Option<&LifecycleProvenance>, actor: UserId) -> UserId {
     match provenance {
         Some(LifecycleProvenance::Represented {
             discord_user_id, ..
         }) => *discord_user_id,
-        Some(LifecycleProvenance::AppOnly { .. } | LifecycleProvenance::Unavailable) | None => {
-            actor
-        }
+        Some(
+            LifecycleProvenance::AppOnly { .. }
+            | LifecycleProvenance::Unavailable
+            | LifecycleProvenance::Unverified,
+        )
+        | None => actor,
     }
 }
 
@@ -332,7 +359,8 @@ impl LifecycleAdmissionFacts {
             && self.binding.webhook_id == other.binding.webhook_id
             && match (&self.provenance, &other.provenance) {
                 (LifecycleProvenance::AppOnly { .. }, LifecycleProvenance::AppOnly { .. })
-                | (LifecycleProvenance::Unavailable, LifecycleProvenance::Unavailable) => true,
+                | (LifecycleProvenance::Unavailable, LifecycleProvenance::Unavailable)
+                | (LifecycleProvenance::Unverified, LifecycleProvenance::Unverified) => true,
                 (
                     LifecycleProvenance::Represented {
                         discord_user_id: a_user,
@@ -405,7 +433,8 @@ mod tests {
                 TransportProvider::PluralKit,
                 principal(50, None, None),
             ),
-            _ => VerifiedAppAction::unavailable(binding(), TransportProvider::PluralKit),
+            2 => VerifiedAppAction::unavailable(binding(), TransportProvider::PluralKit),
+            _ => VerifiedAppAction::unverified(binding()),
         }
     }
 
@@ -453,6 +482,7 @@ mod tests {
                     discord_user_id, ..
                 } => (true, 2, Some(discord_user_id.get())),
                 LifecycleProvenance::Unavailable => (true, 3, None),
+                LifecycleProvenance::Unverified => (true, 4, None),
             },
         }
     }
@@ -567,7 +597,7 @@ mod tests {
 
         #[test]
         fn gate_is_deterministic_for_identical_linear_inputs(
-            kind in 0u8..3,
+            kind in 0u8..4,
             restricted in any::<bool>(),
             represented_matches in any::<bool>(),
         ) {

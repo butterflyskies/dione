@@ -482,6 +482,7 @@ fn duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt(
                 message_id: source.message_id,
                 user: "fixture".into(),
                 user_id: UserId::new(7),
+                sender_verified: true,
                 new_content: edit_text.into(),
                 timestamp: crate::timestamp::Timestamp::parse("2026-09-21T10:00:01Z").unwrap(),
                 thread_parent_id: None,

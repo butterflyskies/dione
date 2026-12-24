@@ -64,12 +64,14 @@ impl WebhookFault {
     pub(crate) fn effect(self) -> &'static str {
         match self {
             Self::NoPermission => {
-                "its messages are dropped until the bot has Manage Webhooks in this channel"
+                "until the bot has Manage Webhooks in this channel, messages are dropped if the channel has an identity filter or ignore_from has entries, and otherwise marked as unverified"
             }
             Self::WebhookGone
             | Self::CreatorNotReported
             | Self::CreatorLookupFailed
-            | Self::CreatorLookupTimedOut => "messages are dropped while this lasts",
+            | Self::CreatorLookupTimedOut => {
+                "messages are dropped if the channel has an identity filter or ignore_from has entries, and otherwise marked as unverified"
+            }
             Self::PluralKitUnknownMessage | Self::PluralKitFailed | Self::PluralKitTimedOut => {
                 "messages are dropped where the channel has an identity filter or ignore_from has entries"
             }

@@ -4,8 +4,8 @@ use super::{
     events::Handler,
     messaging::queries::{DiscordNativeObservation, MessageView, source_instant},
     verified_action::{
-        EventBinding, EventContext, LifecycleAdmissionFacts, LifecycleProvenance,
-        VerifiedActionGate, VerifiedAppAction, VerifiedGateVerdict, effective_user_id,
+        EventBinding, EventContext, LifecycleAdmissionFacts, VerifiedActionGate, VerifiedAppAction,
+        VerifiedGateVerdict, effective_user_id,
     },
     verified_action_runtime::{resolve, update_binding},
 };
@@ -333,14 +333,16 @@ impl ObservationIngress {
             super::events::resolve_thread_parent(http, &handler.state, message.channel_id.get()),
             |message: Message| async move {
                 let config = crate::config::load_config(&handler.state_dir);
-                resolve(
+                let binding = EventBinding::from_message(&message)?;
+                let action = resolve(
                     http,
                     &handler.state,
                     &config.trusted_webhook_creators,
                     &handler.pk_resolver,
-                    EventBinding::from_message(&message)?,
+                    binding,
                 )
-                .await
+                .await;
+                Some(action)
             },
         )
         .await
@@ -406,14 +408,16 @@ impl ObservationIngress {
             http.get_message(event.channel_id, event.id),
             |message: Message| async move {
                 let config = crate::config::load_config(&handler.state_dir);
-                resolve(
+                let binding = EventBinding::from_message(&message)?;
+                let action = resolve(
                     http,
                     &handler.state,
                     &config.trusted_webhook_creators,
                     &handler.pk_resolver,
-                    EventBinding::from_message(&message)?,
+                    binding,
                 )
-                .await
+                .await;
+                Some(action)
             },
         )
         .await
@@ -630,7 +634,7 @@ impl ObservationIngress {
         let (principal, provenance) = match author {
             ObservationAuthor::Direct => (message.author.id, None),
             ObservationAuthor::Verified(facts) => {
-                if facts.provenance() == &LifecycleProvenance::Unavailable {
+                if !facts.provenance().sender_known() {
                     return DispatchOutcome::Incomplete(ObservationFailure::UnverifiedTransport);
                 }
                 (

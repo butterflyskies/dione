@@ -140,17 +140,17 @@ impl LifecycleSnapshot {
         effective_user_id(self.provenance.as_ref(), self.actor_id)
     }
 
-    /// The parent sender a reply may be attributed to: `None` when the
-    /// represented sender could not be resolved, otherwise the effective
-    /// participant.
+    /// The parent sender a reply may be attributed to: `None` when the sender
+    /// is unknown, otherwise the effective participant.
     pub(crate) fn attributable_user_id(&self) -> Option<UserId> {
-        match self.provenance {
-            Some(LifecycleProvenance::Unavailable) => None,
-            _ => Some(self.effective_user_id()),
-        }
+        self.provenance
+            .as_ref()
+            .is_none_or(LifecycleProvenance::sender_known)
+            .then(|| self.effective_user_id())
     }
 
-    /// Returns the verified transport-aware author class captured at admission.
+    /// Returns the transport-aware author class captured at admission. A
+    /// webhook of an unknown creator is `Unknown`.
     pub(crate) fn author_kind(&self) -> SourceAuthorKind {
         self.author_kind
     }
@@ -715,10 +715,17 @@ impl IngressLedger {
     fn snapshot(message_id: MessageId, record: &ActiveRecord) -> LifecycleSnapshot {
         let (author_kind, provenance) = match &record.lineage {
             StoredLineage::Direct(kind) => ((*kind).into(), None),
-            StoredLineage::Verified(facts) => (
-                SourceAuthorKind::VerifiedWebhook,
-                Some(facts.provenance().clone()),
-            ),
+            StoredLineage::Verified(facts) => {
+                let provenance = facts.provenance();
+                // The attention store saves this, so it has no value of its own.
+                let kind = match provenance {
+                    LifecycleProvenance::Unverified => SourceAuthorKind::Unknown,
+                    LifecycleProvenance::AppOnly { .. }
+                    | LifecycleProvenance::Represented { .. }
+                    | LifecycleProvenance::Unavailable => SourceAuthorKind::VerifiedWebhook,
+                };
+                (kind, Some(provenance.clone()))
+            }
         };
         LifecycleSnapshot {
             channel_id: record.binding.channel_id,

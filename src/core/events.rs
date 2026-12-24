@@ -126,6 +126,7 @@ pub(crate) struct MessageCreated {
     reply: ReplyObservation,
     bells: BellObservation,
     forwarded: Option<ForwardedContent>,
+    sender_verified: bool,
 }
 impl MessageCreated {
     pub(crate) fn new(
@@ -145,6 +146,7 @@ impl MessageCreated {
             reply: ReplyObservation::default(),
             bells: BellObservation::default(),
             forwarded: None,
+            sender_verified: true,
         }
     }
     pub(crate) fn with_attachments(
@@ -172,6 +174,14 @@ impl MessageCreated {
     pub(crate) fn with_forwarded(mut self, forwarded: Option<ForwardedContent>) -> Self {
         self.forwarded = forwarded;
         self
+    }
+    pub(crate) fn with_sender_verified(mut self, verified: bool) -> Self {
+        self.sender_verified = verified;
+        self
+    }
+    /// False when the message came through a webhook whose creator is unknown.
+    pub(crate) fn sender_verified(&self) -> bool {
+        self.sender_verified
     }
     pub(crate) fn forwarded(&self) -> Option<&ForwardedContent> {
         self.forwarded.as_ref()
@@ -214,6 +224,7 @@ pub(crate) struct MessageEdited {
     occurred_at: Timestamp,
     thread_parent: Option<ConversationRef>,
     reply_target: Option<MessageRef>,
+    sender_verified: bool,
 }
 impl MessageEdited {
     pub(crate) fn new(
@@ -231,7 +242,16 @@ impl MessageEdited {
             occurred_at,
             thread_parent: None,
             reply_target: None,
+            sender_verified: true,
         }
+    }
+    pub(crate) fn with_sender_verified(mut self, verified: bool) -> Self {
+        self.sender_verified = verified;
+        self
+    }
+    /// As for [`MessageCreated::sender_verified`].
+    pub(crate) fn sender_verified(&self) -> bool {
+        self.sender_verified
     }
     pub(crate) fn with_context(
         mut self,
