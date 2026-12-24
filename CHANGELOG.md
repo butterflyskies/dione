@@ -132,6 +132,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A click on Allow is refused if the permission request was edited after Dione
+  posted it (#1147). A session could rewrite a waiting request with
+  `edit_message`, its own or that of another session with the same bot, and an
+  admin would allow a command they never saw. Putting the text back doesn't
+  help. Deny still works. Until you upgrade, don't click Allow on a request that
+  Discord marks as edited: answer in the session's terminal.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
