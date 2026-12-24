@@ -402,12 +402,31 @@ pub async fn fetch_pins(
     Ok(messages)
 }
 
-/// Download each available attachment into the inbox, returning successful paths.
+/// What a download saved, and what it could not.
+#[derive(Debug)]
+pub struct Downloaded {
+    /// Inbox paths of the files that were saved.
+    pub saved: Vec<Utf8PathBuf>,
+    /// The attachments that were not saved.
+    pub failed: Vec<FailedDownload>,
+}
+
+/// An attachment that was not saved. It carries no link to the file.
+#[derive(Debug, Serialize)]
+pub struct FailedDownload {
+    /// The file name, sanitized.
+    pub name: String,
+    /// Why it was not saved, in Dione's words.
+    pub reason: &'static str,
+}
+
+/// Download each available attachment into the inbox. One that fails is
+/// reported beside the saved paths.
 pub async fn download_attachment(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
     message_id: MessageId,
-) -> Result<Vec<Utf8PathBuf>, MessagingError> {
+) -> Result<Downloaded, MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
     let msg = match ctx.http.get_message(channel_id, message_id).await {
@@ -440,28 +459,37 @@ pub async fn download_attachment(
         return Err(MessagingErrorKind::CreateInbox(e).into());
     }
 
-    let mut saved_paths = Vec::new();
+    let mut saved = Vec::new();
+    let mut failed = Vec::new();
 
     for attachment in attachments {
         let safe_name = crate::gate::sanitize_filename(&attachment.filename);
         match download_url(&attachment.url).await {
             Ok(bytes) => match save_attachment(&inbox_dir, &safe_name, &bytes).await {
-                Ok(dest) => saved_paths.push(dest),
+                Ok(dest) => saved.push(dest),
                 Err(e) => {
                     tracing::warn!(
                         name = %safe_name,
                         error = %e,
                         "failed to write attachment to inbox"
                     );
+                    failed.push(FailedDownload {
+                        name: safe_name,
+                        reason: "could not be written to the inbox",
+                    });
                 }
             },
             Err(e) => {
                 tracing::warn!(url = %attachment.url, error = %e, "failed to download attachment");
+                failed.push(FailedDownload {
+                    reason: e.reason(),
+                    name: safe_name,
+                });
             }
         }
     }
 
-    Ok(saved_paths)
+    Ok(Downloaded { saved, failed })
 }
 
 async fn save_attachment(
@@ -530,6 +558,20 @@ enum DownloadErrorKind {
     Request(#[from] reqwest::Error),
     #[error("attachment too large: {bytes} bytes (max {MAX_ATTACHMENT_BYTES})")]
     TooLarge { bytes: u64 },
+}
+impl DownloadError {
+    /// What the caller is told. The error itself names the link to the file,
+    /// so it goes only to the log.
+    fn reason(&self) -> &'static str {
+        match &self.kind {
+            DownloadErrorKind::TooLarge { .. } => "too large",
+            DownloadErrorKind::Request(error) => match error.status().map(|s| s.as_u16()) {
+                Some(404 | 410) => "unavailable: deleted or expired",
+                Some(401 | 403) => "forbidden: the link may have expired",
+                _ => "download failed",
+            },
+        }
+    }
 }
 impl From<reqwest::Error> for DownloadError {
     fn from(source: reqwest::Error) -> Self {
@@ -1251,11 +1293,13 @@ mod tests {
             "write warning identifies the failed filename: {warnings:?}"
         );
         let result = query_wire::downloaded(result);
-        assert_eq!(
-            result.as_object().unwrap().len(),
-            1,
-            "saved-only response contract"
-        );
+        assert_eq!(result.as_object().unwrap().len(), 2, "{result}");
+        let failed = result["failed"].as_array().expect("failed array");
+        assert_eq!(failed.len(), 2, "{result}");
+        assert_eq!(failed[0]["name"], "missing.png");
+        assert_eq!(failed[0]["reason"], "unavailable: deleted or expired");
+        assert_eq!(failed[1]["reason"], "could not be written to the inbox");
+        assert!(!result.to_string().contains("/bytes/1/1"), "{result}");
         let paths = result["saved"].as_array().expect("saved array");
         assert_eq!(paths.len(), 2, "{result}");
         for (path, index) in paths.iter().zip([0, 3]) {
@@ -1268,6 +1312,19 @@ mod tests {
                 format!("/bytes/1/{index}")
             );
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn attachment_download_that_saves_nothing_is_an_error() {
+        let (ctx, _directory, server) =
+            attachment_download_fixture(vec!["missing.png".into()], false).await;
+        let result = query_wire::downloaded(
+            download_attachment(&ctx, ChannelId::new(42), MessageId::new(1)).await,
+        );
+        assert_eq!(result["error"], "no attachment could be saved", "{result}");
+        assert_eq!(result["failed"][0]["name"], "missing.png");
+        assert!(result["saved"].as_array().unwrap().is_empty());
         server.abort();
     }
 

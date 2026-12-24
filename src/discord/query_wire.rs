@@ -12,7 +12,10 @@ use crate::{
     discord::{
         messaging::{
             MessagingError, MessagingErrorKind,
-            queries::{DiscordNativeObservation, FetchedMessages, MessageView, RetrievedMessage},
+            queries::{
+                DiscordNativeObservation, Downloaded, FetchedMessages, MessageView,
+                RetrievedMessage,
+            },
         },
         messaging_wire,
     },
@@ -20,7 +23,6 @@ use crate::{
     vaelii::{GetMessageReceipt, VaeliiError},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use camino::Utf8PathBuf;
 use serde_json::{Value, json};
 use serenity::{http::HttpError, model::channel::Attachment};
 
@@ -322,11 +324,19 @@ pub(crate) fn pins(result: Result<Vec<MessageView>, MessagingError>) -> Value {
 }
 
 /// Projects successfully saved attachment paths.
-pub(crate) fn downloaded(result: Result<Vec<Utf8PathBuf>, MessagingError>) -> Value {
-    match result {
-        Ok(paths) => json!({"saved": paths}),
-        Err(error) => messaging_wire::error(error),
+pub(crate) fn downloaded(result: Result<Downloaded, MessagingError>) -> Value {
+    let Downloaded { saved, failed } = match result {
+        Ok(downloaded) => downloaded,
+        Err(error) => return messaging_wire::error(error),
+    };
+    let mut value = json!({"saved": saved});
+    if !failed.is_empty() {
+        if saved.is_empty() {
+            value["error"] = json!("no attachment could be saved");
+        }
+        value["failed"] = json!(failed);
     }
+    value
 }
 
 /// Projects a single observation and its optional evidence receipt.
