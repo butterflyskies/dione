@@ -173,6 +173,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   not threaded, and in `all` mode they reply to the reply's first chunk.
   Before, the first resumed chunk replied to the original message again
   (#1015).
+- Attention: losing a reviewed source to revalidation now also removes the
+  review batches and evaluation samples that name it. Before, they stayed
+  behind, so attention failed every maintenance pass and its store refused to
+  open after a restart. A store already in that state opens again: Dione drops
+  the leftover reviews and logs how many. Any other mismatch in the file is
+  still refused (#1025).
 
 ## [0.92.2]
 
