@@ -16,6 +16,7 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
             ref handle,
             ref expires_in,
             ref progress,
+            error: ref cause,
             ..
         } => {
             let mut value = json!({
@@ -24,7 +25,11 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
                 "expires_in_secs": expires_in.as_secs(),
             });
             match progress {
-                DeliveryProgress::None => {}
+                DeliveryProgress::None => {
+                    if cause.may_have_posted() {
+                        mark_delivery_ambiguous(&mut value);
+                    }
+                }
                 DeliveryProgress::Partial(sent) => add_partial_receipt(&mut value, sent),
                 DeliveryProgress::Slack(posted) => {
                     value["partially_delivered"] = json!(true);
@@ -37,6 +42,16 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
             json!({ "error": error.to_string() })
         }
     }
+}
+
+/// Says on a failed send that the message may be in the channel anyway, in
+/// the one-shot sender's words.
+pub(crate) fn mark_delivery_ambiguous(value: &mut Value) {
+    let error = value["error"].as_str().unwrap_or_default();
+    value["error"] = json!(format!(
+        "{error}; delivery ambiguous; reconcile before resending"
+    ));
+    value["delivery_ambiguous"] = json!(true);
 }
 
 pub(crate) fn add_partial_receipt(value: &mut Value, sent: &PostedMessages) {

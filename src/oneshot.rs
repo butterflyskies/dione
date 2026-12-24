@@ -788,6 +788,8 @@ pub struct RestFailure {
 /// HTTP status to failure class.
 pub fn classify_status(status: u16) -> FailureClass {
     match status {
+        // Discord gave up waiting; it may have read the whole request first.
+        408 => FailureClass::Timeout,
         429 => FailureClass::RateLimited,
         500..=599 => FailureClass::ServerError,
         _ => FailureClass::ClientError,
@@ -1176,6 +1178,7 @@ mod tests {
             (401, ClientError),
             (403, ClientError),
             (404, ClientError),
+            (408, Timeout),
             (429, RateLimited),
             (500, ServerError),
             (502, ServerError),

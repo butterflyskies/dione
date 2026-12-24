@@ -127,6 +127,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - The access-request `queue.json` is synced to disk before it replaces the old
   file, and its directory after. A crash or power loss could leave it empty or
   cut short, losing pending requests (#1001).
+- A Discord reply that fails in a way that may still have posted it (timeout,
+  5xx, HTTP 408, lost response) now says so: `delivery_ambiguous: true` and
+  "reconcile before resending", as `dione-send` does, so the sender checks the
+  channel before sending again. `send_dm`, `no_rly` and `rephrase` report it
+  too. The claim-once claim is still released. `dione-send` now treats HTTP 408
+  as ambiguous instead of as a plain refusal (#1076).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

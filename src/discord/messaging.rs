@@ -5398,8 +5398,65 @@ mod tests {
             "delivery must fail: {failed}"
         );
         assert!(
+            failed.get("delivery_ambiguous").is_none(),
+            "a refused reply was certainly not posted: {failed}"
+        );
+        assert!(
             eventually(&log, |log| log.released.iter().any(|mid| mid == "9001")).await,
             "a failed delivery must release its claim"
+        );
+        assert!(
+            coordinate_reply(&ctx_b, ChannelId::new(42), MessageId::new(9001))
+                .await
+                .is_ok(),
+            "after the release the other seat may answer"
+        );
+        server.abort();
+    }
+
+    /// A reply that times out may have been posted: the sender is told that
+    /// delivery is unknown, and the claim is still released so another seat
+    /// can answer.
+    #[tokio::test]
+    async fn timed_out_reply_reports_delivery_unknown_and_releases_the_claim() {
+        let (addr, log) = fake_claim_server().await;
+        let silent_discord = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_discord.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent_discord.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let slow_http = serenity::http::HttpBuilder::new("fake")
+            .client(client)
+            .proxy(format!("http://{silent_addr}"))
+            .ratelimiter_disabled(true)
+            .build();
+        let ctx_a = messaging_ctx_with_http(coordinated_config(&addr, 111), Arc::new(slow_http));
+        let ctx_b = messaging_ctx(coordinated_config(&addr, 222));
+        // An own send needs no lookup of the target, so the post is the
+        // first call that has to be answered.
+        ctx_a.state.write().await.note_sent(9001);
+
+        let failed = crate::discord::messaging_wire::reply(
+            reply(
+                &ctx_a,
+                ChannelId::new(42),
+                "answer",
+                Some(MessageId::new(9001)),
+                ReplyPing::Allow,
+            )
+            .await,
+        );
+        assert_eq!(failed["delivery_ambiguous"], true, "{failed}");
+        assert!(
+            eventually(&log, |log| log.released.iter().any(|mid| mid == "9001")).await,
+            "a timed-out reply must still release its claim"
         );
         assert!(
             coordinate_reply(&ctx_b, ChannelId::new(42), MessageId::new(9001))

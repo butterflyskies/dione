@@ -104,7 +104,7 @@ and the caller owns retry, guided by two booleans:
   should reconcile (e.g. read the channel) rather than drop or resend.
 
 On `POST`, only failures that prove no message was created are retryable:
-HTTP 429, and a connection that was never established. HTTP 5xx, timeouts,
+HTTP 429, and a connection that was never established. HTTP 408 and 5xx, timeouts,
 and lost responses are ambiguous **regardless of `--nonce`** — Discord's
 `enforce_nonce` deduplicates only within an undocumented few-minute window,
 and a caller that persists retryable work across later runs would
@@ -116,7 +116,7 @@ failures stay retryable: nothing was created.
 | HTTP 429 | retryable | retryable | false |
 | connect refused / DNS (request never written) | retryable | retryable | false |
 | HTTP 5xx | retryable | **not retryable** | **true** |
-| timeout / lost response | retryable | **not retryable** | **true** |
+| HTTP 408, timeout or lost response | retryable | **not retryable** | **true** |
 | other transport error after the request may have been sent | retryable | **not retryable** | **true** |
 | HTTP 4xx (400/401/403/404) | not retryable | not retryable | false |
 | non-HTTP client error | not retryable | not retryable | false |
