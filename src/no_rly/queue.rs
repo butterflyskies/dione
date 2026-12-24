@@ -221,6 +221,28 @@ impl<T> HoldQueue<T> {
         handle
     }
 
+    /// Settle `old` and park `payload` under a new handle chained to it. The
+    /// parts `old` already posted stay on record, so a later failure still
+    /// counts them.
+    pub fn hold_again(
+        &mut self,
+        old: &HoldHandle,
+        payload: T,
+        reason: RejectReason,
+        ttl: Duration,
+        now: Instant,
+    ) -> HoldHandle {
+        let sent_ids = self
+            .settle(old)
+            .map(|entry| entry.sent_ids)
+            .unwrap_or_default();
+        let handle = self.hold(payload, reason, Some(old.clone()), ttl, now);
+        if let Some(entry) = self.entries.get_mut(&handle) {
+            entry.sent_ids = sent_ids;
+        }
+        handle
+    }
+
     /// Reserve a live entry for an in-flight delivery: hand back a snapshot
     /// and mark the stored entry in flight so the queue lock can be released
     /// across the (slow) Discord send without the entry being swept, drained,
