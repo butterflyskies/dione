@@ -151,6 +151,9 @@ pub(crate) fn reply(result: Result<Report<ReplyOutcome>, MessagingError>) -> Val
                 ReplyOutcome::PartiallyDelivered(partial) => {
                     let mut value = json!({"error": partial.cause.to_string()});
                     add_partial_receipt(&mut value, &partial.sent);
+                    if partial.cause.may_have_posted() {
+                        mark_delivery_ambiguous(&mut value);
+                    }
                     value
                 }
             };
@@ -179,6 +182,9 @@ pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
                 DmOutcome::PartiallyDelivered(partial) => {
                     let mut value = json!({"error": partial.cause.to_string()});
                     add_partial_receipt(&mut value, &partial.sent);
+                    if partial.cause.may_have_posted() {
+                        mark_delivery_ambiguous(&mut value);
+                    }
                     value
                 }
             };

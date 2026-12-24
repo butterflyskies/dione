@@ -3045,6 +3045,14 @@ pub(crate) mod tests {
                     ("204 No Content", String::new())
                 } else if request_line.starts_with("POST ")
                     && path.ends_with("/messages")
+                    && body.contains("answer-lost")
+                {
+                    (
+                        "503 Service Unavailable",
+                        json!({ "message": "Service Unavailable", "code": 0 }).to_string(),
+                    )
+                } else if request_line.starts_with("POST ")
+                    && path.ends_with("/messages")
                     && body.contains("force-delivery-failure")
                 {
                     (
@@ -3592,6 +3600,58 @@ pub(crate) mod tests {
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         );
         (ctx, requests, server, dir)
+    }
+
+    #[tokio::test]
+    async fn a_last_part_that_may_have_posted_is_reported_and_never_sent_again() {
+        let (ctx, requests, server, _dir) = auto_test_ctx_with(auto_test_config()).await;
+        // Two parts in either chunk mode. The fake API loses the answer for
+        // the second, which holds the marker.
+        let long = format!("{}\n{} answer-lost", "x".repeat(1900), "y".repeat(200));
+        for held in [false, true] {
+            let content = if held {
+                format!("straightforward {long}")
+            } else {
+                long.clone()
+            };
+            let mut response = crate::discord::messaging_wire::reply(
+                reply_with_evidence_and_hook_overrides(
+                    &ctx,
+                    ChannelId::new(42),
+                    &content,
+                    None,
+                    ReplyToolOptions {
+                        suppress_ping: ReplyPing::Allow,
+                        suppress_embeds: LinkPreviews::Suppress,
+                        no_rly_hooks: &[],
+                        sentex_handles: &NO_SENTEX_HANDLES,
+                    },
+                )
+                .await,
+            );
+            let handle = response["held"]["handle"].as_str().map(HoldHandle::new);
+            assert_eq!(handle.is_some(), held, "{response}");
+            if let Some(handle) = &handle {
+                response = crate::discord::messaging_wire::release(
+                    handle,
+                    release_held(&ctx, handle).await,
+                );
+            }
+            assert_eq!(response["delivery_ambiguous"], true, "{response}");
+            assert_eq!(response["partially_delivered"], true, "{response}");
+            assert_eq!(response["message_ids"].as_array().unwrap().len(), 1);
+            assert!(response.get("handle_still_live").is_none(), "{response}");
+            assert_eq!(posted_contents(&requests).len(), 2);
+            if let Some(handle) = &handle {
+                assert!(matches!(
+                    release_held(&ctx, handle).await,
+                    Err(RejectedHandle::Unknown(_))
+                ));
+                assert_eq!(posted_contents(&requests).len(), 2);
+            }
+            requests.lock().expect("capture").clear();
+        }
+        server.abort();
     }
 
     #[tokio::test]

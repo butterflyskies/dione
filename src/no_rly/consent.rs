@@ -22,6 +22,9 @@
 //!   its own task: a panic there comes back as an error that counts as
 //!   interrupted, and a cancelled caller leaves the task posting, so the
 //!   journal can say expired for a message that posted;
+//! - a long message that stopped part-way on an error that may still have
+//!   posted the failed part kills the handle too, so the part is not sent
+//!   twice;
 //! - two concurrent actions on the same handle serialize on the reservation:
 //!   the second sees the entry in-flight and loses with a dead handle, so only
 //!   one send ever reaches the wire.
@@ -384,6 +387,18 @@ pub enum RejectedHandle {
         /// Time remaining before the handle expires.
         expires_in: Duration,
     },
+    /// Part of the message posted, and the part that failed may have posted
+    /// too. The handle is dead, so nothing sends that part a second time.
+    #[error("send failed: {error} (handle {handle} can't be used again)")]
+    Unconfirmed {
+        /// The dead handle.
+        handle: HoldHandle,
+        /// The delivery error.
+        #[source]
+        error: DeliveryCause,
+        /// The parts this attempt is known to have posted.
+        sent: PostedMessages,
+    },
     /// Delivery stopped without reporting what it posted. The handle is dead,
     /// because sending again could post the message twice.
     #[error("send interrupted: {error} (handle {handle} can't be used again)")]
@@ -504,6 +519,18 @@ impl ConsentGate {
                 handle: handle.clone(),
                 error,
             }),
+            Err(SendFailure::Retryable(HeldFailure::Deliver(DeliverError::Partial(failure))))
+                if failure.cause.may_have_posted() =>
+            {
+                self.queue.lock().await.settle(handle);
+                let latency_ms = entry.latency(now).as_millis() as u64;
+                self.journal_release(handle, &entry, latency_ms);
+                Err(RejectedHandle::Unconfirmed {
+                    handle: handle.clone(),
+                    error: failure.cause,
+                    sent: failure.sent,
+                })
+            }
             Err(SendFailure::Retryable(failure)) => {
                 let progress = failure.progress();
                 let mut queue = self.queue.lock().await;
@@ -613,6 +640,18 @@ impl ConsentGate {
                         handle: handle.clone(),
                         error,
                     }),
+                    Err(SendFailure::Retryable(HeldFailure::Deliver(DeliverError::Partial(
+                        failure,
+                    )))) if failure.cause.may_have_posted() => {
+                        self.queue.lock().await.settle(handle);
+                        let latency_ms = entry.latency(now).as_millis() as u64;
+                        self.journal_rephrase(handle, &entry, replacement.send, latency_ms);
+                        Err(RejectedHandle::Unconfirmed {
+                            handle: handle.clone(),
+                            error: failure.cause,
+                            sent: failure.sent,
+                        })
+                    }
                     Err(SendFailure::Retryable(failure)) => {
                         let progress = failure.progress();
                         let original = entry
