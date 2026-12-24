@@ -12,9 +12,8 @@ use std::{fs::File, io, path::Path, time::Duration};
 
 /// What the seat and the log are told.
 pub(crate) const WARNING: &str = "Another Dione process on this machine was already running with this \
-     bot token when this one started. While both run, Discord messages and button clicks are split between \
-     them, so some will not reach this session. Tell the user: end the session that runs the other one, or give \
-     each seat its own token. Dione has not stopped anything.";
+     bot token when this one started. While both run, both can answer the same message. Tell the user: \
+     end the session that runs the other one, or give each seat its own token. Dione has not stopped anything.";
 
 const DIRECTORY: &str = ".dione-instances";
 
