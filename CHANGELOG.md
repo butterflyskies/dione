@@ -300,6 +300,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   even if its text changed. Rust callers of the library:
   `CodexDeliveryConfig::resolve` and `HarnessSession::start` take the published
   configuration, and `CodexDeliveryConfig` no longer implements `Debug`.
+- When Dione can't record a Discord message, edit or deletion, it logs an error
+  with the IDs and says to restart (#355). As before, it doesn't deliver the
+  event. It used to drop it without a word, and then every later one as well.
 - With Codex, a Discord message that was still in the saved inbox when Dione
   restarted can be answered again (#355). Replies, reactions and the other
   message tools were refused in most channels, because Dione had lost its record
