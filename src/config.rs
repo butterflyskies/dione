@@ -2493,6 +2493,8 @@ impl ConfigRuntime {
     /// disk read and held across the publish. File I/O runs on the blocking
     /// pool so fsync stalls never park the async runtime.
     pub async fn reload(&self) -> (LoadedConfig, Option<String>) {
+        #[cfg(test)]
+        assert_config_guard_held();
         let runtime = Self::new(self.state_dir.clone());
         // Once the writer is taken, the blocking reload owns it: dropping the
         // caller cannot release the writer before the reload finishes.
@@ -2584,6 +2586,8 @@ impl ConfigRuntime {
         &self,
         no_lkg_policy: NoLkgPolicy,
     ) -> Result<(LoadedConfig, Option<String>), StartupConfigError> {
+        #[cfg(test)]
+        assert_config_guard_held();
         let _writer = CONFIG_WRITER.lock().await;
         let config_path = config_path(&self.state_dir);
         // Crash hygiene: leftover unique temp siblings from a previous
@@ -2768,6 +2772,8 @@ impl ConfigRuntime {
     where
         F: FnOnce(&mut ConfigStore) -> Result<(), BoxError> + Send + 'static,
     {
+        #[cfg(test)]
+        assert_config_guard_held();
         let state_dir = self.state_dir.clone();
         // Cancellation safety is ownership, not caller discipline: once the
         // writer is taken, the blocking mutation owns it until every effect
@@ -3015,10 +3021,56 @@ pub(crate) struct ConfigCacheGuard {
 }
 
 #[cfg(test)]
+impl ConfigCacheGuard {
+    fn taken(turn: tokio::sync::MutexGuard<'static, ()>) -> Self {
+        lend_config_guard_to_this_thread();
+        Self { _turn: turn }
+    }
+}
+
+#[cfg(test)]
 impl Drop for ConfigCacheGuard {
     fn drop(&mut self) {
         CONFIG.send_replace(Arc::new(LoadedConfig::from_raw(Config::default())));
+        config_cache_holders().clear();
     }
+}
+
+/// The threads that may publish: the one that took the guard, and any it was
+/// lent to.
+#[cfg(test)]
+static CONFIG_CACHE_HOLDERS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn config_cache_holders() -> std::sync::MutexGuard<'static, Vec<std::thread::ThreadId>> {
+    CONFIG_CACHE_HOLDERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Lets this thread publish until the guard is dropped. For the workers of a
+/// multi-thread runtime that the test holding the guard builds
+/// (`on_thread_start`).
+#[cfg(test)]
+pub(crate) fn lend_config_guard_to_this_thread() {
+    config_cache_holders().push(std::thread::current().id());
+}
+
+/// Fails a test that publishes the config without the guard (#1053), even
+/// while another test holds it. Called where a publication is asked for, since
+/// the publication itself runs on the writer's thread.
+///
+/// Not caught: a test that only reads the config without the guard. A panic in
+/// a spawned task fails the test only if the test notices the task's end.
+#[cfg(test)]
+fn assert_config_guard_held() {
+    let thread = std::thread::current();
+    assert!(
+        config_cache_holders().contains(&thread.id()),
+        "test `{}` publishes the config without config_cache_guard (#1053)",
+        thread.name().unwrap_or("unnamed thread"),
+    );
 }
 
 /// Serializes tests that publish the process-wide configuration snapshot, or
@@ -3026,17 +3078,13 @@ impl Drop for ConfigCacheGuard {
 /// [`config_cache_guard_async`].
 #[cfg(test)]
 pub(crate) fn config_cache_guard() -> ConfigCacheGuard {
-    ConfigCacheGuard {
-        _turn: CONFIG_CACHE_LOCK.blocking_lock(),
-    }
+    ConfigCacheGuard::taken(CONFIG_CACHE_LOCK.blocking_lock())
 }
 
 /// [`config_cache_guard`] for async tests, which hold it across `await`.
 #[cfg(test)]
 pub(crate) async fn config_cache_guard_async() -> ConfigCacheGuard {
-    ConfigCacheGuard {
-        _turn: CONFIG_CACHE_LOCK.lock().await,
-    }
+    ConfigCacheGuard::taken(CONFIG_CACHE_LOCK.lock().await)
 }
 
 #[cfg(test)]
@@ -3641,6 +3689,7 @@ mod tests {
         fs::write(config_path.as_std_path(), b"").unwrap();
         let runtime = Arc::new(ConfigRuntime::new(state_dir.clone()));
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(2)
             .enable_all()
             .build()
@@ -3866,6 +3915,7 @@ mod tests {
         fs::write(config_path.as_std_path(), b"").unwrap();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(4)
             .enable_all()
             .build()
@@ -4027,6 +4077,7 @@ mod tests {
         fs::write(config_path.as_std_path(), VALID_DROP.as_bytes()).unwrap();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(4)
             .enable_all()
             .build()
@@ -4117,6 +4168,7 @@ mod tests {
         fs::write(config_path.as_std_path(), b"").unwrap();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .on_thread_start(lend_config_guard_to_this_thread)
             .worker_threads(4)
             .enable_all()
             .build()
