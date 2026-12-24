@@ -447,7 +447,7 @@ mod tests {
             .expect("an inbox write failure must not stop MCP from starting");
         wait_for_state(&connection, "retrying").await;
         let snapshot = queue.test_snapshot().await;
-        assert_eq!(snapshot.endpoint, earlier_endpoint);
+        assert_ne!(snapshot.endpoint, earlier_endpoint);
         assert!(
             snapshot.consumers.is_empty(),
             "nothing may be delivered to the earlier thread"

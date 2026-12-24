@@ -803,6 +803,10 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
                             return Ok(());
                         }
                         store.startup = endpoint.clone();
+                        // Set before the save, so that a failed one leaves it in
+                        // memory: what arrives meanwhile isn't an earlier
+                        // process's.
+                        store.state.endpoint = endpoint.clone();
                     }
                     let result = store.bind(endpoint);
                     #[cfg(test)]
