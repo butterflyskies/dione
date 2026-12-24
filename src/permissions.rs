@@ -500,8 +500,20 @@ mod tests {
     #[tokio::test]
     async fn nothing_in_a_request_is_shown_outside_its_code_block() {
         let long = "|| ".repeat(2000);
+        let long_fences = "`".repeat(6000);
         for text in [
-            "||", "a || b", "```", "`````", "**", "~~", "<!--", "> ", "\n\n", "", &long,
+            "||",
+            "a || b",
+            "```",
+            "`````",
+            "**",
+            "~~",
+            "<!--",
+            "> ",
+            "\n\n",
+            "",
+            &long,
+            &long_fences,
         ] {
             let (_, content, _) = relay(text, &format!("true || {DANGER} {text}")).await;
             let parts: Vec<&str> = content.split("```").collect();

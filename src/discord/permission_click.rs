@@ -245,7 +245,10 @@ mod tests {
         body::Body,
         http::{Method, Response, StatusCode, Uri},
     };
-    use std::sync::{Arc, Mutex};
+    use std::{
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+    };
     use tokio::sync::{RwLock, mpsc, mpsc::Receiver, watch};
 
     const ADMIN: u64 = 111;
@@ -300,11 +303,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (client(address), calls)
+    }
+
+    fn client(address: SocketAddr) -> Arc<Http> {
         let http = serenity::http::HttpBuilder::new("fake")
             .proxy(format!("http://{address}"))
             .ratelimiter_disabled(true)
             .build();
-        (Arc::new(http), calls)
+        Arc::new(http)
     }
 
     fn user(id: u64) -> Value {
@@ -622,6 +629,36 @@ mod tests {
         );
         relay.answer(&relay.allow_id()).await;
         assert_eq!(relay.answers(), [allowed()]);
+    }
+
+    #[tokio::test]
+    async fn a_button_from_before_a_restart_answers_no_later_request() {
+        let before = Relay::posted(false).await;
+        let mut after = Relay::posted(false).await;
+        after.answer(&before.allow_id()).await;
+        assert!(after.answers().is_empty(), "both requests have the same ID");
+        assert_eq!(after.told(), [NOT_HELD]);
+    }
+
+    #[tokio::test]
+    async fn the_session_gets_the_answer_before_discord_confirms_the_update() {
+        let mut relay = Relay::posted(false).await;
+        let allow = relay.allow_id();
+        // Takes connections and never replies, so the update stays open.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        relay.http = client(silent.local_addr().unwrap());
+        let mut events = std::mem::replace(&mut relay.events, mpsc::channel(1).1);
+
+        let event = tokio::select! {
+            () = relay.answer(&allow) => panic!("the update is still open"),
+            event = timeout(Duration::from_secs(5), events.recv()) => {
+                event.expect("the session must not wait for Discord")
+            }
+        };
+        assert!(matches!(
+            event,
+            Some(NotificationEvent::PermissionResponse { granted: true, .. })
+        ));
     }
 
     #[tokio::test]
