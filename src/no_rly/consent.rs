@@ -16,8 +16,9 @@
 //! - a *failed* send (outbound gate, Discord error) leaves the handle live
 //!   until its deadline, because consuming it would strand the message with
 //!   nothing sent and nothing retrievable. The exception is a long message
-//!   that stopped part-way on an error that may still have posted the failed
-//!   part: that handle dies, so the part is not sent twice;
+//!   with a part already posted, by this attempt or an earlier one, that
+//!   stops on an error that may still have posted the failed part: that handle
+//!   dies, so the part is not sent twice;
 //! - two concurrent actions on the same handle serialize on the reservation:
 //!   the second sees the entry in-flight and loses with a dead handle, so only
 //!   one send ever reaches the wire.
@@ -238,6 +239,25 @@ impl HeldFailure {
     }
 }
 
+/// Every part of a held reply known to have posted, when the failed one may
+/// have posted too: such a handle must not send again. `None` leaves it live,
+/// with nothing known to have posted or nothing in doubt.
+fn posted_before_doubt(earlier: &[MessageId], failure: &DeliverError) -> Option<PostedMessages> {
+    if !failure.cause().may_have_posted() {
+        return None;
+    }
+    let now = match failure {
+        DeliverError::Partial(failure) => Some(&failure.sent),
+        DeliverError::Total(_) => None,
+    };
+    let mut ids = earlier
+        .iter()
+        .copied()
+        .chain(now.into_iter().flat_map(|sent| sent.iter()));
+    let first = ids.next()?;
+    Some(PostedMessages::new(first, ids.collect()))
+}
+
 async fn deliver_held<D: DeliverReply>(
     deliver: &D,
     request: &HeldReply,
@@ -370,7 +390,7 @@ pub enum RejectedHandle {
         /// The delivery error.
         #[source]
         error: DeliveryCause,
-        /// The parts this attempt is known to have posted.
+        /// The parts known to have posted, over every attempt.
         sent: PostedMessages,
     },
 }
@@ -477,16 +497,17 @@ impl ConsentGate {
                     latency_ms,
                 })
             }
-            Err(HeldFailure::Deliver(DeliverError::Partial(failure)))
-                if failure.cause.may_have_posted() =>
+            Err(HeldFailure::Deliver(failure))
+                if posted_before_doubt(&entry.sent_ids, &failure).is_some() =>
             {
+                let sent = posted_before_doubt(&entry.sent_ids, &failure);
                 self.queue.lock().await.settle(handle);
                 let latency_ms = entry.latency(now).as_millis() as u64;
                 self.journal_release(handle, &entry, latency_ms);
                 Err(RejectedHandle::Unconfirmed {
                     handle: handle.clone(),
-                    error: failure.cause,
-                    sent: failure.sent,
+                    error: failure.into_cause(),
+                    sent: sent.expect("checked by the guard"),
                 })
             }
             Err(failure) => {
@@ -549,6 +570,9 @@ impl ConsentGate {
     /// the replacement as written ([`Replacement::written`]), so a release
     /// sends it verbatim; only a partial delivery, whose sent text is already
     /// in the room, keeps the remainder of the text that was sent.
+    ///
+    /// The exception: once any attempt has posted a part, a failure that may
+    /// have posted the next one kills the handle.
     pub async fn rephrase<'r, D: DeliverReply>(
         &self,
         deliver: &D,
@@ -590,16 +614,17 @@ impl ConsentGate {
                         delivered: delivered.after(&entry.sent_ids),
                     })
                 }
-                Err(HeldFailure::Deliver(DeliverError::Partial(failure)))
-                    if failure.cause.may_have_posted() =>
+                Err(HeldFailure::Deliver(failure))
+                    if posted_before_doubt(&entry.sent_ids, &failure).is_some() =>
                 {
+                    let sent = posted_before_doubt(&entry.sent_ids, &failure);
                     self.queue.lock().await.settle(handle);
                     let latency_ms = entry.latency(now).as_millis() as u64;
                     self.journal_rephrase(handle, &entry, replacement.send, latency_ms);
                     Err(RejectedHandle::Unconfirmed {
                         handle: handle.clone(),
-                        error: failure.cause,
-                        sent: failure.sent,
+                        error: failure.into_cause(),
+                        sent: sent.expect("checked by the guard"),
                     })
                 }
                 Err(failure) => {
@@ -1575,6 +1600,79 @@ mod tests {
         assert_eq!(sent[1].content, "the second half");
         assert_eq!(sent[1].pending_diary_records, records);
         assert!(sent.iter().all(|request| request.suppress_embeds));
+    }
+
+    /// Posts one part and is refused for the next, then loses every answer.
+    struct RefusedThenLost(StdMutex<u8>);
+
+    impl DeliverReply for RefusedThenLost {
+        async fn deliver(&self, _request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
+            let mut calls = self.0.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                return Err(DeliverError::partial(
+                    DeliveryCause::ChunkSend {
+                        index: 1,
+                        source: serenity::Error::Other("refused").into(),
+                    },
+                    PostedMessages::new(MessageId::new(100), Vec::new()),
+                    "the second half".to_owned(),
+                    Vec::new(),
+                    None,
+                ));
+            }
+            // A body that will not decode follows a 2xx.
+            let lost = serde_json::from_str::<serde_json::Value>("not json").unwrap_err();
+            Err(DeliverError::total(DeliveryCause::ChunkSend {
+                index: 0,
+                source: serenity::Error::Json(lost).into(),
+            }))
+        }
+    }
+
+    #[test_case::test_case(false, false; "release, then release")]
+    #[test_case::test_case(false, true; "release, then rephrase")]
+    #[test_case::test_case(true, false; "rephrase, then release")]
+    #[tokio::test]
+    async fn a_doubtful_retry_of_the_remainder_kills_the_handle(
+        rephrase_first: bool,
+        rephrase_next: bool,
+    ) {
+        let (_dir, gate) = gate();
+        let deliver = RefusedThenLost(StdMutex::new(0));
+        let now = Instant::now();
+        let text = "the first half the second half";
+        let ticket = gate
+            .bounce(request(text), reason(), TTL, MAX_PENDING, now)
+            .await;
+        let first = if rephrase_first {
+            gate.rephrase(&deliver, None, &ticket.handle, text, TTL, now)
+                .await
+                .err()
+        } else {
+            gate.release(&deliver, &ticket.handle, now).await.err()
+        };
+        assert!(
+            matches!(first, Some(RejectedHandle::SendFailed { .. })),
+            "{first:?}"
+        );
+
+        let next = if rephrase_next {
+            gate.rephrase(&deliver, None, &ticket.handle, "another half", TTL, now)
+                .await
+                .err()
+        } else {
+            gate.release(&deliver, &ticket.handle, now).await.err()
+        };
+        let Some(RejectedHandle::Unconfirmed { sent, .. }) = next else {
+            panic!("expected Unconfirmed, got {next:?}");
+        };
+        assert_eq!(sent.iter().collect::<Vec<_>>(), [MessageId::new(100)]);
+        assert!(matches!(
+            gate.release(&deliver, &ticket.handle, now).await,
+            Err(RejectedHandle::Unknown(_))
+        ));
+        assert_eq!(*deliver.0.lock().unwrap(), 2, "nothing more is sent");
     }
 
     #[tokio::test]

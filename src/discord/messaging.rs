@@ -1334,7 +1334,8 @@ impl DeliverReply for MessagingCtx {
 
 /// The `no_rly` tool on Discord: release a held message, sending the
 /// byte-identical queued text. The handle dies on success; a failed send
-/// leaves it live until expiry.
+/// leaves it live until expiry, unless a part has posted and the failed one may
+/// have posted too.
 pub async fn release_held(
     ctx: &MessagingCtx,
     handle: &HoldHandle,
@@ -1355,7 +1356,8 @@ pub(crate) async fn release_held_through<D: DeliverReply>(
 /// The `rephrase` tool on Discord: replace a held message's text. The
 /// replacement is re-judged — a clean verdict sends it (and journals the
 /// original, reason, and replacement as a triple); a re-bounce mints a new
-/// handle chained to the dead one.
+/// handle chained to the dead one. A failed send is treated as in
+/// [`release_held`].
 pub async fn rephrase_held(
     ctx: &MessagingCtx,
     handle: &HoldHandle,
