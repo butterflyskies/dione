@@ -114,6 +114,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- The access-request `queue.json` is synced to disk before it replaces the old
+  file, and its directory after. A crash or power loss could leave it empty or
+  cut short, losing pending requests (#1001).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
