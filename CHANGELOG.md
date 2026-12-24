@@ -196,6 +196,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- An answered permission request keeps its DM, with the tool, description and
+  input preview, and gains a line saying who answered (#8). It was replaced and
+  then deleted. The other admins' copies are still deleted. A request close to
+  Discord's length limit is now shown in part, with the file.
 - A bell provider that was turned off or taken out of the config, and later put
   back, now gets a new session (#249). It used to keep its old one. The old
   session ends at the next event Dione handles after the change.
