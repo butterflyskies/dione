@@ -563,13 +563,7 @@ fn a_reply_to_a_blocked_bot_arrives_without_the_bots_words(
         let meta = &alone["params"]["meta"];
         assert_eq!(alone["params"]["content"], words);
         assert_eq!(meta["reply_to_message_id"], "1");
-        // A webhook author's ID is only taken from the ingress ledger.
-        let bot_id = if answers_a_command {
-            Value::Null
-        } else {
-            json!("800")
-        };
-        assert_eq!(meta["reply_to_user_id"], bot_id);
+        assert_eq!(meta["reply_to_user_id"], "800");
         assert_eq!(meta["reply_to_user"], "ticker");
         assert!(!alone.to_string().contains("build 41"), "{alone}");
 

@@ -1857,7 +1857,9 @@ fn reply_context(
         return (None, None, None);
     };
     let preview = reply_preview(&parent.content);
-    let reply_to_user_id = if parent.webhook_id.is_some() {
+    // A bot's slash command answer carries a webhook ID too, but the bot wrote it.
+    let from_webhook = parent.webhook_id.is_some() && parent.interaction_metadata.is_none();
+    let reply_to_user_id = if from_webhook {
         // Same resolution as tier1 of `resolve_reply_parent_resolution`: key on the
         // REPLY's guild (the nested parent carries no `guild_id`), and never
         // attribute an Unavailable parent to its transport id.
