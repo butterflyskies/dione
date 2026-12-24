@@ -11,6 +11,7 @@ use crate::{
         messaging_wire,
         tool_arguments::{
             parse_enabled_sentex_handles, parse_hook_overrides, parse_id, parse_optional_bool,
+            refuse_unknown_arguments,
         },
         typing::send_typing,
     },
@@ -26,6 +27,13 @@ use crate::{
     no_rly::queue::HoldHandle,
 };
 use serde_json::{Value, json};
+
+/// Every argument `add_channel` and `update_channel` read.
+///
+/// Their advertised schemas leave `additionalProperties` unset on purpose. Oh
+/// My Pi deletes the keys that a schema forbids and then makes the call, so a
+/// misspelled `allow_from` would never reach this check.
+const CHANNEL_ARGUMENTS: &[&str] = &["id", "require_mention", "allow_from"];
 
 /// The `user_id` of an access decision: a Discord user ID, which is all
 /// digits, or a Slack user ID such as `U0123ABCD`.
@@ -258,6 +266,9 @@ pub(crate) async fn call_tool(
 
             // Config management — mutations (serialized through ConfigRuntime, admin-gated)
             "add_channel" => {
+                refuse_unknown_arguments(&args, CHANNEL_ARGUMENTS)?;
+                // Refused here because the read below takes a wrong type as "not sent".
+                optional(&args, "require_mention", Value::as_bool, "a boolean")?;
                 check_admin_gate(&config)?;
                 let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
@@ -286,6 +297,9 @@ pub(crate) async fn call_tool(
                 }
             }
             "update_channel" => {
+                refuse_unknown_arguments(&args, CHANNEL_ARGUMENTS)?;
+                // Refused here because the read below takes a wrong type as "not sent".
+                optional(&args, "require_mention", Value::as_bool, "a boolean")?;
                 check_admin_gate(&config)?;
                 let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
@@ -604,6 +618,97 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn channel_tools_name_an_unknown_argument_and_save_nothing() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            let config_path = server.state_dir().join("config.toml");
+            for (tool, args) in [
+                (
+                    "add_channel",
+                    json!({"id":"42","require_mention":true,"allow_from":["111"]}),
+                ),
+                (
+                    "update_channel",
+                    json!({"id":"42","require_mention":false,"allow_from":["222"]}),
+                ),
+            ] {
+                let response = call_tool(&server, tool, args).await.unwrap();
+                assert!(response.get("isError").is_none(), "{tool}: {response}");
+            }
+            let saved = std::fs::read_to_string(&config_path).unwrap();
+            assert!(saved.contains("222"), "{saved}");
+            for (tool, args, unknown) in [
+                (
+                    "add_channel",
+                    json!({"id":"43","allowFrom":["111"]}),
+                    "`allowFrom`",
+                ),
+                (
+                    "add_channel",
+                    json!({"id":"43","allow_from":["111"],"requireMention":null}),
+                    "`requireMention`",
+                ),
+                (
+                    "update_channel",
+                    json!({"id":"42","require_mention":true,"allowFrom":["111"]}),
+                    "`allowFrom`",
+                ),
+                ("update_channel", json!({"channel_id":"42"}), "`channel_id`"),
+            ] {
+                assert_eq!(
+                    call_tool(&server, tool, args).await.unwrap_err(),
+                    format!(
+                        "unknown argument {unknown}; expected only `id`, `require_mention`, `allow_from`"
+                    ),
+                    "{tool}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&config_path).unwrap(),
+                    saved,
+                    "{tool} {unknown}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn channel_tools_refuse_a_require_mention_that_is_not_a_boolean_and_save_nothing() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            let config_path = server.state_dir().join("config.toml");
+            let response = call_tool(
+                &server,
+                "add_channel",
+                json!({"id":"42","require_mention":false,"allow_from":["111"]}),
+            )
+            .await
+            .unwrap();
+            assert!(response.get("isError").is_none(), "{response}");
+            let saved = std::fs::read_to_string(&config_path).unwrap();
+            for require_mention in [json!("true"), json!(1), json!([true])] {
+                for (tool, id) in [("add_channel", "43"), ("update_channel", "42")] {
+                    assert_eq!(
+                        call_tool(
+                            &server,
+                            tool,
+                            json!({"id":id,"require_mention":require_mention,"allow_from":["222"]}),
+                        )
+                        .await
+                        .unwrap_err(),
+                        "invalid require_mention: expected a boolean",
+                        "{tool} {require_mention}"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&config_path).unwrap(),
+                        saved,
+                        "{tool} {require_mention}"
+                    );
+                }
+            }
+        });
     }
 
     #[tokio::test]

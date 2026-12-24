@@ -154,6 +154,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   closing the descriptor. A child process another thread was starting at
   that moment shares the lock until its `exec`, so a store reopened at once
   could fail as locked (#865).
+- `add_channel` and `update_channel` refuse an argument they don't know, name
+  it in the error, and save nothing. Before, they ignored it, so a misspelled
+  `allowFrom` reported success and `add_channel` saved a channel that lets
+  everyone speak. They also refuse a `require_mention` that is not a boolean.
+  Before, `update_channel` ignored `"true"`, kept the old value and reported
+  success (#1086).
 - Slack: a failed write of the record of threads Dione has posted in no longer
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
