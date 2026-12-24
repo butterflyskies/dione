@@ -5763,6 +5763,125 @@ pub(crate) mod tests {
         assert!(!claim_may_be_held(ClaimProgress::NotSent));
     }
 
+    /// A claim-once server that answers the first `hello` and then resets the
+    /// connection, so the client's claim write fails and can't say whether the
+    /// claim arrived. Later connections reach a server that answers `done` and
+    /// `release`.
+    async fn fake_claim_server_that_breaks_the_claim_write()
+    -> (String, Arc<std::sync::Mutex<ClaimLog>>) {
+        let (reports, log) = fake_claim_server_silent_on_claim().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            first.readable().await.unwrap();
+            first.writable().await.unwrap();
+            // Nothing here yields until the reset is out, so on the test's one
+            // thread the client can't write its claim any earlier.
+            first.try_write(b"{\"ok\":true}\n").unwrap();
+            first.set_zero_linger().unwrap();
+            drop(first);
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut server = tokio::net::TcpStream::connect(&reports).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+        (addr, log)
+    }
+
+    /// The tests below rely on this server for an uncertain write. With any
+    /// other outcome they could pass without testing one.
+    #[tokio::test]
+    async fn a_reset_after_hello_leaves_the_claim_write_uncertain() {
+        let (addr, _log) = fake_claim_server_that_breaks_the_claim_write().await;
+        let config = coordinated_config(&addr, 111).raw.coordination["claim-once"].clone();
+        let outcome = Coordinator::shared(config, Some("111".to_owned()))
+            .claim("42", "7001")
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                ClaimOutcome::Unavailable {
+                    progress: ClaimProgress::WriteUncertain,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// #1014: the server may hold a claim whose write failed part way, so a
+    /// reply that fails open and posts must still report `done`.
+    #[tokio::test]
+    async fn fail_open_after_uncertain_claim_write_reports_done() {
+        let (addr, log) = fake_claim_server_that_breaks_the_claim_write().await;
+        let (http, _requests, server) = fake_discord_http().await;
+        let ctx = messaging_ctx_with_http(coordinated_config(&addr, 111), http);
+        let sent = crate::discord::messaging_wire::reply(
+            reply(
+                &ctx,
+                ChannelId::new(42),
+                "answer",
+                Some(MessageId::new(7001)),
+                ReplyPing::Allow,
+            )
+            .await,
+        );
+        assert_eq!(sent["ok"], true, "the reply must fail open: {sent}");
+        assert!(
+            eventually(&log, |log| log.done == ["7001"]).await,
+            "a posted reply whose claim may be held must report done"
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.done_replies, ["9001"]);
+        assert!(log.released.is_empty());
+        server.abort();
+    }
+
+    /// #1014: the same uncertain claim when no reply goes out. A failed
+    /// delivery and a fail-closed refusal both release it.
+    #[tokio::test]
+    async fn uncertain_claim_write_is_released_when_no_reply_goes_out() {
+        let (addr, log) = fake_claim_server_that_breaks_the_claim_write().await;
+        let (http, _requests, server) = fake_discord_http().await;
+        let open = messaging_ctx_with_http(coordinated_config(&addr, 111), Arc::clone(&http));
+        let failed = crate::discord::messaging_wire::reply(
+            reply(
+                &open,
+                ChannelId::new(42),
+                "force-delivery-failure",
+                Some(MessageId::new(7001)),
+                ReplyPing::Allow,
+            )
+            .await,
+        );
+        assert!(
+            failed.get("error").is_some(),
+            "delivery must fail: {failed}"
+        );
+        assert!(
+            eventually(&log, |log| log.released == ["7001"]).await,
+            "a failed fail-open delivery must release the uncertain claim"
+        );
+        assert!(log.lock().unwrap().done.is_empty());
+
+        let (addr, log) = fake_claim_server_that_breaks_the_claim_write().await;
+        let mut raw = coordinated_config(&addr, 111).raw.clone();
+        raw.coordination.get_mut("claim-once").unwrap().fail_open = false;
+        let closed = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
+        coordinate_reply(&closed, ChannelId::new(42), MessageId::new(7002))
+            .await
+            .expect_err("fail_open = false must refuse");
+        assert!(
+            eventually(&log, |log| log.released == ["7002"]).await,
+            "a fail-closed refusal must release the uncertain claim"
+        );
+        assert!(log.lock().unwrap().done.is_empty());
+        server.abort();
+    }
+
     /// With no `pre_send.author_id`, coordination must not silently switch off;
     /// it identifies as the gateway's own bot user id, learned at Ready.
     #[tokio::test]
