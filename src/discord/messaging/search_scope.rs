@@ -51,11 +51,18 @@ impl SearchScope {
     ///
     /// Channels of another server are left out, because Discord doesn't say
     /// what it does with them. A thread belongs to its parent's server.
+    ///
+    /// Each unknown channel costs a request, so naming too many is refused
+    /// before the first one. A channel named twice counts once.
     pub(crate) async fn resolve(
         ctx: &MessagingCtx,
         guild: GuildId,
         named: &[ChannelId],
     ) -> Result<Self, ScopeError> {
+        let named: BTreeSet<ChannelId> = named.iter().copied().collect();
+        if named.len() > MAX_CHANNELS {
+            return Err(ScopeError::TooManyChannels(named.len()));
+        }
         // Discord leaves threads out of this list.
         let in_guild: HashSet<ChannelId> = ctx
             .http
@@ -65,14 +72,14 @@ impl SearchScope {
             .into_iter()
             .map(|channel| channel.id)
             .collect();
-        let candidates: Vec<ChannelId> = if named.is_empty() {
+        let candidates: BTreeSet<ChannelId> = if named.is_empty() {
             ctx.config
                 .channel_policies
                 .keys()
                 .filter_map(|&id| Snowflake::new(id).map(Snowflake::channel))
                 .collect()
         } else {
-            named.to_vec()
+            named.clone()
         };
         let parents = join_all(candidates.into_iter().map(|channel| {
             let listed = in_guild.contains(&channel);
@@ -299,6 +306,49 @@ mod tests {
             "{error}"
         );
         assert_eq!(requests, [LIST, lookup]);
+    }
+
+    /// Every unknown channel costs a look-up, so the requests are counted.
+    #[tokio::test]
+    async fn too_many_named_channels_are_refused_before_any_request() {
+        let too_many: Vec<String> = (1001..=1501).map(|id| id.to_string()).collect();
+        let (answer, requests) =
+            search(json!({"content": "word", "channel_id": too_many}), vec![]).await;
+        assert_eq!(
+            answer,
+            json!({"error": ScopeError::TooManyChannels(501).to_string()})
+        );
+        assert!(requests.is_empty(), "{requests:?}");
+
+        // 500 different ones, each named twice, are not too many.
+        let most: Vec<u64> = [43].into_iter().chain(1001..=1499).collect();
+        let listed: Vec<Value> = most.iter().map(|&id| channel(id, 0, None)).collect();
+        let named: Vec<String> = most.iter().chain(&most).map(u64::to_string).collect();
+        let (answer, requests) = search(
+            json!({"content": "word", "channel_id": named}),
+            vec![("200 OK", json!(listed)), nothing_found()],
+        )
+        .await;
+        assert_eq!(answer["count"], 0, "{answer}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+
+        // The same ID as a number and as a string costs one look-up.
+        let (answer, requests) = search(
+            json!({"content": "word", "channel_id": [700, "700"]}),
+            vec![
+                server_channels(),
+                ("200 OK", channel(700, 11, Some(42))),
+                nothing_found(),
+            ],
+        )
+        .await;
+        assert_eq!(answer["count"], 0, "{answer}");
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert_eq!(requests[1], "GET /api/v10/channels/700 HTTP/1.1");
+        assert!(
+            requests[2].ends_with("&channel_id=700 HTTP/1.1"),
+            "{requests:?}"
+        );
     }
 
     #[test]

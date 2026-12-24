@@ -543,7 +543,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   Discord to search only the configured ones and their threads. If you name
   channels, those it can't read are left out, and if none is left, the search is
   refused instead of finding nothing. So is a search over more than 500
-  channels: name fewer. A thread Dione hasn't seen since it started is searched
+  channels: name fewer. If you name more than 500, it is refused before Dione
+  asks Discord anything. A thread Dione hasn't seen since it started is searched
   if you name it.
 - A forwarded message now arrives with its text and attachments, marked as
   forwarded (#337). Before, it arrived empty, because Dione never read the copy
