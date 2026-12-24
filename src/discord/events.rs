@@ -161,6 +161,9 @@ pub enum NotificationEvent {
     Coordination(crate::coordination::CoordinationEvent),
 }
 
+/// The answer to a click on Allow under an edited permission request (#1147).
+const EDITED_REQUEST: &str = "Your Allow wasn't used. This request was edited after Dione posted it, so it may not show what the session asked for. Read it in the session's terminal and answer there. Deny still works here.";
+
 // ── Handler struct ────────────────────────────────────────────────────────────
 
 /// Serenity event handler — bridges Discord gateway events to the MCP layer.
@@ -981,10 +984,22 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Component(component) = interaction else {
-            return;
-        };
+        if let Interaction::Component(component) = interaction {
+            let config = crate::config::load_config(&self.state_dir);
+            self.answer_permission(&ctx.http, &config, &component).await;
+        }
+    }
+}
 
+impl Handler {
+    /// Answers the permission request behind a clicked button. Ignores a
+    /// component that isn't a permission button.
+    async fn answer_permission(
+        &self,
+        http: &serenity::http::Http,
+        config: &crate::config::LoadedConfig,
+        component: &serenity::model::application::ComponentInteraction,
+    ) {
         let custom_id = &component.data.custom_id;
 
         // Parse permission response pattern: "perm:allow:{request_id}" or "perm:deny:{request_id}"
@@ -996,7 +1011,6 @@ impl EventHandler for Handler {
             return;
         };
 
-        let config = crate::config::load_config(&self.state_dir);
         let sender_id = component.user.id.get();
         let is_admin = config.is_admin(sender_id);
 
@@ -1007,8 +1021,29 @@ impl EventHandler for Handler {
                     .content("Not authorized.")
                     .ephemeral(true),
             );
-            if let Err(e) = component.create_response(&ctx.http, resp).await {
+            if let Err(e) = component.create_response(http, resp).await {
                 tracing::warn!(error = %e, "failed to send ephemeral not-authorized response");
+            }
+            return;
+        }
+
+        // Dione doesn't edit a request before it is answered, but its edit tool
+        // can, also from another session with the same bot. The text may then
+        // hide what would be allowed (#1147). Discord keeps this mark when the
+        // text is put back.
+        if granted && component.message.edited_timestamp.is_some() {
+            tracing::warn!(
+                request_id,
+                user_id = sender_id,
+                "permission not allowed: the request was edited after it was posted"
+            );
+            let resp = CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new()
+                    .content(EDITED_REQUEST)
+                    .ephemeral(true),
+            );
+            if let Err(e) = component.create_response(http, resp).await {
+                tracing::warn!(error = %e, "failed to say that an edited permission request can't be allowed");
             }
             return;
         }
@@ -1025,7 +1060,7 @@ impl EventHandler for Handler {
                 .content(updated_content)
                 .components(vec![]),
         );
-        if let Err(e) = component.create_response(&ctx.http, resp).await {
+        if let Err(e) = component.create_response(http, resp).await {
             tracing::warn!(error = %e, "failed to update permission button message; not forwarding event");
             return;
         }
@@ -1044,7 +1079,7 @@ impl EventHandler for Handler {
         // clicked message itself. The interaction response already acknowledged
         // the click, so the message can be cleaned up.
         for (channel_id, msg_id) in &siblings {
-            if let Err(e) = ctx.http.delete_message(*channel_id, *msg_id, None).await {
+            if let Err(e) = http.delete_message(*channel_id, *msg_id, None).await {
                 tracing::warn!(msg_id = msg_id.get(), error = %e, "failed to delete permission DM");
             }
         }
@@ -4248,6 +4283,77 @@ mod tests {
             policy,
             _directory: directory,
         }
+    }
+
+    /// Clicks `action` under a request posted as message 9001 and waiting for
+    /// an answer. Returns the answer that reached the session, and what Discord
+    /// was told.
+    async fn click_permission(action: &str, edited: bool) -> (Option<bool>, String) {
+        let told = Arc::new(std::sync::Mutex::new(String::new()));
+        let heard = told.clone();
+        let app = axum::Router::new().fallback(move |body: String| {
+            heard.lock().unwrap().push_str(&body);
+            std::future::ready(axum::http::StatusCode::NO_CONTENT)
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = serenity::http::HttpBuilder::new("fake")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+
+        let mut fixture = observation_fixture(1);
+        fixture
+            .handler
+            .state
+            .write()
+            .await
+            .pending_permissions
+            .insert(
+                9001,
+                crate::state::PendingPermission {
+                    request_id: "abcde".into(),
+                    channel_id: ChannelId::new(4242),
+                    created_at: chrono::Utc::now(),
+                },
+            );
+        let mut raw = Config::default();
+        raw.access.admins = vec!["77".into()];
+        let mut message = wire_message_body(9001, wire_author(1, "dione"), "ls");
+        if edited {
+            message["edited_timestamp"] = "2026-01-01T00:01:00.000000+00:00".into();
+        }
+        let click = serde_json::from_value(serde_json::json!({
+            "id": "7001", "application_id": "7002", "type": 3, "token": "token", "version": 1,
+            "data": {"custom_id": format!("perm:{action}:abcde"), "component_type": 2},
+            "channel_id": "4242", "user": wire_author(77, "admin"), "message": message,
+            "locale": "en-US", "entitlements": [], "attachment_size_limit": 0
+        }))
+        .unwrap();
+        fixture
+            .handler
+            .answer_permission(&http, &LoadedConfig::from_raw(raw), &click)
+            .await;
+        server.abort();
+
+        let answer = match fixture.notifications.try_recv() {
+            Ok(NotificationEvent::PermissionResponse { granted, .. }) => Some(granted),
+            Ok(other) => panic!("unexpected event: {other:?}"),
+            Err(_) => None,
+        };
+        let told = told.lock().unwrap().clone();
+        (answer, told)
+    }
+
+    /// #1147: the text of an edited request may not be what would be allowed.
+    #[tokio::test]
+    async fn an_edited_permission_request_can_be_denied_but_not_allowed() {
+        assert_eq!(click_permission("allow", false).await.0, Some(true));
+        assert_eq!(click_permission("deny", true).await.0, Some(false));
+        let (answer, told) = click_permission("allow", true).await;
+        assert_eq!(answer, None);
+        assert!(told.contains("Your Allow wasn't used"), "{told}");
     }
 
     #[tokio::test(start_paused = true)]

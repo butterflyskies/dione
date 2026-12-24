@@ -132,6 +132,19 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Allow is refused on a permission request that was edited after Dione posted it
+  (#1147). Deny still works. Until you upgrade, don't click Allow on a request
+  that Discord marks as edited: answer in the session's terminal.
+- A permission request always shows its whole text, in code blocks (#1147).
+- `send_file` refuses files that hold Dione's own secrets (#1155).
+- `react` refuses an empty emoji, dots alone, and a custom emoji whose name
+  Discord doesn't allow (#1156).
+- `set_trace_level` and `set_stderr_level` show only Dione's own log lines
+  (#1157). A level alone means all of Dione. `RUST_LOG` and `--log-level` work
+  as before.
+- In Claude Code, the text of a message can no longer pass for a message from
+  somebody else (#1159). A tag of joined words in a message, such as
+  `<my-tag>`, arrives as `&lt;my-tag>`.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A

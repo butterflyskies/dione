@@ -106,7 +106,8 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::NoAttachments
         | MessagingErrorKind::RelativeFilePath
         | MessagingErrorKind::FileNotPermitted
-        | MessagingErrorKind::ZeroEmojiId(_)) => json!({"error": cause.to_string()}),
+        | MessagingErrorKind::ZeroEmojiId(_)
+        | MessagingErrorKind::InvalidEmoji(_)) => json!({"error": cause.to_string()}),
     };
     if ambiguous {
         mark_delivery_ambiguous(&mut value);
