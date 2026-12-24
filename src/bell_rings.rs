@@ -435,9 +435,10 @@ fn parse_bells(
     let mut bells = Vec::new();
     for (provider_rank, hit) in envelope.results.into_iter().enumerate() {
         // memory-mcp's explicit project scope intentionally includes its
-        // global overlay. Any other returned scope violates the pre-call
-        // authorization boundary and makes the whole response unusable.
-        if hit.scope != provider.scope.as_str() && hit.scope != "global" {
+        // sub-scopes and its global overlay. Any other returned scope violates
+        // the pre-call authorization boundary and makes the whole response
+        // unusable.
+        if !in_scope(&hit.scope, provider.scope.as_str()) && hit.scope != "global" {
             return Err(());
         }
         let (timbre, effective_loudness) = match hit.match_type.as_deref().unwrap_or("semantic") {
@@ -480,6 +481,13 @@ fn parse_bells(
         });
     }
     Ok(bells)
+}
+
+/// Whether `scope` is `requested` or one of its sub-scopes (`requested/...`).
+fn in_scope(scope: &str, requested: &str) -> bool {
+    scope
+        .strip_prefix(requested)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether a semantic distance is within the admission bound.
@@ -762,6 +770,32 @@ mod tests {
             ]
         );
         assert!(bells.iter().all(|bell| bell.recall_id == "r_test"));
+    }
+
+    #[test]
+    fn a_response_may_hold_sub_scopes_but_no_other_scope() {
+        let provider = &config().providers[0];
+        let parse = |scope: &str| {
+            let mut other = hit("b", "other", 0.1, "semantic");
+            other["scope"] = json!(scope);
+            let own = hit("a", "own", 0.1, "semantic");
+            parse_bells(envelope(vec![own, other]), provider, 0.6)
+        };
+        for scope in ["scope-a", "scope-a/persona", "scope-a/x/y", "global"] {
+            let bells = parse(scope).unwrap();
+            assert_eq!(bells.len(), 2, "{scope}");
+            assert_eq!(bells[1].scope, scope);
+        }
+        for scope in [
+            "scope-ab",
+            "scope-a-b/x",
+            "scope",
+            "other/scope-a",
+            "global/x",
+            "",
+        ] {
+            assert!(parse(scope).is_err(), "{scope:?}");
+        }
     }
 
     #[tokio::test]
