@@ -116,7 +116,7 @@ phase: 2
 | R-36 | Access queue shall store at most one entry per user_id (dedup) | Threat review |
 | R-37 | Access queue message preview shall be truncated to 100 characters | Threat review |
 | R-38 | Every inbound and outbound gate shall read the current published config snapshot at the decision boundary (never retain an earlier request's snapshot across calls) | Threat review |
-| R-39 | Pending permission map shall be pruned on a 5-minute sweep | Threat review |
+| R-39 | Withdrawn in #82: a pending permission request stays until it is answered or Dione stops. It was: pending permission map shall be pruned on a 5-minute sweep | Threat review |
 | R-40 | Queue persistence shall use atomic write (tmp file + rename) | Threat review |
 | R-41 | File send guard shall canonicalize paths before state-directory check | Threat review |
 

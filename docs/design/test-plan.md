@@ -66,7 +66,7 @@ lightweight threat model in [threat-model.md](threat-model.md).
 | TC-13 | R-14 | Unit | Permission request NOT sent to non-admin allowlisted user | Yes |
 | TC-14 | R-15 | Unit | Button click from admin → accepted (forwarded to MCP) | Yes |
 | TC-15 | R-15 | Unit | Button click from non-admin → rejected (ephemeral error) | Yes |
-| TC-40 | R-39 | Unit | Stale permissions pruned after 5-minute sweep | Yes |
+| TC-40 | R-39 | Unit | Withdrawn in #82 with the sweep it tested | No |
 
 ### File Handling
 
