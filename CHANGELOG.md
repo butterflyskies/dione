@@ -117,7 +117,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - Codex: when a send gets no answer, Dione now looks for the message in the
   thread before sending it again, so Codex doesn't get it twice. While a turn
   is running and the message doesn't show yet, delivery waits for the thread
-  to be idle. A restart of Dione still sends it again without looking (#178).
+  to be idle. If Codex refuses to list the thread, or shows no message ids,
+  Dione sends again as before. So does a restart of Dione (#178).
 - Codex: when a turn ends just before a message arrives, Dione reads the
   thread again and delivers the message at once. Before, the refused
   `turn/steer` waited out the retry delay, and later messages waited behind it

@@ -401,19 +401,19 @@ impl AppServerClient {
         );
         if may_have_arrived {
             // Codex keeps a repeat of the same id, so look before sending.
+            // Without a clear answer, send: a double beats a lost message.
             match self.thread_has_input(&client_message_id, &input).await {
-                Ok(true) => return Ok(DeliveryOutcome::Dispatched),
-                Ok(false) if status == Some("active") => {
+                Ok(Some(true)) => return Ok(DeliveryOutcome::Dispatched),
+                Ok(Some(false)) if status == Some("active") => {
                     return Err(CodexDeliveryErrorKind::ArrivalUnknown.into());
                 }
-                Ok(false) => {}
-                // A Codex that refuses the question gets the message again.
-                Err(CodexDeliveryError {
-                    kind: kind @ CodexDeliveryErrorKind::Rejected { .. },
-                }) => {
-                    tracing::warn!(event_id = %event.event_id, error = %kind, "can't look for an earlier delivery; sending again");
+                Ok(Some(false)) => {}
+                Ok(None) => {
+                    tracing::warn!(event_id = %event.event_id, "Codex listed no client ids; sending again");
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(event_id = %event.event_id, error = %error, "can't look for an earlier delivery; sending again");
+                }
             }
         }
         match status {
@@ -508,11 +508,12 @@ impl AppServerClient {
     }
 
     /// Whether one of the thread's newest turns holds this user message.
+    /// `None` when they show no client id at all, so the answer says nothing.
     async fn thread_has_input(
         &mut self,
         client_message_id: &str,
         input: &Value,
-    ) -> Result<bool, CodexDeliveryError> {
+    ) -> Result<Option<bool>, CodexDeliveryError> {
         let turns = self
             .request(
                 "thread/turns/list",
@@ -526,17 +527,21 @@ impl AppServerClient {
             .await?;
         // The text must match too: event ids start again if the inbox is lost,
         // and an old message must not stand in for a new one.
-        Ok(turns["data"]
+        let items: Vec<&Value> = turns["data"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|turn| turn["items"].as_array())
             .flatten()
-            .any(|item| {
-                item["type"] == "userMessage"
-                    && item["clientId"] == client_message_id
-                    && item["content"][0]["text"] == input[0]["text"]
-            }))
+            .collect();
+        if items.iter().all(|item| item["clientId"].as_str().is_none()) {
+            return Ok(None);
+        }
+        Ok(Some(items.iter().any(|item| {
+            item["type"] == "userMessage"
+                && item["clientId"] == client_message_id
+                && item["content"][0]["text"] == input[0]["text"]
+        })))
     }
 
     async fn request(
@@ -4039,8 +4044,40 @@ mod tests {
         server.abort();
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Lookup {
+        /// Shows the message the second time it is asked.
+        Finds,
+        Refused,
+        /// Lists the message without a client id.
+        NoClientIds,
+    }
+
     #[tokio::test]
     async fn a_lost_answer_is_looked_up_instead_of_sent_again() {
+        let sent = sends_after_a_lost_answer(Lookup::Finds, 2).await;
+        assert_eq!(sent, ["turn/start dione-0", "turn/start dione-1"]);
+    }
+
+    #[tokio::test]
+    async fn an_unclear_look_up_sends_the_message_again() {
+        for lookup in [Lookup::Refused, Lookup::NoClientIds] {
+            let sent = sends_after_a_lost_answer(lookup, 3).await;
+            assert_eq!(
+                sent,
+                [
+                    "turn/start dione-0",
+                    "turn/steer dione-0",
+                    "turn/start dione-1"
+                ],
+                "{lookup:?}"
+            );
+        }
+    }
+
+    /// Loses the answer to the first of two events and returns the first
+    /// `sends` steers and turn starts.
+    async fn sends_after_a_lost_answer(lookup: Lookup, sends: usize) -> Vec<String> {
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
@@ -4056,35 +4093,41 @@ mod tests {
                     let Some(id) = request.get("id").and_then(Value::as_u64) else {
                         continue;
                     };
-                    let result = match request["method"].as_str().unwrap() {
+                    let method = request["method"].as_str().unwrap();
+                    let result = match method {
                         "thread/read" => {
                             reads += 1;
                             // The first look finds the turn still running.
                             let status = if reads == 2 { "active" } else { "idle" };
                             json!({ "thread": { "status": { "type": status } } })
                         }
+                        "thread/turns/list" if request["params"]["itemsView"] != "full" => {
+                            json!({ "data": [{ "id": "turn", "status": "inProgress" }] })
+                        }
                         "thread/turns/list" => {
                             lists += 1;
-                            assert_eq!(request["params"]["itemsView"], "full");
                             let params = first.as_ref().unwrap();
-                            // The message shows only in the second look.
-                            let items = if lists == 1 {
-                                json!([])
-                            } else {
-                                json!([{
+                            let message = |client_id: Value| {
+                                json!({
                                     "type": "userMessage",
                                     "id": "item",
-                                    "clientId": params["clientUserMessageId"],
+                                    "clientId": client_id,
                                     "content": params["input"]
-                                }])
+                                })
                             };
-                            json!({ "data": [{ "id": "turn", "items": items }] })
+                            let item = match lookup {
+                                Lookup::NoClientIds => message(Value::Null),
+                                // Another message first, then this one.
+                                _ if lists == 1 => message(json!("someone-else")),
+                                _ => message(params["clientUserMessageId"].clone()),
+                            };
+                            json!({ "data": [{ "id": "turn", "items": [item] }] })
                         }
-                        "turn/start" => {
+                        "turn/start" | "turn/steer" => {
                             let params = request["params"].clone();
                             let message_id =
                                 params["clientUserMessageId"].as_str().unwrap().to_owned();
-                            sent_tx.send(message_id).unwrap();
+                            sent_tx.send(format!("{method} {message_id}")).unwrap();
                             if first.is_none() {
                                 // Taken, but the answer never arrives.
                                 first = Some(params);
@@ -4094,10 +4137,16 @@ mod tests {
                         }
                         _ => json!({}),
                     };
+                    let response = if lookup == Lookup::Refused
+                        && method == "thread/turns/list"
+                        && request["params"]["itemsView"] == "full"
+                    {
+                        json!({ "id": id, "error": { "code": -32600, "message": "no" } })
+                    } else {
+                        json!({ "id": id, "result": result })
+                    };
                     websocket
-                        .send(Message::Text(
-                            json!({ "id": id, "result": result }).to_string(),
-                        ))
+                        .send(Message::Text(response.to_string()))
                         .await
                         .unwrap();
                 }
@@ -4140,17 +4189,20 @@ mod tests {
                 .unwrap();
         }
 
-        for expected in ["dione-0", "dione-1"] {
-            let actual = tokio::time::timeout(Duration::from_secs(30), sent.recv())
-                .await
-                .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
-                .unwrap();
-            assert_eq!(actual, expected);
+        let mut seen = Vec::new();
+        while seen.len() < sends {
+            seen.push(
+                tokio::time::timeout(Duration::from_secs(30), sent.recv())
+                    .await
+                    .expect("timed out waiting for a send")
+                    .unwrap(),
+            );
         }
 
         cancel.cancel();
         worker.await.unwrap().unwrap();
         server.abort();
+        seen
     }
 
     #[tokio::test]
