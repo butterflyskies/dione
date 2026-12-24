@@ -29,7 +29,7 @@ The writer is tag `v0.46.5` (`7f9cce2db17d6d1de1a583011c581a31d9c0f98d`).
 |------|-------------|--------|
 | `live-resident.codex-inbox.json` | `DurableInbox::register_live_consumer`, the live worker's own registration | `8f1fb58cafe96ef7f68bd1a53157ccf448620627feb3098250655680065b2498` |
 | `same-label-pull.codex-inbox.json` | `DurableInbox::register_consumer` with the reserved label, primary, and the maximum TTL. This is what the public `register_event_consumer` tool allowed in 0.46.5. | same as above |
-| `ari-probe-original.codex-inbox.json` | Ari's independent released-writer probe from lacuna/dione#472 (`original/old-writer-fixture.json`), copied unchanged | `2ff1df1f972358f44a50629aecd0427975926997ac33422be75b6f51c5fed134` |
+| `expired-probe.codex-inbox.json` | An independent released-writer probe from lacuna/dione#472 (`original/old-writer-fixture.json`), copied unchanged | `2ff1df1f972358f44a50629aecd0427975926997ac33422be75b6f51c5fed134` |
 
 The first two files are byte-identical. 0.46.5 stored no consumer provenance,
 so its genuine live worker and a pull consumer that picked the reserved label
@@ -63,7 +63,7 @@ the reservation unexpired until 2100. Without that, the fixture would stop
 showing an unexpired reservation 24 hours after it was generated. The public
 queue API has no clock seam, so the tests cannot move time instead.
 
-### Ari's probe fixture has expired
+### The probe fixture has expired
 
 Its consumer reservation expired at `2026-10-06T23:21:56.916957055Z`, so the
 current build drops that consumer and registers a fresh live one. The pending
@@ -71,10 +71,10 @@ entries stay assigned to the expired consumer. That makes it the fixture for
 an upgrade after the 24 hours, and an independent cross-check of the writer's
 output.
 
-Ari's file and `live-resident.codex-inbox.json` have the same schema: the same
+The probe and `live-resident.codex-inbox.json` have the same schema: the same
 top-level keys in the same order, the same consumer keys (no `kind`), and the
 same entry keys. The values differ:
 
-- Ari's payloads have no `chat_id`.
-- Ari's `processed_message_ids` is empty. The generated fixture acknowledged one message first.
+- The probe's payloads have no `chat_id`.
+- The probe's `processed_message_ids` is empty. The generated fixture acknowledged one message first.
 - The ids, timestamps, and thread differ.
