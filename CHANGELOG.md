@@ -674,6 +674,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   full, still stops Dione, as before. An inbox that can't be opened, and
   settings that aren't valid, still stop the start. Watch `live_delivery` if you
   relied on the process ending: a service manager no longer sees these failures.
+- Tests in one process no longer leave settings, coordination events or send
+  hooks for one another (#1053). Tests only.
+- A test that publishes the config without holding the test lock now fails and
+  says so (#1053). Tests only.
+- A test of a stopped Periapsis bridge allows a busy machine time to encode its
+  large message (#1053). Tests only.
 
 ## [0.92.2]
 

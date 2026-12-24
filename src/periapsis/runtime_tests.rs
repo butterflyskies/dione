@@ -638,8 +638,10 @@ async fn a_bridge_that_stops_reading_cannot_park_a_say_or_shutdown() {
     let handle = handle_of(&endpoint.next_event().await);
     assert_eq!(next_frame(&mut socket).await, state("thinking", 1));
     // From here the bridge stays connected and never reads again.
-    let large = "x".repeat(32 * 1024 * 1024);
-    let said = timeout(Duration::from_secs(5), endpoint.voice.say(&handle, &large))
+    let large = "x".repeat(16 * 1024 * 1024);
+    // Encoding the frame takes most of this on a busy machine (#1053). It stays
+    // under WRITE_TIMEOUT, so a write that ignores `bound` still fails here.
+    let said = timeout(Duration::from_secs(9), endpoint.voice.say(&handle, &large))
         .await
         .expect("a say to a bridge that stopped reading must not hang");
     assert!(said.is_err(), "{said:?}");

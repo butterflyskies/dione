@@ -123,7 +123,7 @@ mod tests {
         access: AccessCtx,
         queue: Arc<tokio::sync::Mutex<AccessQueue>>,
         state_dir: Utf8PathBuf,
-        _configuration: tokio::sync::MutexGuard<'static, ()>,
+        _configuration: crate::config::ConfigCacheGuard,
     }
 
     #[test]

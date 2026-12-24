@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, RwLock},
 };
 
 /// Whether hook dispositions are observed or enforced.
@@ -510,7 +510,23 @@ fn trace_assessments(feedback: &ConstructFeedback, trail: &AuditTrail, context: 
     }
 }
 
-static INSTALLED_PIPELINE: OnceLock<RwLock<Option<Arc<PreSendPipeline>>>> = OnceLock::new();
+type InstalledPipeline = RwLock<Option<Arc<PreSendPipeline>>>;
+
+#[cfg(not(test))]
+fn with_installed_slot<T>(use_slot: impl FnOnce(&InstalledPipeline) -> T) -> T {
+    static INSTALLED_PIPELINE: InstalledPipeline = RwLock::new(None);
+    use_slot(&INSTALLED_PIPELINE)
+}
+
+/// In this crate's tests each test thread has a slot of its own, so one test's
+/// hooks can't halt or observe another test's send (#1053).
+#[cfg(test)]
+fn with_installed_slot<T>(use_slot: impl FnOnce(&InstalledPipeline) -> T) -> T {
+    thread_local! {
+        static INSTALLED_PIPELINE: InstalledPipeline = const { RwLock::new(None) };
+    }
+    INSTALLED_PIPELINE.with(use_slot)
+}
 
 /// The hooks production runs, in order.
 ///
@@ -553,18 +569,19 @@ pub fn configured_pipeline(
 
 /// Installs or explicitly disables the process-wide outbound pipeline.
 pub fn install_pipeline(pipeline: Option<Arc<PreSendPipeline>>) {
-    *INSTALLED_PIPELINE
-        .get_or_init(|| RwLock::new(None))
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = pipeline;
+    with_installed_slot(|slot| {
+        *slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pipeline;
+    });
 }
 
 fn installed_pipeline() -> Option<Arc<PreSendPipeline>> {
-    INSTALLED_PIPELINE
-        .get_or_init(|| RwLock::new(None))
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    with_installed_slot(|slot| {
+        slot.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    })
 }
 
 /// The installed pipeline when `[pre_send]` enables it.
