@@ -23,6 +23,18 @@ pub struct PendingPermission {
     pub created_at: DateTime<Utc>,
 }
 
+/// Whether the bot wrote a message that a tool is about to act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnAuthorship {
+    /// This process sent it.
+    Recorded,
+    /// Not on record, for example because it was sent before a restart (#486).
+    /// It is the bot's own if Discord names this user as its author.
+    IfWrittenBy(UserId),
+    /// Not on record, and the gateway hasn't said yet who the bot is.
+    Unknown,
+}
+
 /// A DM channel and the person it is with, as `dm-channels.json` keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +47,8 @@ struct DmChannel {
 pub struct SharedState {
     /// Recently sent Discord message IDs used for reply-to-bot detection.
     pub recent_sent_ids: BTreeSet<u64>,
+    /// The bot's own user ID, once the gateway is ready.
+    own_bot: Option<UserId>,
     /// DM channel IDs seen since this process started, for O(1) outbound gate
     /// checks.
     pub dm_channel_ids: HashSet<u64>,
@@ -88,6 +102,7 @@ impl SharedState {
     pub fn new() -> Self {
         Self {
             recent_sent_ids: BTreeSet::new(),
+            own_bot: None,
             dm_channel_ids: HashSet::new(),
             remembered_dms: HashMap::new(),
             dm_record: None,
@@ -144,14 +159,26 @@ impl SharedState {
     /// The check is by message id only, not `(channel, id)` — an own-send id is
     /// globally unique, so the channel is not needed to authenticate authorship.
     ///
-    /// This set is in-memory and capped (`SENT_IDS_CAP`). Eviction past the cap,
-    /// and a process restart (which empties it), only weaken the exemption
-    /// toward a false phantom alert on an *old* own message — never toward
-    /// admitting a spoof. Fully eliminating that residual would need an
-    /// authenticated fallback (fetch the target, exempt iff `author.id ==
-    /// bot_id`); see SCOPE-334.md.
+    /// This set is in-memory and capped (`SENT_IDS_CAP`), so it forgets old
+    /// messages, and a restart empties it. Target checks use
+    /// `own_authorship`, which also covers those.
     pub fn is_own_send(&self, id: u64) -> bool {
         self.recent_sent_ids.contains(&id)
+    }
+
+    /// Records the bot's own user ID, as learned from the gateway's Ready event.
+    pub(crate) fn set_own_bot(&mut self, id: UserId) {
+        self.own_bot = Some(id);
+    }
+
+    /// What this process knows about whether the bot wrote message `id`.
+    pub(crate) fn own_authorship(&self, id: MessageId) -> OwnAuthorship {
+        if self.is_own_send(id.get()) {
+            OwnAuthorship::Recorded
+        } else {
+            self.own_bot
+                .map_or(OwnAuthorship::Unknown, OwnAuthorship::IfWrittenBy)
+        }
     }
 
     /// Records a message ID confirmed not authored by the bot.

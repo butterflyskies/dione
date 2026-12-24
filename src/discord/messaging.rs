@@ -35,7 +35,7 @@ use crate::{
         self, ChannelType as HookChannelType, ConstructId, Decided, HookContext, HookName,
         OutboundDestination, PipelineError, PreSendPipeline,
     },
-    state::{State, remember_dm_channel},
+    state::{OwnAuthorship, State, remember_dm_channel},
 };
 use camino::Utf8PathBuf;
 pub use rook_publication::{DiscordPublicationInitError, DiscordPublicationProvider};
@@ -45,7 +45,7 @@ use serenity::{
     builder::{CreateAllowedMentions, CreateAttachment, CreateMessage, EditMessage},
     http::{LightMethod, Request, Route},
     model::{
-        channel::{Channel, MessageFlags},
+        channel::{Channel, Message, MessageFlags},
         id::{ChannelId, MessageId, UserId},
     },
 };
@@ -96,26 +96,28 @@ fn canary_alert(config: &LoadedConfig, alert: impl FnOnce(ChannelId, String), te
 /// management operations that can change someone else's older message.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetPolicy {
-    CanonicalReplyOrReact(bool),
-    IngressOrOwnSend(bool),
+    CanonicalReplyOrReact(OwnAuthorship),
+    IngressOrOwnMessage(OwnAuthorship),
 }
 
 /// Verify a message target before performing a Discord mutation. The ingress
 /// ledger is session-scoped: an unknown target may be an older real message.
 /// Only reply and react may verify a direct-author target when neither mention
-/// nor identity filtering applies. Management requires ingress or own-send.
+/// nor identity filtering applies. Management requires ingress or our own message.
 /// Missing canonical targets raise the canary; unledgered management attempts
 /// are separately alerted and blocked. Inconclusive lookups block without accusation.
 /// `Expired` and `Unavailable` still allow the operation.
 ///
-/// `own_send` exempts one specific `Unknown` case: a target this seat itself
+/// [`OwnAuthorship`] exempts one specific `Unknown` case: a target this seat itself
 /// authored. Our own sends are (correctly) absent from the ingress ledger,
 /// whose domain is *received* messages, so acting on one — reacting to, replying
 /// to, or deleting our own message — otherwise trips the canary on our own hand
 /// (dione#334). The exemption is centralized here so react/reply/pin/delete all
 /// inherit it. It keys on the caller's *authenticated* own-send signal
-/// (`SharedState::is_own_send`), never a target's claimed-author field, so a
-/// spoofed inbound claiming our identity is still quarantined. It applies **only**
+/// (`SharedState::is_own_send`) or, for a message this process has no record of,
+/// on the author Discord names when the target is fetched (#486). It never uses
+/// a target's claimed-author field, so a spoofed inbound claiming our identity
+/// is still quarantined. It applies **only**
 /// to `Unknown`; `ChannelMismatch`, `Expired`, and `Unavailable` are unaffected.
 ///
 /// `operation` names the egress path for tracing and alerts (e.g. "react",
@@ -164,13 +166,32 @@ async fn verify_message_target_with_mute_store(
         config,
         mute_store_override,
     } = context;
-    let own_send = match policy {
-        TargetPolicy::CanonicalReplyOrReact(own_send)
-        | TargetPolicy::IngressOrOwnSend(own_send) => own_send,
+    let (own, management) = match policy {
+        TargetPolicy::CanonicalReplyOrReact(own) => (own, false),
+        TargetPolicy::IngressOrOwnMessage(own) => (own, true),
     };
+    let own_send = own == OwnAuthorship::Recorded;
     let verdict = ledger.verify(message_id, channel_id);
     if matches!(&verdict, VerifyResult::Unknown) && !own_send {
-        if matches!(policy, TargetPolicy::IngressOrOwnSend(_)) {
+        // Management accepts only our own message here, so it has nothing to
+        // look up while we don't know who we are.
+        let fetched = if management && own == OwnAuthorship::Unknown {
+            None
+        } else {
+            fetch_target(http, channel_id, message_id).await?
+        };
+        if let Some(message) = &fetched
+            && own == OwnAuthorship::IfWrittenBy(message.author.id)
+        {
+            tracing::debug!(
+                message_id = message_id.get(),
+                channel_id = channel_id.get(),
+                operation = %operation,
+                "egress: Discord names this bot as the target's author; phantom canary exempt"
+            );
+            return Ok(());
+        }
+        if management {
             tracing::warn!(
                 message_id = message_id.get(),
                 channel_id = channel_id.get(),
@@ -191,70 +212,59 @@ async fn verify_message_target_with_mute_store(
         let unrestricted = config
             .channel_policy(channel_id.get())
             .is_some_and(|policy| !policy.require_mention && !policy.has_identity_filter());
-        match http.get_message(channel_id, message_id).await {
-            Ok(message) if message.id == message_id && message.channel_id == channel_id => {
-                if !unrestricted
-                    || config.is_ignored(message.author.id.get())
-                    || message.webhook_id.is_some()
-                    || crate::gate::bot_author_dropped(
-                        config,
-                        message.author.bot,
-                        message.author.id.get(),
-                    )
-                {
-                    return Err(TargetError::CanonicalRequiresIngress);
-                }
-                // REST messages need not carry guild_id; resolve it rather
-                // than treating an unknown guild as unmuted.
-                let guild_id = match message.guild_id {
-                    Some(id) => id,
-                    None => match http.get_channel(channel_id).await {
-                        Ok(Channel::Guild(channel)) => channel.guild_id,
-                        Ok(_) => return Err(TargetError::CanonicalRequiresIngress),
-                        Err(error) => {
-                            return Err(TargetError::GuildLookup(error.into()));
-                        }
-                    },
-                };
-                let parent_id = message
-                    .message_reference
-                    .as_ref()
-                    .and_then(|reference| reference.message_id)
-                    .or_else(|| {
-                        message
-                            .referenced_message
-                            .as_deref()
-                            .map(|parent| parent.id)
-                    });
-                let drops = crate::drop_ledger::global();
-                let guild_muted = match mute_store_override {
-                    Some(store) => store.is_guild_muted(guild_id.get()),
-                    None => crate::mute_store::global()
-                        .is_some_and(|store| store.is_guild_muted(guild_id.get())),
-                };
-                if guild_muted
-                    || drops.contains(channel_id, message_id)
-                    || drops.reply_inherits_drop(channel_id, parent_id)
-                {
-                    return Err(TargetError::CanonicalRequiresIngress);
-                }
-                tracing::info!(
-                    message_id = message_id.get(),
-                    channel_id = channel_id.get(),
-                    operation = %operation,
-                    "egress: canonical target exists but is absent from ingress ledger"
-                );
-                return Ok(());
+        if let Some(message) = fetched {
+            if !unrestricted
+                || config.is_ignored(message.author.id.get())
+                || message.webhook_id.is_some()
+                || crate::gate::bot_author_dropped(
+                    config,
+                    message.author.bot,
+                    message.author.id.get(),
+                )
+            {
+                return Err(TargetError::CanonicalRequiresIngress);
             }
-            Ok(_) => {
-                return Err(TargetError::CanonicalMismatch);
+            // REST messages need not carry guild_id; resolve it rather
+            // than treating an unknown guild as unmuted.
+            let guild_id = match message.guild_id {
+                Some(id) => id,
+                None => match http.get_channel(channel_id).await {
+                    Ok(Channel::Guild(channel)) => channel.guild_id,
+                    Ok(_) => return Err(TargetError::CanonicalRequiresIngress),
+                    Err(error) => {
+                        return Err(TargetError::GuildLookup(error.into()));
+                    }
+                },
+            };
+            let parent_id = message
+                .message_reference
+                .as_ref()
+                .and_then(|reference| reference.message_id)
+                .or_else(|| {
+                    message
+                        .referenced_message
+                        .as_deref()
+                        .map(|parent| parent.id)
+                });
+            let drops = crate::drop_ledger::global();
+            let guild_muted = match mute_store_override {
+                Some(store) => store.is_guild_muted(guild_id.get()),
+                None => crate::mute_store::global()
+                    .is_some_and(|store| store.is_guild_muted(guild_id.get())),
+            };
+            if guild_muted
+                || drops.contains(channel_id, message_id)
+                || drops.reply_inherits_drop(channel_id, parent_id)
+            {
+                return Err(TargetError::CanonicalRequiresIngress);
             }
-            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(
-                response,
-            ))) if response.status_code.as_u16() == 404 && response.error.code == 10008 => {}
-            Err(error) => {
-                return Err(TargetError::MessageLookup(error.into()));
-            }
+            tracing::info!(
+                message_id = message_id.get(),
+                channel_id = channel_id.get(),
+                operation = %operation,
+                "egress: canonical target exists but is absent from ingress ledger"
+            );
+            return Ok(());
         }
     }
     verify_message_target_with_alert(
@@ -266,6 +276,27 @@ async fn verify_message_target_with_mute_store(
         own_send,
         |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
     )
+}
+
+/// The target as Discord has it now, or `None` when Discord says that it
+/// doesn't exist.
+async fn fetch_target(
+    http: &serenity::http::Http,
+    channel_id: ChannelId,
+    message_id: MessageId,
+) -> Result<Option<Message>, TargetError> {
+    match http.get_message(channel_id, message_id).await {
+        Ok(message) if message.id == message_id && message.channel_id == channel_id => {
+            Ok(Some(message))
+        }
+        Ok(_) => Err(TargetError::CanonicalMismatch),
+        Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)))
+            if response.status_code.as_u16() == 404 && response.error.code == 10008 =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(TargetError::MessageLookup(error.into())),
+    }
 }
 
 // The Unknown arm is reached only after Discord confirmed code 10008, except
@@ -831,7 +862,7 @@ pub(crate) async fn reply_with_evidence_and_hook_overrides(
     check_outbound(ctx, channel_id).await?;
 
     if let Some(ref_id) = reply_to_message_id {
-        let own_send = ctx.state.read().await.is_own_send(ref_id.get());
+        let own = ctx.state.read().await.own_authorship(ref_id);
         if let Err(error) = verify_message_target(
             &ctx.ingress_ledger,
             &ctx.http,
@@ -839,7 +870,7 @@ pub(crate) async fn reply_with_evidence_and_hook_overrides(
             ref_id,
             channel_id,
             TargetOperation::ReplyTo,
-            TargetPolicy::CanonicalReplyOrReact(own_send),
+            TargetPolicy::CanonicalReplyOrReact(own),
         )
         .await
         {
@@ -1520,7 +1551,7 @@ pub async fn react(
 ) -> Result<(), MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
-    let own_send = ctx.state.read().await.is_own_send(message_id.get());
+    let own = ctx.state.read().await.own_authorship(message_id);
     if let Err(e) = verify_message_target(
         &ctx.ingress_ledger,
         &ctx.http,
@@ -1528,7 +1559,7 @@ pub async fn react(
         message_id,
         channel_id,
         TargetOperation::React,
-        TargetPolicy::CanonicalReplyOrReact(own_send),
+        TargetPolicy::CanonicalReplyOrReact(own),
     )
     .await
     {
@@ -2352,7 +2383,7 @@ pub(crate) mod tests {
             MessageId::new(9001),
             ChannelId::new(42),
             TargetOperation::DeleteMessage,
-            TargetPolicy::IngressOrOwnSend(false),
+            TargetPolicy::IngressOrOwnMessage(OwnAuthorship::Unknown),
         )
         .await
         .map_err(crate::discord::messaging_wire::target_error)
@@ -2505,7 +2536,7 @@ pub(crate) mod tests {
                 MessageId::new(id),
                 ChannelId::new(42),
                 TargetOperation::ReplyTo,
-                TargetPolicy::CanonicalReplyOrReact(false),
+                TargetPolicy::CanonicalReplyOrReact(OwnAuthorship::Unknown),
             )
             .await
             .map_err(crate::discord::messaging_wire::target_error)
@@ -2710,6 +2741,41 @@ pub(crate) mod tests {
             "rejections must not reach a Discord mutation: {seen:?}"
         );
         server.abort();
+    }
+
+    /// After a restart the bot's own messages are on no record. It can still
+    /// reply to one and react to it, in a channel that needs a mention, because
+    /// Discord names the bot as the author. Anyone else's message there stays
+    /// refused (#486).
+    #[tokio::test]
+    async fn own_messages_from_before_a_restart_accept_replies_and_reactions() {
+        // The author of every message this fake Discord returns.
+        const AUTHOR: u64 = 210987654321098765;
+        for (own_bot, accepted) in [(AUTHOR, true), (77, false)] {
+            let (http, requests, server) = fake_discord_http().await;
+            let mut raw = Config::default();
+            raw.channels.push(ChannelConfig {
+                id: "42".into(),
+                ..Default::default()
+            });
+            let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
+            ctx.state.write().await.set_own_bot(UserId::new(own_bot));
+            let channel = ChannelId::new(42);
+            let target = MessageId::new(9001);
+
+            // The reply is posted as 9001 too, which puts that ID on record.
+            let reacted = react(&ctx, channel, target, "✅").await;
+            let replied = reply(&ctx, channel, "again", Some(target), ReplyPing::Allow).await;
+
+            assert_eq!(replied.is_ok(), accepted, "reply as {own_bot}");
+            assert_eq!(reacted.is_ok(), accepted, "react as {own_bot}");
+            let seen = requests.lock().expect("request capture lock");
+            let changed = seen.iter().any(|(path, _)| {
+                path.ends_with("/channels/42/messages") || path.contains("/reactions/")
+            });
+            assert_eq!(changed, accepted, "requests as {own_bot}: {seen:?}");
+            server.abort();
+        }
     }
 
     /// dione#334 end-to-end through the real `react` call site: a recorded
@@ -5279,7 +5345,7 @@ pub(crate) mod tests {
     /// One message in the shape Discord's REST API returns from
     /// `GET /channels/{channel.id}/messages` (captured shape, trimmed to the
     /// fields serenity requires).
-    pub(super) fn wire_message(
+    pub(crate) fn wire_message(
         id: u64,
         content: &str,
         timestamp: &str,

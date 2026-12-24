@@ -307,6 +307,7 @@ impl EventHandler for Handler {
         let id = ready.user.id.get();
         self.bot_user_id.store(id, Ordering::Relaxed);
         crate::coordination::set_gateway_bot_id(id);
+        self.state.write().await.set_own_bot(ready.user.id);
         tracing::info!(
             user = %ready.user.name,
             id,
