@@ -119,6 +119,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   that Discord marks as edited: answer in the session's terminal.
 - A permission request always shows its whole text, in code blocks (#1147).
 - `send_file` refuses files that hold Dione's own secrets (#1155).
+- `react` refuses text that isn't an emoji, and a custom emoji whose name
+  Discord doesn't allow (#1156).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

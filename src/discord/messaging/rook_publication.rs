@@ -147,7 +147,8 @@ impl DiscordPublicationProvider {
                 | MessagingErrorKind::NoAttachments
                 | MessagingErrorKind::RelativeFilePath
                 | MessagingErrorKind::FileNotPermitted
-                | MessagingErrorKind::ZeroEmojiId(_) => PublicationRejection::AccessUnavailable,
+                | MessagingErrorKind::ZeroEmojiId(_)
+                | MessagingErrorKind::InvalidEmoji(_) => PublicationRejection::AccessUnavailable,
             })?;
         if let Some(reply) = reply {
             let own = ctx.state.read().await.is_own_send(reply.get());

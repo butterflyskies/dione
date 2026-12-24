@@ -100,7 +100,8 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::NoAttachments
         | MessagingErrorKind::RelativeFilePath
         | MessagingErrorKind::FileNotPermitted
-        | MessagingErrorKind::ZeroEmojiId(_)) => json!({"error": cause.to_string()}),
+        | MessagingErrorKind::ZeroEmojiId(_)
+        | MessagingErrorKind::InvalidEmoji(_)) => json!({"error": cause.to_string()}),
     };
     add_auto_rewrite_lines(&mut value, &error.auto_rewrites);
     value

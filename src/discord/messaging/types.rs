@@ -234,6 +234,11 @@ pub enum MessagingErrorKind {
     /// Custom emoji snowflakes cannot be zero.
     #[error("invalid custom emoji {0:?}: emoji ID must be nonzero")]
     ZeroEmojiId(String),
+    /// Text that is no emoji, or a custom emoji with a name Discord doesn't allow.
+    #[error(
+        "invalid emoji {0:?}: use a Unicode emoji, or <:name:id> with a name of 2 to 32 letters, digits or underscores"
+    )]
+    InvalidEmoji(String),
 }
 /// The Discord mutation requiring target verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

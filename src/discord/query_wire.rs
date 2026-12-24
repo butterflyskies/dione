@@ -148,7 +148,8 @@ fn query_error(error: &MessagingError) -> Value {
         | MessagingErrorKind::NoAttachments
         | MessagingErrorKind::RelativeFilePath
         | MessagingErrorKind::FileNotPermitted
-        | MessagingErrorKind::ZeroEmojiId(_) => ContextError::QueryFailed,
+        | MessagingErrorKind::ZeroEmojiId(_)
+        | MessagingErrorKind::InvalidEmoji(_) => ContextError::QueryFailed,
     }
     .project()
 }

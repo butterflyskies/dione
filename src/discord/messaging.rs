@@ -1805,6 +1805,9 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
 ///
 /// Returns an error for custom emoji with a zero ID: snowflakes are nonzero,
 /// and serenity's `EmojiId::new` (NonZeroU64-backed) panics on 0.
+/// Also for a custom name Discord doesn't allow, because serenity puts the name
+/// into the request's address as it is, and for dots alone or nothing, which an
+/// address reads as a step and not as a name, also when they are encoded.
 fn parse_reaction_type(
     emoji: &str,
 ) -> Result<serenity::model::channel::ReactionType, MessagingError> {
@@ -1822,6 +1825,13 @@ fn parse_reaction_type(
                 if id == 0 {
                     return Err(MessagingErrorKind::ZeroEmojiId(trimmed.to_owned()).into());
                 }
+                if !(2..=32).contains(&name.len())
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return Err(MessagingErrorKind::InvalidEmoji(trimmed.to_owned()).into());
+                }
                 return Ok(ReactionType::Custom {
                     animated,
                     id: EmojiId::new(id),
@@ -1831,6 +1841,9 @@ fn parse_reaction_type(
         }
     }
 
+    if matches!(trimmed, "" | "." | "..") {
+        return Err(MessagingErrorKind::InvalidEmoji(emoji.to_owned()).into());
+    }
     Ok(ReactionType::Unicode(emoji.to_string()))
 }
 
@@ -4958,6 +4971,52 @@ mod tests {
             }
             other => panic!("expected Custom reaction, got: {other:?}"),
         }
+    }
+
+    /// The emoji becomes part of the request's address, so what isn't one may not
+    /// get there.
+    #[tokio::test]
+    async fn react_refuses_what_is_not_an_emoji() {
+        let (http, requests, server) = fake_discord_http().await;
+        let ctx = messaging_ctx_with_http(configured_ingress_test_config(), http);
+        ctx.state.write().await.note_sent(9001);
+        let too_long = "a".repeat(33);
+        let longest = format!("<:{}:1>", "a".repeat(32));
+        let names = [
+            "../../7",
+            "a/b",
+            "a?b",
+            "a#b",
+            "%2e%2e",
+            "a b",
+            "é_é",
+            "a",
+            "",
+            too_long.as_str(),
+        ];
+        let custom = names.map(|name| format!("<:{name}:123>"));
+        let plain = ["", " ", ".", ".."].map(str::to_owned);
+        for emoji in custom.into_iter().chain(plain) {
+            let refused = react(&ctx, ChannelId::new(42), MessageId::new(9001), &emoji).await;
+            assert!(
+                matches!(
+                    refused.as_ref().map_err(|error| &error.kind),
+                    Err(MessagingErrorKind::InvalidEmoji(_))
+                ),
+                "{emoji}: {refused:?}"
+            );
+        }
+        assert!(requests.lock().unwrap().is_empty(), "nothing is sent");
+        for emoji in [
+            "<:ok:123>",
+            "<a:Party_1:123>",
+            longest.as_str(),
+            "1\u{fe0f}\u{20e3}",
+            "blob:123",
+        ] {
+            assert!(parse_reaction_type(emoji).is_ok(), "{emoji}");
+        }
+        server.abort();
     }
 
     #[test]
