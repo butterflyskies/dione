@@ -768,6 +768,7 @@ async fn restart_dispatching_is_unknown_and_never_reposts_with_new_key() {
     );
     assert!(!retry.durability_pending);
     assert_eq!(publisher.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(publisher.prepares.load(Ordering::SeqCst), 1);
     reopened.shutdown().await.unwrap();
 }
 
@@ -804,6 +805,7 @@ async fn restart_reserved_performs_no_automatic_post_then_accepts_explicit_retry
         PublicationState::Reserved
     );
     assert_eq!(publisher.posts.load(Ordering::SeqCst), 0);
+    assert_eq!(publisher.prepares.load(Ordering::SeqCst), 1);
     reopened
         .handle
         .publish(fixture.recipient(), grant, request(&observation, "key"))
@@ -814,6 +816,11 @@ async fn restart_reserved_performs_no_automatic_post_then_accepts_explicit_retry
         PublicationState::Published { .. }
     ));
     assert_eq!(publisher.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        publisher.prepares.load(Ordering::SeqCst),
+        2,
+        "the retry is prepared again, under the config of the new process"
+    );
     reopened.shutdown().await.unwrap();
 }
 
