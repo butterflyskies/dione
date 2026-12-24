@@ -5093,9 +5093,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// One message in the shape Discord's REST API returns from
-    /// `GET /channels/{channel.id}/messages` (captured shape, trimmed to the
-    /// fields serenity requires).
     /// Turns a wire message into a forward of `original` from channel 42.
     pub(crate) fn make_forward(message: &mut Value, original: u64) {
         message["content"] = json!("");
@@ -5120,6 +5117,9 @@ pub(crate) mod tests {
         }}]);
     }
 
+    /// One message in the shape Discord's REST API returns from
+    /// `GET /channels/{channel.id}/messages` (captured shape, trimmed to the
+    /// fields serenity requires).
     pub(super) fn wire_message(
         id: u64,
         content: &str,
