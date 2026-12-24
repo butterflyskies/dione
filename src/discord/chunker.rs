@@ -127,6 +127,26 @@ fn split_piece(text: &str, limit: usize, mode: ChunkMode) -> Option<usize> {
     Some(split)
 }
 
+/// Pick the split point for a content line, as [`split_piece`] does, but never
+/// one that leaves a piece reading as a fence delimiter: a backtick run cut off
+/// from its line would close the open fence, or open a new one.
+fn split_content_line(
+    line: &str,
+    limit: usize,
+    mode: ChunkMode,
+    open: &Option<FenceContext>,
+) -> Option<usize> {
+    let stays_content = |at: usize| {
+        let (head, rest) = line.split_at(at);
+        advance_fence(open, head) == *open && advance_fence(open, rest) == *open
+    };
+    let preferred = split_piece(line, limit, mode)?;
+    let hard_cut = split_piece(line, limit, ChunkMode::Length)?;
+    std::iter::once(preferred)
+        .chain((1..=hard_cut).rev())
+        .find(|at| line.is_char_boundary(*at) && stays_content(*at))
+}
+
 fn render_chunk(
     text: &str,
     source: Range<usize>,
@@ -193,8 +213,9 @@ pub(crate) fn chunk_preserving_fences_with_context(
     while position < text.len() {
         let line_end = source_line_end(text, position);
         let line = &text[position..line_end];
-        let delimiter = is_fence_delimiter(line);
         let candidate_state = advance_fence(&outgoing, line);
+        // Inside an open fence, a fence-shaped line that doesn't close it is content.
+        let delimiter = candidate_state != outgoing;
         let candidate = render_chunk(text, source_start..line_end, &incoming, &candidate_state);
         if candidate.len() <= limit {
             outgoing = candidate_state;
@@ -224,7 +245,7 @@ pub(crate) fn chunk_preserving_fences_with_context(
             .map_or(0, |state| reopen_marker(state).len());
         let suffix_len = incoming.as_ref().map_or(0, |state| 1 + state.backticks);
         let available = limit.saturating_sub(prefix_len + suffix_len);
-        let split = split_piece(line, available, mode)
+        let split = split_content_line(line, available, mode, &outgoing)
             .ok_or(FenceChunkError::InlineImpossible { limit })?;
         let end = position + split;
         let rendered = render_chunk(text, source_start..end, &incoming, &outgoing);
@@ -405,6 +426,47 @@ mod tests {
         let text = "```xx\nabcdefghijklm\nq\n```\n````\nabcdefgh\n````\nafter";
         let chunks = fenced(text, 30, ChunkMode::Paragraph);
         assert!(chunks.iter().all(|chunk| chunk.rendered.len() <= 30));
+    }
+
+    /// Splits `text` and checks that no source byte is lost and that every
+    /// chunk, read on its own, closes each fence it opens.
+    fn balanced(text: &str, limit: usize, mode: ChunkMode) -> Vec<FenceChunk> {
+        let chunks = fenced(text, limit, mode);
+        let source: String = chunks.iter().map(|c| &text[c.source.clone()]).collect();
+        assert_eq!(source, text);
+        for chunk in &chunks {
+            assert!(chunk.rendered.len() <= limit);
+            let state = chunk
+                .rendered
+                .split_inclusive('\n')
+                .fold(None, |state, line| advance_fence(&state, line));
+            assert_eq!(state, None, "{:?}", chunk.rendered);
+        }
+        chunks
+    }
+
+    #[test]
+    fn fence_shaped_content_line_inside_an_open_fence_splits() {
+        let text = format!("````\n```{}\n````\n", "x".repeat(120));
+        for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+            let chunks = balanced(&text, 80, mode);
+            assert!(chunks.len() >= 2);
+            assert!(chunks[1].rendered.starts_with("````"));
+        }
+    }
+
+    #[test]
+    fn splitting_a_content_line_never_leaves_a_piece_that_is_a_delimiter() {
+        let long = "x".repeat(120);
+        // 70 bytes of the line fit beside the reopen and close markers, so a
+        // plain cut lands right before the backticks.
+        let exact = "x".repeat(70);
+        for line in [format!("````` {long}"), format!("{exact}````")] {
+            let text = format!("````\n{line}\n````\nafter");
+            for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+                balanced(&text, 80, mode);
+            }
+        }
     }
 
     #[test]
