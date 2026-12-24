@@ -76,7 +76,19 @@ struct Tombstone {
     expires_at: Instant,
 }
 
+/// A Discord message found in the durable inbox at startup. An earlier process
+/// admitted it, and that record is gone (#355).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedMessage {
+    pub(crate) channel_id: ChannelId,
+    pub(crate) message_id: MessageId,
+    pub(crate) content_hash: String,
+}
+
 struct LedgerState {
+    /// Messages that may be admitted again, by `(channel, message)`, with the
+    /// hash of the newest text that was queued.
+    queued: HashMap<(ChannelId, MessageId), String>,
     active: HashMap<MessageId, ActiveRecord>,
     tombstones: HashMap<MessageId, Tombstone>,
     next_admission_order: u64,
@@ -85,6 +97,7 @@ struct LedgerState {
 impl Default for LedgerState {
     fn default() -> Self {
         Self {
+            queued: HashMap::new(),
             active: HashMap::new(),
             tombstones: HashMap::new(),
             next_admission_order: 1,
@@ -217,6 +230,31 @@ impl Default for IngressLedger {
 impl IngressLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remembers the messages that were in the durable inbox at startup, oldest
+    /// first. This admits none of them: see [`queued_hash`](Self::queued_hash).
+    pub(crate) fn note_queued(&self, messages: Vec<QueuedMessage>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.queued.extend(messages.into_iter().map(|message| {
+                (
+                    (message.channel_id, message.message_id),
+                    message.content_hash,
+                )
+            }));
+        }
+    }
+
+    /// The hash of the text a message had in the durable inbox at startup, or
+    /// `None` if it wasn't there. Only such a message may be admitted again,
+    /// after it is fetched and checked against today's rules.
+    pub(crate) fn queued_hash(
+        &self,
+        message_id: MessageId,
+        channel_id: ChannelId,
+    ) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        state.queued.get(&(channel_id, message_id)).cloned()
     }
 
     /// Compatibility constructor for direct admitted Discord messages.

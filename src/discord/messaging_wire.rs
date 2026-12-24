@@ -3,7 +3,7 @@ use crate::{
     contradictionary::AutoRewrite,
     discord::messaging::{
         DeliveryReceipt, DmDeliveryRoute, DmOutcome, MessagingError, MessagingErrorKind,
-        ReplyOutcome, Report, TargetError,
+        QueuedRefusal, ReplyOutcome, Report, TargetError,
     },
     evidence::SentexRole,
     no_rly::{
@@ -125,6 +125,12 @@ pub(crate) fn target_error(error: TargetError) -> Value {
         TargetError::CanonicalMismatch => "canonical_mismatch",
         TargetError::GuildLookup(_) | TargetError::MessageLookup(_) => "canonical_lookup_failed",
         TargetError::NotFound { .. } => "target_not_found",
+        TargetError::Queued { refusal, .. } => match refusal {
+            QueuedRefusal::Deleted => "queued_message_deleted",
+            QueuedRefusal::Changed => "queued_message_changed",
+            QueuedRefusal::NotAllowed => "queued_message_not_allowed",
+            QueuedRefusal::Unverifiable => "queued_message_unverifiable",
+        },
         TargetError::ChannelMismatch {
             message,
             admitted,

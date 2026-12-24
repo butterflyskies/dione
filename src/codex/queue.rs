@@ -10,6 +10,7 @@ use crate::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
     durable::{self, DurableQueue, EndpointId, QueueErrorKind, QueueOptions, ResidentHandle},
+    ingress_ledger::QueuedMessage,
 };
 use camino::Utf8Path;
 use chrono::TimeDelta;
@@ -178,6 +179,19 @@ impl CodexEventQueue {
         Ok(CodexResidentHandle {
             inner: self.inner.register_resident().await?,
         })
+    }
+    /// The Discord messages in the queue, oldest first. An edit repeats its
+    /// message with the newer text.
+    pub(crate) async fn queued_messages(&self) -> Vec<QueuedMessage> {
+        self.inner
+            .read_entries(|payload, keys| {
+                // Other platforms' events carry a provider key.
+                let discord = !keys
+                    .iter()
+                    .any(|key| matches!(key, LegacyReplayIdentity::Provider(_)));
+                discord.then(|| payload.discord_message()).flatten()
+            })
+            .await
     }
     /// Reads queue diagnostics without granting capabilities.
     pub async fn status(&self) -> QueueStatus {

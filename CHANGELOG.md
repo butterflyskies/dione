@@ -238,6 +238,15 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   doesn't answer. If the list has any entry, a PluralKit message whose sender
   can't be confirmed is now dropped, and so are its edits. Without a list
   nothing changes (#639).
+- With Codex, a Discord message that was still in the saved inbox when Dione
+  restarted can be answered again (#355). Replies, reactions and the other
+  message tools were refused in most channels, because Dione had lost its record
+  of the message. It now fetches the message and checks the sender and the
+  channel under the current rules. If the message was deleted or its text has
+  changed, or if it came through a webhook or is a forward, it gets no new
+  record and the error says why. This doesn't cover messages that were delivered
+  together as one batch. Rust callers of the library: `TargetError` has a new
+  `Queued` variant.
 - After a restart, Dione can delete, pin, react to, reply to and start a thread
   from messages it sent before (#486). It used to refuse them, because it only
   knew what it had sent since it started. It now asks Discord who wrote the

@@ -4,13 +4,17 @@ use super::{
     legacy_delivery::decode_attention,
 };
 use crate::{
-    attention::delivery::{AttentionDirective, OwnedAttentionDescriptor},
+    attention::{
+        delivery::{AttentionDirective, OwnedAttentionDescriptor},
+        types::content_hash,
+    },
     delivery::ProviderEventKey,
     discord::ids::Snowflake,
     durable::{
         CodecError, CodecErrorKind, ConsumerId, DeliveryToken, EndpointId, EventId, ParseError,
         QueueCodec, QueueSnapshot, ReplayClass, parse_document, state,
     },
+    ingress_ledger::QueuedMessage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -37,6 +41,21 @@ impl LegacyPayload {
     }
     pub(crate) fn into_value(self) -> Value {
         self.value
+    }
+    /// The Discord message this entry shows, as created or edited. A batch
+    /// names its messages only in its text, which others write, so it has none.
+    pub(crate) fn discord_message(&self) -> Option<QueuedMessage> {
+        let params = self.value.get("params")?;
+        let meta = params.get("meta")?;
+        let id = |name| Snowflake::from_json(meta.get(name)?).ok();
+        match meta.get("type").and_then(Value::as_str) {
+            None | Some("message" | "message_edit") => Some(QueuedMessage {
+                channel_id: id("chat_id")?.channel(),
+                message_id: id("message_id")?.message(),
+                content_hash: content_hash(params.get("content")?.as_str()?),
+            }),
+            Some(_) => None,
+        }
     }
     pub(crate) fn attention(&self) -> Option<&OwnedAttentionDescriptor> {
         self.attention.as_ref()

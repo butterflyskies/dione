@@ -10,6 +10,7 @@ use crate::{
     codex::{CodexDeliveryError, CodexQueueError},
     config::DeliveryConfig,
     delivery::Inbox,
+    ingress_ledger::QueuedMessage,
 };
 use camino::Utf8Path;
 use std::{error::Error, sync::Arc};
@@ -102,6 +103,17 @@ impl HarnessSession {
                     kind: HarnessSessionErrorKind::ResidentUnavailable,
                 })
             }
+        }
+    }
+
+    /// The Discord messages an earlier process left in the durable inbox. Only
+    /// Codex keeps Discord messages there.
+    pub(crate) async fn queued_messages(&self) -> Vec<QueuedMessage> {
+        match &self.lifecycle {
+            PreparedLifecycle::Codex(session) => session.codex_admission().queued_messages().await,
+            PreparedLifecycle::Claude(_)
+            | PreparedLifecycle::OhMyPi
+            | PreparedLifecycle::OmpResident(_) => Vec::new(),
         }
     }
 

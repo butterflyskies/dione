@@ -211,6 +211,7 @@ impl DiscordPublicationProvider {
                 | TargetError::CanonicalRequiresIngress
                 | TargetError::CanonicalMismatch
                 | TargetError::NotFound { .. }
+                | TargetError::Queued { .. }
                 | TargetError::ChannelMismatch { .. } => PublicationRejection::InvalidTarget,
             })?;
         }

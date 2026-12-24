@@ -5,13 +5,16 @@ use super::{
     LegacyReplayIdentity, QueueError, QueueErrorKind,
 };
 use crate::{
+    attention::types::content_hash,
     core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     delivery::{Admission, Inbox, InboxErrorKind, InboxEvent, ProviderEventKey},
     durable::{PersistFailure, state::ReplayReceipt},
+    ingress_ledger::QueuedMessage,
 };
 use camino::Utf8PathBuf;
 use chrono::Utc;
 use serde_json::{Value, json};
+use serenity::model::id::{ChannelId, MessageId};
 use std::{error::Error, io, time::Duration};
 use tempfile::TempDir;
 
@@ -256,4 +259,61 @@ async fn a_lost_codex_completion_stays_unknown_with_its_cause() {
         panic!("a lost owned completion is neither a commit nor a refusal")
     };
     assert!(cause.downcast_ref::<tokio::task::JoinError>().is_some());
+}
+
+/// After a restart, the inbox lists the Discord messages it holds, each with
+/// its newest text. A batch, a reaction or another platform's event isn't one
+/// (#355).
+#[tokio::test]
+async fn a_reopened_inbox_lists_its_discord_messages() {
+    let directory = TempDir::new().unwrap();
+    let event = |text: &str, meta: Value| json!({"params": {"content": text, "meta": meta}});
+    {
+        let queue = queue(&directory);
+        bound(&queue).await;
+        for value in [
+            event("first", json!({"chat_id": "42", "message_id": "1"})),
+            event("second", json!({"chat_id": "42", "message_id": "2"})),
+            event(
+                "first, edited",
+                json!({"chat_id": "42", "message_id": "1", "type": "message_edit"}),
+            ),
+            event(
+                "reacted with 👍",
+                json!({"chat_id": "42", "message_id": "3", "type": "reaction"}),
+            ),
+            event(
+                "[batch ch=42 n=2]",
+                json!({"chat_id": "42", "type": "batch"}),
+            ),
+        ] {
+            assert!(queue.enqueue(value).await.unwrap());
+        }
+        // Numeric IDs, so only the provider key tells it apart.
+        let mut teams = fixture("teams-event");
+        teams["meta"]["chat_id"] = json!("42");
+        teams["meta"]["message_id"] = json!("4");
+        let teams: InboxEvent = serde_json::from_value(teams).unwrap();
+        assert!(matches!(
+            Inbox::new(queue.clone()).admit(teams).await.unwrap(),
+            Admission::Committed
+        ));
+        queue.drain_owned().await;
+    }
+
+    let listed = queue(&directory).queued_messages().await;
+
+    let message = |id, text| QueuedMessage {
+        channel_id: ChannelId::new(42),
+        message_id: MessageId::new(id),
+        content_hash: content_hash(text),
+    };
+    assert_eq!(
+        listed,
+        [
+            message(1, "first"),
+            message(2, "second"),
+            message(1, "first, edited")
+        ]
+    );
 }
