@@ -172,6 +172,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `|to=alice` after `|>message_id` (#1091). Before, the seat had to look the
   message up. A `|` in anyone's name is now shown as `¦` on these lines, so a
   name can't pass for another field.
+- A channel with two `[[channels]]` entries no longer shows one policy and
+  enforces another: `update_channel` and `remove_channel` change every entry for
+  it, and loading such a config warns once. The last entry is the one enforced,
+  as before (#449).
 - The reference, the requirements and the config template now say that
   `allow_pk_systems` and `allow_pk_members` take only full PluralKit UUIDs
   (#984). They promised that 5-character short IDs work too, which Dione has

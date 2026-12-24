@@ -332,6 +332,30 @@ async fn test_add_remove_add_sequence() {
     assert_eq!(config.raw.channels.len(), 1);
 }
 
+/// #449: the gate enforces the last entry, so a change must reach it.
+#[tokio::test]
+async fn test_channel_changes_reach_every_entry_for_the_channel() {
+    let (_dir, state_dir) = temp_state_dir();
+    let entry = "[[channels]]\nid = \"42\"\nrequire_mention = false\n";
+    std::fs::write(state_dir.join("config.toml"), format!("{entry}{entry}")).unwrap();
+
+    let result = update_channel(&state_dir, "42", Some(true), None).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let config = load_config_from_disk(&state_dir);
+    assert!(config.channel_policy(42).unwrap().require_mention);
+    assert!(
+        config
+            .raw
+            .channels
+            .iter()
+            .all(|channel| channel.require_mention)
+    );
+
+    let result = remove_channel(&state_dir, "42").await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(load_config_from_disk(&state_dir).raw.channels.is_empty());
+}
+
 #[tokio::test]
 async fn test_update_channel_roundtrip() {
     let (_dir, state_dir) = temp_state_dir();

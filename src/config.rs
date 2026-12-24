@@ -1425,6 +1425,32 @@ impl RateLimitTomlConfig {
     }
 }
 
+/// The channels that have more than one `[[channels]]` entry. The last entry is
+/// the one enforced.
+fn repeated_channels(channels: &[ChannelConfig]) -> BTreeSet<u64> {
+    let mut seen = BTreeSet::new();
+    channels
+        .iter()
+        .filter_map(|channel| channel.id.parse::<u64>().ok())
+        .filter(|id| !seen.insert(*id))
+        .collect()
+}
+
+/// Warns about each repeated channel once per process, not on every reload.
+fn warn_repeated_channels(channels: &[ChannelConfig]) {
+    static WARNED: std::sync::Mutex<BTreeSet<u64>> = std::sync::Mutex::new(BTreeSet::new());
+    let repeated = repeated_channels(channels);
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for channel in repeated.into_iter().filter(|id| warned.insert(*id)) {
+        tracing::warn!(
+            channel,
+            "this channel has more than one [[channels]] entry; only the last is enforced, so keep one"
+        );
+    }
+}
+
 // ── Loaded config (pre-parsed for hot-path performance) ──────────────────────
 
 /// Config with pre-computed O(1) lookup structures.
@@ -1534,6 +1560,7 @@ impl LoadedConfig {
         let admin_ids = parse_id_set(&raw.access.admins);
         let trusted_webhook_creators =
             TrustedWebhookCreators::from_raw(&raw.access.trusted_webhook_creators);
+        warn_repeated_channels(&raw.channels);
         let channel_policies: HashMap<u64, ChannelPolicy> = raw
             .channels
             .iter()
@@ -5136,6 +5163,19 @@ enabled = true
     fn test_loaded_config_is_allowed_false_for_unknown_user() {
         let cfg = make_loaded();
         assert!(!cfg.is_allowed(9999), "unknown user must not be allowed");
+    }
+
+    #[test]
+    fn a_channel_with_two_entries_is_reported_and_the_last_is_enforced() {
+        let raw: Config = toml::from_str(
+            "[[channels]]\nid = \"42\"\nrequire_mention = true\n\
+             [[channels]]\nid = \"7\"\n\
+             [[channels]]\nid = \"042\"\nrequire_mention = false\n",
+        )
+        .unwrap();
+        assert_eq!(repeated_channels(&raw.channels), BTreeSet::from([42]));
+        let config = LoadedConfig::from_raw(raw);
+        assert!(!config.channel_policy(42).unwrap().require_mention);
     }
 
     /// #374: nothing is fetched until the operator names a source.
