@@ -89,16 +89,8 @@ pub(crate) async fn answer(
     } = button;
     let user_id = click.user.id.get();
 
-    if !config.is_admin(user_id) {
-        tracing::warn!(
-            request_id,
-            user_id,
-            "permission click refused: not an admin"
-        );
-        tell(http, click, NOT_AUTHORIZED).await;
-        return;
-    }
-
+    // Before the admin check: another process may have another admin list, and
+    // its refusal would hide the real response.
     if state.read().await.permission_relay_id() != relay_id {
         tracing::warn!(
             request_id,
@@ -108,6 +100,16 @@ pub(crate) async fn answer(
         );
         sleep(OTHER_PROCESS_GRACE).await;
         tell(http, click, NOT_HELD).await;
+        return;
+    }
+
+    if !config.is_admin(user_id) {
+        tracing::warn!(
+            request_id,
+            user_id,
+            "permission click refused: not an admin"
+        );
+        tell(http, click, NOT_AUTHORIZED).await;
         return;
     }
 
@@ -424,11 +426,17 @@ mod tests {
     #[tokio::test]
     async fn a_button_from_another_process_is_told_so_and_not_sent() {
         let mut relay = Relay::posted(false).await;
-        for custom_id in ["perm:allow:elsewhere:abcde", "perm:allow:abcde"] {
-            relay.answer(custom_id).await;
-        }
+        relay.answer("perm:allow:elsewhere:abcde").await;
+        let admins =
+            std::mem::replace(&mut relay.config, LoadedConfig::from_raw(Config::default()));
+        relay.answer("perm:allow:abcde").await;
+        relay.config = admins;
         assert!(relay.answers().is_empty());
-        assert_eq!(relay.told(), [NOT_HELD, NOT_HELD]);
+        assert_eq!(
+            relay.told(),
+            [NOT_HELD, NOT_HELD],
+            "a process with other admins must not refuse a click that isn't its own"
+        );
         relay.answer(&relay.allow_id()).await;
         assert_eq!(relay.answers(), [allowed()]);
     }
