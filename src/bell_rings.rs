@@ -264,11 +264,21 @@ impl BellProvider for MemoryMcpProvider {
 /// different scopes get independent sessions so fan-out is genuinely concurrent.
 /// The alias is part of the key so that a renamed provider is logged by its
 /// current name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderKey {
     endpoint: String,
     scope: String,
     alias: String,
+}
+
+impl ProviderKey {
+    fn of(provider: &BellProviderConfig) -> Self {
+        Self {
+            endpoint: provider.url.as_str().to_owned(),
+            scope: provider.scope.as_str().to_owned(),
+            alias: provider.alias().to_owned(),
+        }
+    }
 }
 
 struct ProviderSlot {
@@ -325,6 +335,7 @@ impl BellEvaluator {
         event: NotificationEvent,
         config: &BellRingsConfig,
     ) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
+        self.evict_unwanted(config).await;
         let NotificationEvent::Message(message) = &event else {
             return (event, Vec::new(), None);
         };
@@ -336,33 +347,27 @@ impl BellEvaluator {
         (event, bells, Some(status))
     }
 
+    /// Drops the sessions of providers the config no longer uses. While bells
+    /// are off it uses none. Runs on every event, before anything decides that
+    /// this one rings no bell (#249).
+    async fn evict_unwanted(&self, config: &BellRingsConfig) {
+        self.providers.lock().await.retain(|slot| {
+            config.enabled
+                && config
+                    .providers
+                    .iter()
+                    .any(|provider| ProviderKey::of(provider) == slot.key)
+        });
+    }
+
     async fn providers_for(
         &self,
         config: &BellRingsConfig,
     ) -> Vec<(BellProviderConfig, Arc<dyn BellProvider>)> {
         let mut slots = self.providers.lock().await;
-
-        // Build the set of keys the current config needs.
-        let wanted: std::collections::HashSet<ProviderKey> = config
-            .providers
-            .iter()
-            .map(|p| ProviderKey {
-                endpoint: p.url.as_str().to_owned(),
-                scope: p.scope.as_str().to_owned(),
-                alias: p.alias().to_owned(),
-            })
-            .collect();
-
-        // Evict slots whose key is no longer in the config.
-        slots.retain(|s| wanted.contains(&s.key));
-
         let mut result = Vec::with_capacity(config.providers.len());
         for provider_config in &config.providers {
-            let key = ProviderKey {
-                endpoint: provider_config.url.as_str().to_owned(),
-                scope: provider_config.scope.as_str().to_owned(),
-                alias: provider_config.alias().to_owned(),
-            };
+            let key = ProviderKey::of(provider_config);
             let existing = slots.iter().position(|s| s.key == key);
             let provider = if let Some(idx) = existing {
                 slots[idx].provider.clone()
@@ -1502,6 +1507,40 @@ mod tests {
             BellStatus::Error,
             "immediate connection failure should produce Error, got {status:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_was_off_or_removed_starts_a_new_session() {
+        let turn_off: fn(&mut BellRingsConfig) = |config| config.enabled = false;
+        let remove: fn(&mut BellRingsConfig) = |config| config.providers.clear();
+        for (name, change) in [("off", turn_off), ("removed", remove)] {
+            let (handshake_tx, mut handshakes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+            let started = Arc::new(AtomicUsize::new(0));
+            let counter = started.clone();
+            tokio::spawn(async move {
+                while let Some(answer) = handshakes.recv().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = answer.send(());
+                }
+            });
+            let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+            let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+            let on = fixture_config(url);
+            let mut changed = on.clone();
+            change(&mut changed);
+
+            let evaluator = BellEvaluator::default();
+            for (config, status, sessions) in [
+                (&on, Some(BellStatus::Ok), 1),
+                (&on, Some(BellStatus::Ok), 1),
+                (&changed, None, 1),
+                (&on, Some(BellStatus::Ok), 2),
+            ] {
+                let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+                assert_eq!(evaluator.evaluate(event, config).await.2, status, "{name}");
+                assert_eq!(started.load(Ordering::SeqCst), sessions, "{name}");
+            }
+        }
     }
 
     #[tokio::test]

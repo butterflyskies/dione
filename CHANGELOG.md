@@ -168,6 +168,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- A bell provider that was turned off or taken out of the config, and later put
+  back, now gets a new session (#249). It used to keep its old one. The old
+  session ends at the next event Dione handles after the change.
 - When messages arrive together, a reply now says whose message it answers, as
   `|to=alice` after `|>message_id` (#1091). Before, the seat had to look the
   message up. A `|` in anyone's name is now shown as `¦` on these lines, so a
