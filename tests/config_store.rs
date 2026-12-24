@@ -69,7 +69,6 @@ fn config_projection(config: &LoadedConfig) -> Value {
             DmPolicy::Queue => "queue",
             DmPolicy::Drop => "drop",
             DmPolicy::Disabled => "disabled",
-            _ => "unknown",
         },
         "allow_from": config.raw.access.allow_from,
         "admins": config.raw.access.admins,
@@ -332,6 +331,30 @@ async fn test_add_remove_add_sequence() {
     assert_eq!(config.raw.channels.len(), 1);
 }
 
+/// #449: the gate enforces the last entry, so a change must reach it.
+#[tokio::test]
+async fn test_channel_changes_reach_every_entry_for_the_channel() {
+    let (_dir, state_dir) = temp_state_dir();
+    let entry = "[[channels]]\nid = \"42\"\nrequire_mention = false\n";
+    std::fs::write(state_dir.join("config.toml"), format!("{entry}{entry}")).unwrap();
+
+    let result = update_channel(&state_dir, "42", Some(true), None).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let config = load_config_from_disk(&state_dir);
+    assert!(config.channel_policy(42).unwrap().require_mention);
+    assert!(
+        config
+            .raw
+            .channels
+            .iter()
+            .all(|channel| channel.require_mention)
+    );
+
+    let result = remove_channel(&state_dir, "42").await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(load_config_from_disk(&state_dir).raw.channels.is_empty());
+}
+
 #[tokio::test]
 async fn test_update_channel_roundtrip() {
     let (_dir, state_dir) = temp_state_dir();
@@ -343,6 +366,64 @@ async fn test_update_channel_roundtrip() {
     let config = load_config_from_disk(&state_dir);
     assert!(!config.raw.channels[0].require_mention);
     assert_eq!(config.raw.channels[0].allow_from, vec!["999"]);
+}
+
+/// #190: the channel tools save `mention_exempt` and show it, leave it alone
+/// when it isn't sent, and clear it with an empty list.
+#[tokio::test]
+async fn test_mention_exempt_roundtrip() {
+    let (_dir, state_dir) = temp_state_dir();
+    for (tool, args, expected) in [
+        (
+            "add_channel",
+            json!({ "id": "42", "mention_exempt": ["111"] }),
+            json!(["111"]),
+        ),
+        (
+            "update_channel",
+            json!({ "id": "42", "mention_exempt": ["222", "333"] }),
+            json!(["222", "333"]),
+        ),
+        (
+            "update_channel",
+            json!({ "id": "42", "require_mention": true }),
+            json!(["222", "333"]),
+        ),
+        (
+            "update_channel",
+            json!({ "id": "42", "mention_exempt": [] }),
+            json!([]),
+        ),
+    ] {
+        let result = call_config_tool(&state_dir, tool, args).await;
+        assert_eq!(result["ok"], true, "{result}");
+        let saved = load_config_from_disk(&state_dir);
+        assert_eq!(json!(saved.raw.channels[0].mention_exempt), expected);
+    }
+
+    let file = "[[channels]]\nid = \"42\"\nmention_exempt = [\"111\"]\n";
+    std::fs::write(state_dir.join("config.toml"), file).unwrap();
+    let list = list_config_channels(&state_dir).await;
+    assert_eq!(list["channels"][0]["mention_exempt"], json!(["111"]));
+
+    let args = json!({ "id": "42", "mention_exempt": ["bad-id"] });
+    let result = call_config_tool(&state_dir, "update_channel", args).await;
+    assert!(result.get("error").is_some(), "{result}");
+    let saved = std::fs::read_to_string(state_dir.join("config.toml")).unwrap();
+    assert_eq!(saved, file);
+}
+
+/// #450: the tool shows the policy in force after a change.
+#[tokio::test]
+async fn test_gate_policy_follows_a_change() {
+    let (_dir, state_dir) = temp_state_dir();
+    add_channel(&state_dir, "42", Some(true), None).await;
+    update_channel(&state_dir, "42", Some(false), Some(vec!["111".into()])).await;
+
+    let policy = call_config_tool(&state_dir, "get_gate_policy", json!({})).await;
+    assert!(policy["generation"].is_u64(), "{policy}");
+    assert_eq!(policy["channels"][0]["require_mention"], false);
+    assert_eq!(policy["channels"][0]["allow_from"], json!(["111"]));
 }
 
 #[tokio::test]
@@ -476,6 +557,61 @@ async fn test_update_dm_policy_invalid() {
 
     let result = update_dm_policy(&state_dir, "yolo").await;
     assert!(result.get("error").is_some());
+}
+
+// ── update_delivery ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_update_delivery_changes_only_what_is_named_and_keeps_comments() {
+    let (_dir, state_dir) = temp_state_dir();
+    let path = state_dir.join("config.toml");
+    std::fs::write(
+        &path,
+        "# how replies go out\n[delivery]\ntext_chunk_limit = 1500 # short\nchunk_mode = \"length\"\n",
+    )
+    .unwrap();
+
+    let result = call_config_tool(
+        &state_dir,
+        "update_delivery",
+        json!({ "text_chunk_limit": 1000 }),
+    )
+    .await;
+
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["old"]["text_chunk_limit"], 1500);
+    assert_eq!(result["new"]["text_chunk_limit"], 1000);
+    assert_eq!(result["new"]["chunk_mode"], "length");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# how replies go out\n[delivery]\ntext_chunk_limit = 1000 # short\nchunk_mode = \"length\"\n"
+    );
+}
+
+#[tokio::test]
+async fn test_update_delivery_refuses_bad_values_and_saves_nothing() {
+    let (_dir, state_dir) = temp_state_dir();
+    let path = state_dir.join("config.toml");
+    let saved = "[delivery]\ntext_chunk_limit = 1500\n";
+    std::fs::write(&path, saved).unwrap();
+
+    for arguments in [
+        json!({}),
+        json!({ "text_chunk_limit": 0 }),
+        json!({ "text_chunk_limit": 2001 }),
+        json!({ "reply_to_mode": "last" }),
+        json!({ "chunk_mode": 1 }),
+        json!({ "textChunkLimit": 1000 }),
+        json!({ "text_chunk_limit": 1000, "ack_reaction": "x" }),
+    ] {
+        let result = call_config_tool(&state_dir, "update_delivery", arguments.clone()).await;
+        assert!(result["error"].is_string(), "{arguments}: {result}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            saved,
+            "{arguments}"
+        );
+    }
 }
 
 // ── get_access_config ────────────────────────────────────────────────────────

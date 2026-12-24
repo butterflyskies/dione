@@ -154,7 +154,6 @@ pub struct Ingest {
 
 /// The adapter which transformed retained origin bytes into a GAIE event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub struct OriginAdapter {
     pub name: String,
     pub version: String,
@@ -162,7 +161,6 @@ pub struct OriginAdapter {
 
 /// Optional agent-harness identity supplied by adapters which have one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub struct OriginHarness {
     pub name: String,
     pub version: String,
@@ -170,7 +168,6 @@ pub struct OriginHarness {
 
 /// A typed reference from a normalized event to retained byte-exact evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
 pub struct OriginEvidenceRef {
     pub adapter: OriginAdapter,
     pub sha256: String,

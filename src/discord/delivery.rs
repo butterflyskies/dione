@@ -7,6 +7,7 @@ use super::{
 #[cfg(test)]
 use crate::core::delivery::{Delivery, PresentationContext};
 use crate::{
+    attention::types::SourceAuthorKind,
     coordination::CoordinationEvent,
     core::{
         Availability, ModuleInstanceId, UnavailableReason,
@@ -26,6 +27,11 @@ pub(crate) enum ConvertedEvent {
 }
 
 pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> MessageCreated {
+    let sender_verified = event.author_kind != SourceAuthorKind::Unknown;
+    let thread_starter = event
+        .thread_parent_id
+        .zip(event.thread_starter_message_id)
+        .map(|(parent, id)| message_ref(module, parent, id));
     let reply = ReplyObservation::new(
         event
             .reply_to_message_id
@@ -52,7 +58,10 @@ pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> Message
             .map(|id| conversation_ref(module, id)),
         reply,
     )
+    .with_thread_starter(thread_starter)
     .with_bells(BellObservation::new(event.bells, event.bells_status))
+    .with_forwarded(event.forwarded)
+    .with_sender_verified(sender_verified)
 }
 
 pub(crate) fn convert(
@@ -68,6 +77,7 @@ pub(crate) fn convert(
             message_id,
             user,
             user_id,
+            sender_verified,
             new_content,
             timestamp,
             thread_parent_id,
@@ -83,7 +93,8 @@ pub(crate) fn convert(
             .with_context(
                 thread_parent_id.map(|id| conversation_ref(module, id)),
                 reply_to_message_id.map(|id| message_ref(module, chat_id, id)),
-            ),
+            )
+            .with_sender_verified(sender_verified),
         ))),
         NotificationEvent::MessageDelete {
             chat_id,

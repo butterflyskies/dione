@@ -8,6 +8,7 @@ use crate::{
         HarnessSessionError, supervise,
     },
     mcp::server::{DioneServer, StdioEnd},
+    no_rly::ConsentGate,
     plugins::{Enabled, LoadEnvironment, Loaded, contain},
     slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
@@ -188,7 +189,7 @@ pub async fn run() -> Result<(), StartupError> {
     }
 
     let cancel = CancellationToken::new();
-    let state = Arc::new(RwLock::new(SharedState::new()));
+    let state = crate::state::restored_state(&state_dir).await;
     let queue = Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
         &state_dir,
     )));
@@ -251,20 +252,25 @@ pub async fn run() -> Result<(), StartupError> {
         None
     };
 
-    let nameplate_service = if config.raw.nameplates.enabled {
+    let nameplate_service = if let Some(url) = config.raw.nameplates.source() {
         Some(std::sync::Arc::new(
             crate::nameplates::NameplateService::new(
-                &config.raw.nameplates.url,
+                url,
                 config.raw.nameplates.deadline_ms,
                 std::time::Duration::from_secs(config.raw.nameplates.cache_ttl_seconds),
                 &config.raw.nameplates.exclude_for,
             ),
         ))
     } else {
+        if config.raw.nameplates.enabled {
+            tracing::info!("nameplates are off: [nameplates] url is not set");
+        }
         None
     };
 
     let ingress_ledger = std::sync::Arc::new(crate::ingress_ledger::IngressLedger::new());
+    // Before delivery starts, which takes messages out of the inbox.
+    ingress_ledger.note_queued(session.queued_messages().await);
 
     let pk_resolver = std::sync::Arc::new(crate::pluralkit::PkResolver::with_defaults());
 
@@ -296,6 +302,17 @@ pub async fn run() -> Result<(), StartupError> {
             None
         }
     };
+    // Held until this function returns, as the connection is.
+    let token_lock = token.as_deref().map(|token| {
+        let home = env::var_os("HOME").map(std::path::PathBuf::from);
+        crate::second_process::join(home.as_deref(), token)
+    });
+    let shared_token = token_lock
+        .as_ref()
+        .is_some_and(|lock| lock.shared_with_another);
+    if shared_token {
+        tracing::warn!("{}", crate::second_process::WARNING);
+    }
     // Without Discord this handle never sends: the Discord tools are removed below.
     let http = discord_client.as_ref().map_or_else(
         || Arc::new(serenity::http::Http::new("")),
@@ -318,10 +335,16 @@ pub async fn run() -> Result<(), StartupError> {
     .await
     .map_err(StartupErrorKind::McpServer)?
     .with_presence(server_presence)
-    .with_slack(slack.clone());
+    .with_slack(slack.clone())
+    .with_shared_token(shared_token);
 
+    let holds = server.no_rly().clone();
     let running_session = session
-        .start(&config.delivery, server.attention.clone(), cancel.clone())
+        .start(
+            crate::config::subscribe_config(),
+            server.attention.clone(),
+            cancel.clone(),
+        )
         .await?;
     let teams_reply = teams.as_ref().map(|prepared| {
         let authority: Arc<dyn TeamsReplyAuthority> = prepared.bridge.clone();
@@ -479,7 +502,7 @@ pub async fn run() -> Result<(), StartupError> {
                 bridge.drain_replies().await;
             }
         },
-        running_session.shutdown(),
+        end_session(running_session.shutdown(), &holds),
     )
     .await?;
 
@@ -536,6 +559,19 @@ fn stop_outcome(trigger: StopTrigger, stdio: StdioEnd) -> Result<(), StartupErro
             Err(StartupErrorKind::StoppedAfterFailure)
         }
     }
+}
+
+/// Ends the harness session, the last thing that can be sending a held message,
+/// and then journals what is still held. The sweeper's own drain skipped the
+/// messages that were being sent (#1136).
+async fn end_session<T>(session: impl Future<Output = T>, holds: &ConsentGate) -> T {
+    let ended = session.await;
+    match tokio::time::timeout(Duration::from_millis(500), holds.drain_shutdown()).await {
+        Ok(0) => {}
+        Ok(drained) => tracing::info!(drained, "no_rly: drained the last held messages"),
+        Err(_) => tracing::warn!("no_rly: the last drain did not finish in time"),
+    }
+    ended
 }
 
 async fn drain_shutdown(

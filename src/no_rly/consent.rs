@@ -48,7 +48,7 @@ use crate::{
     slack::{SlackReplyHandle, SlackTs, runtime::SlackReplyReceipt},
 };
 use camino::Utf8Path;
-use serenity::model::id::{ChannelId, MessageId};
+use serenity::model::id::{ChannelId, ForumTagId, MessageId};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -76,6 +76,15 @@ pub struct ReplyRequest {
     /// The reply's first posted chunk, set once a partial send has posted one.
     /// A later attempt continues that reply instead of starting a new one.
     pub(crate) first_posted: Option<MessageId>,
+    /// Set when the text opens a forum post in `channel_id`.
+    pub(crate) forum_post: Option<ForumPost>,
+}
+
+/// The title and tags of a forum post. Its text is the request's `content`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForumPost {
+    pub(crate) name: String,
+    pub(crate) applied_tags: Vec<ForumTagId>,
 }
 
 /// A held Slack reply: the sealed handle that names its thread, and the text.
@@ -139,6 +148,7 @@ impl HeldReply {
                 pending_diary_records: diary,
                 fence_context: None,
                 first_posted: request.first_posted,
+                forum_post: request.forum_post.clone(),
             }),
             Self::Slack(request) => Self::Slack(SlackReplyRequest {
                 handle: request.handle.clone(),
@@ -468,8 +478,8 @@ impl ConsentGate {
     /// Park a bounced request and mint its ticket.
     ///
     /// `max_pending` caps the queue (values below 1 are treated as 1): a
-    /// bounce arriving at capacity first evicts the held entry closest to
-    /// expiry and journals it as expired, so a runaway loop cannot grow the
+    /// bounce arriving at capacity first evicts an entry whose send was cut off,
+    /// or else the one closest to expiry, and journals it as expired, so a runaway loop cannot grow the
     /// queue without bound between sweeps.
     pub async fn bounce(
         &self,
@@ -486,7 +496,7 @@ impl ConsentGate {
             };
             tracing::warn!(
                 handle = %evicted_handle,
-                "no_rly hold queue at capacity; evicting entry closest to expiry"
+                "no_rly hold queue at capacity; evicting an entry"
             );
             self.journal_expired(&evicted_handle, &entry, now);
         }
@@ -731,14 +741,7 @@ impl ConsentGate {
                 let latency_ms = entry.latency(now).as_millis() as u64;
                 let new_handle = {
                     let mut queue = self.queue.lock().await;
-                    queue.settle(handle);
-                    queue.hold(
-                        as_written,
-                        new_reason.clone(),
-                        Some(handle.clone()),
-                        ttl,
-                        now,
-                    )
+                    queue.hold_again(handle, as_written, new_reason.clone(), ttl, now)
                 };
                 self.journal_rephrase(handle, &entry, replacement.written, latency_ms);
                 Ok(Rephrased::ReBounced(BounceTicket {
@@ -980,6 +983,7 @@ mod tests {
             pending_diary_records: Vec::new(),
             fence_context: None,
             first_posted: None,
+            forum_post: None,
             reply_to_message_id: Some(MessageId::new(7)),
             suppress_ping: true,
             suppress_embeds: true,
@@ -1736,6 +1740,103 @@ mod tests {
         assert_eq!(*deliver.0.lock().unwrap(), 2, "nothing more is sent");
     }
 
+    /// Holds a reply, posts its first part, then rephrases it `holds` times,
+    /// each time into a text that is held again. Returns the last handle.
+    async fn half_posted_and_held_again(
+        gate: &ConsentGate,
+        deliver: &RefusedThenLost,
+        holds: usize,
+        now: Instant,
+    ) -> HoldHandle {
+        let text = "the first half the second half";
+        let mut handle = gate
+            .bounce(request(text), reason(), TTL, MAX_PENDING, now)
+            .await
+            .handle;
+        let first = gate.release(deliver, &handle, now).await;
+        assert!(
+            matches!(first, Err(RejectedHandle::SendFailed { .. })),
+            "{first:?}"
+        );
+        for _ in 0..holds {
+            let text = "a straightforward half";
+            let held = gate
+                .rephrase(deliver, Some(&judge()), &handle, text, TTL, now)
+                .await;
+            let Ok(Rephrased::ReBounced(ticket)) = held else {
+                panic!("expected ReBounced, got {held:?}");
+            };
+            handle = ticket.handle;
+        }
+        handle
+    }
+
+    #[test_case::test_case(1, false; "held once more, then released")]
+    #[test_case::test_case(1, true; "held once more, then rephrased")]
+    #[test_case::test_case(2, false; "held twice more, then released")]
+    #[tokio::test]
+    async fn a_doubtful_send_after_another_hold_kills_the_handle(holds: usize, rephrase: bool) {
+        let (_dir, gate) = gate();
+        let deliver = RefusedThenLost(StdMutex::new(0));
+        let now = Instant::now();
+        let handle = half_posted_and_held_again(&gate, &deliver, holds, now).await;
+
+        let next = if rephrase {
+            gate.rephrase(&deliver, None, &handle, "another half", TTL, now)
+                .await
+                .err()
+        } else {
+            gate.release(&deliver, &handle, now).await.err()
+        };
+        let Some(RejectedHandle::Unconfirmed { sent, .. }) = next else {
+            panic!("expected Unconfirmed, got {next:?}");
+        };
+        assert_eq!(sent.iter().collect::<Vec<_>>(), [MessageId::new(100)]);
+        assert!(matches!(
+            gate.release(&deliver, &handle, now).await,
+            Err(RejectedHandle::Unknown(_))
+        ));
+        assert_eq!(*deliver.0.lock().unwrap(), 2, "nothing more is sent");
+    }
+
+    #[tokio::test]
+    async fn a_release_after_another_hold_reports_the_parts_posted_before_it() {
+        let (_dir, gate) = gate();
+        let now = Instant::now();
+        let refused = RefusedThenLost(StdMutex::new(0));
+        let handle = half_posted_and_held_again(&gate, &refused, 1, now).await;
+
+        let released = gate
+            .release(&MockDeliver::ok(), &handle, now)
+            .await
+            .expect("the rest goes out");
+        assert_eq!(
+            released.delivered,
+            Delivered::Discord(vec![MessageId::new(100), MessageId::new(1001)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_half_posted_reply_held_again_still_expires() {
+        let (_dir, gate) = gate();
+        let deliver = RefusedThenLost(StdMutex::new(0));
+        let now = Instant::now();
+        let handle = half_posted_and_held_again(&gate, &deliver, 1, now).await;
+
+        assert!(matches!(
+            gate.release(&deliver, &handle, now + TTL).await,
+            Err(RejectedHandle::Expired { .. })
+        ));
+        assert_eq!(*deliver.0.lock().unwrap(), 1, "nothing more is sent");
+        assert_eq!(gate.pending().await, 0);
+        let outcomes: Vec<_> = journal_bounces(&gate)
+            .await
+            .into_iter()
+            .map(|bounce| bounce.outcome)
+            .collect();
+        assert_eq!(outcomes, [Outcome::Rephrased, Outcome::Expired]);
+    }
+
     #[tokio::test]
     async fn partial_delivery_retry_resumes_from_the_remainder() {
         let (_dir, gate) = gate();
@@ -1996,6 +2097,38 @@ mod tests {
             }
             Ok(vec![MessageId::new(777)])
         }
+    }
+
+    /// #1136: shutdown drains once while a send is running and once after it.
+    #[tokio::test]
+    async fn a_send_cut_off_after_the_first_drain_is_journaled_by_the_last_one() {
+        let (_dir, gate) = gate();
+        let gate = Arc::new(gate);
+        let now = Instant::now();
+        let ticket = gate
+            .bounce(request("held text"), reason(), TTL, MAX_PENDING, now)
+            .await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (_proceed, never) = tokio::sync::oneshot::channel();
+        let deliver = BlockingDeliver {
+            entered: entered.clone(),
+            proceed: StdMutex::new(Some(never)),
+        };
+        let release = tokio::spawn({
+            let gate = gate.clone();
+            let handle = ticket.handle.clone();
+            async move { gate.release(&deliver, &handle, now).await }
+        });
+        entered.notified().await;
+        assert_eq!(gate.drain_shutdown().await, 0);
+
+        release.abort();
+        assert!(release.await.unwrap_err().is_cancelled());
+        assert_eq!(gate.drain_shutdown().await, 1);
+        let bounces = journal_bounces(&gate).await;
+        assert_eq!(bounces.len(), 1);
+        assert_eq!(bounces[0].handle, ticket.handle);
+        assert_eq!(bounces[0].outcome, Outcome::Expired);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

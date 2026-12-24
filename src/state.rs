@@ -1,33 +1,87 @@
-use crate::recent_map::RecentMap;
+use crate::{
+    discord::{ids::Snowflake, webhook_fault::WebhookFault},
+    recent_map::RecentMap,
+    remembered::Remembered,
+};
+use camino::Utf8Path;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serenity::{
     http::Http,
-    model::id::{ChannelId, MessageId, WebhookId},
+    model::id::{ChannelId, MessageId, UserId, WebhookId},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 /// A pending permission relay request waiting for admin response.
 pub struct PendingPermission {
-    pub request_id: String,
-    pub channel_id: ChannelId,
+    /// The prompts posted so far, one per admin.
+    pub prompts: Vec<(ChannelId, MessageId)>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Whether the bot wrote a message that a tool is about to act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnAuthorship {
+    /// This process sent it.
+    Recorded,
+    /// Not on record, for example because it was sent before a restart (#486).
+    /// It is the bot's own if Discord names this user as its author.
+    IfWrittenBy(UserId),
+    /// Not on record, and the gateway hasn't said yet who the bot is.
+    Unknown,
+}
+
+/// A DM channel and the person it is with, as `dm-channels.json` keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DmChannel {
+    channel_id: ChannelId,
+    user_id: UserId,
+}
+
+/// A bot that `access.allow_from` keeps out of a configured channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BlockedBot {
+    pub(crate) bot_user_id: UserId,
+    /// The channel whose `[[channels]]` entry applies: for a thread, its parent.
+    pub(crate) config_channel_id: ChannelId,
+    /// Whether that entry's own `allow_from` keeps the bot out as well.
+    pub(crate) channel_blocks_too: bool,
 }
 
 /// Shared runtime state accessed by both MCP and Discord tasks.
 pub struct SharedState {
     /// Recently sent Discord message IDs used for reply-to-bot detection.
     pub recent_sent_ids: BTreeSet<u64>,
-    /// Known DM channel IDs, for O(1) outbound gate checks.
+    /// The bot's own user ID, once the gateway is ready.
+    own_bot: Option<UserId>,
+    /// DM channel IDs seen since this process started, for O(1) outbound gate
+    /// checks.
+    ///
+    /// It has no count limit on purpose (#1003): dropping an entry could refuse
+    /// a reply to that person. Only a DM that the config delivers, or one Dione
+    /// sent, adds an ID, so strangers can't make it grow.
     pub dm_channel_ids: HashSet<u64>,
-    /// Pending permission relay requests keyed by Discord message ID.
-    pub pending_permissions: BTreeMap<u64, PendingPermission>,
+    /// DM channels kept across restarts, each with the person it is with. The
+    /// access rules may have changed since one was recorded, so an entry alone
+    /// is not permission: the outbound gate also checks that person against
+    /// the current config.
+    pub(crate) remembered_dms: HashMap<ChannelId, UserId>,
+    /// The file behind `remembered_dms`. `None` keeps nothing across restarts.
+    dm_record: Option<Arc<Remembered<DmChannel>>>,
+    /// Pending permission relay requests keyed by request ID.
+    pub pending_permissions: BTreeMap<String, PendingPermission>,
+    /// Marks this process's permission buttons. Processes that share a bot
+    /// token also share its clicks, and only one of them holds the request.
+    permission_relay_id: String,
     /// Message IDs confirmed not authored by the bot (negative cache for reaction lookups).
     pub non_bot_message_ids: BTreeSet<u64>,
     /// Cache of user ID → username, populated from message events.
@@ -37,12 +91,24 @@ pub struct SharedState {
     /// `None` means the channel was looked up and confirmed **not** to be a thread
     /// (negative cache), avoiding repeated HTTP calls.
     pub thread_parents: BTreeMap<u64, Option<u64>>,
+    /// Whether each thread was started from a message in its parent channel.
+    thread_starters: RecentMap<ChannelId, bool>,
+    /// Threads whose starter Discord couldn't say a moment ago. Saves requests
+    /// only, so that an outage doesn't hold up every message.
+    unanswered_starters: RecentMap<ChannelId, ()>,
     /// Cache of webhook ID → the Discord user ID of the bot that created it.
     /// It stores an observed fact, not a classification verdict, so provider
     /// semantics are re-derived at use time under current policy (P3 —
     /// webhook cache stores facts). The oldest insertion is evicted first,
     /// regardless of key value.
     webhook_creators: RecentMap<u64, u64>,
+    /// Creator lookups Discord refused a moment ago. Saves requests only: it
+    /// never decides access.
+    refused_webhooks: RecentMap<u64, WebhookFault>,
+    /// Webhook faults the log has already warned about.
+    warned_webhooks: RecentMap<(u64, WebhookFault), ()>,
+    /// Blocked bots the log has already warned about.
+    warned_bots: RecentMap<BlockedBot, ()>,
 }
 
 /// Thread-safe shared state handle.
@@ -51,9 +117,18 @@ pub type State = Arc<RwLock<SharedState>>;
 /// Maximum recent-sent-ID entries kept in memory.
 const SENT_IDS_CAP: usize = 200;
 
+const DM_RECORD_FILE: &str = "dm-channels.json";
+/// The most DM channels kept across restarts.
+const DM_RECORD_CAP: usize = 4096;
+
 const THREAD_CACHE_CAP: usize = 200;
+const UNANSWERED_STARTER_TTL: Duration = Duration::from_secs(60);
 const WEBHOOK_CACHE_CAP: usize = 200;
 const WEBHOOK_CREATOR_TTL: Duration = Duration::from_secs(300);
+/// Also how long a newly granted Manage Webhooks can take to work.
+const REFUSED_WEBHOOK_TTL: Duration = Duration::from_secs(60);
+const WARNED_WEBHOOKS_CAP: usize = 1_000;
+const WARNED_BOTS_CAP: usize = 1_000;
 
 // ── Implementation ────────────────────────────────────────────────────────────
 
@@ -62,18 +137,43 @@ impl SharedState {
     pub fn new() -> Self {
         Self {
             recent_sent_ids: BTreeSet::new(),
+            own_bot: None,
             dm_channel_ids: HashSet::new(),
+            remembered_dms: HashMap::new(),
+            dm_record: None,
             pending_permissions: BTreeMap::new(),
+            permission_relay_id: Uuid::new_v4().simple().to_string(),
             non_bot_message_ids: BTreeSet::new(),
             user_names: BTreeMap::new(),
             thread_parents: BTreeMap::new(),
+            thread_starters: RecentMap::new(Some(THREAD_CACHE_CAP), None),
+            unanswered_starters: RecentMap::new(
+                Some(THREAD_CACHE_CAP),
+                Some(UNANSWERED_STARTER_TTL),
+            ),
             webhook_creators: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(WEBHOOK_CREATOR_TTL)),
+            refused_webhooks: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(REFUSED_WEBHOOK_TTL)),
+            warned_webhooks: RecentMap::new(Some(WARNED_WEBHOOKS_CAP), None),
+            warned_bots: RecentMap::new(Some(WARNED_BOTS_CAP), None),
         }
     }
 
     /// Records a known DM channel for the outbound gate.
     pub fn record_dm_channel(&mut self, channel_id: u64) {
         self.dm_channel_ids.insert(channel_id);
+    }
+
+    /// Whether `channel_id` is a DM channel, from this process or an earlier
+    /// one. This is not permission to use it: see `OutboundGate::allows`.
+    pub(crate) fn is_dm_channel(&self, channel_id: ChannelId) -> bool {
+        self.dm_channel_ids.contains(&channel_id.get())
+            || self.remembered_dms.contains_key(&channel_id)
+    }
+
+    /// The person a remembered DM channel is with.
+    pub(crate) fn remembered_dm_person(&self, channel_id: u64) -> Option<UserId> {
+        let channel_id = Snowflake::new(channel_id)?.channel();
+        self.remembered_dms.get(&channel_id).copied()
     }
 
     /// Records a sent message ID and auto-prunes if the set exceeds `cap`.
@@ -102,14 +202,26 @@ impl SharedState {
     /// The check is by message id only, not `(channel, id)` — an own-send id is
     /// globally unique, so the channel is not needed to authenticate authorship.
     ///
-    /// This set is in-memory and capped (`SENT_IDS_CAP`). Eviction past the cap,
-    /// and a process restart (which empties it), only weaken the exemption
-    /// toward a false phantom alert on an *old* own message — never toward
-    /// admitting a spoof. Fully eliminating that residual would need an
-    /// authenticated fallback (fetch the target, exempt iff `author.id ==
-    /// bot_id`); see SCOPE-334.md.
+    /// This set is in-memory and capped (`SENT_IDS_CAP`), so it forgets old
+    /// messages, and a restart empties it. Target checks use
+    /// `own_authorship`, which also covers those.
     pub fn is_own_send(&self, id: u64) -> bool {
         self.recent_sent_ids.contains(&id)
+    }
+
+    /// Records the bot's own user ID, as learned from the gateway's Ready event.
+    pub(crate) fn set_own_bot(&mut self, id: UserId) {
+        self.own_bot = Some(id);
+    }
+
+    /// What this process knows about whether the bot wrote message `id`.
+    pub(crate) fn own_authorship(&self, id: MessageId) -> OwnAuthorship {
+        if self.is_own_send(id.get()) {
+            OwnAuthorship::Recorded
+        } else {
+            self.own_bot
+                .map_or(OwnAuthorship::Unknown, OwnAuthorship::IfWrittenBy)
+        }
     }
 
     /// Records a message ID confirmed not authored by the bot.
@@ -131,13 +243,41 @@ impl SharedState {
     /// cache a channel that is not a thread (avoids repeated HTTP lookups).
     pub fn record_thread_parent(&mut self, thread_id: u64, parent_id: Option<u64>) {
         self.thread_parents.insert(thread_id, parent_id);
-        // Prune if over cap — BTreeMap with snowflake keys evicts oldest first.
+        // Prune if over cap — BTreeMap with snowflake keys evicts oldest first,
+        // but never the thread just recorded: the caller is about to use it.
         while self.thread_parents.len() > THREAD_CACHE_CAP {
-            if let Some(&oldest) = self.thread_parents.keys().next() {
-                self.thread_parents.remove(&oldest);
-            } else {
+            let oldest = self
+                .thread_parents
+                .keys()
+                .copied()
+                .find(|&id| id != thread_id);
+            let Some(oldest) = oldest else {
                 break;
-            }
+            };
+            self.thread_parents.remove(&oldest);
+        }
+    }
+
+    /// Whether a thread was started from a message, or `None` when Discord has
+    /// to be asked. Just after a failed look-up it reads as not started from one.
+    pub(crate) fn thread_starter(&mut self, thread: ChannelId, now: Instant) -> Option<bool> {
+        if let Some(known) = self.thread_starters.get(&thread, now) {
+            return Some(*known);
+        }
+        self.unanswered_starters.get(&thread, now).map(|&()| false)
+    }
+
+    /// Records whether a thread was started from a message, or with `None`
+    /// that the look-up failed.
+    pub(crate) fn record_thread_starter(
+        &mut self,
+        thread: ChannelId,
+        from_message: Option<bool>,
+        now: Instant,
+    ) {
+        match from_message {
+            Some(known) => self.thread_starters.insert(thread, known, now),
+            None => self.unanswered_starters.insert(thread, (), now),
         }
     }
 
@@ -167,32 +307,78 @@ impl SharedState {
         self.webhook_creators.get(&webhook_id, now).copied()
     }
 
-    /// Removes all pending permission entries matching a `request_id` and
-    /// returns the `(ChannelId, MessageId)` pairs of removed siblings so
-    /// callers can clean up the corresponding Discord messages.
+    /// Remembers a refusal that asking again soon would only repeat.
+    fn record_webhook_refusal(&mut self, webhook_id: u64, fault: WebhookFault, now: Instant) {
+        if fault.repeats() {
+            self.refused_webhooks.insert(webhook_id, fault, now);
+        }
+    }
+
+    /// Whether this is the first time the log hears of `fault` on this webhook.
+    pub(crate) fn first_webhook_fault(
+        &mut self,
+        webhook_id: WebhookId,
+        fault: WebhookFault,
+    ) -> bool {
+        self.warned_webhooks
+            .first((webhook_id.get(), fault), Instant::now())
+    }
+
+    /// Whether this is the first time the log hears of this blocked bot.
+    pub(crate) fn first_blocked_bot(&mut self, blocked: BlockedBot) -> bool {
+        self.warned_bots.first(blocked, Instant::now())
+    }
+
+    /// The value that marks permission buttons posted by this process.
+    pub(crate) fn permission_relay_id(&self) -> &str {
+        &self.permission_relay_id
+    }
+
+    /// Makes a permission request answerable. Called before its first prompt
+    /// is posted, because a click can arrive before the post returns.
+    pub(crate) fn begin_permission(&mut self, request_id: &str) {
+        self.pending_permissions
+            .entry(request_id.to_owned())
+            .or_insert_with(|| PendingPermission {
+                prompts: Vec::new(),
+                created_at: Utc::now(),
+            });
+    }
+
+    /// Records a posted prompt. Returns `false` if the request was answered
+    /// while the prompt was being posted, so the caller must delete it.
     ///
-    /// The removed message IDs are also re-recorded as bot-sent: callers
-    /// delete these messages immediately after removal, and marking them here
-    /// guarantees the resulting gateway `message_delete` events are suppressed
-    /// even if the original send-time entry was evicted from the capped
-    /// `recent_sent_ids` set in the meantime.
-    pub fn remove_permissions_by_request_id(
+    /// The prompt is also recorded as bot-sent, so its later deletion is
+    /// suppressed by the message_delete handler.
+    pub(crate) fn add_permission_prompt(
         &mut self,
         request_id: &str,
-    ) -> Vec<(ChannelId, MessageId)> {
-        let mut removed = Vec::new();
-        self.pending_permissions.retain(|&msg_id, p| {
-            if p.request_id == request_id {
-                removed.push((p.channel_id, MessageId::new(msg_id)));
-                false
-            } else {
-                true
-            }
-        });
-        for &(_, msg_id) in &removed {
-            self.note_sent(msg_id.get());
+        channel_id: ChannelId,
+        message_id: MessageId,
+    ) -> bool {
+        self.note_sent(message_id.get());
+        let Some(pending) = self.pending_permissions.get_mut(request_id) else {
+            return false;
+        };
+        pending.prompts.push((channel_id, message_id));
+        true
+    }
+
+    /// Takes a pending request so that it can be answered only once, and
+    /// returns its prompts for the caller to delete. `None` means it isn't
+    /// pending.
+    ///
+    /// The prompts are re-recorded as bot-sent: the send-time entries may have
+    /// been evicted from the capped `recent_sent_ids` set in the meantime.
+    pub(crate) fn take_permission(
+        &mut self,
+        request_id: &str,
+    ) -> Option<Vec<(ChannelId, MessageId)>> {
+        let pending = self.pending_permissions.remove(request_id)?;
+        for (_, message_id) in &pending.prompts {
+            self.note_sent(message_id.get());
         }
-        removed
+        Some(pending.prompts)
     }
 }
 
@@ -200,17 +386,22 @@ impl SharedState {
 ///
 /// Callers can request an observation but cannot seed creator facts. Only a
 /// successful Discord lookup publishes a positive fact into the bounded cache.
+/// A refusal is remembered for a short time, so that a busy webhook doesn't
+/// send Discord one refused request per message.
 pub(crate) async fn observe_webhook_creator(
     http: &Http,
     state: &State,
     webhook_id: WebhookId,
-) -> Option<u64> {
-    if let Some(creator_bot_id) = state
-        .write()
-        .await
-        .cached_webhook_creator(webhook_id.get(), Instant::now())
+) -> Result<u64, WebhookFault> {
     {
-        return Some(creator_bot_id);
+        let mut state = state.write().await;
+        let now = Instant::now();
+        if let Some(creator_bot_id) = state.cached_webhook_creator(webhook_id.get(), now) {
+            return Ok(creator_bot_id);
+        }
+        if let Some(fault) = state.refused_webhooks.get(&webhook_id.get(), now) {
+            return Err(*fault);
+        }
     }
 
     let webhook = match http.get_webhook(webhook_id).await {
@@ -221,15 +412,24 @@ pub(crate) async fn observe_webhook_creator(
                 %error,
                 "failed to obtain Discord webhook creator facts"
             );
-            return None;
+            let fault = WebhookFault::from_lookup(&error);
+            state
+                .write()
+                .await
+                .record_webhook_refusal(webhook_id.get(), fault, Instant::now());
+            return Err(fault);
         }
     };
-    let creator_bot_id = webhook.user.as_ref().map(|user| user.id.get())?;
+    let creator_bot_id = webhook
+        .user
+        .as_ref()
+        .map(|user| user.id.get())
+        .ok_or(WebhookFault::CreatorNotReported)?;
     state
         .write()
         .await
         .record_webhook_creator(webhook_id.get(), creator_bot_id, Instant::now());
-    Some(creator_bot_id)
+    Ok(creator_bot_id)
 }
 
 fn prune_oldest(set: &mut BTreeSet<u64>, cap: usize) {
@@ -253,11 +453,86 @@ pub fn new_state() -> State {
     Arc::new(RwLock::new(SharedState::new()))
 }
 
+/// Creates the state for a starting process, with the DM channels that earlier
+/// processes recorded in `state_dir`. A record that can't be read is logged,
+/// and the next new DM channel replaces it.
+pub(crate) async fn restored_state(state_dir: &Utf8Path) -> State {
+    let path = state_dir.join(DM_RECORD_FILE);
+    let record = match Remembered::<DmChannel>::load_file(path.clone(), DM_RECORD_CAP).await {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(%path, %error, "failed to load known DM channels, starting empty");
+            Remembered::empty(path, DM_RECORD_CAP)
+        }
+    };
+    let mut state = SharedState::new();
+    state.remembered_dms = record
+        .entries()
+        .into_iter()
+        .map(|dm| (dm.channel_id, dm.user_id))
+        .collect();
+    state.dm_record = Some(Arc::new(record));
+    Arc::new(RwLock::new(state))
+}
+
+/// Records the DM channel with `user_id` for the outbound gate, and keeps it
+/// across restarts. A failed write is logged, and the channel stays usable
+/// until this process ends.
+pub(crate) async fn remember_dm_channel(state: &State, channel_id: ChannelId, user_id: UserId) {
+    let record = {
+        let mut state = state.write().await;
+        state.record_dm_channel(channel_id.get());
+        if state.remembered_dms.get(&channel_id) == Some(&user_id) {
+            return;
+        }
+        state.dm_record.clone()
+    };
+    let Some(record) = record else {
+        return;
+    };
+    let dm = DmChannel {
+        channel_id,
+        user_id,
+    };
+    if let Err(error) = record.record(dm).await {
+        tracing::warn!(%channel_id, %error, "failed to keep a DM channel across restarts");
+        return;
+    }
+    state
+        .write()
+        .await
+        .remembered_dms
+        .insert(channel_id, user_id);
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged record, or one with an impossible id, doesn't stop Dione. It
+    /// starts with no remembered DMs, and the next DM writes a good record.
+    #[tokio::test]
+    async fn an_unreadable_dm_record_starts_empty_and_is_replaced() {
+        for stored in [
+            r#"[{"channel_id":"900","user"#,
+            r#"[{"channel_id":"0","user_id":"11"}]"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = Utf8Path::from_path(dir.path()).unwrap();
+            std::fs::write(state_dir.join(DM_RECORD_FILE), stored).unwrap();
+
+            let state = restored_state(state_dir).await;
+            assert!(state.read().await.remembered_dms.is_empty(), "{stored}");
+            remember_dm_channel(&state, ChannelId::new(901), UserId::new(12)).await;
+
+            let restarted = restored_state(state_dir).await;
+            let restarted = restarted.read().await;
+            assert_eq!(restarted.remembered_dm_person(901), Some(UserId::new(12)));
+            assert_eq!(restarted.remembered_dm_person(900), None);
+        }
+    }
 
     #[test]
     fn test_prune_sent_ids() {
@@ -334,6 +609,31 @@ mod tests {
     }
 
     #[test]
+    fn an_old_thread_recorded_in_a_full_cache_is_kept() {
+        let mut state = SharedState::new();
+        for id in 1_000..1_000 + THREAD_CACHE_CAP as u64 {
+            state.record_thread_parent(id, Some(1));
+        }
+        state.record_thread_parent(7, Some(42));
+        assert_eq!(state.thread_parents.get(&7), Some(&Some(42)));
+        assert_eq!(state.thread_parents.len(), THREAD_CACHE_CAP);
+        assert!(!state.thread_parents.contains_key(&1_000));
+    }
+
+    #[test]
+    fn a_failed_starter_look_up_is_due_again_after_a_minute() {
+        let mut state = SharedState::new();
+        let (thread, now) = (ChannelId::new(7), Instant::now());
+        assert_eq!(state.thread_starter(thread, now), None);
+        state.record_thread_starter(thread, None, now);
+        assert_eq!(state.thread_starter(thread, now), Some(false));
+        let later = now + UNANSWERED_STARTER_TTL;
+        assert_eq!(state.thread_starter(thread, later), None);
+        state.record_thread_starter(thread, Some(true), later);
+        assert_eq!(state.thread_starter(thread, later), Some(true));
+    }
+
+    #[test]
     fn test_record_thread_parent_prunes_negative_cache_entries() {
         let mut state = SharedState::new();
         // Insert 210 entries — all negative (None), simulating channels confirmed not-threads.
@@ -358,93 +658,26 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_permissions_by_request_id() {
+    fn a_permission_is_taken_once_with_all_its_prompts() {
         let mut state = SharedState::new();
-
-        let now = Utc::now();
-        // Two messages for the same request_id (multi-admin scenario).
-        state.pending_permissions.insert(
-            5001,
-            PendingPermission {
-                request_id: "shared-req".to_string(),
-                channel_id: ChannelId::new(9001),
-                created_at: now,
-            },
-        );
-        state.pending_permissions.insert(
-            5002,
-            PendingPermission {
-                request_id: "shared-req".to_string(),
-                channel_id: ChannelId::new(9002),
-                created_at: now,
-            },
-        );
-        // Unrelated request should survive.
-        state.pending_permissions.insert(
-            5003,
-            PendingPermission {
-                request_id: "other-req".to_string(),
-                channel_id: ChannelId::new(9003),
-                created_at: now,
-            },
-        );
-
-        let removed = state.remove_permissions_by_request_id("shared-req");
-
-        assert_eq!(
-            removed.len(),
-            2,
-            "both entries for shared-req should be removed"
-        );
-        assert_eq!(
-            state.pending_permissions.len(),
-            1,
-            "unrelated entry should survive"
-        );
-        assert!(state.pending_permissions.contains_key(&5003));
-    }
-
-    /// Removing pending permissions marks the removed message IDs as
-    /// bot-sent, so the cleanup deletions that follow are suppressed by the
-    /// message_delete handler instead of being delivered via MCP.
-    #[test]
-    fn test_remove_permissions_marks_removed_ids_as_sent() {
-        let mut state = SharedState::new();
-
-        let now = Utc::now();
-        for (msg_id, chan_id) in [(5001u64, 9001u64), (5002, 9002)] {
-            state.pending_permissions.insert(
-                msg_id,
-                PendingPermission {
-                    request_id: "shared-req".to_string(),
-                    channel_id: ChannelId::new(chan_id),
-                    created_at: now,
-                },
-            );
+        let prompt = |n: u64| (ChannelId::new(9000 + n), MessageId::new(5000 + n));
+        state.begin_permission("shared-req");
+        state.begin_permission("other-req");
+        for (request, n) in [("shared-req", 1), ("shared-req", 2), ("other-req", 3)] {
+            let (channel, message) = prompt(n);
+            assert!(state.add_permission_prompt(request, channel, message));
         }
-        state.pending_permissions.insert(
-            5003,
-            PendingPermission {
-                request_id: "other-req".to_string(),
-                channel_id: ChannelId::new(9003),
-                created_at: now,
-            },
-        );
+        state.prune_sent_ids(0);
 
-        state.remove_permissions_by_request_id("shared-req");
-
-        assert!(
-            state.recent_sent_ids.contains(&5001),
-            "removed prompt 5001 should be marked sent for delete suppression"
+        assert_eq!(
+            state.take_permission("shared-req"),
+            Some(vec![prompt(1), prompt(2)])
         );
-        assert!(
-            state.recent_sent_ids.contains(&5002),
-            "removed sibling 5002 should be marked sent for delete suppression"
-        );
-        assert!(
-            !state.recent_sent_ids.contains(&5003),
-            "unrelated pending entry must not be marked sent"
-        );
+        assert_eq!(state.take_permission("shared-req"), None);
+        assert!(state.pending_permissions.contains_key("other-req"));
+        // The caller deletes the taken prompts, and the message_delete handler
+        // must recognise those deletions as our own.
+        assert_eq!(state.recent_sent_ids, BTreeSet::from([5001, 5002]));
     }
 
     #[test]
@@ -484,5 +717,25 @@ mod tests {
             None
         );
         assert_eq!(state.webhook_creators.len(), 0);
+    }
+
+    #[test]
+    fn only_a_refusal_is_remembered_and_only_for_a_minute() {
+        let mut state = SharedState::new();
+        let now = Instant::now();
+        state.record_webhook_refusal(100, WebhookFault::NoPermission, now);
+        state.record_webhook_refusal(200, WebhookFault::CreatorLookupFailed, now);
+
+        let just_before = now + REFUSED_WEBHOOK_TTL - Duration::from_secs(1);
+        assert_eq!(
+            state.refused_webhooks.get(&100, just_before),
+            Some(&WebhookFault::NoPermission)
+        );
+        assert_eq!(state.refused_webhooks.get(&200, now), None);
+        assert_eq!(
+            state.refused_webhooks.get(&100, now + REFUSED_WEBHOOK_TTL),
+            None,
+            "a permission granted since then takes effect"
+        );
     }
 }

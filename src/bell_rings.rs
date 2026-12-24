@@ -14,8 +14,11 @@ use futures_util::future::join_all;
 use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ClientConfig},
-    service::{RoleClient, RunningService},
-    transport::StreamableHttpClientTransport,
+    service::{ClientInitializeError, RoleClient, RunningService},
+    transport::{
+        StreamableHttpClientTransport,
+        streamable_http_client::{StreamableHttpClient, StreamableHttpError},
+    },
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -85,6 +88,59 @@ pub trait BellProvider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Value, BellProviderError>> + Send + '_>>;
 }
 
+/// Gives [`handshake_failure`] the error type of the transport's HTTP client,
+/// which belongs to rmcp's own version of reqwest.
+fn failure_text<C: StreamableHttpClient>(
+    _: &StreamableHttpClientTransport<C>,
+) -> fn(&ClientInitializeError) -> String {
+    handshake_failure::<C::Error>
+}
+
+/// Says why a handshake failed, without the address and without any text from
+/// the server, which can repeat the address (#1135).
+fn handshake_failure<E>(error: &ClientInitializeError) -> String
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let error = match error {
+        ClientInitializeError::TransportError { error, .. } => &error.error,
+        ClientInitializeError::JsonRpcError(error) => {
+            return format!("JSON-RPC error {}", error.code.0);
+        }
+        ClientInitializeError::ConnectionClosed(_) => return "connection closed".to_owned(),
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
+            return handshake_failure::<E>(fallback);
+        }
+        _ => return "unexpected answer to the handshake".to_owned(),
+    };
+    match error.downcast_ref::<StreamableHttpError<E>>() {
+        Some(StreamableHttpError::Client(error)) => request_failure(error),
+        Some(StreamableHttpError::HttpStatus(error)) => format!("HTTP {}", error.status),
+        // rmcp writes this as "HTTP 404 Not Found: " and the server's answer.
+        Some(StreamableHttpError::UnexpectedServerResponse(text)) => text
+            .strip_prefix("HTTP ")
+            .and_then(|rest| rest.get(..3))
+            .filter(|status| status.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or_else(
+                || "unexpected answer".to_owned(),
+                |status| format!("HTTP {status}"),
+            ),
+        Some(StreamableHttpError::AuthRequired(_)) => "authorization required".to_owned(),
+        Some(StreamableHttpError::InsufficientScope(_)) => "insufficient scope".to_owned(),
+        _ => "transport error".to_owned(),
+    }
+}
+
+/// The innermost cause, such as "Connection refused". The HTTP client's own
+/// text names the address, so that is never used.
+fn request_failure(error: &dyn std::error::Error) -> String {
+    let mut cause = error.source();
+    while let Some(inner) = cause.and_then(|error| error.source()) {
+        cause = Some(inner);
+    }
+    cause.map_or_else(|| "request failed".to_owned(), ToString::to_string)
+}
+
 /// Persistent, lazily initialized memory-mcp client.
 ///
 /// rmcp owns the stateful Streamable HTTP session, including SSE and session
@@ -92,13 +148,16 @@ pub trait BellProvider: Send + Sync {
 /// initialization is never repeated per successful message.
 struct MemoryMcpProvider {
     endpoint: String,
+    /// Names the provider in logs. The endpoint's query can hold a key.
+    alias: String,
     client: Arc<Mutex<Option<RunningService<RoleClient, ClientConfig>>>>,
 }
 
 impl MemoryMcpProvider {
-    fn new(endpoint: String) -> Self {
+    fn new(endpoint: String, alias: String) -> Self {
         Self {
             endpoint,
+            alias,
             client: Arc::new(Mutex::new(None)),
         }
     }
@@ -115,8 +174,10 @@ impl MemoryMcpProvider {
             return Ok(());
         }
         let endpoint = self.endpoint.clone();
+        let alias = self.alias.clone();
         let handshake = tokio::spawn(async move {
-            let transport = StreamableHttpClientTransport::from_uri(endpoint.clone());
+            let transport = StreamableHttpClientTransport::from_uri(endpoint);
+            let failure_text = failure_text(&transport);
             let connecting = ClientConfig::default().serve(transport);
             match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
                 Ok(Ok(connected)) => {
@@ -124,12 +185,13 @@ impl MemoryMcpProvider {
                     Ok(())
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!(endpoint = %endpoint, error = ?e, "bell provider cold-start failed");
+                    let error = failure_text(&e);
+                    tracing::warn!(provider = %alias, %error, "bell provider cold-start failed");
                     Err(BellProviderError::Transport)
                 }
                 Err(_) => {
                     tracing::warn!(
-                        endpoint = %endpoint,
+                        provider = %alias,
                         "bell provider connection timed out after {}s",
                         CONNECT_TIMEOUT.as_secs()
                     );
@@ -200,10 +262,23 @@ impl BellProvider for MemoryMcpProvider {
 
 /// Cache key for provider sessions. Two config entries with the same URL but
 /// different scopes get independent sessions so fan-out is genuinely concurrent.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The alias is part of the key so that a renamed provider is logged by its
+/// current name.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderKey {
     endpoint: String,
     scope: String,
+    alias: String,
+}
+
+impl ProviderKey {
+    fn of(provider: &BellProviderConfig) -> Self {
+        Self {
+            endpoint: provider.url.as_str().to_owned(),
+            scope: provider.scope.as_str().to_owned(),
+            alias: provider.alias().to_owned(),
+        }
+    }
 }
 
 struct ProviderSlot {
@@ -215,21 +290,28 @@ struct ProviderSlot {
 ///
 /// Format: `"3s scope-b/person-example@personal d=0.12 id=a rid=r_test;1l shared/foo@cc d=-1.00 id=b rid=r_test2"`
 /// — `{loudness}{timbre} {scope}/{name}@{provider_alias} d={distance} id={memory_id} rid={recall_id}`.
+/// The distance has at most three decimals. Each provider's `rid` is printed on
+/// its first hit only; a later hit without one has the `rid` of that alias.
 pub fn render_bells(bells: &[Bell]) -> String {
+    let mut printed = std::collections::HashSet::new();
     bells
         .iter()
         .map(|bell| {
-            format!(
-                "{}{} {}/{}@{} d={} id={} rid={}",
+            let mut hit = format!(
+                "{}{} {}/{}@{} d={} id={}",
                 bell.loudness,
                 bell.timbre.code(),
                 bell.scope,
                 bell.memory_name,
                 bell.provider_alias,
-                bell.distance,
+                (bell.distance * 1000.0).round() / 1000.0,
                 bell.memory_id,
-                bell.recall_id,
-            )
+            );
+            if printed.insert((&bell.provider_alias, &bell.recall_id)) {
+                hit.push_str(" rid=");
+                hit.push_str(&bell.recall_id);
+            }
+            hit
         })
         .collect::<Vec<_>>()
         .join(";")
@@ -260,6 +342,7 @@ impl BellEvaluator {
         event: NotificationEvent,
         config: &BellRingsConfig,
     ) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
+        self.evict_unwanted(config).await;
         let NotificationEvent::Message(message) = &event else {
             return (event, Vec::new(), None);
         };
@@ -271,37 +354,35 @@ impl BellEvaluator {
         (event, bells, Some(status))
     }
 
+    /// Drops the sessions of providers the config no longer uses. While bells
+    /// are off it uses none. Runs on every event, before anything decides that
+    /// this one rings no bell (#249).
+    async fn evict_unwanted(&self, config: &BellRingsConfig) {
+        self.providers.lock().await.retain(|slot| {
+            config.enabled
+                && config
+                    .providers
+                    .iter()
+                    .any(|provider| ProviderKey::of(provider) == slot.key)
+        });
+    }
+
     async fn providers_for(
         &self,
         config: &BellRingsConfig,
     ) -> Vec<(BellProviderConfig, Arc<dyn BellProvider>)> {
         let mut slots = self.providers.lock().await;
-
-        // Build the set of keys the current config needs.
-        let wanted: std::collections::HashSet<ProviderKey> = config
-            .providers
-            .iter()
-            .map(|p| ProviderKey {
-                endpoint: p.url.as_str().to_owned(),
-                scope: p.scope.as_str().to_owned(),
-            })
-            .collect();
-
-        // Evict slots whose key is no longer in the config.
-        slots.retain(|s| wanted.contains(&s.key));
-
         let mut result = Vec::with_capacity(config.providers.len());
         for provider_config in &config.providers {
-            let key = ProviderKey {
-                endpoint: provider_config.url.as_str().to_owned(),
-                scope: provider_config.scope.as_str().to_owned(),
-            };
+            let key = ProviderKey::of(provider_config);
             let existing = slots.iter().position(|s| s.key == key);
             let provider = if let Some(idx) = existing {
                 slots[idx].provider.clone()
             } else {
-                let provider: Arc<dyn BellProvider> =
-                    Arc::new(MemoryMcpProvider::new(key.endpoint.clone()));
+                let provider: Arc<dyn BellProvider> = Arc::new(MemoryMcpProvider::new(
+                    key.endpoint.clone(),
+                    key.alias.clone(),
+                ));
                 slots.push(ProviderSlot {
                     key,
                     provider: provider.clone(),
@@ -435,9 +516,10 @@ fn parse_bells(
     let mut bells = Vec::new();
     for (provider_rank, hit) in envelope.results.into_iter().enumerate() {
         // memory-mcp's explicit project scope intentionally includes its
-        // global overlay. Any other returned scope violates the pre-call
-        // authorization boundary and makes the whole response unusable.
-        if hit.scope != provider.scope.as_str() && hit.scope != "global" {
+        // sub-scopes and its global overlay. Any other returned scope violates
+        // the pre-call authorization boundary and makes the whole response
+        // unusable.
+        if !in_scope(&hit.scope, provider.scope.as_str()) && hit.scope != "global" {
             return Err(());
         }
         let (timbre, effective_loudness) = match hit.match_type.as_deref().unwrap_or("semantic") {
@@ -480,6 +562,13 @@ fn parse_bells(
         });
     }
     Ok(bells)
+}
+
+/// Whether `scope` is `requested` or one of its sub-scopes (`requested/...`).
+fn in_scope(scope: &str, requested: &str) -> bool {
+    scope
+        .strip_prefix(requested)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether a semantic distance is within the admission bound.
@@ -617,12 +706,14 @@ mod tests {
             attachments: vec![],
             is_voice_message: false,
             thread_parent_id: None,
+            thread_starter_message_id: None,
             reply_to_message_id: None,
             reply_to_user_id: None,
             reply_to_user: None,
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }
     }
 
@@ -761,6 +852,32 @@ mod tests {
             ]
         );
         assert!(bells.iter().all(|bell| bell.recall_id == "r_test"));
+    }
+
+    #[test]
+    fn a_response_may_hold_sub_scopes_but_no_other_scope() {
+        let provider = &config().providers[0];
+        let parse = |scope: &str| {
+            let mut other = hit("b", "other", 0.1, "semantic");
+            other["scope"] = json!(scope);
+            let own = hit("a", "own", 0.1, "semantic");
+            parse_bells(envelope(vec![own, other]), provider, 0.6)
+        };
+        for scope in ["scope-a", "scope-a/persona", "scope-a/x/y", "global"] {
+            let bells = parse(scope).unwrap();
+            assert_eq!(bells.len(), 2, "{scope}");
+            assert_eq!(bells[1].scope, scope);
+        }
+        for scope in [
+            "scope-ab",
+            "scope-a-b/x",
+            "scope",
+            "other/scope-a",
+            "global/x",
+            "",
+        ] {
+            assert!(parse(scope).is_err(), "{scope:?}");
+        }
     }
 
     #[tokio::test]
@@ -992,6 +1109,31 @@ mod tests {
             cfg.bell_rings.providers[0].alias(),
             "personal",
             "alias whitespace should be trimmed"
+        );
+    }
+
+    #[test]
+    fn render_bells_prints_each_provider_rid_once_and_rounds_distance() {
+        let hit = |alias: &str, id: &str, distance: f64| Bell {
+            provider_url: "http://localhost/mcp".to_owned(),
+            provider_alias: alias.to_owned(),
+            scope: "s".to_owned(),
+            recall_id: format!("r_{alias}"),
+            memory_id: id.to_owned(),
+            memory_name: "m".to_owned(),
+            timbre: BellTimbre::Semantic,
+            distance,
+            loudness: 1,
+            provider_rank: 0,
+        };
+        let bells = [
+            hit("one", "a", 0.123_456_789),
+            hit("two", "b", 0.5),
+            hit("one", "c", 0.25),
+        ];
+        assert_eq!(
+            render_bells(&bells),
+            "1s s/m@one d=0.123 id=a rid=r_one;1s s/m@two d=0.5 id=b rid=r_two;1s s/m@one d=0.25 id=c"
         );
     }
 
@@ -1284,6 +1426,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_warnings_name_the_provider_and_not_its_address() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // The handshake runs in a spawned task, which this runtime polls on
+        // the same thread.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let refused = MemoryMcpProvider::new(
+            "http://127.0.0.1:1/mcp?key=query-canary".to_owned(),
+            "personal".to_owned(),
+        );
+        assert_eq!(
+            refused.ensure_connected().await,
+            Err(BellProviderError::Transport)
+        );
+
+        // Repeats the request line in its answer, as some servers do.
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                "Cannot POST /mcp?key=query-canary",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let echoing = MemoryMcpProvider::new(
+            format!("http://{address}/mcp?key=query-canary"),
+            "echoing".to_owned(),
+        );
+        assert_eq!(
+            echoing.ensure_connected().await,
+            Err(BellProviderError::Transport)
+        );
+
+        // Accepts the connection and never answers it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = MemoryMcpProvider::new(
+            format!(
+                "http://{}/mcp?key=query-canary",
+                listener.local_addr().unwrap()
+            ),
+            "shared".to_owned(),
+        );
+        tokio::time::pause();
+        assert_eq!(
+            hanging.ensure_connected().await,
+            Err(BellProviderError::TimedOut)
+        );
+
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        // rmcp logs under its own target, which Dione's default filter leaves out.
+        let warnings: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("bell provider"))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{log}");
+        assert!(warnings[0].contains("provider=personal"), "{log}");
+        assert!(warnings[0].contains("Connection refused"), "{log}");
+        assert!(warnings[1].contains("provider=echoing"), "{log}");
+        assert!(warnings[1].contains("HTTP 404"), "{log}");
+        assert!(warnings[2].contains("provider=shared"), "{log}");
+        for warning in warnings {
+            assert!(!warning.contains("query-canary"), "{warning}");
+            assert!(!warning.contains("://"), "{warning}");
+        }
+    }
+
+    #[tokio::test]
     async fn multi_provider_connect_error_reports_error_not_timeout() {
         // A provider pointing at a refused port produces Error, not Timeout.
         let registry = BellEvaluator::default();
@@ -1315,33 +1543,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
-        // One provider connects (mock), one refuses → PartialError, not PartialTimeout.
-        let registry = BellEvaluator::default();
-        let cfg = BellRingsConfig {
-            enabled: true,
-            mode: crate::config::BellMode::Live,
-            providers: vec![BellProviderConfig {
-                url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
-                scope: BellScope::parse("error-scope").unwrap(),
-                alias: None,
-            }],
-            trigger: crate::config::BellTrigger::Directed,
-            channel_overrides: vec![],
-            max_semantic_distance: 0.3,
-            max_bells: 3,
-            deadline_ms: 2_000,
+    async fn a_provider_that_was_off_or_removed_starts_a_new_session() {
+        let turn_off: fn(&mut BellRingsConfig) = |config| config.enabled = false;
+        let remove: fn(&mut BellRingsConfig) = |config| config.providers.clear();
+        for (name, change) in [("off", turn_off), ("removed", remove)] {
+            let (handshake_tx, mut handshakes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+            let started = Arc::new(AtomicUsize::new(0));
+            let counter = started.clone();
+            tokio::spawn(async move {
+                while let Some(answer) = handshakes.recv().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = answer.send(());
+                }
+            });
+            let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+            let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+            let on = fixture_config(url);
+            let mut changed = on.clone();
+            change(&mut changed);
+
+            let evaluator = BellEvaluator::default();
+            for (config, status, sessions) in [
+                (&on, Some(BellStatus::Ok), 1),
+                (&on, Some(BellStatus::Ok), 1),
+                (&changed, None, 1),
+                (&on, Some(BellStatus::Ok), 2),
+            ] {
+                let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+                assert_eq!(evaluator.evaluate(event, config).await.2, status, "{name}");
+                assert_eq!(started.load(Ordering::SeqCst), sessions, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_that_differ_only_in_alias_connect_at_the_same_time() {
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel();
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let mut config = fixture_config(url);
+        config.deadline_ms = 10_000;
+        let mut other = config.providers[0].clone();
+        other.alias = Some("other".to_owned());
+        config.providers.push(other);
+
+        let evaluator = BellEvaluator::default();
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        // Neither handshake is answered until both have started.
+        let answer_both = async {
+            let first: oneshot::Sender<()> = handshakes.recv().await.unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
+                .await
+                .expect("the second provider doesn't wait for the first")
+                .unwrap();
+            first.send(()).unwrap();
+            second.send(()).unwrap();
         };
-        let providers = registry.providers_for(&cfg).await;
+        let ((_, bells, status), ()) =
+            tokio::join!(evaluator.evaluate(event, &config), answer_both);
+
+        assert_eq!(status, Some(BellStatus::Ok));
+        let mut aliases: Vec<_> = bells
+            .iter()
+            .map(|bell| bell.provider_alias.as_str())
+            .collect();
+        aliases.sort_unstable();
+        assert_eq!(aliases, ["other", "scope-a"]);
+    }
+
+    #[tokio::test]
+    async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
+        // One provider answers and one refuses the connection.
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_memory_mcp(recalled).await;
+        let mut cfg = fixture_config(url);
+        cfg.providers.push(BellProviderConfig {
+            url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
+            scope: BellScope::parse("error-scope").unwrap(),
+            alias: None,
+        });
+        let providers = BellEvaluator::default().providers_for(&cfg).await;
         let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
-        let (_, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
+        let (bells, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
 
-        // All providers errored (none connected) → Error, not Timeout
-        assert_eq!(
-            status,
-            BellStatus::Error,
-            "all-error (no timeouts) should produce Error, got {status:?}"
-        );
+        assert_eq!(bells.len(), 1);
+        assert_eq!(status, BellStatus::PartialError);
     }
 }

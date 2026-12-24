@@ -269,6 +269,7 @@ async fn notification_loop_invalidates_edits_and_deletes_before_delivery() {
             message_id: MessageId::new(20),
             user: "author".into(),
             user_id: serenity::model::id::UserId::new(30),
+            sender_verified: true,
             new_content: "revised".into(),
             timestamp: crate::timestamp::Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             thread_parent_id: None,

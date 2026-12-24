@@ -16,9 +16,39 @@ pub enum DeliveryCause {
     /// Current policy denied the destination.
     #[error("channel {0} is not a permitted outbound target")]
     OutboundDenied(ChannelId),
+    /// Discord could not say whether the destination is a permitted thread.
+    #[error("could not look up channel {channel} at Discord, so it stays refused: {source}")]
+    OutboundLookup {
+        /// The channel looked up.
+        channel: ChannelId,
+        /// Original Discord error.
+        #[source]
+        source: Box<serenity::Error>,
+    },
+    /// A held reply could not claim its target: another seat is answering it,
+    /// or the coordinator that refuses when unreachable could not be reached.
+    #[error("{0}")]
+    Claim(String),
     /// Fence-preserving chunking could not fit the message.
     #[error(transparent)]
     Chunking(#[from] FenceChunkError),
+    /// Splitting the message would leave hand-written marker syntax at the end
+    /// of a part, where a reader takes it for one Dione attached.
+    #[error(
+        "part {part} of this message would end in a raw sentex locator; put the locator inside quoted or fenced content, or move it"
+    )]
+    SentexEndsChunk {
+        /// One-based position of the first such part.
+        part: usize,
+    },
+    /// A forum post opens with one message, and this text doesn't make one.
+    #[error(
+        "a forum post opens with one Discord message, and this text makes {parts}, so nothing was posted: it needs some text, and what doesn't fit can go in replies in the post"
+    )]
+    ForumPostSize {
+        /// How many messages the text makes.
+        parts: usize,
+    },
     /// Discord rejected a chunk.
     #[error("failed to send chunk {index}: {source}")]
     ChunkSend {
@@ -57,7 +87,11 @@ impl DeliveryCause {
                     || classify_rest_error(source, "").class.post_is_ambiguous()
             }
             Self::OutboundDenied(_)
+            | Self::OutboundLookup { .. }
+            | Self::Claim(_)
             | Self::Chunking(_)
+            | Self::SentexEndsChunk { .. }
+            | Self::ForumPostSize { .. }
             | Self::SlackUnavailable
             | Self::Slack(_)
             | Self::SlackPartial(_) => false,

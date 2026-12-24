@@ -113,6 +113,50 @@ async fn paused_bind(
     (task, release)
 }
 
+async fn wait_for_live(live: &LiveDelivery, state: &str) {
+    timeout(Duration::from_secs(5), async {
+        while live.status()["state"] != state {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("live delivery never became {state}: {}", live.status()));
+}
+
+/// #657: neither an earlier success nor an earlier failure is reported once the
+/// session is unbound, because nothing is tried any more.
+#[tokio::test]
+async fn live_delivery_is_unbound_once_the_binding_is_gone() {
+    let directory = TempDir::new().unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let queue = session.queue.clone();
+    let live = session.live_delivery();
+    let control = session.control();
+    let running = session.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    // The last failure revokes the binding but keeps it recoverable, until the
+    // session names it to disconnect.
+    for failure in [
+        None,
+        Some(PersistFailure::BeforeWrite),
+        Some(PersistFailure::AfterRename),
+    ] {
+        let binding = ready(&control, "saved-one").await;
+        wait_for_live(&live, "running").await;
+        if failure.is_some() {
+            queue.test_set_persist_failure(failure).await;
+            wait_for_live(&live, "retrying").await;
+            queue.test_set_persist_failure(None).await;
+        }
+        control.disconnect(Some(binding.binding_id)).await.unwrap();
+        assert_eq!(live.status(), json!({ "state": "unbound" }));
+        assert_eq!(live.notice(), None);
+    }
+    running.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn duplicate_survives_disconnect_and_restart_without_admitting_fresh_events() {
     let directory = TempDir::new().unwrap();

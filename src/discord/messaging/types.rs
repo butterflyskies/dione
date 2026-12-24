@@ -116,12 +116,15 @@ pub enum RedirectRestrictedSurface {
     Edit,
     /// Voice output cannot change channels during preparation.
     Voice,
+    /// A forum post's title and tags belong to its forum.
+    ForumPost,
 }
 impl fmt::Display for RedirectRestrictedSurface {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Edit => "message edits",
             Self::Voice => "voice output",
+            Self::ForumPost => "forum posts",
         })
     }
 }
@@ -134,6 +137,15 @@ pub enum MessagingErrorKind {
     /// Current outbound policy denies the channel.
     #[error("channel {0} is not a permitted outbound target")]
     OutboundDenied(ChannelId),
+    /// Discord could not say whether the channel is a permitted thread.
+    #[error("could not look up channel {channel} at Discord, so it stays refused: {source}")]
+    OutboundLookup {
+        /// The channel looked up.
+        channel: ChannelId,
+        /// Original Discord error.
+        #[source]
+        source: Box<serenity::Error>,
+    },
     /// Message identity could not be verified.
     #[error(transparent)]
     Target(#[from] TargetError),
@@ -157,6 +169,28 @@ pub enum MessagingErrorKind {
     /// This operation cannot follow a redirect.
     #[error("pre-send redirect is not supported for {0}")]
     RedirectUnsupported(RedirectRestrictedSurface),
+    /// Discord could not say what kind of channel this is.
+    #[error("could not check that channel {channel} is a forum, so nothing was posted: {source}")]
+    ForumLookup {
+        /// The channel looked up.
+        channel: ChannelId,
+        /// Original Discord error.
+        #[source]
+        source: Box<serenity::Error>,
+    },
+    /// Only a forum or media channel takes a post with text.
+    #[error(
+        "channel {0} is not a forum, so nothing was posted: leave out content to create a thread there"
+    )]
+    NotForum(ChannelId),
+    /// The forum has no such tag.
+    #[error("this forum has no tag `{tag}`, so nothing was posted; its tags: {available}")]
+    UnknownForumTag {
+        /// The tag as given.
+        tag: String,
+        /// The forum's tag names, or "none".
+        available: String,
+    },
     /// Hook overrides require a caption.
     #[error("no_rly_hooks cannot be used when no caption is sent")]
     CaptionlessHookOverrides,
@@ -165,6 +199,11 @@ pub enum MessagingErrorKind {
         "raw terminal sentex locators are not accepted in content; use structured handles on reply or send_dm"
     )]
     RawSentexLocators,
+    /// A literal backslash-n in prose would reach the channel as two characters.
+    #[error(
+        "content has a literal \\n outside code, so nothing was sent: use real newlines, or put an intended \\n (a Windows path such as C:\\new included) in backticks"
+    )]
+    LiteralNewline,
     /// Evidence could not be appended outside quoted text.
     #[error("sentex locators cannot be attached inside quoted or fenced content")]
     SentexInsideQuoteOrFence,
@@ -241,7 +280,7 @@ pub enum MessagingErrorKind {
     InvalidEmoji(String),
 }
 /// The Discord mutation requiring target verification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetOperation {
     /// A reply reference.
     ReplyTo,
@@ -276,6 +315,24 @@ impl fmt::Display for TargetOperation {
         f.write_str(self.as_str())
     }
 }
+/// Why a message that was queued before a restart can't be admitted again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum QueuedRefusal {
+    /// Discord no longer has the message.
+    #[error("it has been deleted since")]
+    Deleted,
+    /// The text differs from what was queued.
+    #[error("its text has changed since")]
+    Changed,
+    /// The sender or the channel isn't allowed now.
+    #[error("the current access rules don't allow its sender or channel")]
+    NotAllowed,
+    /// A webhook message or a forward, whose sender was checked at arrival in a
+    /// way that can't be repeated here.
+    #[error("the sender of a webhook message or a forward can't be checked again")]
+    Unverifiable,
+}
+
 /// Failure to establish a permitted message target.
 #[derive(Debug, Error)]
 pub enum TargetError {
@@ -301,6 +358,17 @@ pub enum TargetError {
         message: MessageId,
         /// The requested channel.
         channel: ChannelId,
+        /// The blocked mutation.
+        operation: TargetOperation,
+    },
+    /// The target was in the saved inbox when Dione started, and can't be
+    /// admitted again.
+    #[error("message {message} was queued before a restart, and {refusal}; {operation} blocked")]
+    Queued {
+        /// The requested message.
+        message: MessageId,
+        /// Why it can't be admitted again.
+        refusal: QueuedRefusal,
         /// The blocked mutation.
         operation: TargetOperation,
     },

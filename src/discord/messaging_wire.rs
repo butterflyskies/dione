@@ -3,7 +3,7 @@ use crate::{
     contradictionary::AutoRewrite,
     discord::messaging::{
         DeliveryReceipt, DmDeliveryRoute, DmOutcome, MessagingError, MessagingErrorKind,
-        ReplyOutcome, Report, TargetError,
+        QueuedRefusal, ReplyOutcome, Report, TargetError,
     },
     evidence::SentexRole,
     no_rly::{
@@ -81,12 +81,17 @@ pub(crate) fn error(error: MessagingError) -> Value {
         MessagingErrorKind::Handle(handle) => rejected_handle_json(handle),
         MessagingErrorKind::HookHalted { reason, feedback } => hook_halted_json(&reason, &feedback),
         cause @ (MessagingErrorKind::OutboundDenied(_)
+        | MessagingErrorKind::OutboundLookup { .. }
         | MessagingErrorKind::Pipeline(_)
         | MessagingErrorKind::PipelineTask(_)
         | MessagingErrorKind::HooksNotRegistered
         | MessagingErrorKind::RedirectUnsupported(_)
+        | MessagingErrorKind::ForumLookup { .. }
+        | MessagingErrorKind::NotForum(_)
+        | MessagingErrorKind::UnknownForumTag { .. }
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
+        | MessagingErrorKind::LiteralNewline
         | MessagingErrorKind::SentexInsideQuoteOrFence
         | MessagingErrorKind::SentexRequiresSingleMessage
         | MessagingErrorKind::SentexCannotBeHeld
@@ -124,6 +129,12 @@ pub(crate) fn target_error(error: TargetError) -> Value {
         TargetError::CanonicalMismatch => "canonical_mismatch",
         TargetError::GuildLookup(_) | TargetError::MessageLookup(_) => "canonical_lookup_failed",
         TargetError::NotFound { .. } => "target_not_found",
+        TargetError::Queued { refusal, .. } => match refusal {
+            QueuedRefusal::Deleted => "queued_message_deleted",
+            QueuedRefusal::Changed => "queued_message_changed",
+            QueuedRefusal::NotAllowed => "queued_message_not_allowed",
+            QueuedRefusal::Unverifiable => "queued_message_unverifiable",
+        },
         TargetError::ChannelMismatch {
             message,
             admitted,
@@ -161,6 +172,22 @@ pub(crate) fn reply(result: Result<Report<ReplyOutcome>, MessagingError>) -> Val
         }
         Err(cause) => error(cause),
     }
+}
+
+/// A forum post's thread has the same ID as its first message.
+pub(crate) fn forum_post(result: Result<Report<ReplyOutcome>, MessagingError>) -> Value {
+    let thread = match &result {
+        Ok(Report {
+            outcome: ReplyOutcome::Delivered(delivery),
+            ..
+        }) => delivery.message_ids.first().map(ToString::to_string),
+        _ => None,
+    };
+    let mut value = reply(result);
+    if let Some(thread) = thread {
+        value["thread_id"] = json!(thread);
+    }
+    value
 }
 
 pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
@@ -475,6 +502,14 @@ mod tests {
             )
             .into())),
             json!({"error":"channel 42 is not a permitted outbound target"})
+        );
+        assert_eq!(
+            reply(Err(MessagingErrorKind::OutboundLookup {
+                channel: serenity::model::id::ChannelId::new(42),
+                source: Box::new(serenity::Error::Other("fixture failure")),
+            }
+            .into())),
+            json!({"error":"could not look up channel 42 at Discord, so it stays refused: fixture failure"})
         );
         assert_eq!(
             reply(Ok(Report {

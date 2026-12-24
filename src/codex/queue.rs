@@ -9,7 +9,10 @@ use crate::{
     delivery::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
-    durable::{self, DurableQueue, EndpointId, QueueErrorKind, QueueOptions, ResidentHandle},
+    durable::{
+        self, DurableQueue, EndpointId, FirstBinding, QueueErrorKind, QueueOptions, ResidentHandle,
+    },
+    ingress_ledger::QueuedMessage,
 };
 use camino::Utf8Path;
 use chrono::TimeDelta;
@@ -178,6 +181,19 @@ impl CodexEventQueue {
         Ok(CodexResidentHandle {
             inner: self.inner.register_resident().await?,
         })
+    }
+    /// The Discord messages in the queue, oldest first. An edit repeats its
+    /// message with the newer text.
+    pub(crate) async fn queued_messages(&self) -> Vec<QueuedMessage> {
+        self.inner
+            .read_entries(|payload, keys| {
+                // Other platforms' events carry a provider key.
+                let discord = !keys
+                    .iter()
+                    .any(|key| matches!(key, LegacyReplayIdentity::Provider(_)));
+                discord.then(|| payload.discord_message()).flatten()
+            })
+            .await
     }
     /// Reads queue diagnostics without granting capabilities.
     pub async fn status(&self) -> QueueStatus {
@@ -369,6 +385,28 @@ impl CodexBindingController {
     ) -> Result<(), CodexQueueError> {
         self.inner
             .bind_and_publish(thread.map(endpoint).transpose()?, binding.clone())
+            .await
+            .map_err(Into::into)
+    }
+    /// Binds the thread this process was started for, unless one was bound since.
+    pub(crate) async fn bind_startup_thread_and_publish(
+        &self,
+        thread: Option<CodexThreadId>,
+        binding: &watch::Sender<Option<EndpointId>>,
+    ) -> Result<(), CodexQueueError> {
+        self.inner
+            .bind_at_startup_and_publish(thread.map(endpoint).transpose()?, binding.clone())
+            .await
+            .map_err(Into::into)
+    }
+    /// Binds `thread` unless another thread is bound.
+    pub(crate) async fn bind_first_live_thread_and_publish(
+        &self,
+        thread: CodexThreadId,
+        binding: &watch::Sender<Option<EndpointId>>,
+    ) -> Result<FirstBinding, CodexQueueError> {
+        self.inner
+            .bind_first_and_publish(endpoint(thread)?, binding.clone())
             .await
             .map_err(Into::into)
     }

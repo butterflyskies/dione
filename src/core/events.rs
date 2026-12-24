@@ -31,6 +31,17 @@ impl ObservedText {
     }
 }
 
+/// What a message carries of the message it forwards.
+///
+/// The words belong to the original author, not to the sender. They stay apart
+/// from the sender's own text, so they never count as a mention, a bell query
+/// or the sender's evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardedContent {
+    pub text: String,
+    pub attachments: Vec<AttachmentSummary>,
+}
+
 /// Retrieval status for one bell evaluation, independent of whether any bell rang.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BellStatus {
@@ -112,8 +123,11 @@ pub(crate) struct MessageCreated {
     attachments: Vec<AttachmentSummary>,
     voice: bool,
     thread_parent: Option<ConversationRef>,
+    thread_starter: Option<MessageRef>,
     reply: ReplyObservation,
     bells: BellObservation,
+    forwarded: Option<ForwardedContent>,
+    sender_verified: bool,
 }
 impl MessageCreated {
     pub(crate) fn new(
@@ -130,8 +144,11 @@ impl MessageCreated {
             attachments: Vec::new(),
             voice: false,
             thread_parent: None,
+            thread_starter: None,
             reply: ReplyObservation::default(),
             bells: BellObservation::default(),
+            forwarded: None,
+            sender_verified: true,
         }
     }
     pub(crate) fn with_attachments(
@@ -152,9 +169,28 @@ impl MessageCreated {
         self.reply = reply;
         self
     }
+    pub(crate) fn with_thread_starter(mut self, starter: Option<MessageRef>) -> Self {
+        self.thread_starter = starter;
+        self
+    }
     pub(crate) fn with_bells(mut self, bells: BellObservation) -> Self {
         self.bells = bells;
         self
+    }
+    pub(crate) fn with_forwarded(mut self, forwarded: Option<ForwardedContent>) -> Self {
+        self.forwarded = forwarded;
+        self
+    }
+    pub(crate) fn with_sender_verified(mut self, verified: bool) -> Self {
+        self.sender_verified = verified;
+        self
+    }
+    /// False when the message came through a webhook whose creator is unknown.
+    pub(crate) fn sender_verified(&self) -> bool {
+        self.sender_verified
+    }
+    pub(crate) fn forwarded(&self) -> Option<&ForwardedContent> {
+        self.forwarded.as_ref()
     }
     pub(crate) fn source(&self) -> &MessageRef {
         &self.source
@@ -177,6 +213,10 @@ impl MessageCreated {
     pub(crate) fn thread_parent(&self) -> Option<&ConversationRef> {
         self.thread_parent.as_ref()
     }
+    /// The message in the parent channel that the thread was started from.
+    pub(crate) fn thread_starter(&self) -> Option<&MessageRef> {
+        self.thread_starter.as_ref()
+    }
     pub(crate) fn reply(&self) -> &ReplyObservation {
         &self.reply
     }
@@ -194,6 +234,7 @@ pub(crate) struct MessageEdited {
     occurred_at: Timestamp,
     thread_parent: Option<ConversationRef>,
     reply_target: Option<MessageRef>,
+    sender_verified: bool,
 }
 impl MessageEdited {
     pub(crate) fn new(
@@ -211,7 +252,16 @@ impl MessageEdited {
             occurred_at,
             thread_parent: None,
             reply_target: None,
+            sender_verified: true,
         }
+    }
+    pub(crate) fn with_sender_verified(mut self, verified: bool) -> Self {
+        self.sender_verified = verified;
+        self
+    }
+    /// As for [`MessageCreated::sender_verified`].
+    pub(crate) fn sender_verified(&self) -> bool {
+        self.sender_verified
     }
     pub(crate) fn with_context(
         mut self,

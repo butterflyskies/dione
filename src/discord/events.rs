@@ -1,4 +1,5 @@
 use super::observation::PreparedAdmission;
+pub use crate::core::events::ForwardedContent;
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
     discord::{
@@ -8,23 +9,25 @@ use crate::{
         },
         verified_action::{
             EventBinding, EventContext, LifecycleAdmissionFacts, VerifiedActionGate,
-            VerifiedAppAction, VerifiedGateVerdict, effective_user_id,
+            VerifiedAppAction, VerifiedGateVerdict,
         },
         verified_action_runtime::{resolve, update_binding},
     },
     gate::{
-        GateDecision, GuildPreflight, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
-        ReplyParentResolution, bot_author_dropped, channel_admits, channel_envelope,
-        classify_reply_parent_ignore_default, gate_channel,
+        GateDecision, GuildPreflight, InboundGate, MentionCheck, MentionDetector, MentionKind,
+        ReplyParentAction, ReplyParentResolution, bot_author_dropped, channel_admits,
+        channel_envelope, classify_forward, classify_reply_parent_ignore_default, gate_channel,
+        sender_ignored,
     },
     ingress_ledger::LifecycleSnapshot,
     mute_store::guild_muted,
     queue::AccessRequest,
+    state::{BlockedBot, remember_dm_channel},
     timestamp::Timestamp,
 };
 use serenity::{
     async_trait,
-    builder::{CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage},
+    builder::CreateMessage,
     gateway::{ActivityData, ShardMessenger},
     model::{event::MessageUpdateEvent, prelude::*},
     prelude::*,
@@ -79,6 +82,9 @@ pub struct MessageEvent {
     pub is_voice_message: bool,
     /// If the message was sent in a thread, the parent channel ID.
     pub thread_parent_id: Option<ChannelId>,
+    /// If the thread was started from a message, that message's ID. The message
+    /// is in the parent channel.
+    pub thread_starter_message_id: Option<MessageId>,
     /// If the message is a reply, the ID of the message being replied to.
     pub reply_to_message_id: Option<MessageId>,
     /// If the message is a reply, the author ID of the replied-to message.
@@ -91,6 +97,8 @@ pub struct MessageEvent {
     pub bells: Option<String>,
     /// Retrieval status for bell evaluation.
     pub bells_status: Option<crate::core::BellStatus>,
+    /// If the message is a forward, what it carries of the original.
+    pub forwarded: Option<ForwardedContent>,
 }
 
 /// Whether Discord ingress had explicit evidence that a message targeted this construct.
@@ -140,6 +148,8 @@ pub enum NotificationEvent {
         message_id: MessageId,
         user: String,
         user_id: UserId,
+        /// False when the message came through a webhook whose creator is unknown.
+        sender_verified: bool,
         new_content: String,
         timestamp: Timestamp,
         /// If the edit was in a thread, the parent channel ID.
@@ -161,9 +171,6 @@ pub enum NotificationEvent {
     Coordination(crate::coordination::CoordinationEvent),
 }
 
-/// The answer to a click on Allow under an edited permission request (#1147).
-const EDITED_REQUEST: &str = "Your Allow wasn't used. This request was edited after Dione posted it, so it may not show what the session asked for. Read it in the session's terminal and answer there. Deny still works here.";
-
 // ── Handler struct ────────────────────────────────────────────────────────────
 
 /// Serenity event handler — bridges Discord gateway events to the MCP layer.
@@ -178,7 +185,7 @@ pub struct Handler {
     pub presence: SharedPresence,
     /// Pronoun resolution service (PronounDB v2 adapter with cache).
     pub pronoun_service: Option<Arc<crate::pronouns::PronounService>>,
-    /// Construct nameplate service (construct-nameplates repo adapter with cache).
+    /// Construct nameplate service (adapter for the configured file, with cache).
     pub nameplate_service: Option<Arc<crate::nameplates::NameplateService>>,
     /// Ingress ledger — records messages admitted by the gateway for egress verification.
     pub ingress_ledger: Arc<crate::ingress_ledger::IngressLedger>,
@@ -306,6 +313,7 @@ impl EventHandler for Handler {
         let id = ready.user.id.get();
         self.bot_user_id.store(id, Ordering::Relaxed);
         crate::coordination::set_gateway_bot_id(id);
+        self.state.write().await.set_own_bot(ready.user.id);
         tracing::info!(
             user = %ready.user.name,
             id,
@@ -325,6 +333,18 @@ impl EventHandler for Handler {
         // Quick bot filter for non-webhook bots — no expensive lookups needed.
         let is_webhook = msg.webhook_id.is_some();
         if bot_author_dropped(&config, msg.author.bot, msg.author.id.get()) && !is_webhook {
+            self.report_blocked_bot(
+                &ctx.http,
+                &config,
+                BlockedBotMessage {
+                    bot_user_id: msg.author.id,
+                    guild_id: msg.guild_id,
+                    channel_id: msg.channel_id,
+                    observed_parent: prepared.parent,
+                    message_id: msg.id,
+                },
+            )
+            .await;
             return;
         }
 
@@ -367,17 +387,14 @@ impl EventHandler for Handler {
                     if reply_parent.drops() {
                         tracing::trace!(
                             sender_id,
-                            "DM dropped: reply parent unresolvable (identity-ignore fail-closed)"
+                            ?reply_parent,
+                            "DM dropped: identity ignore list"
                         );
                         return;
                     }
-                    let channel_id = msg.channel_id.get();
 
                     // Record the DM channel for the outbound gate.
-                    {
-                        let mut state = self.state.write().await;
-                        state.record_dm_channel(channel_id);
-                    }
+                    remember_dm_channel(&self.state, msg.channel_id, msg.author.id).await;
 
                     let user = self.sender_name(&msg.author, &display_name(&msg)).await;
                     let Some(admission) = admit_direct_message(&self.ingress_ledger, &msg, None)
@@ -391,6 +408,7 @@ impl EventHandler for Handler {
                         &self.ingress_ledger,
                         MessageTargeting::DirectMessage,
                         user,
+                        None,
                         reply_parent.redacts_preview(),
                     );
                     emit(&self.tx, event, "dm").await;
@@ -435,24 +453,39 @@ impl EventHandler for Handler {
             let channel_id = msg.channel_id.get();
 
             if is_webhook {
+                let thread_parent_id =
+                    thread_parent(prepared.parent, &ctx.http, &self.state, channel_id).await;
+                if !channel_configured(&config, channel_id, thread_parent_id) {
+                    return;
+                }
                 let delivery_msg = msg.clone();
                 let resolution = async {
-                    resolve(
+                    let binding = EventBinding::from_message(&msg)?;
+                    let action = resolve(
                         &ctx.http,
                         &self.state,
                         &config.trusted_webhook_creators,
                         &self.pk_resolver,
-                        EventBinding::from_message(&msg)?,
+                        binding,
                     )
-                    .await
+                    .await;
+                    Some(action)
                 };
+                // Before admission, so that a deletion meanwhile stops the message.
+                let thread_starter_message_id = thread_starter(
+                    &ctx.http,
+                    &self.state,
+                    msg.channel_id,
+                    thread_parent_id.map(ChannelId::new),
+                )
+                .await;
                 let Some(plan) = admit_verified_create_after_wait(
                     prepared.admission,
                     &delivery_msg,
                     bot_user_id,
                     &self.ingress_ledger,
                     resolution,
-                    thread_parent(prepared.parent, &ctx.http, &self.state, channel_id),
+                    std::future::ready(thread_parent_id),
                     || crate::config::load_config(&self.state_dir),
                     |guild_id, _gate_channel_id| guild_muted(guild_id),
                 )
@@ -471,10 +504,21 @@ impl EventHandler for Handler {
                     &delivery_msg,
                 )
                 .await;
-                if reply_parent.drops() {
+                let gate_scope = gate_channel(
+                    &plan.config,
+                    channel_id,
+                    plan.admission.thread_parent_id().map(ChannelId::get),
+                );
+                if drops_for_parent(
+                    reply_parent,
+                    crate::drop_ledger::global(),
+                    ChannelId::new(gate_scope),
+                    delivery_msg.id,
+                ) {
                     tracing::trace!(
                         channel_id,
-                        "verified guild message dropped: reply parent unresolvable (identity-ignore fail-closed)"
+                        ?reply_parent,
+                        "verified guild message dropped: identity ignore list"
                     );
                     return;
                 }
@@ -488,6 +532,7 @@ impl EventHandler for Handler {
                     &self.ingress_ledger,
                     plan.targeting,
                     user,
+                    thread_starter_message_id,
                     reply_parent.redacts_preview(),
                 );
                 emit(&self.tx, event, "verified guild").await;
@@ -500,11 +545,7 @@ impl EventHandler for Handler {
             let config = crate::config::load_config(&self.state_dir);
             let gate_channel_id = gate_channel(&config, channel_id, thread_parent_id);
             let mention_kind = create_mention(bot_user_id, &msg, &config);
-            let reply_parent_id = msg
-                .message_reference
-                .as_ref()
-                .and_then(|r| r.message_id)
-                .or_else(|| msg.referenced_message.as_deref().map(|m| m.id));
+            let reply_parent_id = inherited_parent_id(&msg);
             let muted = msg.guild_id.is_some_and(|guild| guild_muted(guild.get()));
 
             // The single admission authority: delivery is possible only
@@ -538,14 +579,28 @@ impl EventHandler for Handler {
                         &msg,
                     )
                     .await;
-                    if reply_parent.drops() {
+                    if drops_for_parent(
+                        reply_parent,
+                        crate::drop_ledger::global(),
+                        ChannelId::new(gate_channel_id),
+                        msg.id,
+                    ) {
                         tracing::trace!(
                             channel_id,
-                            "guild message dropped: reply parent unresolvable (identity-ignore fail-closed)"
+                            ?reply_parent,
+                            "guild message dropped: identity ignore list"
                         );
                         return;
                     }
                     let user = self.sender_name(&msg.author, &display_name(&msg)).await;
+                    // Before admission, so that a deletion meanwhile stops the message.
+                    let thread_starter_message_id = thread_starter(
+                        &ctx.http,
+                        &self.state,
+                        msg.channel_id,
+                        thread_parent_id.map(ChannelId::new),
+                    )
+                    .await;
                     let Some(admission) = admit_direct_message(
                         &self.ingress_ledger,
                         &msg,
@@ -560,6 +615,7 @@ impl EventHandler for Handler {
                         &self.ingress_ledger,
                         targeting,
                         user,
+                        thread_starter_message_id,
                         reply_parent.redacts_preview(),
                     );
                     emit(&self.tx, event, "guild").await;
@@ -595,39 +651,25 @@ impl EventHandler for Handler {
         let channel_id = reaction.channel_id;
         let bot_id = self.bot_user_id.load(Ordering::Relaxed);
 
-        // Guild mute check — suppress reaction delivery for muted guilds.
-        if let Some(gid) = reaction.guild_id
-            && guild_muted(gid.get())
-        {
-            tracing::debug!(guild_id = gid.get(), "reaction dropped: guild muted");
-            return;
-        }
-
         // Discard reactions with no user attribution or from the bot itself
         // before the potentially-expensive message authorship lookup.
         let Some(user_id) = gateway_reactor(reaction.user_id, bot_id) else {
             return;
         };
 
-        // #400: an identity-ignored user's reaction must drop, exactly as their
-        // messages do. Reactions were the one inbound ingress the ignore never
-        // closed — the guild-mute check above suppressed muted-guild reactions,
-        // but nothing consulted the reactor's identity. Checked here, before the
-        // authorship lookup, so an ignored reactor costs no network fetch.
-        //
-        // The DECISION (check_reaction) is unit-tested in gate.rs; this call
-        // site — the wiring — is NOT integration-testable (reaction_add needs a
-        // live serenity Context), same residual class as #334. Do not delete or
-        // reorder this block without an integration harness for reaction_add:
-        // no unit test will catch its removal.
+        // The access rules come before the authorship lookup, so a refused
+        // reaction never fetches the message.
+        let thread_parent_id = match reaction.guild_id {
+            Some(_) => resolve_thread_parent(&ctx.http, &self.state, channel_id.get()).await,
+            None => None,
+        };
         let config = crate::config::load_config(&self.state_dir);
-        if matches!(
-            crate::gate::InboundGate::check_reaction(&config, user_id.get()),
-            crate::gate::GateDecision::Drop
-        ) {
+        if reaction_decision(&config, &reaction, user_id, thread_parent_id) != GateDecision::Deliver
+        {
             tracing::debug!(
+                channel_id = channel_id.get(),
                 user_id = user_id.get(),
-                "reaction dropped: reactor on identity ignore list (#400)"
+                "reaction dropped by gate"
             );
             return;
         }
@@ -767,6 +809,18 @@ impl EventHandler for Handler {
 
         // Quick bot filter for non-webhook bots.
         if bot_author_dropped(&config, author.bot, author.id.get()) && !is_webhook {
+            self.report_blocked_bot(
+                &ctx.http,
+                &config,
+                BlockedBotMessage {
+                    bot_user_id: author.id,
+                    guild_id: event.guild_id,
+                    channel_id: event.channel_id,
+                    observed_parent: prepared.parent,
+                    message_id: event.id,
+                },
+            )
+            .await;
             return;
         }
 
@@ -853,13 +907,30 @@ impl EventHandler for Handler {
             let Some(webhook_id) = webhook_id.filter(|id| *id != 0).map(WebhookId::new) else {
                 return;
             };
-            let resolution = resolve(
-                &ctx.http,
-                &self.state,
-                &config.trusted_webhook_creators,
-                &self.pk_resolver,
-                binding,
-            );
+            // A slash command's answer: see `EventBinding::from_message`.
+            let application_id = event
+                .application_id
+                .flatten()
+                .or_else(|| new.as_ref().and_then(|message| message.application_id));
+            if application_id.is_some_and(|application| application.get() == webhook_id.get()) {
+                return;
+            }
+            let thread_parent_id =
+                thread_parent(prepared.parent, &ctx.http, &self.state, channel_id).await;
+            if !channel_configured(&config, channel_id, thread_parent_id) {
+                return;
+            }
+            let resolution = async {
+                let action = resolve(
+                    &ctx.http,
+                    &self.state,
+                    &config.trusted_webhook_creators,
+                    &self.pk_resolver,
+                    binding,
+                )
+                .await;
+                Some(action)
+            };
             let Some(plan) = admit_verified_edit_after_wait(
                 prepared.admission,
                 &event,
@@ -872,7 +943,7 @@ impl EventHandler for Handler {
                 self.bot_user_id.load(Ordering::Relaxed),
                 &self.ingress_ledger,
                 resolution,
-                thread_parent(prepared.parent, &ctx.http, &self.state, channel_id),
+                std::future::ready(thread_parent_id),
                 || crate::config::load_config(&self.state_dir),
                 |guild_id, _gate_channel_id| guild_muted(guild_id),
             )
@@ -950,6 +1021,7 @@ impl EventHandler for Handler {
             message_id: admission.message_id(),
             user: sender_name,
             user_id: admission.effective_user_id(),
+            sender_verified: admission.author_kind() != SourceAuthorKind::Unknown,
             new_content,
             timestamp,
             thread_parent_id: admission.thread_parent_id(),
@@ -984,117 +1056,13 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        if let Interaction::Component(component) = interaction {
-            let config = crate::config::load_config(&self.state_dir);
-            self.answer_permission(&ctx.http, &config, &component).await;
-        }
-    }
-}
-
-impl Handler {
-    /// Answers the permission request behind a clicked button. Ignores a
-    /// component that isn't a permission button.
-    async fn answer_permission(
-        &self,
-        http: &serenity::http::Http,
-        config: &crate::config::LoadedConfig,
-        component: &serenity::model::application::ComponentInteraction,
-    ) {
-        let custom_id = &component.data.custom_id;
-
-        // Parse permission response pattern: "perm:allow:{request_id}" or "perm:deny:{request_id}"
-        let (granted, request_id) = if let Some(rid) = custom_id.strip_prefix("perm:allow:") {
-            (true, rid.to_string())
-        } else if let Some(rid) = custom_id.strip_prefix("perm:deny:") {
-            (false, rid.to_string())
-        } else {
+        let Interaction::Component(component) = interaction else {
             return;
         };
 
-        let sender_id = component.user.id.get();
-        let is_admin = config.is_admin(sender_id);
-
-        if !is_admin {
-            // Respond with ephemeral "not authorized".
-            let resp = CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new()
-                    .content("Not authorized.")
-                    .ephemeral(true),
-            );
-            if let Err(e) = component.create_response(http, resp).await {
-                tracing::warn!(error = %e, "failed to send ephemeral not-authorized response");
-            }
-            return;
-        }
-
-        // Dione doesn't edit a request before it is answered, but its edit tool
-        // can, also from another session with the same bot. The text may then
-        // hide what would be allowed (#1147). Discord keeps this mark when the
-        // text is put back.
-        if granted && component.message.edited_timestamp.is_some() {
-            tracing::warn!(
-                request_id,
-                user_id = sender_id,
-                "permission not allowed: the request was edited after it was posted"
-            );
-            let resp = CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new()
-                    .content(EDITED_REQUEST)
-                    .ephemeral(true),
-            );
-            if let Err(e) = component.create_response(http, resp).await {
-                tracing::warn!(error = %e, "failed to say that an edited permission request can't be allowed");
-            }
-            return;
-        }
-
-        // Acknowledge the interaction first — Discord requires a response within 3 seconds.
-        // Only send the PermissionResponse event if the acknowledgment succeeds.
-        let label = if granted { "Allowed" } else { "Denied" };
-        let updated_content = format!(
-            "Permission request `{request_id}` — **{label}** by <@{}>",
-            component.user.id.get()
-        );
-        let resp = CreateInteractionResponse::UpdateMessage(
-            CreateInteractionResponseMessage::new()
-                .content(updated_content)
-                .components(vec![]),
-        );
-        if let Err(e) = component.create_response(http, resp).await {
-            tracing::warn!(error = %e, "failed to update permission button message; not forwarding event");
-            return;
-        }
-
-        // Remove all pending entries for this request_id (multi-admin: each admin
-        // gets a separate DM, so there may be sibling messages to clean up).
-        // Removal also re-marks the message IDs as bot-sent, so the gateway
-        // message_delete events triggered by the cleanup below are suppressed
-        // rather than delivered to the MCP client.
-        let siblings = {
-            let mut state = self.state.write().await;
-            state.remove_permissions_by_request_id(&request_id)
-        };
-
-        // Delete all permission DMs — siblings from other admins and the
-        // clicked message itself. The interaction response already acknowledged
-        // the click, so the message can be cleaned up.
-        for (channel_id, msg_id) in &siblings {
-            if let Err(e) = http.delete_message(*channel_id, *msg_id, None).await {
-                tracing::warn!(msg_id = msg_id.get(), error = %e, "failed to delete permission DM");
-            }
-        }
-
-        // Only send the event if we actually owned this request (guard against
-        // duplicate clicks after prune already cleared the entries).
-        if siblings.is_empty() {
-            return;
-        }
-
-        let event = NotificationEvent::PermissionResponse {
-            request_id: request_id.clone(),
-            granted,
-        };
-        emit(&self.tx, event, "permission response").await;
+        let config = crate::config::load_config(&self.state_dir);
+        super::permission_click::answer(&ctx.http, &config, &self.state, &self.tx, &component)
+            .await;
     }
 }
 
@@ -1123,13 +1091,13 @@ fn guild_message_preflight(
     message_id: MessageId,
     reply_parent_id: Option<MessageId>,
     guild_muted: bool,
-    mentioned: bool,
+    mention: MentionCheck,
 ) -> GuildPreflight {
     if ledger.reply_inherits_drop(gate_scope, reply_parent_id) {
         ledger.record(gate_scope, message_id);
         return GuildPreflight::InheritedDrop;
     }
-    match channel_envelope(config, gate_scope.get(), guild_muted, mentioned) {
+    match channel_envelope(config, gate_scope.get(), guild_muted, mention) {
         Ok(_) => GuildPreflight::Proceed,
         Err(reason @ (GuildPreflight::NotOptedIn | GuildPreflight::MentionRequired)) => reason,
         Err(reason) => {
@@ -1150,7 +1118,7 @@ const IGNORE_PARENT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// (#369 v2), 3-tier ladder, first hit wins:
 ///   tier1: gateway-inlined `referenced_message.author.id` (any age)
 ///   tier2: ingress-ledger active snapshot for the parent (≤7d, survives a
-///          Discord-side deletion) → its `effective_user_id`
+///          Discord-side deletion) → its sender, and a generic webhook's creator
 ///   tier3: one **bounded** live `get_message` on the reference's OWN channel,
 ///          wrapped in a timeout
 ///
@@ -1163,15 +1131,17 @@ const IGNORE_PARENT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// construct's own bot is rarely on `access.allow_from`, so it is excepted by
 /// `bot_user_id` and its messages stay quoted.
 ///
+/// A webhook or PluralKit parent that Dione has no record of admitting is
+/// [`ReplyParentResolution::Unresolvable`] with or without an ignore list. It
+/// may have been refused, and such a refusal is not recorded (#1133).
+///
 /// The ignore DECISION is always read from the live config snapshot
 /// (`is_ignored`), so an un-ignore takes effect on the very next message. The
 /// ledger is consulted ONLY to learn WHO authored the parent — an immutable
 /// fact — never as the ignore authority.
 ///
-/// NOTE(#369/#400): this path is the *message*-ingress ignore. Reaction ignore
-/// is separate and has landed — see [`crate::gate::InboundGate::check_reaction`],
-/// consulted in `reaction_add` (#400). "Everywhere" below refers to every
-/// *message* ingress path; reactions are gated in their own handler, not here.
+/// NOTE(#369/#400): this path is the *message*-ingress ignore. Reactions are
+/// gated in their own handler by [`crate::gate::InboundGate::check_reaction`].
 async fn resolve_reply_parent_ignore(
     config: &crate::config::LoadedConfig,
     bot_user_id: u64,
@@ -1188,12 +1158,42 @@ async fn resolve_reply_parent_ignore(
     }) {
         return classify_reply_parent_ignore_default(ReplyParentResolution::ParentBlockedBot);
     }
-    // Short-circuit: the feature is unused → no ledger lookup, no live fetch.
+    // Short-circuit: with no ignore list, nobody has to be named → no live fetch.
     if config.ignored_ids.is_empty() {
-        return classify_reply_parent_ignore_default(ReplyParentResolution::Clear);
+        let resolution = if quotes_unadmitted_webhook(ingress_ledger, msg) {
+            ReplyParentResolution::Unresolvable
+        } else {
+            ReplyParentResolution::Clear
+        };
+        return classify_reply_parent_ignore_default(resolution);
+    }
+    if is_forward(msg) {
+        let action =
+            judge_forward(config, ingress_ledger, http, msg.message_reference.as_ref()).await;
+        if let Some(reason) = action.forward_drop_reason() {
+            // The reason only: naming the message or its author would point at
+            // the ignored person.
+            tracing::info!(reason, "forward dropped by the ignore list");
+        }
+        return action;
     }
     let resolution = resolve_reply_parent_resolution(config, ingress_ledger, http, msg).await;
     classify_reply_parent_ignore_default(resolution)
+}
+
+/// Whether a reply embeds a webhook's message that the ledger has no record of
+/// admitting. A bot's slash command answer is judged as the bot's own message.
+fn quotes_unadmitted_webhook(
+    ingress_ledger: &crate::ingress_ledger::IngressLedger,
+    msg: &Message,
+) -> bool {
+    msg.referenced_message.as_deref().is_some_and(|parent| {
+        parent.webhook_id.is_some()
+            && parent.interaction_metadata.is_none()
+            && ingress_ledger
+                .active_snapshot(parent.id, parent.channel_id, EventContext::of(msg.guild_id))
+                .is_none()
+    })
 }
 
 /// The impure half of [`resolve_reply_parent_ignore`]: run the 3-tier ladder
@@ -1213,9 +1213,11 @@ async fn resolve_reply_parent_resolution(
         }
     };
 
-    // Establish that this is a genuine reply. A forward/crosspost is decided
-    // explicitly as Unresolvable: we do not trust its reference to name an
-    // author, and it carries no quoted preview to leak.
+    let recorded = |snapshot: LifecycleSnapshot| recorded_author(config, &snapshot);
+
+    // Establish that this is a genuine reply. Any other kind of reference is
+    // decided explicitly as Unresolvable: we do not trust it to name an author.
+    // Forwards are judged before this, by `judge_forward`.
     match msg.message_reference.as_ref() {
         Some(reference) if !is_reply_reference(reference) => {
             return ReplyParentResolution::Unresolvable;
@@ -1238,8 +1240,7 @@ async fn resolve_reply_parent_resolution(
         if parent.webhook_id.is_some() {
             return ingress_ledger
                 .active_snapshot(parent.id, parent.channel_id, EventContext::of(msg.guild_id))
-                .and_then(|snapshot| snapshot.attributable_user_id())
-                .map_or(ReplyParentResolution::Unresolvable, |id| ignored(id.get()));
+                .map_or(ReplyParentResolution::Unresolvable, recorded);
         }
         return ignored(parent.author.id.get());
     }
@@ -1260,9 +1261,7 @@ async fn resolve_reply_parent_resolution(
     // retained ≤7d, surviving a Discord-side deletion of the parent. Like tier 1,
     // an Unavailable parent has no attributable sender (#1010).
     if let Some(snapshot) = ingress_ledger.active_snapshot(parent_id, parent_channel, context) {
-        return snapshot
-            .attributable_user_id()
-            .map_or(ReplyParentResolution::Unresolvable, |id| ignored(id.get()));
+        return recorded(snapshot);
     }
 
     // tier3: one bounded, best-effort live fetch (no retries), with a timeout.
@@ -1279,6 +1278,118 @@ async fn resolve_reply_parent_resolution(
         // Fetch error, or the timeout elapsed → parent author unknown.
         Ok(Err(_)) | Err(_) => ReplyParentResolution::Unresolvable,
     }
+}
+
+/// How the ignore list judges the author the ledger recorded for a message.
+fn recorded_author(
+    config: &crate::config::LoadedConfig,
+    snapshot: &LifecycleSnapshot,
+) -> ReplyParentResolution {
+    match snapshot.attributable_user_id() {
+        None => ReplyParentResolution::Unresolvable,
+        Some(_) if sender_ignored(config, snapshot.actor_id(), snapshot.provenance()) => {
+            ReplyParentResolution::ParentIgnored
+        }
+        Some(_) => ReplyParentResolution::Clear,
+    }
+}
+
+/// Finds who wrote a forwarded message and judges them by the ignore list (#373).
+///
+/// Discord leaves the author out of a forward's snapshot, but the reference
+/// always names the original message. An ignored author in the ledger settles
+/// it. Otherwise the original is fetched once, because only the fetch shows
+/// whether it is itself a forward: its sender then didn't write the words, so
+/// the author is unknown.
+async fn resolve_forward_author(
+    config: &crate::config::LoadedConfig,
+    ingress_ledger: &crate::ingress_ledger::IngressLedger,
+    http: &serenity::http::Http,
+    reference: &MessageReference,
+) -> ReplyParentResolution {
+    let Some(original_id) = reference.message_id else {
+        return ReplyParentResolution::Unresolvable;
+    };
+    let recorded = ingress_ledger
+        .active_snapshot(
+            original_id,
+            reference.channel_id,
+            EventContext::of(reference.guild_id),
+        )
+        .map(|snapshot| recorded_author(config, &snapshot));
+    if recorded == Some(ReplyParentResolution::ParentIgnored) {
+        return ReplyParentResolution::ParentIgnored;
+    }
+    match tokio::time::timeout(
+        IGNORE_PARENT_FETCH_TIMEOUT,
+        http.get_message(reference.channel_id, original_id),
+    )
+    .await
+    {
+        Ok(Ok(original)) if is_forward(&original) => ReplyParentResolution::Unresolvable,
+        // The transport author isn't the person behind a webhook message. A
+        // bot's slash command answer carries a webhook ID too, but the bot
+        // wrote it, and it is judged as the bot's own message below.
+        Ok(Ok(original))
+            if original.webhook_id.is_some() && original.interaction_metadata.is_none() =>
+        {
+            recorded.unwrap_or(ReplyParentResolution::Unresolvable)
+        }
+        Ok(Ok(original)) if config.is_ignored(original.author.id.get()) => {
+            ReplyParentResolution::ParentIgnored
+        }
+        Ok(Ok(_)) => ReplyParentResolution::Clear,
+        Ok(Err(_)) | Err(_) => ReplyParentResolution::Unresolvable,
+    }
+}
+
+/// What the ignore list decides about a forward. An empty list admits it with
+/// no lookup.
+pub(crate) async fn judge_forward(
+    config: &crate::config::LoadedConfig,
+    ingress_ledger: &crate::ingress_ledger::IngressLedger,
+    http: &serenity::http::Http,
+    reference: Option<&MessageReference>,
+) -> ReplyParentAction {
+    if config.ignored_ids.is_empty() {
+        return ReplyParentAction::Admit;
+    }
+    let author = match reference {
+        Some(reference) => resolve_forward_author(config, ingress_ledger, http, reference).await,
+        None => ReplyParentResolution::Unresolvable,
+    };
+    classify_forward(author)
+}
+
+/// The copy of the original that a forward carries. Discord sends at most one.
+pub(crate) fn forwarded_snapshot(msg: &Message) -> Option<&MessageSnapshot> {
+    msg.message_snapshots.first()
+}
+
+/// What a message carries of the message it forwards, or `None` for any other message.
+pub(crate) fn forwarded_content(msg: &Message) -> Option<ForwardedContent> {
+    forwarded_snapshot(msg).map(|snapshot| ForwardedContent {
+        text: snapshot.content.clone(),
+        attachments: snapshot
+            .attachments
+            .iter()
+            .map(attachment_summary)
+            .collect(),
+    })
+}
+
+/// Whether an admitted guild message is dropped for its parent. A dropped
+/// forward is recorded, so replies to it are dropped too (#373).
+fn drops_for_parent(
+    action: ReplyParentAction,
+    ledger: &crate::drop_ledger::DropLedger,
+    gate_scope: ChannelId,
+    message_id: MessageId,
+) -> bool {
+    if action.forward_drop_reason().is_some() {
+        ledger.record(gate_scope, message_id);
+    }
+    action.drops()
 }
 
 /// One admission decision for a direct (non-webhook) guild message. The
@@ -1345,7 +1456,7 @@ fn admit_direct_guild_message(
         message_id,
         reply_parent_id,
         guild_muted,
-        mention_kind.is_some(),
+        MentionCheck::new(mention_kind.is_some(), author_id, None),
     ) {
         GuildPreflight::Proceed => false,
         GuildPreflight::MentionRequired => true,
@@ -1395,9 +1506,9 @@ struct VerifiedEditPlan {
 /// The verified admission decision shared by creates and edits: take the
 /// verdict observation prepared under this config generation, or gate this
 /// handler's own resolution against the live channel policy. Then drop an
-/// ignored principal (#369): the blocklist applies to the represented user
-/// behind a proxy, never the webhook transport id, and runs before the ledger
-/// records anything.
+/// ignored sender (#369): the blocklist applies to the represented user behind
+/// a proxy, or to a generic webhook and its creator (#484), and runs before the
+/// ledger records anything.
 fn verified_admission(
     prepared: PreparedAdmission,
     action: Option<VerifiedAppAction>,
@@ -1410,18 +1521,25 @@ fn verified_admission(
         None => {
             let policy = config.channel_policy(gate_channel_id)?;
             match VerifiedActionGate::evaluate(action?, |provenance| {
-                channel_admits(policy, observed_author.get(), Some(provenance))
+                let admitted = channel_admits(policy, observed_author.get(), Some(provenance));
+                if !admitted {
+                    tracing::debug!(
+                        gate_channel_id,
+                        sender_known = provenance.sender_known(),
+                        "verified guild message dropped: the channel's identity filter"
+                    );
+                }
+                admitted
             }) {
                 VerifiedGateVerdict::Allow(facts) => facts,
                 VerifiedGateVerdict::Deny => return None,
             }
         }
     };
-    let principal_id = effective_user_id(Some(facts.provenance()), observed_author).get();
-    if config.is_ignored(principal_id) {
+    if sender_ignored(config, observed_author, Some(facts.provenance())) {
         tracing::trace!(
-            principal_id,
-            "verified guild message dropped: principal on identity ignore list"
+            provenance = ?facts.provenance(),
+            "verified guild message dropped: sender is on the ignore list, or couldn't be checked against it"
         );
         return None;
     }
@@ -1462,10 +1580,16 @@ where
     let muted = msg
         .guild_id
         .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
-    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
+    // First, because only this says whose message it is.
+    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, msg.author.id)?;
+    let mention = MentionCheck::new(
+        mention_kind.is_some(),
+        msg.author.id.get(),
+        Some(lifecycle.provenance()),
+    );
+    if channel_envelope(&config, gate_channel_id, muted, mention).is_err() {
         return None;
     }
-    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, msg.author.id)?;
     let webhook_id = msg.webhook_id?;
     let admission = ledger
         .admit_verified_create(
@@ -1526,10 +1650,16 @@ where
     let muted = event
         .guild_id
         .is_some_and(|guild_id| observe_current_mute(guild_id.get(), gate_channel_id));
-    if channel_envelope(&config, gate_channel_id, muted, mention_kind.is_some()).is_err() {
+    // First, because only this says whose message it is.
+    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, author.id)?;
+    let mention = MentionCheck::new(
+        mention_kind.is_some(),
+        author.id.get(),
+        Some(lifecycle.provenance()),
+    );
+    if channel_envelope(&config, gate_channel_id, muted, mention).is_err() {
         return None;
     }
-    let lifecycle = verified_admission(prepared, action, &config, gate_channel_id, author.id)?;
     let admission = ledger
         .transition_verified_edit(
             lifecycle,
@@ -1610,13 +1740,18 @@ pub(crate) fn passive_edit_policy_allows(
 ) -> bool {
     // #369 (P1 fix): identity-ignore is a stateless blocklist that also governs
     // EDITS. An ignored author editing a previously-admitted message was a
-    // bypass — resolve the effective author (represented principal for proxied
-    // lineage, else the observed actor) and drop before any policy check.
-    if config.is_ignored(lineage.effective_user_id().get()) {
+    // bypass — judge the sender recorded at admission, a generic webhook's
+    // creator included, and drop before any policy check.
+    if sender_ignored(config, lineage.actor_id(), lineage.provenance()) {
         return false;
     }
     let muted = guild_id.is_some_and(guild_muted);
-    channel_envelope(config, gate_channel_id, muted, mention_kind.is_some())
+    let mention = MentionCheck::new(
+        mention_kind.is_some(),
+        lineage.actor_id().get(),
+        lineage.provenance(),
+    );
+    channel_envelope(config, gate_channel_id, muted, mention)
         .is_ok_and(|policy| channel_admits(policy, lineage.actor_id().get(), lineage.provenance()))
 }
 
@@ -1665,11 +1800,36 @@ fn is_reply_reference(reference: &MessageReference) -> bool {
     matches!(reference.kind, MessageReferenceKind::Default)
 }
 
+fn is_forward_reference(reference: &MessageReference) -> bool {
+    matches!(reference.kind, MessageReferenceKind::Forward)
+}
+
+pub(super) fn is_forward(msg: &Message) -> bool {
+    forwarded_snapshot(msg).is_some()
+        || msg
+            .message_reference
+            .as_ref()
+            .is_some_and(is_forward_reference)
+}
+
+/// The message whose drop this one inherits. A forward answers nothing, so it
+/// inherits none (#337).
+pub(super) fn inherited_parent_id(msg: &Message) -> Option<MessageId> {
+    if is_forward(msg) {
+        return None;
+    }
+    msg.message_reference
+        .as_ref()
+        .and_then(|reference| reference.message_id)
+        .or_else(|| msg.referenced_message.as_deref().map(|parent| parent.id))
+}
+
 /// Extracts the replied-to message ID from a Discord message reference.
 ///
 /// A reference can exist without a message ID (for example a channel-only
 /// forward or crosspost), so the inner `message_id` is itself optional.
-fn reply_to_id(reference: &MessageReference) -> Option<MessageId> {
+/// Live delivery and attention recovery both use it (#1006).
+pub(crate) fn reply_to_id(reference: &MessageReference) -> Option<MessageId> {
     is_reply_reference(reference)
         .then_some(reference.message_id)
         .flatten()
@@ -1697,7 +1857,9 @@ fn reply_context(
         return (None, None, None);
     };
     let preview = reply_preview(&parent.content);
-    let reply_to_user_id = if parent.webhook_id.is_some() {
+    // A bot's slash command answer carries a webhook ID too, but the bot wrote it.
+    let from_webhook = parent.webhook_id.is_some() && parent.interaction_metadata.is_none();
+    let reply_to_user_id = if from_webhook {
         // Same resolution as tier1 of `resolve_reply_parent_resolution`: key on the
         // REPLY's guild (the nested parent carries no `guild_id`), and never
         // attribute an Unavailable parent to its transport id.
@@ -1716,10 +1878,23 @@ fn reply_context(
 /// For webhook messages (e.g. PluralKit), `author.name` is already the
 /// alter's display name, so the fallback is correct.
 fn display_name(msg: &Message) -> String {
-    match msg.member.as_ref().and_then(|m| m.nick.as_ref()) {
-        Some(nick) => strip_invisible(nick),
-        None => display_name_from_user(&msg.author),
-    }
+    author_display_name(
+        msg.member
+            .as_ref()
+            .and_then(|member| member.nick.as_deref()),
+        &msg.author,
+    )
+}
+
+fn author_display_name(nick: Option<&str>, author: &User) -> String {
+    nick.map_or_else(|| display_name_from_user(author), strip_invisible)
+}
+
+/// The sender's name as live delivery gives it, before nameplates and pronouns,
+/// for a message fetched again (#1032). Such a message doesn't carry the
+/// server nickname, so the caller looks it up.
+pub(crate) fn fetched_sender_name(nick: Option<&str>, author: &User) -> String {
+    resolve_user_identity(Some(&author_display_name(nick, author)), Some(&author.name))
 }
 
 /// Display name from a bare `User` (no guild member context).
@@ -1790,6 +1965,10 @@ fn reply_preview(content: &str) -> Option<String> {
 /// Builds a create notification from the ledger's admission snapshot: the
 /// coordinates, effective user, author class and thread parent all come from
 /// what the ledger admitted.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each caller resolves these facts at its own point in admission"
+)]
 fn build_message_event(
     admission: &LifecycleSnapshot,
     msg: &Message,
@@ -1797,6 +1976,7 @@ fn build_message_event(
     ingress_ledger: &crate::ingress_ledger::IngressLedger,
     targeting: MessageTargeting,
     user: String,
+    thread_starter_message_id: Option<MessageId>,
     redact_reply_preview: bool,
 ) -> NotificationEvent {
     let attachments = msg.attachments.iter().map(attachment_summary).collect();
@@ -1827,13 +2007,108 @@ fn build_message_event(
         attachments,
         is_voice_message,
         thread_parent_id: admission.thread_parent_id(),
+        thread_starter_message_id,
         reply_to_message_id,
         reply_to_user_id,
         reply_to_user,
         reply_to_content_preview,
         bells: None,
         bells_status: None,
+        forwarded: forwarded_content(msg),
     })
+}
+
+/// Whether Dione is configured for the channel, or for the thread's parent.
+/// Checked before a webhook's sender is looked up: elsewhere the message is
+/// dropped whoever sent it, and the log must not name the channel.
+fn channel_configured(
+    config: &crate::config::LoadedConfig,
+    channel_id: u64,
+    thread_parent_id: Option<u64>,
+) -> bool {
+    config
+        .channel_policy(gate_channel(config, channel_id, thread_parent_id))
+        .is_some()
+}
+
+/// A guild message, or its edit, from a bot that isn't on `access.allow_from`.
+struct BlockedBotMessage {
+    bot_user_id: UserId,
+    guild_id: Option<GuildId>,
+    channel_id: ChannelId,
+    observed_parent: Option<Option<u64>>,
+    message_id: MessageId,
+}
+
+impl Handler {
+    /// Says in the log that a bot's message was dropped and which setting lets
+    /// it in (#638): a warning the first time for each bot and channel entry,
+    /// then debug. IDs only, never the text.
+    ///
+    /// Silent where `allow_from` isn't what keeps the message out: for the
+    /// construct's own messages, an ignored bot, a muted guild, a DM and a
+    /// channel Dione isn't configured for.
+    async fn report_blocked_bot(
+        &self,
+        http: &serenity::http::Http,
+        config: &crate::config::LoadedConfig,
+        message: BlockedBotMessage,
+    ) {
+        let bot_user_id = message.bot_user_id;
+        // Zero until the gateway is ready. This could be our own message then.
+        let own_id = self.bot_user_id.load(Ordering::Relaxed);
+        if own_id == 0
+            || own_id == bot_user_id.get()
+            || config.is_ignored(bot_user_id.get())
+            || message
+                .guild_id
+                .is_none_or(|guild| guild_muted(guild.get()))
+        {
+            return;
+        }
+        let channel_id = message.channel_id;
+        // Only an unconfigured channel can need its parent's entry.
+        let parent = if config.channel_policy(channel_id.get()).is_some() {
+            None
+        } else {
+            thread_parent(message.observed_parent, http, &self.state, channel_id.get()).await
+        };
+        let config_channel_id = gate_channel(config, channel_id.get(), parent);
+        let Some(policy) = config.channel_policy(config_channel_id) else {
+            return;
+        };
+        let blocked = BlockedBot {
+            bot_user_id,
+            config_channel_id: ChannelId::new(config_channel_id),
+            channel_blocks_too: !channel_admits(policy, bot_user_id.get(), None),
+        };
+        let first = self.state.write().await.first_blocked_bot(blocked);
+        let BlockedBot {
+            config_channel_id,
+            channel_blocks_too,
+            ..
+        } = blocked;
+        let message_id = message.message_id;
+        let mention_required =
+            policy.require_mention && !policy.mention_exempt.contains(&bot_user_id.get());
+        if !first {
+            tracing::debug!(
+                %bot_user_id, %channel_id, %message_id, %config_channel_id,
+                "dropped a bot's message: the bot isn't on access.allow_from"
+            );
+        } else if channel_blocks_too {
+            tracing::warn!(
+                %bot_user_id, %channel_id, %message_id, %config_channel_id, mention_required,
+                "dropped a bot's message: to let the bot in, add its ID to access.allow_from \
+                 and to allow_from in the [[channels]] entry of config_channel_id"
+            );
+        } else {
+            tracing::warn!(
+                %bot_user_id, %channel_id, %message_id, %config_channel_id, mention_required,
+                "dropped a bot's message: to let the bot in, add its ID to access.allow_from"
+            );
+        }
+    }
 }
 
 /// The thread parent observation already resolved, else the cached lookup.
@@ -1853,17 +2128,30 @@ async fn thread_parent(
 ///
 /// First checks the in-memory cache (including negative entries for channels
 /// confirmed not to be threads), then falls back to an API call. Caches
-/// the result either way. Returns `None` if the channel is not a thread.
+/// the result either way. Returns `None` if the channel is not a thread, or
+/// if the lookup failed.
 pub(super) async fn resolve_thread_parent(
     http: &serenity::http::Http,
     state: &crate::state::State,
     channel_id: u64,
 ) -> Option<u64> {
+    lookup_thread_parent(http, state, channel_id)
+        .await
+        .unwrap_or(None)
+}
+
+/// [`resolve_thread_parent`], keeping a failed lookup apart from a channel
+/// that is not a thread. A failure is not cached.
+pub(super) async fn lookup_thread_parent(
+    http: &serenity::http::Http,
+    state: &crate::state::State,
+    channel_id: u64,
+) -> Result<Option<u64>, Box<serenity::Error>> {
     // Check cache first — includes negative entries (Some(None)).
     {
         let state = state.read().await;
         if let Some(cached) = state.thread_parents.get(&channel_id) {
-            return *cached;
+            return Ok(*cached);
         }
     }
 
@@ -1872,7 +2160,7 @@ pub(super) async fn resolve_thread_parent(
         Ok(ch) => ch,
         Err(e) => {
             tracing::debug!(channel_id, error = %e, "failed to look up channel for thread detection");
-            return None;
+            return Err(Box::new(e));
         }
     };
 
@@ -1894,7 +2182,66 @@ pub(super) async fn resolve_thread_parent(
         state.record_thread_parent(channel_id, parent_id);
     }
 
-    parent_id
+    Ok(parent_id)
+}
+
+/// How long a message may wait to learn what its thread was started from.
+const THREAD_STARTER_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The message in `parent` that `thread` was started from.
+///
+/// Such a thread has the message's own ID, but nothing in a thread's ID says
+/// whether it was started that way. So Discord is asked for the message, once
+/// for each thread, or again a minute after a failure. Only its ID is used:
+/// someone else wrote the text, and may be on the ignore list. Without an
+/// answer there is no starter to report.
+pub(crate) async fn thread_starter(
+    http: &serenity::http::Http,
+    state: &crate::state::State,
+    thread: ChannelId,
+    parent: Option<ChannelId>,
+) -> Option<MessageId> {
+    let parent = parent?;
+    let candidate = MessageId::new(thread.get());
+    let now = std::time::Instant::now();
+    let known = state.write().await.thread_starter(thread, now);
+    let started_from_message = match known {
+        Some(known) => known,
+        None => {
+            let request = http.get_message(parent, candidate);
+            let found = match tokio::time::timeout(THREAD_STARTER_WAIT, request).await {
+                // A thread started without a message leaves a notice in the parent.
+                Ok(Ok(message)) => Some(
+                    message.id == candidate
+                        && message.channel_id == parent
+                        && message.kind != MessageType::ThreadCreated,
+                ),
+                // Not there, a forum, or not ours to read.
+                Ok(Err(serenity::Error::Http(error)))
+                    if error.status_code().is_some_and(|status| {
+                        status.is_client_error() && status.as_u16() != 429
+                    }) =>
+                {
+                    Some(false)
+                }
+                Ok(Err(error)) => {
+                    tracing::debug!(%thread, %error, "couldn't look up a thread's starter message");
+                    None
+                }
+                Err(_) => {
+                    tracing::debug!(%thread, "looking up a thread's starter message took too long");
+                    None
+                }
+            };
+            let now = std::time::Instant::now();
+            state
+                .write()
+                .await
+                .record_thread_starter(thread, found, now);
+            found.unwrap_or(false)
+        }
+    };
+    started_from_message.then_some(candidate)
 }
 
 /// Returns the attributed reactor for a gateway reaction, or `None` when the
@@ -1907,6 +2254,30 @@ pub(super) async fn resolve_thread_parent(
 /// `crate::discord::messaging`.
 fn gateway_reactor(user_id: Option<UserId>, bot_id: u64) -> Option<UserId> {
     user_id.filter(|id| id.get() != bot_id)
+}
+
+/// The access decision for a gateway reaction on one of the bot's messages:
+/// what a message from the same account in the same channel would get, with the
+/// reaction counting as a mention (#404).
+fn reaction_decision(
+    config: &crate::config::LoadedConfig,
+    reaction: &Reaction,
+    reactor: UserId,
+    thread_parent_id: Option<u64>,
+) -> GateDecision {
+    let is_bot = reaction
+        .member
+        .as_ref()
+        .is_some_and(|member| member.user.bot);
+    if bot_author_dropped(config, is_bot, reactor.get()) {
+        return GateDecision::Drop;
+    }
+    InboundGate::check_reaction(
+        config,
+        gate_channel(config, reaction.channel_id.get(), thread_parent_id),
+        reactor.get(),
+        reaction.guild_id.map(|guild| guild.get()),
+    )
 }
 
 fn is_direct_dm_transport(is_dm: bool, is_webhook: bool) -> bool {
@@ -1965,7 +2336,7 @@ mod tests {
             message_id,
             reply_parent_id,
             guild_muted,
-            mentioned,
+            MentionCheck::new(mentioned, 500, None),
         )
     }
 
@@ -2458,7 +2829,7 @@ mod tests {
                 &after_wait,
                 gate_channel(&after_wait, 20, Some(30)),
                 false,
-                mention.is_some(),
+                MentionCheck::new(mention.is_some(), 500, None),
             )
             .is_ok()
         );
@@ -2499,6 +2870,47 @@ mod tests {
             system_id: None,
             member_id: None,
         }
+    }
+
+    /// #190: `mention_exempt` counts the person PluralKit confirms. The webhook's
+    /// own ID (500) never does, and neither does whoever made another webhook.
+    #[test_case::test_case(TEST_PK_CREATOR, "42", true; "the person behind the proxy")]
+    #[test_case::test_case(TEST_PK_CREATOR, "500", false; "the proxy's webhook")]
+    #[test_case::test_case(7, "500", false; "another webhook")]
+    #[test_case::test_case(7, "7", false; "whoever made another webhook")]
+    #[tokio::test]
+    async fn a_webhook_message_needs_no_mention_only_for_a_confirmed_person(
+        creator: u64,
+        exempt: &str,
+        arrives: bool,
+    ) {
+        let mut raw = Config::default();
+        raw.channels.push(crate::config::ChannelConfig {
+            id: "20".to_owned(),
+            require_mention: true,
+            mention_exempt: vec![exempt.to_owned()],
+            ..Default::default()
+        });
+        let config = Arc::new(LoadedConfig::from_raw(raw));
+        let msg = verified_message(190, "the kettle is on", Some(60));
+        let resolution = crate::discord::verified_action_runtime::resolve_test_create_with_sources(
+            msg.clone(),
+            std::future::ready(Some(creator)),
+            std::future::ready(Ok(represented_test_facts(42))),
+        );
+        let plan = admit_verified_create_after_wait(
+            PreparedAdmission::Unobserved,
+            &msg,
+            999,
+            &crate::ingress_ledger::IngressLedger::new(),
+            resolution,
+            std::future::ready(None),
+            move || config,
+            |_, _| false,
+        )
+        .await;
+        assert_eq!(plan.is_some(), arrives);
+        assert!(plan.is_none_or(|plan| plan.targeting == MessageTargeting::Ambient));
     }
 
     #[tokio::test]
@@ -3072,6 +3484,69 @@ mod tests {
         assert_eq!(gateway_reactor(None, 42), None);
     }
 
+    // ── Reaction access tests (#404) ──────────────────────────────────────────
+
+    /// A guild reaction as the gateway sends it.
+    fn guild_reaction(channel_id: u64, user_id: u64, bot: bool) -> Reaction {
+        let user_id = user_id.to_string();
+        serde_json::from_value(serde_json::json!({
+            "user_id": user_id,
+            "channel_id": channel_id.to_string(),
+            "message_id": "1",
+            "guild_id": "1",
+            "member": {
+                "user": {"id": user_id, "username": "reactor", "avatar": null, "bot": bot},
+                "roles": [], "joined_at": null, "deaf": false, "mute": false, "flags": 0
+            },
+            "emoji": {"id": null, "name": "👍"},
+            "burst": false,
+            "type": 0
+        }))
+        .unwrap()
+    }
+
+    fn reaction_config() -> LoadedConfig {
+        LoadedConfig::from_raw(Config {
+            access: AccessConfig {
+                allow_from: vec!["8".to_string()],
+                ..Default::default()
+            },
+            channels: vec![crate::config::ChannelConfig {
+                id: SCOPE.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// A thread is governed by its parent's entry, as it is for messages.
+    #[test]
+    fn a_reaction_in_a_thread_follows_the_parent_channel() {
+        let config = reaction_config();
+        let reaction = guild_reaction(21, 7, false);
+        let decide = |parent| reaction_decision(&config, &reaction, UserId::new(7), parent);
+        assert_eq!(decide(Some(SCOPE)), GateDecision::Deliver);
+        assert_eq!(decide(Some(22)), GateDecision::Drop);
+        assert_eq!(decide(None), GateDecision::Drop);
+    }
+
+    /// Another bot's reaction drops unless the bot is on `access.allow_from`.
+    #[test]
+    fn a_reaction_from_an_unlisted_bot_is_dropped() {
+        let config = reaction_config();
+        let decide = |user, bot| {
+            reaction_decision(
+                &config,
+                &guild_reaction(SCOPE, user, bot),
+                UserId::new(user),
+                None,
+            )
+        };
+        assert_eq!(decide(7, true), GateDecision::Drop);
+        assert_eq!(decide(8, true), GateDecision::Deliver);
+        assert_eq!(decide(7, false), GateDecision::Deliver);
+    }
+
     // ── proxy bot constant tests ───────────────────────────────────────────────
 
     // ── reply_to_id tests ──────────────────────────────────────────────────────
@@ -3146,6 +3621,74 @@ mod tests {
         assert!(preview.ends_with('…'));
     }
 
+    // ── thread_starter tests ──────────────────────────────────────────────────
+
+    /// Asks twice which message thread 70 in channel 20 was started from, with
+    /// Discord giving `status` and `body` for it. Returns both answers and the
+    /// paths requested.
+    async fn thread_starter_twice(
+        status: axum::http::StatusCode,
+        body: serde_json::Value,
+    ) -> ([Option<MessageId>; 2], Vec<String>) {
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = paths.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            recorded.lock().unwrap().push(uri.path().to_owned());
+            let body = body.clone();
+            async move { (status, axum::Json(body)) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = serenity::http::HttpBuilder::new("fake")
+            .proxy(format!("http://{address}"))
+            .ratelimiter_disabled(true)
+            .build();
+        let state = crate::state::new_state();
+        let ask = || thread_starter(&http, &state, ChannelId::new(70), Some(scope()));
+        let answers = [ask().await, ask().await];
+        server.abort();
+        let paths = paths.lock().unwrap().clone();
+        (answers, paths)
+    }
+
+    fn starter_message(kind: u8) -> serde_json::Value {
+        let mut message = wire_message_body(70, wire_author(7, "alice"), "look at this");
+        message["channel_id"] = serde_json::json!(SCOPE.to_string());
+        message["type"] = serde_json::json!(kind);
+        message
+    }
+
+    /// #11: Discord is asked once whether a thread was started from a message.
+    #[tokio::test]
+    async fn a_thread_names_the_message_it_was_started_from() {
+        let unknown = serde_json::json!({"code": 10008, "message": "Unknown Message"});
+        let ok = axum::http::StatusCode::OK;
+        for (status, body, expected) in [
+            (ok, starter_message(0), Some(mid(70))),
+            // The notice Discord posts for a thread started without a message.
+            (ok, starter_message(18), None),
+            (axum::http::StatusCode::NOT_FOUND, unknown, None),
+        ] {
+            let (answers, paths) = thread_starter_twice(status, body).await;
+            assert_eq!(answers, [expected; 2], "{status}");
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            assert!(paths[0].ends_with("/channels/20/messages/70"), "{paths:?}");
+        }
+    }
+
+    /// An outage must not hold up every message in the thread.
+    #[tokio::test]
+    async fn a_failed_starter_look_up_is_not_repeated_at_once() {
+        let (answers, paths) = thread_starter_twice(
+            axum::http::StatusCode::BAD_GATEWAY,
+            serde_json::json!({"code": 0, "message": "bad gateway"}),
+        )
+        .await;
+        assert_eq!(answers, [None; 2]);
+        assert_eq!(paths.len(), 1, "{paths:?}");
+    }
+
     // ── reply_context tests ───────────────────────────────────────────────────
 
     fn wire_author(id: u64, username: &str) -> serde_json::Value {
@@ -3194,6 +3737,7 @@ mod tests {
             ledger,
             targeting,
             resolve_user_identity(Some(&display_name(msg)), Some(&msg.author.name)),
+            None,
             redact_reply_preview,
         )
     }
@@ -3213,7 +3757,9 @@ mod tests {
             ChannelId::new(message.channel_id.get()),
             GuildId::new(30),
             WebhookId::new(40),
-            LifecycleProvenance::AppOnly,
+            LifecycleProvenance::AppOnly {
+                creator: UserId::new(600),
+            },
         );
         let ledger = crate::ingress_ledger::IngressLedger::new();
         assert_eq!(
@@ -3264,6 +3810,7 @@ mod tests {
             &ledger,
             MessageTargeting::DirectMessage,
             "alice".to_string(),
+            None,
             false,
         );
         emit(&tx, event, "test").await;
@@ -3710,10 +4257,19 @@ mod tests {
             ReplyParentResolution::Clear,
             "principal 77 resolves and, not being ignored, the parent is Clear (not Unresolvable)"
         );
-        assert_eq!(
-            resolve_reply_parent_ignore(&other_cfg, 999, &ledger, &http, &reply).await,
-            ReplyParentAction::Admit
-        );
+        // With no list at all, an admitted parent keeps its quote and one that
+        // was never admitted loses it (#1133).
+        let never_admitted = crate::ingress_ledger::IngressLedger::new();
+        for config in [other_cfg, ignore_channel_config(20, &[], &[], false)] {
+            assert_eq!(
+                resolve_reply_parent_ignore(&config, 999, &ledger, &http, &reply).await,
+                ReplyParentAction::Admit
+            );
+            assert_eq!(
+                resolve_reply_parent_ignore(&config, 999, &never_admitted, &http, &reply).await,
+                ReplyParentAction::AdmitRedactPreview
+            );
+        }
     }
 
     /// ignore_from empty → the resolver returns Admit with NO redaction, even
@@ -3757,6 +4313,139 @@ mod tests {
         );
         let resolution = resolve_reply_parent_resolution(&config, &ledger, &http, &msg).await;
         assert_eq!(resolution, ReplyParentResolution::Unresolvable);
+    }
+
+    fn wire_forward(original: u64) -> Message {
+        let mut payload = wire_message_body(100, wire_author(1, "alice"), "");
+        crate::discord::messaging::tests::make_forward(&mut payload, original);
+        message_from_wire(payload)
+    }
+
+    /// #337: a live forward arrives with its text and files, marked as
+    /// forwarded, and its words stay apart from the sender's own.
+    #[test]
+    fn a_live_forward_shows_what_it_forwards() {
+        let config = LoadedConfig::from_raw(Config::default());
+        let deliver = |msg: &Message| {
+            let ledger = crate::ingress_ledger::IngressLedger::new();
+            admitted_direct_event(msg, &config, &ledger, MessageTargeting::Ambient, false)
+        };
+        let msg = wire_forward(9001);
+        assert_eq!(create_mention(999, &msg, &config), None);
+        let NotificationEvent::Message(message) = deliver(&msg) else {
+            panic!("expected message event");
+        };
+        // Bell queries and evidence read `content`.
+        assert_eq!(message.content, "");
+
+        let body = |delivery: &crate::core::delivery::Delivery| {
+            match crate::harness::presentation::project(delivery) {
+                crate::harness::presentation::Presentation::Channel(shown) => shown.into_parts(),
+                other => panic!("channel presentation, got {other:?}"),
+            }
+        };
+        let block = "[forwarded message]\nforwarded <@999> words\n\
+                     [forwarded attachments: notes.bin (unknown, 2KB)]";
+        let (content, meta) = body(&crate::harness::test_support::delivery(deliver(&msg)));
+        assert_eq!(content, block);
+        assert_eq!(meta["forwarded"], serde_json::json!(true));
+
+        let plain = message_from_wire(wire_message_body(101, wire_author(1, "alice"), "plain"));
+        let batch = crate::discord::delivery::batch(
+            &crate::harness::test_support::module(),
+            deliver(&msg),
+            vec![deliver(&plain)],
+            crate::core::delivery::PresentationContext::new(
+                None,
+                crate::core::delivery::EvidenceVisibility::Disabled,
+            ),
+        )
+        .unwrap();
+        let (content, _) = body(&batch);
+        assert!(
+            content.contains(&format!("|alice|L=3|fwd\n{block}\n")),
+            "{content}"
+        );
+        assert!(content.contains("|alice|L=1\nplain\n"), "{content}");
+    }
+
+    /// #373: while the ignore list has entries, a forward is dropped when its
+    /// original author is on it or can't be found. An empty list looks nothing up.
+    #[tokio::test]
+    async fn the_ignore_list_covers_a_forwards_original_author() {
+        use ReplyParentAction::{Admit, DropForwardIgnored, DropForwardUnresolved};
+        const AUTHOR: u64 = 210_987_654_321_098_765;
+        let (http, requests, server) = crate::discord::messaging::tests::fake_discord_http().await;
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        let judge = async |ignored: &[u64], original: u64| {
+            let config = ignore_channel_config(1, &[], ignored, false);
+            resolve_reply_parent_ignore(&config, 999, &ledger, &http, &wire_forward(original)).await
+        };
+        assert_eq!(judge(&[], 9001).await, Admit);
+        assert_eq!(judge(&[], 8).await, Admit);
+        assert!(requests.lock().unwrap().is_empty(), "no lookup is needed");
+
+        assert_eq!(judge(&[AUTHOR], 9001).await, DropForwardIgnored);
+        assert_eq!(judge(&[600], 9001).await, Admit);
+        // 9021 is the bot's answer to a slash command, which is never recorded.
+        assert_eq!(judge(&[600], 9021).await, Admit);
+        assert_eq!(judge(&[AUTHOR], 9021).await, DropForwardIgnored);
+        for (original, why) in [
+            (8, "deleted"),
+            (9003, "in a channel the bot can't read"),
+            (9017, "itself a forward"),
+            (9018, "posted by a webhook the ledger doesn't know"),
+        ] {
+            assert_eq!(
+                judge(&[600], original).await,
+                DropForwardUnresolved,
+                "the original is {why}"
+            );
+        }
+        server.abort();
+    }
+
+    /// An ignored author in the ledger settles it, even if the original is gone.
+    #[tokio::test]
+    async fn a_recorded_ignored_author_drops_a_forward_without_a_lookup() {
+        let config = ignore_channel_config(1, &[], &[600], false);
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        let mut original = wire_message_body(9001, wire_author(600, "ignored"), "words");
+        original["channel_id"] = serde_json::json!("42");
+        original["guild_id"] = serde_json::json!("500");
+        admit_direct_message(&ledger, &message_from_wire(original), None).expect("admits");
+        let action =
+            resolve_reply_parent_ignore(&config, 999, &ledger, &unused_http(), &wire_forward(9001))
+                .await;
+        assert_eq!(action, ReplyParentAction::DropForwardIgnored);
+        assert_eq!(action.forward_drop_reason(), Some("ignored-author"));
+        assert_eq!(
+            ReplyParentAction::DropForwardUnresolved.forward_drop_reason(),
+            Some("unresolvable-source")
+        );
+    }
+
+    /// Only a dropped forward is recorded, so a reply to it inherits the drop.
+    #[test]
+    fn a_dropped_forward_is_recorded_for_its_replies() {
+        let scope = ChannelId::new(1);
+        for (action, drops, recorded) in [
+            (ReplyParentAction::Admit, false, false),
+            (ReplyParentAction::AdmitRedactPreview, false, false),
+            (ReplyParentAction::DropUnresolved, true, false),
+            (ReplyParentAction::DropForwardIgnored, true, true),
+            (ReplyParentAction::DropForwardUnresolved, true, true),
+        ] {
+            let ledger = crate::drop_ledger::DropLedger::new();
+            let message = MessageId::new(100);
+            assert_eq!(action.forward_drop_reason().is_some(), recorded);
+            assert_eq!(drops_for_parent(action, &ledger, scope, message), drops);
+            assert_eq!(
+                ledger.reply_inherits_drop(scope, Some(message)),
+                recorded,
+                "{action:?}"
+            );
+        }
     }
 
     /// Handler-level: an unresolvable parent under fail-CLOSED yields
@@ -3912,6 +4601,363 @@ mod tests {
         );
     }
 
+    /// #639: when Discord doesn't say who made a webhook, its messages and edits
+    /// arrive marked as unverified. They are dropped where the sender matters.
+    #[tokio::test]
+    async fn a_webhook_of_an_unknown_creator_arrives_marked_as_unverified() {
+        use crate::discord::verified_action_runtime::{
+            resolve_test_create_with_sources, resolve_test_update_with_sources,
+        };
+        use crate::harness::presentation::{Presentation, project};
+
+        let open = || handler_policy_config(20, &[], false, &[]);
+        let message = verified_message(170, "before", Some(60));
+        let create = async |ledger: &crate::ingress_ledger::IngressLedger,
+                            creator: Option<u64>,
+                            config: Arc<LoadedConfig>| {
+            let action = resolve_test_create_with_sources(
+                message.clone(),
+                std::future::ready(creator),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
+                &message,
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                move || config,
+                |_, _| false,
+            )
+            .await
+        };
+        let new_ledger = crate::ingress_ledger::IngressLedger::new;
+        for (refusing, why) in [
+            (handler_policy_config(20, &[42], false, &[]), "a filter"),
+            (
+                Arc::new(ignore_channel_config(20, &[], &[901], false)),
+                "an ignore list",
+            ),
+            (
+                handler_policy_config(30, &[], false, &[]),
+                "an unconfigured channel",
+            ),
+        ] {
+            assert!(
+                create(&new_ledger(), None, refusing).await.is_none(),
+                "{why}"
+            );
+        }
+
+        let ledger = new_ledger();
+        let plan = create(&ledger, None, open()).await.expect("delivered");
+        let saved = serde_json::to_value(plan.admission.author_kind()).unwrap();
+        assert_eq!(
+            saved, "unknown",
+            "the store saves a value older versions know"
+        );
+        assert_eq!(plan.admission.attributable_user_id(), None);
+
+        let edit = async |ledger: &crate::ingress_ledger::IngressLedger,
+                          creator: Option<u64>,
+                          config: Arc<LoadedConfig>| {
+            let event = verified_update_event(170, 500, Some(60), Some(40));
+            let action = resolve_test_update_with_sources(
+                update_binding(&event, None, None)
+                    .expect("consistent raw update")
+                    .expect("raw update is sufficient"),
+                std::future::ready(creator),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
+                &event,
+                None,
+                None,
+                event.author.as_ref().expect("author"),
+                event.content.as_deref().expect("content"),
+                event.edited_timestamp.expect("edited timestamp"),
+                WebhookId::new(40),
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                move || config,
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        let verified = new_ledger();
+        assert!(create(&verified, Some(900), open()).await.is_some());
+        assert!(
+            !edit(&verified, None, open()).await,
+            "the create was verified"
+        );
+        assert!(
+            !edit(&ledger, Some(900), open()).await,
+            "the create was not"
+        );
+        let ignoring = Arc::new(ignore_channel_config(20, &[], &[901], false));
+        assert!(
+            !edit(&ledger, None, ignoring).await,
+            "someone is ignored now"
+        );
+        assert!(
+            edit(&ledger, None, open()).await,
+            "established the same way"
+        );
+
+        let shown = |delivery: &crate::core::delivery::Delivery| match project(delivery) {
+            Presentation::Channel(shown) => shown.into_parts(),
+            other => panic!("channel presentation, got {other:?}"),
+        };
+        let unverified = || {
+            build_message_event(
+                &plan.admission,
+                &message,
+                &plan.config,
+                &ledger,
+                MessageTargeting::Ambient,
+                "proxy".into(),
+                None,
+                false,
+            )
+        };
+        let edited = |sender_verified| NotificationEvent::MessageEdit {
+            chat_id: ChannelId::new(20),
+            message_id: MessageId::new(170),
+            user: "proxy".into(),
+            user_id: UserId::new(500),
+            sender_verified,
+            new_content: "after".into(),
+            timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            thread_parent_id: None,
+            reply_to_message_id: None,
+        };
+        let delivery = crate::harness::test_support::delivery;
+        for event in [unverified(), edited(false)] {
+            let (_, meta) = shown(&delivery(event));
+            assert_eq!(meta["sender_verified"], serde_json::json!(false));
+        }
+        let (_, meta) = shown(&delivery(edited(true)));
+        assert!(!meta.contains_key("sender_verified"));
+
+        let batch = crate::discord::delivery::batch(
+            &crate::harness::test_support::module(),
+            unverified(),
+            vec![edited(false), edited(true)],
+            crate::core::delivery::PresentationContext::new(
+                None,
+                crate::core::delivery::EvidenceVisibility::Disabled,
+            ),
+        )
+        .unwrap();
+        let (content, _) = shown(&batch);
+        assert!(
+            content.contains("|proxy|L=1|unverified\nbefore\n"),
+            "{content}"
+        );
+        assert!(
+            content.contains("|proxy|L=1|unverified\nafter\n"),
+            "{content}"
+        );
+        assert!(content.contains("|proxy|L=1\nafter\n"), "{content}");
+    }
+
+    /// #484: whoever made a generic webhook controls what it posts, so ignoring
+    /// them drops its messages and edits, and redacts previews of what it
+    /// already posted. User 900 made webhook 40; 901 is someone else.
+    #[tokio::test]
+    async fn ignoring_a_webhook_creator_covers_creates_edits_and_reply_previews() {
+        use crate::discord::verified_action_runtime::{
+            resolve_test_create_with_sources, resolve_test_update_with_sources,
+        };
+
+        let ignoring = |user: u64| Arc::new(ignore_channel_config(20, &[], &[user], false));
+        let create = async |ledger: &crate::ingress_ledger::IngressLedger, ignored: u64| {
+            let message = verified_message(160, "before", Some(60));
+            let action = resolve_test_create_with_sources(
+                message.clone(),
+                std::future::ready(Some(900)),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
+                &message,
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        assert!(!create(&ledger, 900).await, "an ignored creator's message");
+        assert!(create(&ledger, 901).await, "someone else is ignored");
+
+        let event = verified_update_event(160, 500, Some(60), Some(40));
+        let edit = async |ignored: u64| {
+            let action = resolve_test_update_with_sources(
+                update_binding(&event, None, None)
+                    .expect("consistent raw update")
+                    .expect("raw update is sufficient"),
+                std::future::ready(Some(900)),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
+                &event,
+                None,
+                None,
+                event.author.as_ref().expect("author"),
+                event.content.as_deref().expect("content"),
+                event.edited_timestamp.expect("edited timestamp"),
+                WebhookId::new(40),
+                999,
+                &ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        assert!(!edit(900).await, "an ignored creator's edit");
+        assert!(edit(901).await, "someone else is ignored");
+
+        let recorded = ledger
+            .active_snapshot(
+                MessageId::new(160),
+                ChannelId::new(20),
+                EventContext::Guild(GuildId::new(60)),
+            )
+            .expect("the admitted message is recorded");
+        let passive_edit =
+            |ignored| passive_edit_policy_allows(&ignoring(ignored), 20, Some(60), None, &recorded);
+        assert!(!passive_edit(900), "an ignored creator's passive edit");
+        assert!(passive_edit(901), "someone else is ignored");
+
+        for inlined in [true, false] {
+            let mut reply = wire_message_body(161, wire_author(1, "alice"), "my reply");
+            reply["guild_id"] = serde_json::json!("60");
+            reply["channel_id"] = serde_json::json!("20");
+            reply["message_reference"] =
+                serde_json::json!({ "type": 0, "channel_id": "20", "message_id": "160" });
+            if inlined {
+                let mut parent = wire_message_body(160, wire_author(500, "proxy"), "edited");
+                parent["channel_id"] = serde_json::json!("20");
+                parent["webhook_id"] = serde_json::json!("40");
+                reply["referenced_message"] = parent;
+            }
+            let reply = message_from_wire(reply);
+            for (ignored, expected) in [
+                (900, ReplyParentResolution::ParentIgnored),
+                (901, ReplyParentResolution::Clear),
+            ] {
+                assert_eq!(
+                    resolve_reply_parent_resolution(
+                        &ignoring(ignored),
+                        &ledger,
+                        &unused_http(),
+                        &reply
+                    )
+                    .await,
+                    expected,
+                    "ignoring {ignored}, parent inlined: {inlined}"
+                );
+            }
+        }
+    }
+
+    /// #639: while PluralKit doesn't answer, a proxied message may come from
+    /// someone on the ignore list. With a list, it is dropped when it is posted,
+    /// when it is edited and when a recorded one is checked again. Without one,
+    /// all three go through.
+    #[tokio::test]
+    async fn an_ignore_list_drops_senders_pluralkit_cannot_name() {
+        use crate::{
+            discord::verified_action_runtime::{
+                resolve_test_create_with_sources, resolve_test_update_with_sources,
+            },
+            ingress_ledger::SourceDeliveryFailure,
+            pluralkit::PkResolveError,
+        };
+
+        let ignoring = |ignored: &[u64]| Arc::new(ignore_channel_config(20, &[], ignored, false));
+        let message = verified_message(160, "before", Some(60));
+        let create = async |ledger: &crate::ingress_ledger::IngressLedger, ignored: &[u64]| {
+            let action = resolve_test_create_with_sources(
+                message.clone(),
+                std::future::ready(Some(TEST_PK_CREATOR)),
+                std::future::ready(Err(PkResolveError::Timeout)),
+            );
+            admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
+                &message,
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        assert!(!create(&ledger, &[77]).await, "a create with a list");
+        assert!(create(&ledger, &[]).await, "a create without a list");
+
+        let recheck = |ignored: &[u64]| {
+            ledger.delivery_check(
+                message.id,
+                message.channel_id,
+                &crate::attention::types::content_hash("before"),
+                &ignoring(ignored),
+                MessageTargeting::Ambient,
+            )
+        };
+        assert_eq!(recheck(&[77]), Err(SourceDeliveryFailure::Invalidated));
+        assert_eq!(recheck(&[]), Ok(()));
+
+        let event = verified_update_event(160, 500, Some(60), Some(40));
+        let edit = async |ignored: &[u64]| {
+            let action = resolve_test_update_with_sources(
+                update_binding(&event, None, None)
+                    .expect("consistent raw update")
+                    .expect("raw update is sufficient"),
+                std::future::ready(Some(TEST_PK_CREATOR)),
+                std::future::ready(Err(PkResolveError::Timeout)),
+            );
+            admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
+                &event,
+                None,
+                None,
+                event.author.as_ref().expect("author"),
+                event.content.as_deref().expect("content"),
+                event.edited_timestamp.expect("edited timestamp"),
+                WebhookId::new(40),
+                999,
+                &ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        assert!(!edit(&[77]).await, "an edit with a list");
+        assert!(edit(&[]).await, "an edit without a list");
+    }
+
     /// #369 (P1 fix): the passive guild EDIT path drops an edit whose effective
     /// (represented) author is ignored — previously unchecked. Mirrors
     /// `passive_verified_edit_reapplies_identity_and_mention_policy` but with the
@@ -4040,6 +5086,7 @@ mod tests {
                 Some(&display_name(&represented_message)),
                 Some(&represented_message.author.name),
             ),
+            None,
             false,
         ) else {
             panic!("verified builder must return a message");
@@ -4283,77 +5330,6 @@ mod tests {
             policy,
             _directory: directory,
         }
-    }
-
-    /// Clicks `action` under a request posted as message 9001 and waiting for
-    /// an answer. Returns the answer that reached the session, and what Discord
-    /// was told.
-    async fn click_permission(action: &str, edited: bool) -> (Option<bool>, String) {
-        let told = Arc::new(std::sync::Mutex::new(String::new()));
-        let heard = told.clone();
-        let app = axum::Router::new().fallback(move |body: String| {
-            heard.lock().unwrap().push_str(&body);
-            std::future::ready(axum::http::StatusCode::NO_CONTENT)
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let http = serenity::http::HttpBuilder::new("fake")
-            .proxy(format!("http://{address}"))
-            .ratelimiter_disabled(true)
-            .build();
-
-        let mut fixture = observation_fixture(1);
-        fixture
-            .handler
-            .state
-            .write()
-            .await
-            .pending_permissions
-            .insert(
-                9001,
-                crate::state::PendingPermission {
-                    request_id: "abcde".into(),
-                    channel_id: ChannelId::new(4242),
-                    created_at: chrono::Utc::now(),
-                },
-            );
-        let mut raw = Config::default();
-        raw.access.admins = vec!["77".into()];
-        let mut message = wire_message_body(9001, wire_author(1, "dione"), "ls");
-        if edited {
-            message["edited_timestamp"] = "2026-01-01T00:01:00.000000+00:00".into();
-        }
-        let click = serde_json::from_value(serde_json::json!({
-            "id": "7001", "application_id": "7002", "type": 3, "token": "token", "version": 1,
-            "data": {"custom_id": format!("perm:{action}:abcde"), "component_type": 2},
-            "channel_id": "4242", "user": wire_author(77, "admin"), "message": message,
-            "locale": "en-US", "entitlements": [], "attachment_size_limit": 0
-        }))
-        .unwrap();
-        fixture
-            .handler
-            .answer_permission(&http, &LoadedConfig::from_raw(raw), &click)
-            .await;
-        server.abort();
-
-        let answer = match fixture.notifications.try_recv() {
-            Ok(NotificationEvent::PermissionResponse { granted, .. }) => Some(granted),
-            Ok(other) => panic!("unexpected event: {other:?}"),
-            Err(_) => None,
-        };
-        let told = told.lock().unwrap().clone();
-        (answer, told)
-    }
-
-    /// #1147: the text of an edited request may not be what would be allowed.
-    #[tokio::test]
-    async fn an_edited_permission_request_can_be_denied_but_not_allowed() {
-        assert_eq!(click_permission("allow", false).await.0, Some(true));
-        assert_eq!(click_permission("deny", true).await.0, Some(false));
-        let (answer, told) = click_permission("allow", true).await;
-        assert_eq!(answer, None);
-        assert!(told.contains("Your Allow wasn't used"), "{told}");
     }
 
     #[tokio::test(start_paused = true)]

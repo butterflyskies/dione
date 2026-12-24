@@ -127,6 +127,28 @@ fn split_piece(text: &str, limit: usize, mode: ChunkMode) -> Option<usize> {
     Some(split)
 }
 
+/// Pick the split point for a content line, as [`split_piece`] does, but never
+/// one that leaves a piece reading as a fence delimiter: a backtick run cut off
+/// from its line would close the open fence, or open a new one. `None` when no
+/// cut in the upper half of `limit` is safe: smaller pieces would turn one line
+/// into a flood of messages.
+fn split_content_line(
+    line: &str,
+    limit: usize,
+    mode: ChunkMode,
+    open: &Option<FenceContext>,
+) -> Option<usize> {
+    let stays_content = |at: usize| {
+        let (head, rest) = line.split_at(at);
+        advance_fence(open, head) == *open && advance_fence(open, rest) == *open
+    };
+    let preferred = split_piece(line, limit, mode)?;
+    let hard_cut = split_piece(line, limit, ChunkMode::Length)?;
+    std::iter::once(preferred)
+        .chain((hard_cut / 2 + 1..=hard_cut).rev())
+        .find(|at| line.is_char_boundary(*at) && stays_content(*at))
+}
+
 fn render_chunk(
     text: &str,
     source: Range<usize>,
@@ -144,11 +166,23 @@ fn render_chunk(
     rendered
 }
 
+/// Leaves out chunks that hold only whitespace. Discord refuses such a message,
+/// and a refused chunk stops the ones after it. Text that is blank throughout
+/// keeps its chunks, so the send reports it instead of posting nothing.
+fn without_blank_chunks(chunks: Vec<FenceChunk>) -> Vec<FenceChunk> {
+    let blank = |chunk: &FenceChunk| chunk.rendered.trim().is_empty();
+    if chunks.iter().all(blank) {
+        return chunks;
+    }
+    chunks.into_iter().filter(|chunk| !blank(chunk)).collect()
+}
+
 /// Chunk text while keeping structural fence delimiters atomic.
 ///
 /// Presentation-only close/reopen markers keep every published chunk valid,
 /// while [`FenceChunk::source`] retains the untouched logical remainder for a
-/// partial-delivery retry. If the configured limit cannot represent the
+/// partial-delivery retry. Source that would make a blank chunk belongs to none
+/// of them. If the configured limit cannot represent the
 /// fenced text safely, returns a deterministic attachment-fallback signal.
 pub fn chunk_preserving_fences(
     text: &str,
@@ -171,7 +205,7 @@ pub(crate) fn chunk_preserving_fences_with_context(
     let has_structural_fence = text.split_inclusive('\n').any(is_fence_delimiter);
     if initial_context.is_none() && !has_structural_fence {
         let base = text.as_ptr() as usize;
-        return Ok(chunk(text, limit, mode)
+        let parts = chunk(text, limit, mode)
             .into_iter()
             .map(|part| {
                 let start = part.as_ptr() as usize - base;
@@ -181,7 +215,8 @@ pub(crate) fn chunk_preserving_fences_with_context(
                     incoming: None,
                 }
             })
-            .collect());
+            .collect();
+        return Ok(without_blank_chunks(parts));
     }
 
     let mut chunks = Vec::new();
@@ -193,8 +228,9 @@ pub(crate) fn chunk_preserving_fences_with_context(
     while position < text.len() {
         let line_end = source_line_end(text, position);
         let line = &text[position..line_end];
-        let delimiter = is_fence_delimiter(line);
         let candidate_state = advance_fence(&outgoing, line);
+        // Inside an open fence, a fence-shaped line that doesn't close it is content.
+        let delimiter = candidate_state != outgoing;
         let candidate = render_chunk(text, source_start..line_end, &incoming, &candidate_state);
         if candidate.len() <= limit {
             outgoing = candidate_state;
@@ -224,7 +260,7 @@ pub(crate) fn chunk_preserving_fences_with_context(
             .map_or(0, |state| reopen_marker(state).len());
         let suffix_len = incoming.as_ref().map_or(0, |state| 1 + state.backticks);
         let available = limit.saturating_sub(prefix_len + suffix_len);
-        let split = split_piece(line, available, mode)
+        let split = split_content_line(line, available, mode, &outgoing)
             .ok_or(FenceChunkError::InlineImpossible { limit })?;
         let end = position + split;
         let rendered = render_chunk(text, source_start..end, &incoming, &outgoing);
@@ -254,7 +290,7 @@ pub(crate) fn chunk_preserving_fences_with_context(
     }
 
     debug_assert!(chunks.iter().all(|chunk| chunk.rendered.len() <= limit));
-    Ok(chunks)
+    Ok(without_blank_chunks(chunks))
 }
 
 #[cfg(test)]
@@ -405,6 +441,94 @@ mod tests {
         let text = "```xx\nabcdefghijklm\nq\n```\n````\nabcdefgh\n````\nafter";
         let chunks = fenced(text, 30, ChunkMode::Paragraph);
         assert!(chunks.iter().all(|chunk| chunk.rendered.len() <= 30));
+    }
+
+    /// Splits `text` and checks that no source byte is lost and that every
+    /// chunk, read on its own, closes each fence it opens.
+    fn balanced(text: &str, limit: usize, mode: ChunkMode) -> Vec<FenceChunk> {
+        let chunks = fenced(text, limit, mode);
+        let source: String = chunks.iter().map(|c| &text[c.source.clone()]).collect();
+        assert_eq!(source, text);
+        for chunk in &chunks {
+            assert!(chunk.rendered.len() <= limit);
+            let state = chunk
+                .rendered
+                .split_inclusive('\n')
+                .fold(None, |state, line| advance_fence(&state, line));
+            assert_eq!(state, None, "{:?}", chunk.rendered);
+        }
+        chunks
+    }
+
+    #[test]
+    fn fence_shaped_content_line_inside_an_open_fence_splits() {
+        let text = format!("````\n```{}\n````\n", "x".repeat(120));
+        for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+            let chunks = balanced(&text, 80, mode);
+            assert!(chunks.len() >= 2);
+            assert!(chunks[1].rendered.starts_with("````"));
+        }
+    }
+
+    #[test]
+    fn splitting_a_content_line_never_leaves_a_piece_that_is_a_delimiter() {
+        let long = "x".repeat(120);
+        // 70 bytes of the line fit beside the reopen and close markers, so a
+        // plain cut lands right before the backticks.
+        let exact = "x".repeat(70);
+        for line in [format!("````` {long}"), format!("{exact}````")] {
+            let text = format!("````\n{line}\n````\nafter");
+            for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+                balanced(&text, 80, mode);
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_with_only_tiny_safe_cuts_is_refused() {
+        let text = format!("````\n{}text\n````\n", "`".repeat(6_000));
+        for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+            assert_eq!(
+                chunk_preserving_fences(&text, 2_000, mode),
+                Err(FenceChunkError::InlineImpossible { limit: 2_000 })
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_chunk_is_left_out() {
+        let rendered = |text, limit, mode| -> Vec<String> {
+            fenced(text, limit, mode)
+                .into_iter()
+                .map(|chunk| chunk.rendered)
+                .collect()
+        };
+        assert_eq!(
+            rendered("aaaa        bbbb", 4, ChunkMode::Length),
+            ["aaaa", "bbbb"]
+        );
+        assert_eq!(
+            rendered("first\n\n    \n\nsecond", 8, ChunkMode::Paragraph),
+            ["first\n\n", "second"]
+        );
+        // The line break after the fence doesn't fit beside it.
+        assert_eq!(
+            rendered("```\ncode\n```\n\n", 13, ChunkMode::Paragraph),
+            ["```\ncode\n```\n"]
+        );
+        // Whitespace inside a fence is content.
+        assert!(
+            rendered("```\n            \n```", 14, ChunkMode::Length)
+                .iter()
+                .all(|chunk| chunk.contains("```"))
+        );
+    }
+
+    #[test]
+    fn text_that_is_blank_throughout_still_has_a_chunk() {
+        for text in ["  ", "      "] {
+            assert!(!fenced(text, 4, ChunkMode::Length).is_empty());
+        }
     }
 
     #[test]

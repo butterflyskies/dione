@@ -8,13 +8,14 @@ use super::{
 use crate::{
     attention::delivery::AttentionDeliveryGuard,
     codex::{CodexDeliveryError, CodexQueueError},
-    config::DeliveryConfig,
+    config::LoadedConfig,
     delivery::Inbox,
+    ingress_ledger::QueuedMessage,
 };
 use camino::Utf8Path;
 use std::{error::Error, sync::Arc};
 use thiserror::Error;
-use tokio::task::JoinError;
+use tokio::{sync::watch, task::JoinError};
 use tokio_util::sync::CancellationToken;
 
 /// A prepared connection whose delivery worker has not started.
@@ -63,7 +64,8 @@ impl HarnessSession {
                 kind: HarnessSessionErrorKind::Claude(Box::new(source)),
             })?;
         Ok(Self {
-            connection: HarnessConnection::claude_with_inbox(inbox.link()),
+            connection: HarnessConnection::claude_with_inbox(inbox.link())
+                .with_live_delivery(inbox.live_delivery()),
             lifecycle: PreparedLifecycle::Claude(Some(Box::new(inbox))),
         })
     }
@@ -84,7 +86,8 @@ impl HarnessSession {
             .map_err(|source| HarnessSessionError {
                 kind: HarnessSessionErrorKind::Omp(Box::new(source)),
             })?;
-        let connection = HarnessConnection::oh_my_pi_with_control(session.control());
+        let connection = HarnessConnection::oh_my_pi_with_control(session.control())
+            .with_live_delivery(session.live_delivery());
         Ok(Self {
             connection,
             lifecycle: PreparedLifecycle::OmpResident(Box::new(session)),
@@ -102,6 +105,17 @@ impl HarnessSession {
                     kind: HarnessSessionErrorKind::ResidentUnavailable,
                 })
             }
+        }
+    }
+
+    /// The Discord messages an earlier process left in the durable inbox. Only
+    /// Codex keeps Discord messages there.
+    pub(crate) async fn queued_messages(&self) -> Vec<QueuedMessage> {
+        match &self.lifecycle {
+            PreparedLifecycle::Codex(session) => session.codex_admission().queued_messages().await,
+            PreparedLifecycle::Claude(_)
+            | PreparedLifecycle::OhMyPi
+            | PreparedLifecycle::OmpResident(_) => Vec::new(),
         }
     }
 
@@ -123,9 +137,10 @@ impl HarnessSession {
     }
 
     /// Starts delivery after the shared attention authority has been created.
+    /// The Codex worker reads its preamble settings from `published`.
     pub async fn start(
         self,
-        delivery: &DeliveryConfig,
+        published: watch::Receiver<Arc<LoadedConfig>>,
         attention: Arc<dyn AttentionDeliveryGuard>,
         process_shutdown: CancellationToken,
     ) -> Result<RunningHarnessSession, HarnessSessionError> {
@@ -137,9 +152,11 @@ impl HarnessSession {
             PreparedLifecycle::OmpResident(session) => RunningLifecycle::OmpResident(
                 session.start(self.connection.output().clone(), process_shutdown),
             ),
-            PreparedLifecycle::Codex(session) => {
-                RunningLifecycle::Codex(session.start(delivery, attention, process_shutdown).await?)
-            }
+            PreparedLifecycle::Codex(session) => RunningLifecycle::Codex(
+                session
+                    .start(published, attention, process_shutdown)
+                    .await?,
+            ),
         };
         Ok(RunningHarnessSession {
             connection: self.connection,
@@ -202,9 +219,6 @@ pub enum HarnessSessionErrorKind {
     /// The environment fallback contained an invalid thread identifier.
     #[error("invalid CODEX_THREAD_ID")]
     EnvironmentThread(#[source] CodexQueueError),
-    /// The initial thread binding could not be durably committed.
-    #[error("failed to persist initial Codex thread binding")]
-    InitialBinding(#[source] CodexQueueError),
     /// This session has no durable inbox for resident platforms.
     #[error("resident Teams or Slack ingress requires a prepared Codex or OMP session")]
     ResidentUnavailable,

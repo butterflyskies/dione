@@ -77,7 +77,7 @@ fn expected_legacy() -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":"claim [🔍=v1:AAAAAAAAAAw]","meta":{
         "chat_id":"10","message_id":"20","user_id":"30","user":"30=author","ts":"2026-01-01T00:00:00+00:00",
         "is_voice_message":true,"thread_parent_id":"9","reply_to_message_id":"19","reply_to_user_id":"29","reply_to_user":"parent","reply_to_content_preview":"preview",
-        "attachment_count":"1","attachments":"voice.ogg (audio/ogg, 1KB)","bells":"bell","bells_status":"partial_error","citation_locators":[{"locator":"v1:AAAAAAAAAAw","author_id":"30"}]
+        "attachment_count":"1","attachments":"voice.ogg (audio/ogg, 1KB)","attachment_retrieval":crate::harness::presentation::ATTACHMENT_HINT,"bells":"bell","bells_status":"partial_error","citation_locators":[{"locator":"v1:AAAAAAAAAAw","author_id":"30"}]
     }}})
 }
 async fn read_line(reader: tokio::io::DuplexStream) -> Value {

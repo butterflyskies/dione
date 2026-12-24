@@ -141,6 +141,7 @@ impl DirectAuthorKind {
 #[serde(rename_all = "snake_case")]
 pub enum SourceAuthorKind {
     /// Legacy or otherwise unavailable author-class evidence; never treated as human proof.
+    /// On a live message: a webhook whose creator Discord didn't name.
     #[default]
     Unknown,
     /// A directly authored Discord message from a human account.

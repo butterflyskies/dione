@@ -53,6 +53,7 @@ struct Fixture {
     requests: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
+    _configuration: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Fixture {
@@ -63,6 +64,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(responses: Vec<(u16, String)>, slot: &str) -> Self {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -97,6 +99,9 @@ impl Fixture {
         .unwrap();
         let (_, error) = crate::config::reload_config(&state_dir).await;
         assert!(error.is_none(), "{error:?}");
+        // Refusing the revoked channel must not need a lookup of its own.
+        let state = crate::state::new_state();
+        state.write().await.record_thread_parent(100, None);
         let services = Arc::new(ReplyServices::new(
             Arc::new(
                 serenity::http::HttpBuilder::new("fake")
@@ -104,7 +109,7 @@ impl Fixture {
                     .ratelimiter_disabled(true)
                     .build(),
             ),
-            crate::state::new_state(),
+            state,
             state_dir.clone(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
@@ -125,6 +130,7 @@ impl Fixture {
             requests,
             server,
             _directory: directory,
+            _configuration,
         }
     }
 
@@ -196,7 +202,7 @@ fn context_discovery_versions_only_the_two_read_tools() {
         .iter()
         .map(|tool| json!(tool.definition()))
         .collect();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for definition in tools {
         let version = &definition["inputSchema"]["properties"]["response_version"];
         if matches!(

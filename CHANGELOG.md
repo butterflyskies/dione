@@ -21,6 +21,51 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   callers of the library: `Config` has a new `plugins` field, and without the
   default `periapsis` feature `dione::periapsis`, `Config::periapsis`,
   `PeriapsisConfig` and `PeriapsisConfigError` are absent.
+- A new `update_delivery` tool changes `reply_to_mode`, `text_chunk_limit`
+  (1 to 2000) and `chunk_mode` for every Discord channel, and answers with the
+  old and new values (#44). It is admin only, like the other config tools.
+- Codex can bind Dione to each session as it starts (#642). A `SessionStart`
+  hook calls the new `bind_codex_session_start` tool, and Codex fills in the
+  session ID. It binds only when nothing is bound and never replaces another
+  session. `bind_codex_thread` works as before. `event_queue_status` now counts
+  `unbound` events: those that arrived while no session was bound, which no
+  later binding delivers. No running Codex has tried this yet.
+- A message in a thread now says which message the thread was started from, as
+  `thread_starter_message_id` next to `thread_parent_id` (#11). The message is
+  in the parent channel. The field is left out when the thread was started
+  without a message, when it is a forum post, and when Discord doesn't show
+  Dione the message. Dione asks Discord once for each thread, or again a
+  minute after a failure. Like `thread_parent_id`, the field isn't shown for
+  messages that arrive as a batch. Rust callers of the library: `MessageEvent`
+  has a new field.
+- Messages read with `get_message`, `fetch_messages` and the other read tools
+  now carry `reactions` (emoji, count, and whether this bot reacted), and a new
+  `get_reactions` tool lists the IDs of everyone who reacted with one emoji
+  (#452, #933).
+- `create_thread` can open a post in a forum or media channel (#107). Give it
+  `content`, the post's first message, and optionally `applied_tags`, by name
+  or ID. Before, Discord refused every forum post. The text is checked like a
+  reply, so it can be held for `no_rly` or `rephrase`. Text too long for one
+  message is refused, not cut. `content` on any other channel is refused too.
+  Threads without `content` work as before.
+- `get_gate_policy`, a read-only tool, shows each configured channel's policy as
+  the running gate enforces it, with the config generation that
+  `update_channel` also returns (#450). It says when a channel has more than one
+  config entry, and when a filter admits nobody because its IDs can't be read.
+- `mention_exempt` in a `[[channels]]` entry lists people whose messages arrive
+  without a mention while `require_mention` is on (#190). It lifts only that
+  rule: the ignore list, `allow_from`, mutes and the rule for bots still apply.
+  For a PluralKit message, the person behind it counts; other webhooks are never
+  exempt. `add_channel` and `update_channel` can set it, and
+  `list_config_channels` shows it. An older release ignores the list, so those
+  people need a mention again after going back.
+- Dione now warns when another process on the machine already runs with its bot
+  token (#46). Both can then answer the same message. The newer process logs it
+  and tells its seat; neither is stopped. A Dione older than this release isn't
+  noticed.
+- A notification for a message with files now says, in an `attachment_retrieval`
+  field, that the files aren't included and that `download_attachment` saves
+  them to the inbox. A batch says it once (#351).
 
 ### Changed
 
@@ -44,9 +89,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
     than root or Dione's user. They refuse a store file whose mode is not
     0600, or that has more than one hard link. Attention and GAIE still
     tighten a legacy 0644 file inside a 0700 directory. They used to `chmod`
-    any other file to 0600 and carry on, so a seat the old binary repaired
-    can now refuse to start. Teams had no ancestor check before. GAIE also
-    refuses an existing data directory unless its mode is exactly 0700.
+    any other file to 0600 and carry on. Teams had no ancestor check before.
+    GAIE also refuses an existing data directory unless its mode is exactly
+    0700. Only a refused Teams store stops Dione from starting, and only when
+    Teams is on. With a refused attention store, Dione starts, reports
+    attention as degraded and delivers messages without it. GAIE's store is
+    opened only by `gaie_archive`, which exits with an error.
   - A GAIE request, with its retries, can take about 270 s (5 attempts of
     up to 30 s, plus Retry-After waits clamped to 30 s). An outer 90 s
     timeout used to cut it off.
@@ -100,6 +148,39 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
     (#1028). The resident Teams handler now logs a clock before the Unix
     epoch before it answers 500, and `teams_edge_probe` now logs each
     rejected request as `Teams ingress rejected`.
+- The `bells` text on a channel message is shorter (#320). Distances have at
+  most three decimals, and each provider's `rid` is printed on its first hit
+  only; a later hit from the same `@alias` has that `rid`.
+- When Dione drops a message because `access.allow_from` doesn't list the bot
+  that wrote it, the log now says so and names the list to change (#638). It is
+  a warning the first time for each bot and channel, then debug, with IDs and
+  never the text. What Dione delivers doesn't change. It stays silent for your
+  bot's own messages, ignored bots, muted servers and channels it isn't
+  configured for.
+- **Breaking:** `reply`, `edit_message` and `rephrase` now refuse content with a
+  literal `\n` outside code, and send nothing (#52). It reached the channel as
+  two characters. Use real newlines, or put an intended `\n`, such as the one in
+  `C:\new`, in backticks. Dione never rewrites the text. `rephrase` refuses it
+  for held DMs and Slack replies too.
+- **Breaking:** Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR`
+  (#1123). Its link is plain WebSocket, so any other address sent the body token
+  and the speech across the network unencrypted. If yours listens on another
+  address, such as `0.0.0.0` in a container, Dione now refuses to start and says
+  `PERIAPSIS_LISTEN_ADDR must be a loopback address`. Unset it, or set it to
+  `127.0.0.1:3979`, and reach that from elsewhere through an SSH tunnel, or
+  through a TLS proxy on the same machine or in the same network namespace.
+- **Breaking: nameplates are off until you set a source** (#374). Dione no
+  longer has a built-in address for the file that adds pronouns to bots' names.
+  The old one pointed at a GitHub copy that is no longer updated. To keep
+  nameplates, set `url` under `[nameplates]` to a file that can be read without
+  signing in, and restart. A config that already sets `url` works as before.
+  Without one, Dione logs once at startup that nameplates are off. Rust callers
+  of the library: `NameplateConfig::url` is now an `Option<String>`, and
+  `nameplates::DEFAULT_NAMEPLATES_URL` is gone.
+- **Breaking:** a tool call that carries an extra or misspelled field is now
+  refused, and nothing is done (#1088). The error names the unknown fields and
+  the allowed ones; before, most tools ignored them and used the default. Values
+  of a wrong type are not covered.
 
 ### Removed
 
@@ -129,6 +210,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   - `teams::BotTokenProvider`, the public `teams::ClientSecretTokenProvider`
     and the type parameter on `TeamsEdge`. `teams::messages_router`,
     `read_request`, `reject` and `AdmissionPolicy::msteams` are added.
+- `#[non_exhaustive]` from the last 23 public enums and structs, as the coding
+  standards ask (#194). Nothing changes when Dione runs. Rust callers of the
+  library can now match the enums without a catch-all arm and build the structs
+  whose fields are all public, so a new variant or field will show up as a
+  compile error. No `Cargo.toml` in any other repository we can read depends on
+  `dione`.
 
 ### Fixed
 
@@ -161,8 +248,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message instead of the first one (#1012).
 - A half-written last line in `guild_mute_receipts.jsonl`, left by a crash
   during a guild mute, no longer stops Dione from starting. Dione logs a
-  warning and ignores that line, and the next mute change removes it.
-  Corruption anywhere else in the file still stops startup (#987).
+  warning and ignores that line, and the next mute change removes it. That
+  change locks the file, so a second Dione on the same state directory keeps
+  its receipts. Corruption anywhere else in the file still stops startup
+  (#987).
 - The access-request `queue.json` is synced to disk before it replaces the old
   file, and its directory after. A crash or power loss could leave it empty or
   cut short, losing pending requests (#1001).
@@ -214,12 +303,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - A reply to a blocked bot's Discord message no longer carries the bot's words.
   A blocked bot is one that `access.allow_from` doesn't list. Its own messages
   are still dropped. A reply to one is still delivered under the channel's
-  rules, with the bot's name, its ID unless the message answered a slash
-  command, and the ID of its message, but without the quoted text. Replies to
-  your bot's own messages, and to bots on `access.allow_from`, keep the quote
-  (#1007).
-- Dione exits non-zero when an internal failure stopped it: a failed owned
-  worker or notification loop, the last live platform ingress, a resident
+  rules, with the bot's name, its ID and the ID of its message, but without the
+  quoted text. Replies to your bot's own messages, and to bots on
+  `access.allow_from`, keep the quote (#1007).
+- Dione exits non-zero when an internal failure stopped it: a dead MCP output, a
+  failed notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin
   ending stops the process (Codex with resident control detaches instead and
   keeps running). A service unit with `Restart=on-failure` now restarts it.
@@ -309,8 +397,283 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   delivery. A refused reload keeps the last-known-good config. **Before you
   upgrade, fix these values:** a seat that has one, such as `max_tokens = 0`
   with the limiter disabled, will not start after the upgrade until it is
-  fixed. Last-known-good does not help there, because it holds the same value
-  (#1021).
+  fixed. Last-known-good does not help there, because it holds the same value.
+  `dione-send` stops too: it reads the settings before it builds the request,
+  so it refuses every send, `--dry-run` included (#1021).
+- When PluralKit doesn't know a message yet, Dione asks twice more within a
+  second before giving up (#639). PluralKit saves a proxied message after
+  posting it, and with an ignore list an unknown sender's message is dropped.
+- Dione no longer holds up other work while it writes two files (#1005). The
+  `no_rly` journal is written off the async workers, still one record at a time
+  and in order. The attention status file syncs without holding the lock that
+  publishing a notice needs.
+- A test of a cancelled Codex admission waits for the write to reach its gate
+  instead of allowing the disk two seconds (#662).
+- A test of disabled evidence markers publishes its own config, so another
+  test running beside it can't turn them on (#469).
+- A phantom canary alert is posted once, not again for every repeat of the same
+  blocked call (#356). Repeats within five minutes are counted, and the next
+  alert says how many there were and when. Every call is still refused, and
+  every refusal is still logged. An alert that Discord didn't accept is posted
+  again at the next blocked call. Set `repeat_window_seconds` under
+  `[phantom_canary]` for a longer or shorter time, or to 0 for every alert.
+  Rust callers of the library: `PhantomCanaryConfig` has a new field.
+- An answered permission request keeps its DM, with the tool, description and
+  input preview, and gains a line saying who answered (#8). It was replaced and
+  then deleted. The other admins' copies are still deleted. A request close to
+  Discord's length limit is now shown in part, with the file.
+- A bell provider that was turned off or taken out of the config, and later put
+  back, now gets a new session (#249). It used to keep its old one. The old
+  session ends at the next event Dione handles after the change.
+- Tests that publish the process-wide config now take turns, so they no longer
+  fail at random under plain `cargo test` (#617). Tests only.
+- When messages arrive together, a reply now says whose message it answers, as
+  `|to=alice` after `|>message_id` (#1091). Before, the seat had to look the
+  message up. A webhook's name that Dione couldn't verify is left out. A `|` in
+  anyone's name is now shown as `¦` on these lines, so a name can't pass for
+  another field.
+- A channel with two `[[channels]]` entries no longer shows one policy and
+  enforces another: `update_channel` and `remove_channel` change every entry for
+  it, and loading such a config warns once. The last entry is the one enforced,
+  as before (#449).
+- The reference, the requirements and the config template now say that
+  `allow_pk_systems` and `allow_pk_members` take only full PluralKit UUIDs
+  (#984). They promised that 5-character short IDs work too, which Dione has
+  always refused.
+- `add_channel` refuses a channel ID given as a number above 2^53 - 1, which
+  includes real Discord IDs (#1094). A client can round a number that long,
+  which saved the entry for another channel.
+- Two warnings no longer show a config value (#1135). A channel's `coordinate`
+  that names no `[coordination]` block is logged by its length. A bell provider
+  that can't be reached is logged by its alias, because the query part of its
+  address can hold a key. The warning still gives the cause, such as the HTTP
+  status, but no longer the text the provider answered with.
+- `download_attachment` no longer reports success when a file can't be saved.
+  The result names each failed file and why under `failed`, and is an error when
+  nothing was saved (#351).
+- Memory bells no longer reject a provider's whole answer because one memory is
+  in a sub-scope of the provider's scope, such as `my-seat/persona` for
+  `my-seat` (#332). The message lost all of that provider's bells and showed
+  `partial_error` or `error`. A memory from any other scope still rejects the
+  answer.
+- Splitting a long message no longer makes a part that is only spaces or line
+  breaks. Discord refused that part, and the parts after it were never posted
+  (#1134).
+- A long line inside a code block no longer makes Dione refuse the message
+  because the line starts with backticks. If it doesn't close the block, it
+  is split like any other line. A split also no longer cuts off a run of
+  backticks that would then close the block early (#852).
+- claim-once: a held reply released with `no_rly` or sent with `rephrase` now
+  claims the message it answers, so two seats no longer both answer it (#637).
+  If another seat has the claim, nothing is sent and the handle stays live.
+- Dione remembers its Discord DM channels across a restart, in
+  `dm-channels.json` in the state directory. Before, replying to or reading a
+  known DM by its channel id was refused until the person wrote again or
+  `send_dm` opened the channel. After a restart, a remembered channel works
+  only while the person is in `access.allow_from`, isn't in
+  `access.ignore_from`, and `dm_policy` isn't `disabled` (#47).
+- **Breaking:** reactions on the bot's messages now follow the same access rules
+  as messages (#404). Before, anyone who could see the message and wasn't
+  ignored got through, as often as they liked. A reaction now arrives only from
+  a channel you've configured (or a thread in one), from someone its
+  `allow_from` admits, or in a DM from someone in `access.allow_from`. Another
+  bot's reaction needs that bot in `access.allow_from`. If `[rate_limit]` is on,
+  it limits reactions too. They're counted apart from messages, so reacting
+  never costs someone a message. In a `require_mention` channel a reaction on
+  the bot's own message counts as a mention, so those still arrive. To get back
+  reactions you now miss, add the channel under `[[channels]]`, or the person's
+  Discord user ID to that channel's `allow_from`. For DMs, use
+  `access.allow_from`, which also lets the person send DMs. In a channel limited
+  to PluralKit systems or members, list the Discord account too, because a
+  reaction doesn't say who is fronting.
+- Dione can reply in, read, type in and manage a thread it hasn't seen since it
+  started, when the thread belongs to a configured channel (#308, #413). It
+  used to refuse until a message arrived there. Now it asks Discord for the
+  thread's parent once and remembers the answer. The refusal says which it was:
+  the channel isn't permitted, or the lookup at Discord failed. Every other
+  access rule is unchanged. Rust callers of the library: `MessagingErrorKind` and
+  `DeliveryCause` have a new `OutboundLookup` variant, and `TypingError` has
+  `Lookup`.
+- **Breaking:** `search_messages` no longer shows that a word was used in a
+  channel the seat can't read (#477). Such hits were left out, but `has_more`
+  still counted them. Dione now lists the server's channels first and asks
+  Discord to search only the configured ones and their threads. If you name
+  channels, those it can't read are left out, and if none is left, the search is
+  refused instead of finding nothing. So is a search over more than 500
+  channels: name fewer. A thread Dione hasn't seen since it started is searched
+  if you name it.
+- A forwarded message now arrives with its text and attachments, marked as
+  forwarded (#337). Before, it arrived empty, because Dione never read the copy
+  Discord sends with a forward. Live delivery, message reads, pins, search and
+  attachment downloads all cover it. The forwarded words never count as a
+  mention or ring a bell, and a forward is not sent to the attention provider.
+  Text that is only in a forwarded embed is not shown yet. Rust callers of the
+  library: `MessageEvent` has a new `forwarded` field.
+- **Breaking:** `access.ignore_from` now covers whoever wrote a forwarded
+  message (#373). While the list has entries, a forward from a person on it is
+  dropped, and so is one whose author can't be found, such as a message from a
+  server or channel the bot can't read. **A seat with an ignore list therefore
+  gets no forwards from outside.** Replies to a dropped forward are dropped too.
+  A forward of a bot's answer to a slash command is judged by that bot.
+- **Breaking:** `access.ignore_from` now covers whoever made a webhook. A person
+  on the list could still reach the seat by posting through a webhook they made.
+  Its new messages and edits are now dropped, and a reply to one of its earlier
+  messages carries no preview of it. PluralKit messages are still judged by the
+  person behind them (#484).
+- **Breaking:** `no_rly_condense` and `no_rly_vacuum` refuse a call with a
+  misspelled or unknown argument, or a cutoff that is not a whole number of
+  days, and name it. They used to take the default cutoff and delete records
+  (#1088).
+- **Breaking:** a click on Allow or Deny in a permission DM is no longer lost
+  while the message says "Allowed" (#98). The session gets the answer before
+  Discord is updated, so it arrives even if another process with the same bot
+  token responded to the click first, or if the click came before Discord
+  confirmed the DM. The message now says that the answer was sent to the
+  session: Dione isn't told whether the request was already answered in the
+  terminal. If an answer can't be used, the person who clicked is told and the
+  log says why: Dione restarted since, the request belongs to another process,
+  it was already answered, or the session isn't taking events. Buttons posted
+  before the upgrade can't be used; answer those in the terminal. Rust callers
+  of the library: `SharedState::pending_permissions` is keyed by request ID,
+  `PendingPermission` lists its prompts, `remove_permissions_by_request_id` is
+  gone, and `PermissionError` has a new `NotDelivered`.
+- A permission request too long for one Discord message now reaches the admins
+  (#164). It used to be dropped, and the session waited in its terminal. The
+  message says it shows only part of the request, and a file with everything
+  Dione received is attached. If Claude Code had already cut the request, the
+  message says that too.
+- A long message is refused, before anything is posted, when splitting it would
+  end a part in a hand-written evidence marker. A reader could have taken that
+  marker for one Dione attached. The error names the part (#685).
+- Someone on `access.ignore_from` no longer gets through while PluralKit
+  doesn't answer. If the list has any entry, a PluralKit message whose sender
+  can't be confirmed is now dropped, and so are its edits. Without a list
+  nothing changes (#639).
+- With Codex, an edit to `preamble_mode` or `preamble_template` under
+  `[delivery]` takes effect with the next message, without a restart (#372).
+  With `"first"`, a session that already had the preamble doesn't get it again,
+  even if its text changed. Rust callers of the library:
+  `CodexDeliveryConfig::resolve` and `HarnessSession::start` take the published
+  configuration, and `CodexDeliveryConfig` no longer implements `Debug`.
+- When Dione can't record a Discord message, edit or deletion, it logs an error
+  with the IDs and says to restart (#355). As before, it doesn't deliver the
+  event. It used to drop it without a word, and then every later one as well.
+- After a restart, a message that attention delivers again names its sender by
+  nickname, global name or username, as it would have the first time (#1032). It
+  showed `<@id>`. A forward from the same channel is no longer shown as a reply
+  (#1006).
+- `dione-send` runs the pre-send hooks when `[pre_send]` is enabled, as its
+  documentation says (#1009). It ran none. The hooks only log, at `info` and to
+  stderr, so `dione-send` prints and sends the same as before.
+- `dione-send` refuses a message that ends in a hand-written evidence marker, or
+  would be split so that a part does (#1132). `reply` already did. Nothing is
+  posted, and the reason is `contradictionary_bounce`.
+- A guild mute or unmute that failed because the disk refused it no longer takes
+  effect at the next start (#1136). Its line is removed from the log again. If
+  that fails too, the error says that the change may still take effect.
+- A held message whose send was cut off while Dione was stopping now gets its
+  row in the journal (#1136).
+- When too many messages are held, Dione first drops one whose send was cut off
+  and so can't be used any more, not a usable one (#1136).
+- Dione keeps at most 1,000 Slack display names in memory (#1003). There was no
+  limit. Above it, the oldest name is looked up again when it is needed.
+- With Codex, a Discord message that was still in the saved inbox when Dione
+  restarted can be answered again (#355). Replies, reactions and the other
+  message tools were refused in most channels, because Dione had lost its record
+  of the message. It now fetches the message and checks the sender and the
+  channel under the current rules. If the message was deleted or its text has
+  changed, or if it came through a webhook or is a forward, it gets no new
+  record and the error says why. This doesn't cover messages that were delivered
+  together as one batch. Rust callers of the library: `TargetError` has a new
+  `Queued` variant.
+- After a restart, Dione can delete, pin, react to, reply to and start a thread
+  from messages it sent before (#486). It used to refuse them, because it only
+  knew what it had sent since it started. It now asks Discord who wrote the
+  message. Other people's messages are treated as before.
+- The log now says why a webhook message's sender couldn't be established,
+  with a warning the first time for each webhook and cause (#639). Before, the
+  message was lost without a visible line, for example when the bot lacked
+  Manage Webhooks. Dione also no longer looks up the webhook in channels it
+  isn't configured for, nor for the answers to other bots' slash commands. It
+  remembers a refused lookup for a minute, so a permission you grant can take
+  that long to work.
+- **Breaking:** a webhook message whose creator Discord doesn't name now arrives,
+  marked as unverified, instead of being dropped (#639). That is only on channels
+  with no identity filter, and only while `access.ignore_from` is empty. The mark
+  is `sender_verified: false`, or `|unverified` in a batch. Nothing needs
+  migrating: the attention store saves these as `unknown`, which older versions
+  can read. An identity filter, or any entry in `ignore_from`, still drops them.
+  Rust callers of the library: `NotificationEvent::MessageEdit` has a new
+  `sender_verified` field.
+- A tool call that hangs no longer keeps Dione running after its session ends
+  or it is told to stop (#46). Calls already received get 5 seconds; one that is
+  still running then is answered as of unknown outcome, since it may have partly
+  taken effect. Before, the process stayed up and kept taking events.
+- A click on Allow is refused if the permission request was edited after Dione
+  posted it (#1147). A session could rewrite a waiting request with
+  `edit_message`, its own or that of another session with the same bot, and an
+  admin would allow a command they never saw. Putting the text back doesn't
+  help. Deny still works. Until you upgrade, don't click Allow on a request that
+  Discord marks as edited: answer in the session's terminal.
+- A permission request shows its whole text (#1147). The description was read as
+  formatting, and a command could close its own code block, so a part could be
+  hidden behind a spoiler. Both are now in code blocks they can't close.
+- A held reply that has posted a part, and is then rephrased and held again,
+  still counts that part. If the next send may have posted, the handle can't be
+  used again, and the answer names every part known to be in the channel.
+  Before, the new handle stayed live, so another release could post the text a
+  second time.
+- Hand-written evidence markers: the check that refuses one at the end of a
+  message now ignores whitespace around the message. A marker followed by a
+  space or a line break got through, and a reader that trims the message could
+  have taken it for one Dione attached (#684).
+- `get_channel` returns the `guild_id` of a guild channel, so a caller can
+  build a message link (#295).
+- Fix the type errors that kept Dione from compiling on macOS. The private
+  store code mixed `mode_t`, which is 16 bits there, with 32-bit file modes.
+  Linux behaviour is unchanged (#1127).
+- The PronounDB lookup has limits (#616). An answer over 16 KiB is refused.
+  Dione remembers at most 1,024 answers and, separately, 1,024 failures. At most
+  8 requests are open at once, and at most 64 people are being looked up; past
+  that, a message goes out without pronouns. Several messages from one person
+  share one request. The deadline now includes the wait for a free request. A
+  failure is remembered for at most a minute, or for `cache_ttl_seconds` if that
+  is shorter; it used to hide the person's pronouns for all of that time.
+- Codex: when a send gets no answer, Dione now looks for the message in the
+  thread before sending it again, so Codex is less likely to get it twice.
+  While a turn is running and the message doesn't show yet, delivery waits
+  for three looks at most, usually about 15 s, or less if the turn it was
+  steered into has ended, and then sends it again, which can give a double
+  message. Dione also sends again without that check if Codex refuses to
+  list the thread or shows no message ids, if listing breaks the connection,
+  and after a restart (#178).
+- Codex: when a turn ends just before a message arrives, Dione reads the
+  thread again and delivers the message at once. Before, the refused
+  `turn/steer` waited out the retry delay, and later messages waited behind it
+  (#272).
+- **Breaking:** a reply to a webhook or PluralKit message that Dione refused no
+  longer carries that message's words when `access.ignore_from` is empty. With a
+  list, it already didn't. Dione doesn't record such a refusal, so it leaves out
+  the words of every webhook or PluralKit message it has no record of
+  delivering: also one from before a restart, one more than 7 days old, or one
+  that didn't mention the bot where that is required. The reply itself still
+  arrives, with the ID of the message it answers (#1133).
+- **Breaking:** a failure in live delivery no longer stops Dione (#657). Its MCP
+  tools stay up, and it tries again after 1 to 30 seconds: when another consumer
+  still holds the Codex inbox, when the worker that hands saved messages to
+  Codex or Claude can't save the inbox, and when the Codex thread can't be saved
+  at startup. Before, the first two ended the process, and the last refused to
+  start. Oh My Pi already retried, but only the log said so. While delivery is
+  down, `event_queue_status` and `get_version` give the reason and the time in a
+  new `live_delivery` field, every tool result says it (the start hook's inside
+  its answer), and Claude also gets a channel message when delivery goes down
+  and when it works again. A crashed delivery worker is reported the same way,
+  but needs a restart. Discord messages that arrive while another consumer holds
+  the Codex inbox are saved for that consumer and not delivered later (#659). A
+  Discord message that can't be saved for Codex, for example because the disk is
+  full, still stops Dione, as before. An inbox that can't be opened, and
+  settings that aren't valid, still stop the start. Watch `live_delivery` if you
+  relied on the process ending: a service manager no longer sees these failures.
 
 ## [0.92.2]
 

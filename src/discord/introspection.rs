@@ -25,6 +25,7 @@ pub(crate) struct IntrospectionCtx {
 pub(crate) enum ChannelObservation {
     Guild {
         id: ChannelId,
+        guild_id: GuildId,
         name: String,
         permission_overwrites: Vec<PermissionOverwrite>,
         thread_parent: Option<ChannelId>,
@@ -136,6 +137,7 @@ pub(crate) async fn get_channel(
     Ok(match channel {
         Channel::Guild(channel) => ChannelObservation::Guild {
             id: channel.id,
+            guild_id: channel.guild_id,
             name: channel.name,
             permission_overwrites: channel.permission_overwrites,
             thread_parent: if is_thread(channel.kind) {

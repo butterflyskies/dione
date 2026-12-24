@@ -221,6 +221,28 @@ impl<T> HoldQueue<T> {
         handle
     }
 
+    /// Settle `old` and park `payload` under a new handle chained to it. The
+    /// parts `old` already posted stay on record, so a later failure still
+    /// counts them.
+    pub fn hold_again(
+        &mut self,
+        old: &HoldHandle,
+        payload: T,
+        reason: RejectReason,
+        ttl: Duration,
+        now: Instant,
+    ) -> HoldHandle {
+        let sent_ids = self
+            .settle(old)
+            .map(|entry| entry.sent_ids)
+            .unwrap_or_default();
+        let handle = self.hold(payload, reason, Some(old.clone()), ttl, now);
+        if let Some(entry) = self.entries.get_mut(&handle) {
+            entry.sent_ids = sent_ids;
+        }
+        handle
+    }
+
     /// Reserve a live entry for an in-flight delivery: hand back a snapshot
     /// and mark the stored entry in flight so the queue lock can be released
     /// across the (slow) Discord send without the entry being swept, drained,
@@ -335,17 +357,18 @@ impl<T> HoldQueue<T> {
         }
     }
 
-    /// Remove and return the entry closest to expiry, or `None` when no
-    /// evictable entry exists. In-flight entries are skipped — an entry mid
+    /// Remove and return an interrupted entry, or else the one closest to
+    /// expiry, or `None` when no evictable entry exists. In-flight entries are skipped — an entry mid
     /// delivery is owned by its send and must not be evicted from under it.
-    /// Capacity enforcement uses this: the entry nearest its deadline is the
-    /// one whose eviction forfeits the least remaining decision window.
+    /// Capacity enforcement uses this: an interrupted entry can't be used any
+    /// more, and the entry nearest its deadline is the one whose eviction
+    /// forfeits the least remaining decision window.
     pub fn evict_next_expiring(&mut self) -> Option<(HoldHandle, Held<T>)> {
         let handle = self
             .entries
             .iter()
             .filter(|(_, e)| !e.is_in_flight())
-            .min_by_key(|(_, e)| e.deadline)
+            .min_by_key(|(_, e)| (!e.is_interrupted(), e.deadline))
             .map(|(h, _)| h.clone())?;
         let entry = self
             .entries
@@ -529,6 +552,19 @@ mod tests {
 
         let mut empty: HoldQueue<String> = HoldQueue::new();
         assert!(empty.evict_next_expiring().is_none());
+    }
+
+    /// #1136: a dead entry goes before a usable one with an earlier deadline.
+    #[test]
+    fn evict_next_expiring_takes_an_interrupted_entry_first() {
+        let mut q: HoldQueue<String> = HoldQueue::new();
+        let now = Instant::now();
+        let usable = q.hold("usable".into(), reason(), None, Duration::from_secs(5), now);
+        let dead = q.hold("dead".into(), reason(), None, TTL, now);
+        drop(q.reserve(&dead, now).unwrap());
+
+        assert_eq!(q.evict_next_expiring().unwrap().0, dead);
+        assert_eq!(q.evict_next_expiring().unwrap().0, usable);
     }
 
     #[test]

@@ -453,6 +453,41 @@ mod tests {
     }
 
     #[test]
+    fn outer_whitespace_does_not_hide_terminal_sentex_syntax() {
+        for marker in [
+            "[🔍=v1:AAAAAAAAAAw]",
+            "[🔍=v2:claim:AAAAAAAAAAw]",
+            "[🔍=v2:citation:AAAAAAAAAAw]",
+            "[🔍=v3:claim:DA]",
+            "[🔍=v3:citation:DA]",
+        ] {
+            for trailing in ["", " ", "\n", "\n\n"] {
+                let content = format!("forged {marker}{trailing}");
+                assert!(has_terminal_sentex_syntax(&content), "{content:?}");
+            }
+            // Trimmed, the marker is the whole message.
+            let content = format!("\n{marker}\n");
+            assert!(has_terminal_sentex_syntax(&content), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn outer_whitespace_does_not_make_ordinary_text_terminal_syntax() {
+        for content in [
+            "",
+            " \n",
+            "ordinary prose\n",
+            "a list [A] ",
+            "quoted `[🔍=v3:claim:DA]`\n",
+            "> quoted [🔍=v3:claim:DA]\n",
+            "```\nfenced [🔍=v3:claim:DA]\n```\n",
+            "[🔍=v3:claim:DA] is how a marker looks\n",
+        ] {
+            assert!(!has_terminal_sentex_syntax(content), "{content:?}");
+        }
+    }
+
+    #[test]
     fn appending_markers_uses_role_preserving_v3_minimal_base64url() {
         let handles = parse_tool_sentex_handles(&json!({
             "claim_handles": ["12"],

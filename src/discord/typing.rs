@@ -1,6 +1,9 @@
 //! Discord typing notifications with live channel authorization.
 
-use crate::{discord::management::ManagementCtx, gate::OutboundGate};
+use crate::discord::{
+    management::ManagementCtx,
+    outbound::{self, OutboundRefusal},
+};
 use serenity::model::id::ChannelId;
 use thiserror::Error;
 
@@ -10,6 +13,9 @@ pub enum TypingError {
     /// Current channel policy rejects this destination.
     #[error("channel not in allowlist")]
     Denied,
+    /// Discord could not say whether this destination is a permitted thread.
+    #[error("could not look up channel at Discord, so it stays refused: {0}")]
+    Lookup(#[source] Box<serenity::Error>),
     /// Discord rejected the typing request or could not be reached.
     #[error("{0}")]
     Transport(#[source] Box<serenity::Error>),
@@ -20,9 +26,12 @@ pub(crate) async fn send_typing(
     ctx: &ManagementCtx,
     channel: ChannelId,
 ) -> Result<(), TypingError> {
-    if !OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel.get()) {
-        return Err(TypingError::Denied);
-    }
+    outbound::authorize(&ctx.http, &ctx.state, &ctx.config, channel)
+        .await
+        .map_err(|refusal| match refusal {
+            OutboundRefusal::NotAllowed => TypingError::Denied,
+            OutboundRefusal::Lookup(source) => TypingError::Lookup(source),
+        })?;
     ctx.http
         .broadcast_typing(channel)
         .await
@@ -65,6 +74,12 @@ mod tests {
             ..Default::default()
         };
         let (ctx, server) = typing_fixture(config, vec![("200 OK", json!({})); 3]).await;
+        {
+            // Known not to be threads, so refusing them needs no lookup.
+            let mut state = ctx.state.write().await;
+            state.record_thread_parent(600, None);
+            state.record_thread_parent(999, None);
+        }
         assert!(matches!(
             send_typing(&ctx, ChannelId::new(999)).await,
             Err(TypingError::Denied)
@@ -94,6 +109,46 @@ mod tests {
             [
                 "POST /api/v10/channels/500/typing HTTP/1.1",
                 "POST /api/v10/channels/600/typing HTTP/1.1",
+                "POST /api/v10/channels/700/typing HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_in_an_unseen_thread_looks_up_its_parent_and_names_a_failed_lookup() {
+        let config = Config {
+            channels: vec![ChannelConfig {
+                id: "500".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (ctx, server) = typing_fixture(
+            config,
+            vec![
+                (
+                    "403 Forbidden",
+                    json!({"code":50001,"message":"Missing Access"}),
+                ),
+                (
+                    "200 OK",
+                    json!({"id":"700","guild_id":"7","name":"old","type":11,"parent_id":"500","position":0,"permission_overwrites":[]}),
+                ),
+                ("200 OK", json!({})),
+            ],
+        )
+        .await;
+        let channel = ChannelId::new(700);
+        assert_eq!(
+            send_typing(&ctx, channel).await.unwrap_err().to_string(),
+            "could not look up channel at Discord, so it stays refused: Missing Access"
+        );
+        send_typing(&ctx, channel).await.unwrap();
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "GET /api/v10/channels/700 HTTP/1.1",
+                "GET /api/v10/channels/700 HTTP/1.1",
                 "POST /api/v10/channels/700/typing HTTP/1.1",
             ]
         );

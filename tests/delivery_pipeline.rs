@@ -39,12 +39,14 @@ fn msg_event_with_id(
         attachments: vec![],
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 

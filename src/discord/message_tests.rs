@@ -3,13 +3,15 @@
 
 use super::{
     delivery,
-    events::{Handler, MessageEvent, NotificationEvent},
+    events::{Handler, MessageEvent, MessageTargeting, NotificationEvent},
     observation::ObservationIngress,
     presence::SharedPresence,
 };
 use crate::{
     codex::{LegacyDiscordScope, legacy_delivery},
+    gate::OutboundGate,
     harness::test_support,
+    state::restored_state,
 };
 use serde_json::{Value, json};
 use serenity::{
@@ -254,6 +256,27 @@ fn bot(id: u64, name: &str) -> Value {
     json!({ "id": id.to_string(), "username": name, "discriminator": "0", "bot": true })
 }
 
+/// Wren's direct message arrives, then Dione restarts. The construct can still
+/// write to that channel, and to no other unknown one (#47).
+#[test]
+fn a_direct_message_can_still_be_answered_after_a_restart() {
+    scenario(|| async move {
+        let mut room = Room::open("[access]\nallow_from = [\"11\"]").await;
+        let state_dir = room.handler.state_dir.clone();
+        room.handler.state = restored_state(&state_dir).await;
+        let mut direct = room.post(1, &person(11, "wren"), "are you there?");
+        direct.as_object_mut().unwrap().remove("guild_id");
+        direct["channel_id"] = json!("900");
+        assert_eq!(room.deliver(&[&direct]).await, [MessageId::new(1)]);
+
+        let config = crate::config::load_config(&state_dir);
+        let restarted = restored_state(&state_dir).await;
+        let restarted = restarted.read().await;
+        assert!(OutboundGate::allows(&config, &restarted, 900));
+        assert!(!OutboundGate::allows(&config, &restarted, 901));
+    });
+}
+
 /// Wren posts and Juno replies to her. Whichever of the two messages mentions
 /// the construct arrives, and the other one does not (#702).
 #[test_case::test_case("I moved the bookshelf", "<@999> what do you think?", 2; "mention in the reply")]
@@ -292,6 +315,207 @@ fn a_mentioning_reply_to_a_refused_person_stays_dropped(parent_text: &str) {
             room.deliver(&[&parent, &reply, &top_level]).await,
             [MessageId::new(3)]
         );
+    });
+}
+
+/// Juno forwards a message that Dione refused from Wren. The forward is Juno's
+/// own message and answers nothing, so it arrives (#337).
+#[test]
+fn a_forward_of_a_refused_message_arrives() {
+    scenario(|| async move {
+        let mut room = Room::open("require_mention = false\nallow_from = [\"12\"]").await;
+        let parent = room.post(1, &person(11, "wren"), "I moved the bookshelf");
+        let mut forward = room.post(2, &person(12, "juno"), "");
+        crate::discord::messaging::tests::make_forward(&mut forward, 1);
+        forward["message_reference"]["channel_id"] = parent["channel_id"].clone();
+        forward["message_reference"]["guild_id"] = parent["guild_id"].clone();
+
+        assert_eq!(
+            room.deliver(&[&parent, &forward]).await,
+            [MessageId::new(2)]
+        );
+    });
+}
+
+/// The channel requires a mention and lists some people as exempt. Juno writes
+/// without a mention, and so do Wren and a bot (#190).
+#[test_case::test_case("", &[]; "nobody exempt")]
+#[test_case::test_case("mention_exempt = []", &[]; "an empty list")]
+#[test_case::test_case("mention_exempt = [\"12\"]", &[1]; "juno exempt")]
+#[test_case::test_case("mention_exempt = [\"12\"]\nallow_from = [\"11\"]", &[]; "not an allowed sender")]
+#[test_case::test_case("mention_exempt = [\"12\"]\n[access]\nignore_from = [\"12\"]", &[]; "ignored")]
+#[test_case::test_case("mention_exempt = [\"800\"]", &[]; "a blocked bot")]
+#[test_case::test_case("mention_exempt = [\"800\"]\n[access]\nallow_from = [\"800\"]", &[3]; "an allowed bot")]
+fn an_exempt_person_needs_no_mention(settings: &str, arrives: &[u64]) {
+    scenario(|| async move {
+        let mut room = Room::open(&format!("require_mention = true\n{settings}")).await;
+        let juno = room.post(1, &person(12, "juno"), "the kettle is on");
+        let wren = room.post(2, &person(11, "wren"), "the kettle is on");
+        let ticker = room.post(3, &bot(800, "ticker"), "build 41 is green");
+
+        let events = room.events(&[&juno, &wren, &ticker]).await;
+        let ids: Vec<_> = events.iter().map(|event| event.message_id.get()).collect();
+        assert_eq!(ids, arrives);
+        // It arrives, but it isn't aimed at the construct.
+        assert!(
+            events
+                .iter()
+                .all(|event| event.targeting == MessageTargeting::Ambient)
+        );
+    });
+}
+
+/// An exempt person's edit arrives too, and stops once they're off the list.
+#[test]
+fn an_exempt_persons_edit_needs_no_mention() {
+    scenario(|| async move {
+        let mut room = Room::open("mention_exempt = [\"12\"]").await;
+        let first = room.post(1, &person(12, "juno"), "the kettle is on");
+        assert_eq!(room.deliver(&[&first]).await, [MessageId::new(1)]);
+
+        for (minute, exempt) in [(1, "12"), (2, "11")] {
+            std::fs::write(
+                room.handler.state_dir.join("config.toml"),
+                format!(
+                    "[[channels]]\nid = \"{}\"\nmention_exempt = [\"{exempt}\"]\n",
+                    room.channel
+                ),
+            )
+            .unwrap();
+            let (_, error) = crate::config::reload_config(&room.handler.state_dir).await;
+            assert!(error.is_none(), "{error:?}");
+            let mut edit = first.clone();
+            edit["content"] = json!(format!("the kettle is on, take {minute}"));
+            edit["edited_timestamp"] = json!(format!("2026-01-01T00:0{minute}:00.000000+00:00"));
+            let edit = serde_json::from_value(edit).unwrap();
+            room.handler
+                .message_update(room.context.clone(), None, None, edit)
+                .await;
+            let arrived = matches!(
+                room.notifications.try_recv(),
+                Ok(NotificationEvent::MessageEdit { .. })
+            );
+            assert_eq!(arrived, exempt == "12", "{exempt}");
+        }
+    });
+}
+
+/// Everything Dione logs, down to debug, while `run` is polled.
+async fn logged(run: impl Future<Output = ()>) -> String {
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    run.with_subscriber(subscriber).await;
+    let bytes = log.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn dropped_bot_lines(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.contains("dropped a bot's message"))
+        .collect()
+}
+
+/// Ticker is a bot outside `access.allow_from`. It posts twice in the channel
+/// and once in a thread, and edits a message. The operator gets one warning
+/// that names the settings to change, and never the text (#638).
+#[test_case::test_case("require_mention = true", false; "only the global list")]
+#[test_case::test_case("allow_from = [\"800\"]", false; "already on the channel list")]
+#[test_case::test_case("allow_from = [\"12\"]", true; "missing from both lists")]
+fn a_blocked_bot_is_warned_about_once(settings: &str, channel_blocks_too: bool) {
+    scenario(|| async move {
+        let mut room = Room::open(settings).await;
+        let thread = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
+        room.handler
+            .state
+            .write()
+            .await
+            .record_thread_parent(thread, Some(room.channel));
+        let ticker = bot(800, "ticker");
+        let first = room.post(1, &ticker, "build 41 is green");
+        let second = room.post(2, &ticker, "build 42 is green");
+        let mut in_thread = room.post(3, &ticker, "build 43 is green");
+        in_thread["channel_id"] = json!(thread.to_string());
+        let mut edit = first.clone();
+        edit["edited_timestamp"] = json!("2026-01-01T00:01:00.000000+00:00");
+
+        let log = logged(async {
+            assert!(
+                room.deliver(&[&first, &second, &in_thread])
+                    .await
+                    .is_empty()
+            );
+            let edit = serde_json::from_value(edit).unwrap();
+            room.handler
+                .message_update(room.context.clone(), None, None, edit)
+                .await;
+        })
+        .await;
+
+        let lines = dropped_bot_lines(&log);
+        let levels: Vec<_> = lines
+            .iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(levels, ["WARN", "DEBUG", "DEBUG", "DEBUG"], "{log}");
+        assert!(lines[0].contains("access.allow_from"), "{log}");
+        assert_eq!(lines[0].contains("[[channels]]"), channel_blocks_too);
+        for line in lines {
+            assert!(line.contains("bot_user_id=800"), "{line}");
+            assert!(
+                line.contains(&format!("config_channel_id={}", room.channel)),
+                "{line}"
+            );
+        }
+        assert!(!log.contains("is green"), "{log}");
+    });
+}
+
+/// Adding the bot to a list wouldn't help in these cases, so nothing advises it.
+#[test_case::test_case("", CONSTRUCT, true; "the construct's own message")]
+#[test_case::test_case("[access]\nignore_from = [\"800\"]", 800, true; "an ignored bot")]
+#[test_case::test_case("", 800, false; "a channel that isn't configured")]
+fn a_drop_that_allow_from_would_not_change_is_not_reported(
+    settings: &str,
+    author: u64,
+    configured: bool,
+) {
+    scenario(|| async move {
+        let mut room = Room::open(settings).await;
+        let mut message = room.post(1, &bot(author, "ticker"), "build 41 is green");
+        if !configured {
+            let other = NEXT_CHANNEL.fetch_add(1, Ordering::Relaxed);
+            room.handler
+                .state
+                .write()
+                .await
+                .record_thread_parent(other, None);
+            message["channel_id"] = json!(other.to_string());
+        }
+        let log = logged(async {
+            assert!(room.deliver(&[&message]).await.is_empty());
+        })
+        .await;
+        assert!(dropped_bot_lines(&log).is_empty(), "{log}");
     });
 }
 
@@ -339,13 +563,7 @@ fn a_reply_to_a_blocked_bot_arrives_without_the_bots_words(
         let meta = &alone["params"]["meta"];
         assert_eq!(alone["params"]["content"], words);
         assert_eq!(meta["reply_to_message_id"], "1");
-        // A webhook author's ID is only taken from the ingress ledger.
-        let bot_id = if answers_a_command {
-            Value::Null
-        } else {
-            json!("800")
-        };
-        assert_eq!(meta["reply_to_user_id"], bot_id);
+        assert_eq!(meta["reply_to_user_id"], "800");
         assert_eq!(meta["reply_to_user"], "ticker");
         assert!(!alone.to_string().contains("build 41"), "{alone}");
 
@@ -362,11 +580,34 @@ fn a_reply_to_a_blocked_bot_arrives_without_the_bots_words(
             let content = batch["params"]["content"].as_str().unwrap();
             assert_eq!(batch["params"]["meta"]["format"], format);
             assert!(
-                content.contains(&format!("|juno|L=1|>1\n{words}\n")),
+                content.contains(&format!("|juno|L=1|>1|to=ticker\n{words}\n")),
                 "{content}"
             );
             assert!(!batch.to_string().contains("build 41"), "{batch}");
         }
+    });
+}
+
+/// A webhook or PluralKit message Dione has no record of admitting may have been
+/// refused. Juno's reply to one arrives without its words (#1133).
+#[test_case::test_case(""; "nobody ignored")]
+#[test_case::test_case("[access]\nignore_from = [\"13\"]"; "someone else ignored")]
+fn a_reply_to_an_unadmitted_webhook_arrives_without_its_words(access: &str) {
+    scenario(|| async move {
+        let settings = format!("require_mention = false\nallow_from = [\"12\"]\n{access}");
+        let mut room = Room::open(&settings).await;
+        let mut parent = room.post(1, &bot(800, "wren"), "I moved the bookshelf");
+        parent["webhook_id"] = json!("800");
+        let reply = room.reply(2, &person(12, "juno"), "where to?", &parent);
+
+        let events = room.events(&[&reply]).await;
+        let [reply] = events.as_slice() else {
+            panic!("the reply arrives: {events:?}");
+        };
+        let alone = frame(reply, Vec::new());
+        assert_eq!(alone["params"]["content"], "where to?");
+        assert_eq!(alone["params"]["meta"]["reply_to_message_id"], "1");
+        assert!(!alone.to_string().contains("bookshelf"), "{alone}");
     });
 }
 

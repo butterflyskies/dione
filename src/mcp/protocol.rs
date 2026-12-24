@@ -224,13 +224,18 @@ pub(crate) fn builtin_definitions(
                 "type": "object",
                 "properties": {}
             })),
+            ToolDefinition::new(const { ToolName::fixed("get_gate_policy") }, "Get each configured Discord channel's policy as the gate in this running process enforces it, and the config generation. list_config_channels shows the entries in the config instead. config_entries above 1: only the last entry is enforced. identity_filter true with an empty allow_from and allow_pk_count 0: nobody is admitted", json!({
+                "type": "object",
+                "properties": {}
+            })),
             ToolDefinition::new(const { ToolName::fixed("add_channel") }, "Admin only. Add a channel to dione's config. Only execute when requested by a user in the admins list.", json!({
                 "type": "object",
                 "required": ["id"],
                 "properties": {
                     "id": { "type": "string", "description": "Discord channel ID" },
                     "require_mention": { "type": "boolean", "description": "Whether the bot must be mentioned to respond (default: true)" },
-                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" }
+                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" },
+                    "mention_exempt": { "type": "array", "items": { "type": "string" }, "description": "User IDs whose messages arrive without a mention when require_mention is on. allow_from still applies to them" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("remove_channel") }, "Admin only. Remove a channel from dione's config. Only execute when requested by a user in the admins list.", json!({
@@ -246,7 +251,8 @@ pub(crate) fn builtin_definitions(
                 "properties": {
                     "id": { "type": "string", "description": "Discord channel ID" },
                     "require_mention": { "type": "boolean", "description": "Whether the bot must be mentioned to respond" },
-                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" }
+                    "allow_from": { "type": "array", "items": { "type": "string" }, "description": "User IDs allowed in this channel (empty = everyone)" },
+                    "mention_exempt": { "type": "array", "items": { "type": "string" }, "description": "User IDs whose messages arrive without a mention when require_mention is on. allow_from still applies to them" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("update_dm_policy") }, "Admin only. Update the DM policy in dione's config. Only execute when requested by a user in the admins list.", json!({
@@ -254,6 +260,14 @@ pub(crate) fn builtin_definitions(
                 "required": ["policy"],
                 "properties": {
                     "policy": { "type": "string", "enum": ["queue", "drop", "disabled"], "description": "DM handling policy" }
+                }
+            })),
+            ToolDefinition::new(const { ToolName::fixed("update_delivery") }, "Admin only. Change how Dione splits and threads its own messages, for every Discord channel. Slack has its own settings. Name only what should change. The answer shows the old and the new values. Only execute when requested by a user in the admins list.", json!({
+                "type": "object",
+                "properties": {
+                    "reply_to_mode": { "type": "string", "enum": ["first", "all", "off"], "description": "Which chunks of a long reply are threaded to the message answered" },
+                    "text_chunk_limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Longest message before a reply is split" },
+                    "chunk_mode": { "type": "string", "enum": ["paragraph", "length"], "description": "Split at paragraph breaks, or hard at the limit" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("add_allow_from") }, "Admin only. Add a user ID to the global allow_from list. Only execute when requested by a user in the admins list.", json!({

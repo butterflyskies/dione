@@ -186,6 +186,9 @@ async fn make_server_with_connection(
     harness: HarnessConnection,
 ) -> DioneServer {
     let state = new_state();
+    // The tests' refused channel is known not to be a thread, so refusing it
+    // asks Discord nothing.
+    state.write().await.record_thread_parent(999_999, None);
     let queue = Arc::new(Mutex::new(AccessQueue::load(state_dir)));
     DioneServer::new(
         state,
@@ -377,6 +380,10 @@ async fn harness_contract_claude_queue_tools_reject_before_parsing() {
             "bind_codex_thread",
             "bind_codex_thread is only available in Codex mode",
         ),
+        (
+            "bind_codex_session_start",
+            "bind_codex_session_start is only available in Codex mode",
+        ),
         ("next_event", "next_event is only available in Codex mode"),
         ("ack_event", "ack_event is only available in Codex mode"),
         (
@@ -443,7 +450,7 @@ async fn harness_contract_codex_consumer_receives_and_acknowledges_event() {
             "event_queue_status",
             json!({}),
             json!({"queued": 1, "leased": 0, "next_event_id": 1,
-                "primary_consumer": null, "consumers": [], "unassigned": 1}),
+                "primary_consumer": null, "consumers": [], "unassigned": 1, "unbound": 0}),
         ),
         (
             "register_event_consumer",
@@ -874,7 +881,7 @@ async fn test_client_notification_no_response() {
 }
 
 #[tokio::test]
-async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
+async fn teams_reply_tool_refuses_routing_fields_and_forwards_only_handle_and_speech() {
     let (_dir, state_dir) = temp_state_dir();
     let authority = Arc::new(CapturingTeamsReply::default());
     let server = make_server(&state_dir)
@@ -883,22 +890,37 @@ async fn teams_reply_tool_forwards_only_opaque_handle_and_resident_speech() {
             dione::teams::mcp_tools(Some(authority.clone())).expect("valid Teams definition"),
         )
         .expect("disjoint module tools");
-    let response = test_helpers::dispatch_request(
-        &server,
+    let request = |arguments| {
         json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {
-                "name": "teams_reply",
-                "arguments": {
-                    "reply_handle": "teams-00000000-0000-4000-8000-000000000003",
-                    "content": "resident speech",
-                    "service_url": "https://caller-supplied.invalid",
-                    "conversation_id": "caller-supplied"
-                }
-            }
-        }),
+            "params": { "name": "teams_reply", "arguments": arguments }
+        })
+    };
+    let refused = test_helpers::dispatch_request(
+        &server,
+        request(json!({
+            "reply_handle": "teams-00000000-0000-4000-8000-000000000003",
+            "content": "resident speech",
+            "service_url": "https://caller-supplied.invalid",
+            "conversation_id": "caller-supplied"
+        })),
+    )
+    .await
+    .expect("dispatch Teams reply");
+    let message = refused["error"]["message"].as_str().unwrap();
+    for name in ["`service_url`", "`conversation_id`"] {
+        assert!(message.contains(name), "{message}");
+    }
+    assert!(authority.calls.lock().unwrap().is_empty());
+
+    let response = test_helpers::dispatch_request(
+        &server,
+        request(json!({
+            "reply_handle": "teams-00000000-0000-4000-8000-000000000003",
+            "content": "resident speech"
+        })),
     )
     .await
     .expect("dispatch Teams reply");
@@ -1127,6 +1149,10 @@ async fn test_tools_call_zero_snowflake_returns_error_across_tools() {
         ),
         (
             "react",
+            json!({ "channel_id": "999999", "message_id": "0", "emoji": "x" }),
+        ),
+        (
+            "get_reactions",
             json!({ "channel_id": "999999", "message_id": "0", "emoji": "x" }),
         ),
         (
@@ -1438,12 +1464,14 @@ fn test_notification_has_no_id_field() {
         attachments: vec![],
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let notif = test_helpers::make_notification(event).unwrap();
     assert!(
@@ -1470,12 +1498,14 @@ fn test_notification_attachment_metadata_present() {
         )],
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let notif = test_helpers::make_notification(event).unwrap();
     let meta = &notif["params"]["meta"];
@@ -1497,12 +1527,14 @@ fn test_notification_voice_flag_in_meta() {
         attachments: vec![],
         is_voice_message: true,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let notif = test_helpers::make_notification(event).unwrap();
     assert_eq!(notif["params"]["meta"]["is_voice_message"], true);
@@ -1533,12 +1565,14 @@ fn test_notification_message_snapshot() {
         attachments: vec![],
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
@@ -1592,6 +1626,7 @@ fn test_notification_message_edit_snapshot() {
         message_id: MessageId::new(2002),
         user: "editor".to_string(),
         user_id: UserId::new(3002),
+        sender_verified: true,
         new_content: "fixed a typo".to_string(),
         timestamp: Timestamp::parse("2026-01-01T00:01:00+00:00").unwrap(),
         thread_parent_id: None,
@@ -1608,6 +1643,7 @@ fn test_notification_message_edit_reply_snapshot() {
         message_id: MessageId::new(2002),
         user: "editor".to_string(),
         user_id: UserId::new(3002),
+        sender_verified: true,
         new_content: "fixed a typo".to_string(),
         timestamp: Timestamp::parse("2026-01-01T00:01:00+00:00").unwrap(),
         thread_parent_id: None,
@@ -1642,12 +1678,14 @@ fn test_notification_message_in_thread_snapshot() {
         attachments: vec![],
         is_voice_message: false,
         thread_parent_id: Some(ChannelId::new(700)),
+        thread_starter_message_id: None,
         reply_to_message_id: None,
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
@@ -1667,12 +1705,14 @@ fn test_notification_message_reply_snapshot() {
         attachments: vec![],
         is_voice_message: false,
         thread_parent_id: None,
+        thread_starter_message_id: None,
         reply_to_message_id: Some(MessageId::new(9999)),
         reply_to_user_id: Some(UserId::new(4444)),
         reply_to_user: Some("parentuser".to_string()),
         reply_to_content_preview: Some("the original message".to_string()),
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
@@ -1692,12 +1732,14 @@ fn test_notification_message_reply_in_thread_snapshot() {
         attachments: vec![],
         is_voice_message: false,
         thread_parent_id: Some(ChannelId::new(700)),
+        thread_starter_message_id: None,
         reply_to_message_id: Some(MessageId::new(5555)),
         reply_to_user_id: None,
         reply_to_user: None,
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     });
     let notif = test_helpers::make_notification(event).unwrap();
     insta::assert_json_snapshot!(notif);
@@ -1765,6 +1807,16 @@ async fn test_get_version_returns_current_version() {
     let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["name"], "dione");
     assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "name": "get_version", "arguments": { "verbose": true } }
+    });
+    let resp = test_helpers::dispatch_request(&server, req).await.unwrap();
+    let message = resp["error"]["message"].as_str().unwrap();
+    assert!(message.contains("takes no arguments"), "{message}");
 }
 
 #[tokio::test]
@@ -1893,14 +1945,17 @@ async fn test_permission_request_ignores_missing_ids_but_relays_valid_id() {
         .1;
     let message: serde_json::Value = serde_json::from_str(message_body).unwrap();
     assert!(message["content"].as_str().unwrap().contains("perm-123"));
-    assert_eq!(
-        message["components"][0]["components"][0]["custom_id"],
-        "perm:allow:perm-123"
-    );
-    assert_eq!(
-        message["components"][0]["components"][1]["custom_id"],
-        "perm:deny:perm-123"
-    );
+    let button = |index: usize| {
+        message["components"][0]["components"][index]["custom_id"]
+            .as_str()
+            .unwrap()
+    };
+    let relay_id = button(0)
+        .strip_prefix("perm:allow:")
+        .and_then(|rest| rest.strip_suffix(":perm-123"))
+        .expect("the button names the relay and the request");
+    assert!(!relay_id.is_empty());
+    assert_eq!(button(1), format!("perm:deny:{relay_id}:perm-123"));
 }
 
 #[tokio::test]
@@ -2026,6 +2081,67 @@ async fn test_no_rly_condense_and_vacuum_empty_journal() {
     let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["dropped_summaries"], 0);
     assert_eq!(parsed["kept"], 0);
+}
+
+#[tokio::test]
+async fn test_no_rly_cleanup_refuses_a_bad_cutoff_and_deletes_nothing() {
+    let (_dir, state_dir) = temp_state_dir();
+    let server = make_server(&state_dir).await;
+    // Each line is one that a default cutoff removes or rewrites.
+    let journal = state_dir.join("no_rly_journal.jsonl");
+    let seeded = concat!(
+        r#"{"kind":"bounce","handle":"nr-0001-1","message":"text","reason":{"matches":[]},"#,
+        r#""outcome":"released","bounced_at":"2000-01-01T00:00:00+00:00","#,
+        r#""resolved_at":"2000-01-01T00:00:01+00:00","latency_ms":1000}"#,
+        "\n",
+        r#"{"kind":"summary","date":"2000-01-01","patterns":"","outcome":"expired","count":1,"#,
+        r#""latency_ms_total":1,"latency_ms_max":1,"condensed_at":"2000-01-02T00:00:00+00:00"}"#,
+        "\nnot json\n",
+    );
+    std::fs::write(&journal, seeded).unwrap();
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let server = &server;
+        async move {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 67,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            test_helpers::dispatch_request(server, req).await.unwrap()
+        }
+    };
+
+    for tool in ["no_rly_condense", "no_rly_vacuum"] {
+        for (arguments, named) in [
+            (json!({ "older_than_day": 100_000 }), "`older_than_day`"),
+            (json!({ "older_than_days": "100000" }), "older_than_days"),
+            (json!({ "older_than_days": -1 }), "older_than_days"),
+            (json!({ "older_than_days": 1.5 }), "older_than_days"),
+            (json!(r#"{"older_than_days":100000}"#), "arguments"),
+            (json!([100_000]), "arguments"),
+        ] {
+            let resp = call(tool, arguments.clone()).await;
+            let message = resp["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(named), "{tool} {arguments}: {resp}");
+            assert_eq!(
+                std::fs::read_to_string(&journal).unwrap(),
+                seeded,
+                "{tool} {arguments}"
+            );
+        }
+    }
+
+    // The same journal loses records once the call is well formed.
+    for (tool, count) in [
+        ("no_rly_condense", "condensed_bounces"),
+        ("no_rly_vacuum", "dropped_summaries"),
+    ] {
+        let resp = call(tool, json!({ "older_than_days": 30 })).await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let report: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_ne!(report[count], 0, "{tool}: {report}");
+    }
 }
 
 #[tokio::test]
@@ -2167,6 +2283,9 @@ async fn evidence_handle_dispatch_rejects_legacy_noncanonical_and_over_limit_inp
 #[tokio::test]
 async fn disabled_evidence_markers_reject_present_handle_fields_even_when_empty() {
     let (_dir, state_dir) = temp_state_dir();
+    // Without its own fixture it reads whatever another test last published.
+    let _config =
+        load_config_fixture(&state_dir, "[delivery]\nevidence_markers_enabled = false\n").await;
     let server = make_server(&state_dir).await;
 
     for (index, (tool, destination_field, destination, handle_field)) in [
@@ -2404,10 +2523,10 @@ async fn test_reply_blocked_returns_parseable_held_handle() {
 }
 
 /// A stale client that still sends `no_rly: true` must not get a pre-emptive
-/// override: the flag is ignored, the judge runs, and blocked content bounces
-/// (fail-closed). The old resend-with-a-flag path is dead.
+/// override: the whole call is refused, so blocked content is neither sent nor
+/// held (fail-closed). The old resend-with-a-flag path is dead.
 #[tokio::test]
-async fn test_reply_no_rly_flag_is_ignored_and_still_bounces() {
+async fn test_reply_no_rly_flag_is_refused_and_nothing_is_sent_or_held() {
     let (_dir, state_dir) = temp_state_dir();
     let _cfg = load_config_fixture(&state_dir, BLOCKING_CONFIG).await;
     let server = make_server(&state_dir).await;
@@ -2426,17 +2545,76 @@ async fn test_reply_no_rly_flag_is_ignored_and_still_bounces() {
         }
     });
     let resp = test_helpers::dispatch_request(&server, req).await.unwrap();
-    assert_eq!(
-        resp["result"]["isError"],
-        json!(true),
-        "a leftover no_rly flag must not bypass the judge"
-    );
+    assert!(resp.get("result").is_none(), "{resp}");
+    let message = resp["error"]["message"].as_str().unwrap();
+    assert!(message.contains("unknown argument `no_rly`"), "{message}");
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 82,
+        "method": "tools/call",
+        "params": { "name": "no_rly_stats", "arguments": {} }
+    });
+    let resp = test_helpers::dispatch_request(&server, req).await.unwrap();
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
-    assert!(
-        parsed["held"]["handle"].as_str().is_some(),
-        "blocked content must still be held under a handle, not sent"
-    );
+    let stats: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(stats["pending"], 0, "a refused call must not hold anything");
+}
+
+#[tokio::test]
+async fn test_no_rly_with_content_is_refused_and_the_handle_stays_usable() {
+    let (_dir, state_dir) = temp_state_dir();
+    let _cfg = load_config_fixture(&state_dir, BLOCKING_CONFIG).await;
+    let server = make_server(&state_dir).await;
+    let request = |name: &str, arguments: serde_json::Value| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 83,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    };
+    let held = test_helpers::dispatch_request(
+        &server,
+        request(
+            "reply",
+            json!({ "channel_id": "42", "content": "a straightforward plan" }),
+        ),
+    )
+    .await
+    .unwrap();
+    let text = held["result"]["content"][0]["text"].as_str().unwrap();
+    let held: serde_json::Value = serde_json::from_str(text).unwrap();
+    let handle = held["held"]["handle"].as_str().unwrap();
+
+    let refused = test_helpers::dispatch_request(
+        &server,
+        request(
+            "no_rly",
+            json!({ "handle": handle, "content": "a better plan" }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(refused.get("result").is_none(), "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`content`"), "{message}");
+    assert!(message.contains("`handle`"), "{message}");
+
+    // A released or dead handle could not be rephrased: a blocked replacement
+    // chaining to a new hold shows the original is still live, without a send.
+    let rebounced = test_helpers::dispatch_request(
+        &server,
+        request(
+            "rephrase",
+            json!({ "handle": handle, "content": "still straightforward" }),
+        ),
+    )
+    .await
+    .unwrap();
+    let text = rebounced["result"]["content"][0]["text"].as_str().unwrap();
+    let rebounced: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert!(rebounced["held"]["handle"].is_string(), "{rebounced}");
 }
 
 /// A present-but-wrong-type stats filter is a caller error, not a silently

@@ -12,7 +12,10 @@ use crate::{
     discord::{
         messaging::{
             MessagingError, MessagingErrorKind,
-            queries::{DiscordNativeObservation, FetchedMessages, MessageView, RetrievedMessage},
+            queries::{
+                DiscordNativeObservation, Downloaded, FetchedMessages, MessageView,
+                RetrievedMessage,
+            },
         },
         messaging_wire,
     },
@@ -20,9 +23,11 @@ use crate::{
     vaelii::{GetMessageReceipt, VaeliiError},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use camino::Utf8PathBuf;
 use serde_json::{Value, json};
-use serenity::http::HttpError;
+use serenity::{
+    http::HttpError,
+    model::{channel::Attachment, id::UserId},
+};
 
 /// Projects an exact read with explicit observation and receipt states.
 pub(crate) fn retrieved_v2(
@@ -121,17 +126,21 @@ fn query_error(error: &MessagingError) -> Value {
         MessagingErrorKind::OutboundDenied(_) => ContextError::LocalAccessDenied,
         MessagingErrorKind::Observation(_) => ContextError::InvalidObservation,
         MessagingErrorKind::ConflictingPagination => ContextError::InvalidQuery,
-        MessagingErrorKind::Discord(error) | MessagingErrorKind::FetchMessage(error) => {
-            provider_error(error)
-        }
+        MessagingErrorKind::Discord(error)
+        | MessagingErrorKind::FetchMessage(error)
+        | MessagingErrorKind::OutboundLookup { source: error, .. } => provider_error(error),
         MessagingErrorKind::Target(_)
         | MessagingErrorKind::Pipeline(_)
         | MessagingErrorKind::PipelineTask(_)
         | MessagingErrorKind::HooksNotRegistered
         | MessagingErrorKind::HookHalted { .. }
         | MessagingErrorKind::RedirectUnsupported(_)
+        | MessagingErrorKind::ForumLookup { .. }
+        | MessagingErrorKind::NotForum(_)
+        | MessagingErrorKind::UnknownForumTag { .. }
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
+        | MessagingErrorKind::LiteralNewline
         | MessagingErrorKind::SentexInsideQuoteOrFence
         | MessagingErrorKind::SentexRequiresSingleMessage
         | MessagingErrorKind::SentexCannotBeHeld
@@ -238,7 +247,7 @@ fn context_message(
 ) -> Result<Value, crate::discord::messaging::queries::ObservationError> {
     let context = message.context(source)?;
     let sender = context.sender();
-    Ok(json!({
+    let mut projected = json!({
         "reference": message_reference(context.reference()),
         "workspace": availability(context.workspace(), workspace_reference),
         "sender": {"reference": actor_reference(sender.reference()), "name": sender.name(),
@@ -256,7 +265,10 @@ fn context_message(
         }, "local_truncation": match context.observation().local_truncation() { LocalTruncation::None => "none" },
         "provider_completeness": match context.observation().provider_completeness() { ProviderCompleteness::Unknown => "unknown" }},
         "native": native(message.native()),
-    }))
+    });
+    project_forwarded(&mut projected, message, &AttachmentProjection::Details);
+    project_reactions(&mut projected, message);
+    Ok(projected)
 }
 
 fn page(page: &PageMetadata) -> Value {
@@ -320,9 +332,36 @@ pub(crate) fn pins(result: Result<Vec<MessageView>, MessagingError>) -> Value {
 }
 
 /// Projects successfully saved attachment paths.
-pub(crate) fn downloaded(result: Result<Vec<Utf8PathBuf>, MessagingError>) -> Value {
+pub(crate) fn downloaded(result: Result<Downloaded, MessagingError>) -> Value {
+    let Downloaded { saved, failed } = match result {
+        Ok(downloaded) => downloaded,
+        Err(error) => return messaging_wire::error(error),
+    };
+    let mut value = json!({"saved": saved});
+    if !failed.is_empty() {
+        if saved.is_empty() {
+            value["error"] = json!("no attachment could be saved");
+        }
+        value["failed"] = json!(failed);
+    }
+    value
+}
+
+/// Adds `reactions`, only for a message that has some.
+fn project_reactions(projected: &mut Value, message: &MessageView) {
+    if !message.reactions().is_empty() {
+        projected["reactions"] = json!(message.reactions());
+    }
+}
+
+/// Projects everyone who reacted with one emoji.
+pub(crate) fn reactions(emoji: &str, result: Result<Vec<UserId>, MessagingError>) -> Value {
     match result {
-        Ok(paths) => json!({"saved": paths}),
+        Ok(users) => json!({
+            "emoji": emoji,
+            "count": users.len(),
+            "user_ids": users.iter().map(|user| user.get().to_string()).collect::<Vec<_>>(),
+        }),
         Err(error) => messaging_wire::error(error),
     }
 }
@@ -358,6 +397,38 @@ pub(crate) fn message(message: &MessageView) -> Value {
     project_message(message, AttachmentProjection::Summary)
 }
 
+fn attachment(attachment: &Attachment, projection: &AttachmentProjection) -> Value {
+    match projection {
+        AttachmentProjection::Summary => json!({
+            "name": attachment.filename, "url": attachment.url, "size": attachment.size,
+        }),
+        AttachmentProjection::Details => json!({
+            "name": attachment.filename, "url": attachment.url, "size": attachment.size,
+            "content_type": attachment.content_type,
+        }),
+    }
+}
+
+/// Adds what a forward carries. Any other message gets no key, so its output is unchanged.
+fn project_forwarded(
+    projected: &mut Value,
+    message: &MessageView,
+    projection: &AttachmentProjection,
+) {
+    if let Some(forwarded) = message.forwarded() {
+        projected["forwarded"] = match forwarded.shown() {
+            Some((text, attachments)) => json!({
+                "content": text,
+                "attachments": attachments
+                    .iter()
+                    .map(|item| attachment(item, projection))
+                    .collect::<Vec<_>>(),
+            }),
+            None => json!({"withheld": true}),
+        };
+    }
+}
+
 fn project_message(message: &MessageView, attachments: AttachmentProjection) -> Value {
     let mut projected = json!({
         "id": message.id().get().to_string(),
@@ -365,15 +436,8 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
         "author_id": message.author_id().get().to_string(),
         "content": message.content(),
         "timestamp": message.timestamp(),
-        "attachments": message.attachments().iter().map(|attachment| match attachments {
-            AttachmentProjection::Summary => json!({
-                "name": attachment.filename, "url": attachment.url, "size": attachment.size,
-            }),
-            AttachmentProjection::Details => json!({
-                "name": attachment.filename, "url": attachment.url, "size": attachment.size,
-                "content_type": attachment.content_type,
-            }),
-        }).collect::<Vec<_>>(),
+        "attachments": message.attachments().iter()
+            .map(|item| attachment(item, &attachments)).collect::<Vec<_>>(),
     });
     if let Some(id) = message.reply_to_message_id() {
         projected["reply_to_message_id"] = json!(id.get().to_string());
@@ -382,6 +446,8 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
         projected["reply_to_user_id"] = json!(id.get().to_string());
     }
     project_offered_sentexes(&mut projected, message.offered_sentexes());
+    project_forwarded(&mut projected, message, &attachments);
+    project_reactions(&mut projected, message);
     projected
 }
 

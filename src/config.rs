@@ -427,7 +427,7 @@ pub struct Config {
     pub archive: ArchiveConfig,
     /// Pronoun enforcement via PronounDB.
     pub pronouns: PronounConfig,
-    /// Construct nameplate enrichment from construct-nameplates repo.
+    /// Construct nameplate enrichment, off until a source is set.
     pub nameplates: NameplateConfig,
     /// Ingress ledger phantom canary configuration.
     pub phantom_canary: PhantomCanaryConfig,
@@ -468,11 +468,32 @@ impl Config {
 }
 
 /// Configuration for the ingress ledger phantom canary alerts.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PhantomCanaryConfig {
     /// Channel ID to post phantom canary alerts to. Disabled if empty.
     pub alert_channel_id: String,
+    /// Seconds before the same alert may be posted again. Repeats until then
+    /// are counted, and the next alert says how many. 0 posts every one. A
+    /// day at most.
+    pub repeat_window_seconds: u64,
+}
+
+impl Default for PhantomCanaryConfig {
+    fn default() -> Self {
+        Self {
+            alert_channel_id: String::new(),
+            repeat_window_seconds: 300,
+        }
+    }
+}
+
+impl PhantomCanaryConfig {
+    /// `repeat_window_seconds`, a day at most.
+    pub(crate) fn repeat_window(&self) -> std::time::Duration {
+        const DAY: u64 = 24 * 60 * 60;
+        std::time::Duration::from_secs(self.repeat_window_seconds.min(DAY))
+    }
 }
 
 /// Configuration for the opt-in GAIE one-shot archive commands.
@@ -584,10 +605,11 @@ impl Default for PronounConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct NameplateConfig {
-    /// Enables nameplate lookups for bot users.
+    /// Turns lookups for bot users off while keeping `url`.
     pub enabled: bool,
-    /// URL to fetch nameplates.yaml from. Defaults to the project's nameplates repository.
-    pub url: String,
+    /// URL to fetch nameplates.yaml from, without credentials. There is no
+    /// default, so nameplates are off until this is set (#374).
+    pub url: Option<String>,
     /// Bot user IDs excluded from nameplate enrichment.
     #[serde(deserialize_with = "deserialize_id_vec")]
     pub exclude_for: Vec<u64>,
@@ -601,11 +623,21 @@ impl Default for NameplateConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            url: crate::nameplates::DEFAULT_NAMEPLATES_URL.to_string(),
+            url: None,
             exclude_for: Vec::new(),
             deadline_ms: 500,
             cache_ttl_seconds: 3600,
         }
+    }
+}
+
+impl NameplateConfig {
+    /// The URL to fetch from, or `None` when nameplates are off.
+    pub(crate) fn source(&self) -> Option<&str> {
+        self.url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| self.enabled && !url.is_empty())
     }
 }
 
@@ -994,7 +1026,9 @@ pub struct AccessConfig {
     /// Identity-level (global) ignore list. A user whose ID appears here has
     /// their content filtered everywhere — every channel and DM, any message
     /// age — and a reply to one of their messages is filtered too. This is a
-    /// blocklist: it overrides `allow_from`. Mirrors `allow_from` structurally
+    /// blocklist: it overrides `allow_from`. It also covers messages from a
+    /// generic webhook the user made (#484), and drops a forward whose original
+    /// author is on it or can't be found (#373). Mirrors `allow_from` structurally
     /// and rides the same ConfigRuntime reload path.
     #[serde(default)]
     pub ignore_from: Vec<String>,
@@ -1095,7 +1129,6 @@ impl Default for TrustedWebhookCreators {
 }
 
 /// How to handle DMs from users not in `allow_from`.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DmPolicy {
@@ -1127,6 +1160,9 @@ pub struct ChannelConfig {
     /// When non-empty, a PK-proxied message whose member UUID matches is admitted.
     #[serde(default)]
     pub allow_pk_members: Vec<String>,
+    /// User IDs whose messages arrive without a mention while
+    /// `require_mention` is on. Every other rule still applies to them.
+    pub mention_exempt: Vec<String>,
     /// Per-channel coalescing delay for channel events (milliseconds).
     /// When > 0, channel events (messages, edits, deletes, reactions) are
     /// buffered and flushed after this delay. Non-channel events (traces,
@@ -1144,6 +1180,7 @@ impl Default for ChannelConfig {
             allow_from: Vec::new(),
             allow_pk_systems: Vec::new(),
             allow_pk_members: Vec::new(),
+            mention_exempt: Vec::new(),
             delivery_delay_ms: None,
         }
     }
@@ -1157,7 +1194,6 @@ pub struct MentionConfig {
 }
 
 /// When to include the preamble in delivered events.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PreambleMode {
@@ -1267,8 +1303,7 @@ impl Default for DeliveryConfig {
 }
 
 /// Which messages to thread chunked replies to.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyToMode {
     /// Reply to the first message in a chunk sequence.
@@ -1281,8 +1316,7 @@ pub enum ReplyToMode {
 }
 
 /// How to split long messages.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ChunkMode {
     /// Split at `\n\n`, then `\n`, then space, then hard cut.
@@ -1412,6 +1446,32 @@ impl RateLimitTomlConfig {
     }
 }
 
+/// The channels that have more than one `[[channels]]` entry. The last entry is
+/// the one enforced.
+fn repeated_channels(channels: &[ChannelConfig]) -> BTreeSet<u64> {
+    let mut seen = BTreeSet::new();
+    channels
+        .iter()
+        .filter_map(|channel| channel.id.parse::<u64>().ok())
+        .filter(|id| !seen.insert(*id))
+        .collect()
+}
+
+/// Warns about each repeated channel once per process, not on every reload.
+fn warn_repeated_channels(channels: &[ChannelConfig]) {
+    static WARNED: std::sync::Mutex<BTreeSet<u64>> = std::sync::Mutex::new(BTreeSet::new());
+    let repeated = repeated_channels(channels);
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for channel in repeated.into_iter().filter(|id| warned.insert(*id)) {
+        tracing::warn!(
+            channel,
+            "this channel has more than one [[channels]] entry; only the last is enforced, so keep one"
+        );
+    }
+}
+
 // ── Loaded config (pre-parsed for hot-path performance) ──────────────────────
 
 /// Config with pre-computed O(1) lookup structures.
@@ -1465,6 +1525,8 @@ pub struct ChannelPolicy {
     pub allow_pk_systems: HashSet<String>,
     /// PluralKit member UUIDs allowed on this channel.
     pub allow_pk_members: HashSet<String>,
+    /// User IDs that `require_mention` doesn't apply to. Not an identity filter.
+    pub mention_exempt: HashSet<u64>,
     /// Per-channel coalescing delay (milliseconds). 0 = immediate.
     pub delivery_delay_ms: u64,
     /// True when any raw user/system/member selector was specified, even if
@@ -1521,6 +1583,7 @@ impl LoadedConfig {
         let admin_ids = parse_id_set(&raw.access.admins);
         let trusted_webhook_creators =
             TrustedWebhookCreators::from_raw(&raw.access.trusted_webhook_creators);
+        warn_repeated_channels(&raw.channels);
         let channel_policies: HashMap<u64, ChannelPolicy> = raw
             .channels
             .iter()
@@ -1539,7 +1602,8 @@ impl LoadedConfig {
                             } else {
                                 tracing::warn!(
                                     channel = %ch.id,
-                                    coordinate = %name,
+                                    field = "coordinate",
+                                    len = name.len(),
                                     "channel coordinate names an unknown [coordination] block; replies will not be coordinated"
                                 );
                                 None
@@ -1556,6 +1620,7 @@ impl LoadedConfig {
                             "allow_pk_members",
                             &ch.id,
                         ),
+                        mention_exempt: parse_id_set(&ch.mention_exempt),
                         delivery_delay_ms: ch
                             .delivery_delay_ms
                             .unwrap_or(raw.delivery.delivery_delay_ms),
@@ -1920,8 +1985,24 @@ static CONFIG: std::sync::LazyLock<watch::Sender<Arc<LoadedConfig>>> =
     });
 
 /// Observe published configuration changes without polling or a second reader.
+///
+/// A long-lived task keeps this handle and reads a setting when it needs it.
+/// A copy made at startup would miss later edits.
 pub(crate) fn subscribe_config() -> watch::Receiver<Arc<LoadedConfig>> {
     CONFIG.subscribe()
+}
+
+/// A configuration that differs from the default only in its preamble settings.
+#[cfg(test)]
+pub(crate) fn test_preamble_config(mode: PreambleMode, template: &str) -> Arc<LoadedConfig> {
+    Arc::new(LoadedConfig::from_raw(Config {
+        delivery: DeliveryConfig {
+            preamble_mode: mode,
+            preamble_template: PreambleTemplate::new(template),
+            ..DeliveryConfig::default()
+        },
+        ..Config::default()
+    }))
 }
 
 #[cfg(test)]
@@ -2924,14 +3005,19 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-static CONFIG_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CONFIG_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Serializes tests that publish the process-wide configuration snapshot.
+/// Outside a runtime only; an async test takes [`config_cache_guard_async`].
 #[cfg(test)]
-pub(crate) fn config_cache_guard() -> std::sync::MutexGuard<'static, ()> {
-    CONFIG_CACHE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+pub(crate) fn config_cache_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    CONFIG_CACHE_LOCK.blocking_lock()
+}
+
+/// [`config_cache_guard`] for async tests, which hold it across `await`.
+#[cfg(test)]
+pub(crate) async fn config_cache_guard_async() -> tokio::sync::MutexGuard<'static, ()> {
+    CONFIG_CACHE_LOCK.lock().await
 }
 
 #[cfg(test)]
@@ -5124,6 +5210,30 @@ enabled = true
         assert!(!cfg.is_allowed(9999), "unknown user must not be allowed");
     }
 
+    #[test]
+    fn a_channel_with_two_entries_is_reported_and_the_last_is_enforced() {
+        let raw: Config = toml::from_str(
+            "[[channels]]\nid = \"42\"\nrequire_mention = true\n\
+             [[channels]]\nid = \"7\"\n\
+             [[channels]]\nid = \"042\"\nrequire_mention = false\n",
+        )
+        .unwrap();
+        assert_eq!(repeated_channels(&raw.channels), BTreeSet::from([42]));
+        let config = LoadedConfig::from_raw(raw);
+        assert!(!config.channel_policy(42).unwrap().require_mention);
+    }
+
+    /// #374: nothing is fetched until the operator names a source.
+    #[test_case::test_case("", None; "no section")]
+    #[test_case::test_case("[nameplates]\nenabled = true", None; "enabled without a source")]
+    #[test_case::test_case("[nameplates]\nurl = \" \"", None; "blank source")]
+    #[test_case::test_case("[nameplates]\nurl = \"https://example.com/n.yaml\"", Some("https://example.com/n.yaml"); "source")]
+    #[test_case::test_case("[nameplates]\nenabled = false\nurl = \"https://example.com/n.yaml\"", None; "turned off")]
+    fn nameplates_are_off_until_a_source_is_set(text: &str, source: Option<&str>) {
+        let config: Config = toml::from_str(text).unwrap();
+        assert_eq!(config.nameplates.source(), source);
+    }
+
     // #369: ignore_from is parsed into ignored_ids and is_ignored answers O(1).
     #[test]
     fn test_is_ignored_true_for_ignore_listed_user() {
@@ -6264,6 +6374,39 @@ action = "celebrate"
             config.bell_rings.channel_overrides[0].channel_id,
             "1517581372141867038"
         );
+    }
+
+    #[test]
+    fn an_unknown_coordinate_is_logged_without_its_text() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let raw: Config =
+            toml::from_str("[[channels]]\nid = \"42\"\ncoordinate = \"value-canary\"\n")
+                .expect("valid config");
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let config = tracing::subscriber::with_default(subscriber, || LoadedConfig::from_raw(raw));
+
+        assert_eq!(config.channel_policies[&42].coordinate, None);
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("channel=42"), "{log}");
+        assert!(log.contains("unknown [coordination] block"), "{log}");
+        assert!(!log.contains("value-canary"), "{log}");
     }
 
     #[test]

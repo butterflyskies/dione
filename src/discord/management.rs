@@ -2,8 +2,10 @@
 
 use crate::{
     config::LoadedConfig,
-    discord::messaging::{TargetError, TargetOperation, TargetPolicy, verify_message_target},
-    gate::OutboundGate,
+    discord::{
+        messaging::{TargetError, TargetOperation, TargetPolicy, verify_message_target},
+        outbound::{self, OutboundRefusal},
+    },
     ingress_ledger::IngressLedger,
     state::State,
 };
@@ -57,6 +59,8 @@ pub(crate) struct ManagementError {
 pub(crate) enum ManagementErrorKind {
     #[error("channel not in allowlist")]
     OutboundDenied,
+    #[error("could not look up channel at Discord, so it stays refused: {0}")]
+    OutboundLookup(#[source] Box<serenity::Error>),
     #[error(transparent)]
     Target(TargetError),
     #[error(transparent)]
@@ -69,16 +73,19 @@ async fn authorize(
     channel: ChannelId,
     target: Option<(MessageId, TargetOperation)>,
 ) -> Result<(), ManagementError> {
-    if !OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel.get()) {
-        return Err(ManagementError {
+    outbound::authorize(&ctx.http, &ctx.state, &ctx.config, channel)
+        .await
+        .map_err(|refusal| ManagementError {
             channel,
-            kind: ManagementErrorKind::OutboundDenied,
-        });
-    }
+            kind: match refusal {
+                OutboundRefusal::NotAllowed => ManagementErrorKind::OutboundDenied,
+                OutboundRefusal::Lookup(source) => ManagementErrorKind::OutboundLookup(source),
+            },
+        })?;
     let Some((message, operation)) = target else {
         return Ok(());
     };
-    let own_send = ctx.state.read().await.is_own_send(message.get());
+    let own = ctx.state.read().await.own_authorship(message);
     verify_message_target(
         &ctx.ingress_ledger,
         &ctx.http,
@@ -86,7 +93,7 @@ async fn authorize(
         message,
         channel,
         operation,
-        TargetPolicy::IngressOrOwnSend(own_send),
+        TargetPolicy::IngressOrOwnMessage(own),
     )
     .await
     .map_err(|cause| ManagementError {
@@ -200,6 +207,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_channel_is_denied() {
         let ctx = ctx(config_with_channel(100));
+        ctx.state.write().await.record_thread_parent(999, None);
         assert!(authorize(&ctx, ChannelId::new(999), None).await.is_err());
     }
 
@@ -494,9 +502,64 @@ mod tests {
         }
     }
 
+    /// The refusal says which it was: the lookup failed, or the parent is not
+    /// allowed. Neither reaches the message.
+    #[tokio::test]
+    async fn an_unseen_thread_is_looked_up_before_a_message_changes() {
+        for (status, body, expected, reaches_message) in [
+            (
+                "200 OK",
+                json!({"id":"200","guild_id":"7","name":"old","type":11,"parent_id":"42","position":0,"permission_overwrites":[]}),
+                json!({"ok":true}),
+                true,
+            ),
+            (
+                "200 OK",
+                json!({"id":"200","guild_id":"7","name":"old","type":11,"parent_id":"999","position":0,"permission_overwrites":[]}),
+                json!({"error":"channel not in allowlist"}),
+                false,
+            ),
+            (
+                "403 Forbidden",
+                json!({"code":50001,"message":"Missing Access"}),
+                json!({"error":"could not look up channel at Discord, so it stays refused: Missing Access"}),
+                false,
+            ),
+        ] {
+            let mut responses = vec![(status, body)];
+            let mut expected_lines = vec!["GET /api/v10/channels/200 HTTP/1.1"];
+            if reaches_message {
+                responses.push(("204 No Content", Value::Null));
+                expected_lines.push("PUT /api/v10/channels/200/pins/9001 HTTP/1.1");
+            }
+            let (ctx, server) = fixture(responses).await;
+            ctx.state.write().await.note_sent(9001);
+            let result = management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel: ChannelId::new(200),
+                        message: MessageId::new(9001),
+                        action: MessageAction::Pin,
+                    },
+                )
+                .await,
+            );
+            assert_eq!(result, expected);
+            let requests = server.await.unwrap();
+            let lines: Vec<_> = requests
+                .iter()
+                .map(|request| request.line.as_str())
+                .collect();
+            assert_eq!(lines, expected_lines);
+        }
+    }
+
     #[tokio::test]
     async fn management_contract_denial_precedes_target_checks_and_http() {
         let (ctx, server) = fixture(vec![("204 No Content", Value::Null)]).await;
+        // Known not to be a thread, so its refusal needs no lookup.
+        ctx.state.write().await.record_thread_parent(999, None);
         let channel = ChannelId::new(999);
         let message = MessageId::new(9001);
         for result in [
@@ -735,6 +798,7 @@ mod tests {
         }
         assert!(ctx.state.read().await.thread_parents.is_empty());
         assert!(ctx.state.read().await.is_own_send(9001));
+        ctx.state.write().await.record_thread_parent(200, None);
         assert_eq!(
             management_wire::mutation(
                 mutate_message(
@@ -775,6 +839,175 @@ mod tests {
             ]
         );
     }
+    /// After a restart the bot's own message is on no record, so the author
+    /// Discord names decides (#486).
+    #[tokio::test]
+    async fn an_unrecorded_message_is_deleted_only_if_the_bot_wrote_it() {
+        const BOT: u64 = 77;
+        const GET: &str = "GET /api/v10/channels/42/messages/9001 HTTP/1.1";
+        const DELETE: &str = "DELETE /api/v10/channels/42/messages/9001 HTTP/1.1";
+        for (author, expected, requests) in [
+            (BOT, json!({"ok":true}), vec![GET, DELETE]),
+            (78, json!("ingress_required"), vec![GET]),
+        ] {
+            let mut target = crate::discord::messaging::tests::wire_message(
+                9001,
+                "before the restart",
+                "2026-08-15T09:00:00.000000+00:00",
+                json!([]),
+            );
+            target["channel_id"] = json!("42");
+            target["author"]["id"] = json!(author.to_string());
+            let mut responses = vec![("200 OK", target), ("204 No Content", Value::Null)];
+            responses.truncate(requests.len());
+            let (ctx, server) = fixture(responses).await;
+            ctx.state.write().await.set_own_bot(UserId::new(BOT));
+
+            let result = management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel: ChannelId::new(42),
+                        message: MessageId::new(9001),
+                        action: MessageAction::Delete,
+                    },
+                )
+                .await,
+            );
+
+            if author == BOT {
+                assert_eq!(result, expected);
+            } else {
+                assert_eq!(result["reason"], expected);
+            }
+            let sent: Vec<_> = server.await.unwrap().into_iter().map(|r| r.line).collect();
+            assert_eq!(sent, requests);
+        }
+    }
+
+    /// The operator hears of every refused management call, also when the
+    /// lookup refused it (#486) or the message was queued before a restart.
+    #[tokio::test]
+    async fn a_delete_refused_after_asking_discord_alerts_the_operator() {
+        let (channel, message) = (ChannelId::new(42), MessageId::new(9001));
+        for (queued, lookup, expected) in [
+            (
+                false,
+                (
+                    "403 Forbidden",
+                    json!({"code":50001,"message":"Missing Access"}),
+                ),
+                "canonical_lookup_failed",
+            ),
+            (
+                true,
+                (
+                    "404 Not Found",
+                    json!({"code":10008,"message":"Unknown Message"}),
+                ),
+                "queued_message_deleted",
+            ),
+        ] {
+            let alert = crate::discord::messaging::tests::wire_message(
+                9002,
+                "alert",
+                "2026-08-15T09:00:00.000000+00:00",
+                json!([]),
+            );
+            let (mut ctx, server) = fixture(vec![lookup, ("200 OK", alert)]).await;
+            let mut config = config_with_channel(42);
+            config.phantom_canary_channel = Some(ChannelId::new(99));
+            ctx.config = Arc::new(config);
+            ctx.state.write().await.set_own_bot(UserId::new(77));
+            if queued {
+                ctx.ingress_ledger
+                    .note_queued(vec![crate::ingress_ledger::QueuedMessage {
+                        channel_id: channel,
+                        message_id: message,
+                        content_hash: crate::attention::types::content_hash("queued"),
+                    }]);
+            }
+
+            let result = management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel,
+                        message,
+                        action: MessageAction::Delete,
+                    },
+                )
+                .await,
+            );
+
+            assert_eq!(result["reason"], expected);
+            let requests = timeout(Duration::from_secs(10), server)
+                .await
+                .expect("the operator must be alerted")
+                .unwrap();
+            assert_eq!(
+                requests[0].line,
+                "GET /api/v10/channels/42/messages/9001 HTTP/1.1"
+            );
+            assert_eq!(
+                requests[1].line,
+                "POST /api/v10/channels/99/messages HTTP/1.1"
+            );
+            let text = requests[1].body["content"].as_str().unwrap();
+            assert!(text.contains("9001"), "{text}");
+        }
+    }
+
+    /// A message that was in the saved inbox when Dione started is admitted
+    /// again and can be managed, before the gateway has named the bot (#355).
+    #[tokio::test]
+    async fn a_message_queued_before_a_restart_can_be_deleted() {
+        let text = "queued before the restart";
+        let mut target = crate::discord::messaging::tests::wire_message(
+            9001,
+            text,
+            "2026-08-15T09:00:00.000000+00:00",
+            json!([]),
+        );
+        target["channel_id"] = json!("42");
+        let (ctx, server) = fixture(vec![
+            ("200 OK", target),
+            ("200 OK", thread_response()),
+            ("204 No Content", Value::Null),
+        ])
+        .await;
+        let (channel, message) = (ChannelId::new(42), MessageId::new(9001));
+        ctx.ingress_ledger
+            .note_queued(vec![crate::ingress_ledger::QueuedMessage {
+                channel_id: channel,
+                message_id: message,
+                content_hash: crate::attention::types::content_hash(text),
+            }]);
+
+        let result = management_wire::mutation(
+            mutate_message(
+                &ctx,
+                MessageCommand {
+                    channel,
+                    message,
+                    action: MessageAction::Delete,
+                },
+            )
+            .await,
+        );
+
+        assert_eq!(result, json!({"ok":true}));
+        let sent: Vec<_> = server.await.unwrap().into_iter().map(|r| r.line).collect();
+        assert_eq!(
+            sent,
+            [
+                "GET /api/v10/channels/42/messages/9001 HTTP/1.1",
+                "GET /api/v10/channels/42 HTTP/1.1",
+                "DELETE /api/v10/channels/42/messages/9001 HTTP/1.1",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn management_contract_mismatch_blocks_even_recorded_own_send() {
         let (ctx, server) = fixture(vec![("204 No Content", Value::Null)]).await;
@@ -926,6 +1159,7 @@ mod tests {
     }
     #[tokio::test]
     async fn registered_management_preserves_http_and_reloads_authority() {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let (ctx, peer) = fixture(vec![
             ("204 No Content", Value::Null),
             ("204 No Content", Value::Null),
@@ -936,7 +1170,11 @@ mod tests {
         .await;
         let dir = tempfile::TempDir::new().unwrap();
         let path = camino::Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
-        ctx.state.write().await.note_sent(9001);
+        {
+            let mut state = ctx.state.write().await;
+            state.note_sent(9001);
+            state.record_thread_parent(42, None);
+        }
         let server = crate::mcp::server::DioneServer::new(
             ctx.state.clone(),
             Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -956,27 +1194,27 @@ mod tests {
         )
         .await
         .unwrap();
+        // Only `create_thread` takes a name.
+        let arguments = |tool: &str, channel: &str| {
+            let mut arguments = json!({"channel_id":channel, "message_id":"9001"});
+            if tool == "create_thread" {
+                arguments["name"] = json!("thread");
+            }
+            arguments
+        };
         for name in [
             "pin_message",
             "unpin_message",
             "delete_message",
             "create_thread",
         ] {
-            let invalid = crate::mcp::dispatch::call_tool(
-                &server,
-                name,
-                json!({"channel_id":"bad", "message_id":"9001", "name":"thread"}),
-            )
-            .await
-            .unwrap_err();
+            let invalid = crate::mcp::dispatch::call_tool(&server, name, arguments(name, "bad"))
+                .await
+                .unwrap_err();
             assert_eq!(invalid, "invalid channel_id: not a valid u64");
-            let denied = crate::mcp::dispatch::call_tool(
-                &server,
-                name,
-                json!({"channel_id":"42", "message_id":"9001", "name":"thread"}),
-            )
-            .await
-            .unwrap();
+            let denied = crate::mcp::dispatch::call_tool(&server, name, arguments(name, "42"))
+                .await
+                .unwrap();
             assert_eq!(
                 denied,
                 json!({"content":[{"type":"text","text":"{\"error\":\"channel not in allowlist\"}"}],"isError":true})
@@ -985,10 +1223,19 @@ mod tests {
         std::fs::write(path.join("config.toml"), "[[channels]]\nid = \"42\"\n").unwrap();
         assert!(crate::config::reload_config(&path).await.1.is_none());
         for name in ["pin_message", "unpin_message", "delete_message"] {
-            let result = crate::mcp::dispatch::call_tool(
+            // The peer's request list below shows the refused call sent nothing.
+            let refused = crate::mcp::dispatch::call_tool(
                 &server,
                 name,
                 json!({"channel_id":42,"message_id":"9001","extra":true}),
+            )
+            .await
+            .unwrap_err();
+            assert!(refused.contains("unknown argument `extra`"), "{refused}");
+            let result = crate::mcp::dispatch::call_tool(
+                &server,
+                name,
+                json!({"channel_id":42,"message_id":"9001"}),
             )
             .await
             .unwrap();
@@ -998,10 +1245,18 @@ mod tests {
             );
         }
         for message in [json!({}), json!("9001")] {
-            let result = crate::mcp::dispatch::call_tool(
+            let refused = crate::mcp::dispatch::call_tool(
                 &server,
                 "create_thread",
                 json!({"channel_id":"42","message_id":message,"name":"","extra":true}),
+            )
+            .await
+            .unwrap_err();
+            assert!(refused.contains("unknown argument `extra`"), "{refused}");
+            let result = crate::mcp::dispatch::call_tool(
+                &server,
+                "create_thread",
+                json!({"channel_id":"42","message_id":message,"name":""}),
             )
             .await
             .unwrap();

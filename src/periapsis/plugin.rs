@@ -37,6 +37,11 @@ enum PeriapsisStartError {
     /// The Periapsis listener address was invalid.
     #[error("PERIAPSIS_LISTEN_ADDR is invalid")]
     Listen(#[source] AddrParseError),
+    /// The Periapsis listener address would put the plain link on a network.
+    #[error(
+        "PERIAPSIS_LISTEN_ADDR must be a loopback address: the link is not encrypted, so reach it from another machine through an SSH tunnel or a TLS proxy on this one"
+    )]
+    ListenExposed,
     /// The Periapsis tool definition was invalid.
     #[error("invalid module tool definition")]
     ToolDefinition(#[source] ToolNameError),
@@ -101,6 +106,10 @@ fn prepare_periapsis(
         .unwrap_or_else(|_| "127.0.0.1:3979".to_owned())
         .parse()
         .map_err(PeriapsisStartError::Listen)?;
+    // The token and the speech cross this link as plain WebSocket.
+    if !listen.ip().is_loopback() {
+        return Err(PeriapsisStartError::ListenExposed);
+    }
     let settings = PeriapsisSettings {
         body,
         construct,
@@ -225,6 +234,22 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(error.to_string(), "PERIAPSIS_LISTEN_ADDR is invalid");
+        for exposed in ["0.0.0.0:3979", "192.0.2.7:3979", "[::]:3979"] {
+            let error = prepare_periapsis(&periapsis_config(), token(), inbox.clone(), |_| {
+                Ok(exposed.to_owned())
+            })
+            .err()
+            .unwrap();
+            assert!(
+                matches!(error, PeriapsisStartError::ListenExposed),
+                "{exposed}: {error}"
+            );
+        }
+        let prepared = prepare_periapsis(&periapsis_config(), token(), inbox.clone(), |_| {
+            Ok("[::1]:3979".to_owned())
+        })
+        .unwrap();
+        assert!(prepared.listen.ip().is_loopback());
         let prepared = prepare_periapsis(&periapsis_config(), token(), inbox, |key| {
             assert_eq!(key, "PERIAPSIS_LISTEN_ADDR");
             Ok("127.0.0.1:0".to_owned())

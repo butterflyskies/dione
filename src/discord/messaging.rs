@@ -4,24 +4,32 @@
 pub mod queries;
 mod rook_publication;
 pub(crate) mod search;
+mod search_scope;
 mod types;
 use crate::{
+    attention::types::{DirectAuthorKind, content_hash},
     config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig, ReplyToMode},
     contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     discord::{
-        chunk_preserving_fences, chunk_preserving_fences_with_context, events::NotificationEvent,
+        chunk_preserving_fences, chunk_preserving_fences_with_context,
+        chunker::FenceChunk,
+        events::NotificationEvent,
+        outbound::{self, OutboundRefusal},
+        phantom_alarm::{Alarm, AlarmReason, Page},
+        verified_action::EventContext,
     },
     evidence::{
         SentexHandles, SentexRole, append_markers, has_terminal_sentex_syntax, locator_metadata,
         parse_sentex_locators,
     },
-    gate::OutboundGate,
-    ingress_ledger::{IngressLedger, VerifyResult},
+    gate::{GateDecision, InboundGate, OutboundGate},
+    ingress_ledger::{IngressLedger, TransitionResult, VerifyResult},
+    markdown::{BlockScanner, LineClass},
     no_rly::{
         consent::{
-            ConsentGate, DeliverError, DeliverReply, DeliveryCause, PostedMessages, RejectedHandle,
-            Released, Rephrased, ReplyRequest,
+            ConsentGate, DeliverError, DeliverReply, DeliveryCause, ForumPost, PostedMessages,
+            RejectedHandle, Released, Rephrased, ReplyRequest,
         },
         judge::Verdict,
         outbound::{Consent, Landed, due},
@@ -31,26 +39,28 @@ use crate::{
         self, ChannelType as HookChannelType, ConstructId, Decided, HookContext, HookName,
         OutboundDestination, PipelineError, PreSendPipeline,
     },
-    state::State,
+    state::{OwnAuthorship, State, remember_dm_channel},
 };
 use camino::Utf8PathBuf;
 pub use rook_publication::{DiscordPublicationInitError, DiscordPublicationProvider};
 use serde::Deserialize;
 use serde_json::json;
 use serenity::{
-    builder::{CreateAllowedMentions, CreateAttachment, CreateMessage, EditMessage},
+    builder::{
+        CreateAllowedMentions, CreateAttachment, CreateForumPost, CreateMessage, EditMessage,
+    },
     http::{LightMethod, Request, Route},
     model::{
-        channel::{Channel, MessageFlags, MessageReference},
-        id::{ChannelId, MessageId, UserId},
+        channel::{Channel, Message, MessageFlags, MessageReference},
+        id::{ChannelId, ForumTagId, MessageId, UserId},
     },
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 pub use types::{
     DeliveryReceipt, DmDeliveryRoute, DmOutcome, LinkPreviews, MessagingError, MessagingErrorKind,
-    PartialReceipt, RedirectRestrictedSurface, ReplyOutcome, ReplyPing, Report, TargetError,
-    TargetOperation,
+    PartialReceipt, QueuedRefusal, RedirectRestrictedSurface, ReplyOutcome, ReplyPing, Report,
+    TargetError, TargetOperation,
 };
 
 /// Preserve wire bits that the installed SDK's typed message flags would truncate.
@@ -65,54 +75,61 @@ static NO_SENTEX_HANDLES: SentexHandles = SentexHandles::empty();
 #[cfg(test)]
 const MESSAGE_FLAG_NOT_IN_SDK: u64 = 1 << 14;
 
-/// Fire-and-forget phantom canary alert to the configured alert channel.
-pub(crate) fn phantom_canary_alert(
+/// Posts a phantom canary alarm without waiting for it, unless it repeats a
+/// recent one.
+fn page_operator(
+    ledger: &IngressLedger,
     http: &Arc<serenity::http::Http>,
-    channel: ChannelId,
-    message: &str,
+    config: &LoadedConfig,
+    alarm: Alarm,
 ) {
+    let window = config.phantom_canary.repeat_window();
+    let Some(Page { text, tells }) = ledger.phantom_alarms.raise(alarm, window, Instant::now())
+    else {
+        return;
+    };
+    let alarms = Arc::clone(&ledger.phantom_alarms);
     let http = Arc::clone(http);
-    let content = message.to_owned();
     tokio::spawn(async move {
-        let msg = CreateMessage::new().content(content);
-        if let Err(e) = channel.send_message(&http, msg).await {
+        let message = CreateMessage::new().content(text);
+        if let Err(e) = alarm.destination.send_message(&http, message).await {
             tracing::warn!(error = %e, "failed to send phantom canary alert");
+            alarms.not_posted(alarm, tells, Instant::now());
         }
     });
-}
-
-/// Sends `text` through `alert` when a phantom canary channel is configured.
-fn canary_alert(config: &LoadedConfig, alert: impl FnOnce(ChannelId, String), text: String) {
-    if let Some(channel) = config.phantom_canary_channel {
-        alert(channel, text);
-    }
 }
 
 /// Canonical existence is sufficient for conversational targets, not for
 /// management operations that can change someone else's older message.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetPolicy {
-    CanonicalReplyOrReact(bool),
-    IngressOrOwnSend(bool),
+    CanonicalReplyOrReact(OwnAuthorship),
+    IngressOrOwnMessage(OwnAuthorship),
 }
 
 /// Verify a message target before performing a Discord mutation. The ingress
 /// ledger is session-scoped: an unknown target may be an older real message.
 /// Only reply and react may verify a direct-author target when neither mention
-/// nor identity filtering applies. Management requires ingress or own-send.
+/// nor identity filtering applies. Management requires ingress or our own message.
 /// Missing canonical targets raise the canary; unledgered management attempts
 /// are separately alerted and blocked. Inconclusive lookups block without accusation.
 /// `Expired` and `Unavailable` still allow the operation.
 ///
-/// `own_send` exempts one specific `Unknown` case: a target this seat itself
+/// [`OwnAuthorship`] exempts one specific `Unknown` case: a target this seat itself
 /// authored. Our own sends are (correctly) absent from the ingress ledger,
 /// whose domain is *received* messages, so acting on one — reacting to, replying
 /// to, or deleting our own message — otherwise trips the canary on our own hand
 /// (dione#334). The exemption is centralized here so react/reply/pin/delete all
 /// inherit it. It keys on the caller's *authenticated* own-send signal
-/// (`SharedState::is_own_send`), never a target's claimed-author field, so a
-/// spoofed inbound claiming our identity is still quarantined. It applies **only**
+/// (`SharedState::is_own_send`) or, for a message this process has no record of,
+/// on the author Discord names when the target is fetched (#486). It never uses
+/// a target's claimed-author field, so a spoofed inbound claiming our identity
+/// is still quarantined. It applies **only**
 /// to `Unknown`; `ChannelMismatch`, `Expired`, and `Unavailable` are unaffected.
+///
+/// A target that was in the saved inbox at startup is admitted again if it still
+/// passes (`readmit_queued`, #355). If it doesn't, a reply or reaction may still
+/// go through under the rule for older messages above.
 ///
 /// `operation` names the egress path for tracing and alerts (e.g. "react",
 /// "pin_message").
@@ -160,97 +177,139 @@ async fn verify_message_target_with_mute_store(
         config,
         mute_store_override,
     } = context;
-    let own_send = match policy {
-        TargetPolicy::CanonicalReplyOrReact(own_send)
-        | TargetPolicy::IngressOrOwnSend(own_send) => own_send,
+    let (own, management) = match policy {
+        TargetPolicy::CanonicalReplyOrReact(own) => (own, false),
+        TargetPolicy::IngressOrOwnMessage(own) => (own, true),
     };
+    let own_send = own == OwnAuthorship::Recorded;
     let verdict = ledger.verify(message_id, channel_id);
     if matches!(&verdict, VerifyResult::Unknown) && !own_send {
-        if matches!(policy, TargetPolicy::IngressOrOwnSend(_)) {
+        let queued = ledger.queued_hash(message_id, channel_id);
+        // Tells the operator about a refused management call, whatever
+        // refused it.
+        let report_management = || {
             tracing::warn!(
                 message_id = message_id.get(),
                 channel_id = channel_id.get(),
                 operation = %operation,
                 "egress: unledgered management target blocked"
             );
-            canary_alert(
-                config,
-                |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
-                format!(
-                    "⚠️ PHANTOM CANARY: {operation} target message {} in channel {} absent from ingress ledger; management blocked",
-                    message_id.get(),
-                    channel_id.get()
-                ),
+            if let Some(destination) = config.phantom_canary_channel {
+                let alarm = Alarm {
+                    reason: AlarmReason::NotInLedger,
+                    operation,
+                    message: message_id,
+                    channel: channel_id,
+                    destination,
+                };
+                page_operator(ledger, http, config, alarm);
+            }
+        };
+        let failed = |error| {
+            if management {
+                report_management();
+            }
+            error
+        };
+        // Management accepts only our own message or a queued one here, so
+        // otherwise it has nothing to look up while we don't know who we are.
+        let fetched = if management && own == OwnAuthorship::Unknown && queued.is_none() {
+            None
+        } else {
+            fetch_target(http, channel_id, message_id)
+                .await
+                .map_err(failed)?
+        };
+        if let Some(message) = &fetched
+            && own == OwnAuthorship::IfWrittenBy(message.author.id)
+        {
+            tracing::debug!(
+                message_id = message_id.get(),
+                channel_id = channel_id.get(),
+                operation = %operation,
+                "egress: Discord names this bot as the target's author; phantom canary exempt"
             );
+            return Ok(());
+        }
+        let mut refused = TargetError::CanonicalRequiresIngress;
+        if let Some(hash) = queued {
+            let Some(refusal) =
+                readmit_queued(ledger, http, config, channel_id, fetched.as_ref(), &hash)
+                    .await
+                    .map_err(failed)?
+            else {
+                return Ok(());
+            };
+            refused = TargetError::Queued {
+                message: message_id,
+                refusal,
+                operation,
+            };
+            if management {
+                report_management();
+                return Err(refused);
+            }
+            if fetched.is_none() {
+                tracing::warn!(
+                    message_id = message_id.get(),
+                    channel_id = channel_id.get(),
+                    operation = %operation,
+                    "egress: queued target no longer exists; blocked"
+                );
+                return Err(refused);
+            }
+        }
+        if management {
+            report_management();
             return Err(TargetError::IngressRequired);
         }
         let unrestricted = config
             .channel_policy(channel_id.get())
             .is_some_and(|policy| !policy.require_mention && !policy.has_identity_filter());
-        match http.get_message(channel_id, message_id).await {
-            Ok(message) if message.id == message_id && message.channel_id == channel_id => {
-                if !unrestricted
-                    || config.is_ignored(message.author.id.get())
-                    || message.webhook_id.is_some()
-                    || crate::gate::bot_author_dropped(
-                        config,
-                        message.author.bot,
-                        message.author.id.get(),
-                    )
-                {
-                    return Err(TargetError::CanonicalRequiresIngress);
-                }
-                // REST messages need not carry guild_id; resolve it rather
-                // than treating an unknown guild as unmuted.
-                let guild_id = match message.guild_id {
-                    Some(id) => id,
-                    None => match http.get_channel(channel_id).await {
-                        Ok(Channel::Guild(channel)) => channel.guild_id,
-                        Ok(_) => return Err(TargetError::CanonicalRequiresIngress),
-                        Err(error) => {
-                            return Err(TargetError::GuildLookup(error.into()));
-                        }
-                    },
-                };
-                let parent_id = message
-                    .message_reference
-                    .as_ref()
-                    .and_then(|reference| reference.message_id)
-                    .or_else(|| {
-                        message
-                            .referenced_message
-                            .as_deref()
-                            .map(|parent| parent.id)
-                    });
-                let drops = crate::drop_ledger::global();
-                let guild_muted = match mute_store_override {
-                    Some(store) => store.is_guild_muted(guild_id.get()),
-                    None => crate::mute_store::global()
-                        .is_some_and(|store| store.is_guild_muted(guild_id.get())),
-                };
-                if guild_muted
-                    || drops.contains(channel_id, message_id)
-                    || drops.reply_inherits_drop(channel_id, parent_id)
-                {
-                    return Err(TargetError::CanonicalRequiresIngress);
-                }
-                tracing::info!(
-                    message_id = message_id.get(),
-                    channel_id = channel_id.get(),
-                    operation = %operation,
-                    "egress: canonical target exists but is absent from ingress ledger"
-                );
-                return Ok(());
+        if let Some(message) = fetched {
+            if !unrestricted
+                || config.is_ignored(message.author.id.get())
+                || message.webhook_id.is_some()
+                || crate::gate::bot_author_dropped(
+                    config,
+                    message.author.bot,
+                    message.author.id.get(),
+                )
+            {
+                return Err(refused);
             }
-            Ok(_) => {
-                return Err(TargetError::CanonicalMismatch);
+            // REST messages need not carry guild_id; resolve it rather
+            // than treating an unknown guild as unmuted.
+            let guild_id = match message.guild_id {
+                Some(id) => id,
+                None => match http.get_channel(channel_id).await {
+                    Ok(Channel::Guild(channel)) => channel.guild_id,
+                    Ok(_) => return Err(refused),
+                    Err(error) => {
+                        return Err(TargetError::GuildLookup(error.into()));
+                    }
+                },
+            };
+            let parent_id = crate::discord::events::inherited_parent_id(&message);
+            let drops = crate::drop_ledger::global();
+            let guild_muted = match mute_store_override {
+                Some(store) => store.is_guild_muted(guild_id.get()),
+                None => crate::mute_store::global()
+                    .is_some_and(|store| store.is_guild_muted(guild_id.get())),
+            };
+            if guild_muted
+                || drops.contains(channel_id, message_id)
+                || drops.reply_inherits_drop(channel_id, parent_id)
+            {
+                return Err(refused);
             }
-            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(
-                response,
-            ))) if response.status_code.as_u16() == 404 && response.error.code == 10008 => {}
-            Err(error) => {
-                return Err(TargetError::MessageLookup(error.into()));
-            }
+            tracing::info!(
+                message_id = message_id.get(),
+                channel_id = channel_id.get(),
+                operation = %operation,
+                "egress: canonical target exists but is absent from ingress ledger"
+            );
+            return Ok(());
         }
     }
     verify_message_target_with_alert(
@@ -260,8 +319,110 @@ async fn verify_message_target_with_mute_store(
         channel_id,
         operation,
         own_send,
-        |alert_channel, content| phantom_canary_alert(http, alert_channel, &content),
+        |alarm| page_operator(ledger, http, config, alarm),
     )
+}
+
+/// Admits a message again that was in the saved inbox at startup, or says why
+/// not. The caller has established that it was there; no other message may be
+/// admitted this way. `message` is the target as Discord has it now.
+async fn readmit_queued(
+    ledger: &IngressLedger,
+    http: &serenity::http::Http,
+    config: &LoadedConfig,
+    channel_id: ChannelId,
+    message: Option<&Message>,
+    queued_hash: &str,
+) -> Result<Option<QueuedRefusal>, TargetError> {
+    let Some(message) = message else {
+        return Ok(Some(QueuedRefusal::Deleted));
+    };
+    if message.webhook_id.is_some() || crate::discord::events::forwarded_snapshot(message).is_some()
+    {
+        return Ok(Some(QueuedRefusal::Unverifiable));
+    }
+    if content_hash(&message.content) != queued_hash {
+        return Ok(Some(QueuedRefusal::Changed));
+    }
+    let author = message.author.id;
+    let (context, parent, decision) = match http
+        .get_channel(channel_id)
+        .await
+        .map_err(|error| TargetError::GuildLookup(error.into()))?
+    {
+        Channel::Guild(channel) => {
+            let parent = channel
+                .parent_id
+                .filter(|_| crate::discord::introspection::is_thread(channel.kind));
+            let gate_channel =
+                crate::gate::gate_channel(config, channel_id.get(), parent.map(ChannelId::get));
+            // It met `require_mention` when it first arrived, or it wouldn't
+            // have been queued.
+            let decision = InboundGate::check_guild(
+                config,
+                gate_channel,
+                author.get(),
+                true,
+                Some(channel.guild_id.get()),
+            );
+            (EventContext::Guild(channel.guild_id), parent, decision)
+        }
+        Channel::Private(_) => (
+            EventContext::DirectMessage,
+            None,
+            InboundGate::check_dm(config, author.get()),
+        ),
+        _ => return Ok(Some(QueuedRefusal::NotAllowed)),
+    };
+    if decision != GateDecision::Deliver
+        || crate::gate::bot_author_dropped(config, message.author.bot, author.get())
+    {
+        return Ok(Some(QueuedRefusal::NotAllowed));
+    }
+    match ledger.admit_direct_create(
+        message.id,
+        channel_id,
+        context,
+        author,
+        DirectAuthorKind::from_bot_flag(message.author.bot),
+        parent,
+        &message.content,
+        message.edited_timestamp.unwrap_or(message.timestamp),
+    ) {
+        TransitionResult::Admitted(_) | TransitionResult::Duplicate => {
+            tracing::info!(
+                message_id = message.id.get(),
+                channel_id = channel_id.get(),
+                "egress: message queued before a restart admitted again"
+            );
+            Ok(None)
+        }
+        // Another record of it appeared meanwhile, such as its deletion.
+        TransitionResult::Rejected => Ok(Some(QueuedRefusal::Changed)),
+        // Unreadable, as `VerifyResult::Unavailable`: the checks above passed.
+        TransitionResult::Unavailable => Ok(None),
+    }
+}
+
+/// The target as Discord has it now, or `None` when Discord says that it
+/// doesn't exist.
+async fn fetch_target(
+    http: &serenity::http::Http,
+    channel_id: ChannelId,
+    message_id: MessageId,
+) -> Result<Option<Message>, TargetError> {
+    match http.get_message(channel_id, message_id).await {
+        Ok(message) if message.id == message_id && message.channel_id == channel_id => {
+            Ok(Some(message))
+        }
+        Ok(_) => Err(TargetError::CanonicalMismatch),
+        Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)))
+            if response.status_code.as_u16() == 404 && response.error.code == 10008 =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(TargetError::MessageLookup(error.into())),
+    }
 }
 
 // The Unknown arm is reached only after Discord confirmed code 10008, except
@@ -273,7 +434,7 @@ fn verify_message_target_with_alert(
     channel_id: ChannelId,
     operation: TargetOperation,
     own_send: bool,
-    alert: impl FnOnce(ChannelId, String),
+    alert: impl FnOnce(Alarm),
 ) -> Result<(), TargetError> {
     match verdict {
         crate::ingress_ledger::VerifyResult::Admitted { .. } => Ok(()),
@@ -297,15 +458,15 @@ fn verify_message_target_with_alert(
                 operation = %operation,
                 "egress: Discord confirmed Unknown Message after ingress miss"
             );
-            canary_alert(
-                config,
-                alert,
-                format!(
-                    "⚠️ PHANTOM CANARY: {operation} target message {msg} in channel {ch} returned Discord Unknown Message (10008)",
-                    msg = message_id.get(),
-                    ch = channel_id.get(),
-                ),
-            );
+            if let Some(destination) = config.phantom_canary_channel {
+                alert(Alarm {
+                    reason: AlarmReason::UnknownMessage,
+                    operation,
+                    message: message_id,
+                    channel: channel_id,
+                    destination,
+                });
+            }
             Err(TargetError::NotFound {
                 message: message_id,
                 channel: channel_id,
@@ -430,11 +591,15 @@ impl MessagingCtx {
 
 /// Check current outbound policy before delivery.
 async fn ensure_outbound(ctx: &MessagingCtx, channel_id: ChannelId) -> Result<(), DeliveryCause> {
-    if OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel_id.get()) {
-        Ok(())
-    } else {
-        Err(DeliveryCause::OutboundDenied(channel_id))
-    }
+    outbound::authorize(&ctx.http, &ctx.state, &ctx.config, channel_id)
+        .await
+        .map_err(|refusal| match refusal {
+            OutboundRefusal::NotAllowed => DeliveryCause::OutboundDenied(channel_id),
+            OutboundRefusal::Lookup(source) => DeliveryCause::OutboundLookup {
+                channel: channel_id,
+                source,
+            },
+        })
 }
 
 /// Check current outbound policy and retain a typed denial.
@@ -442,9 +607,18 @@ pub(crate) async fn check_outbound(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
 ) -> Result<(), MessagingError> {
-    ensure_outbound(ctx, channel_id)
+    outbound::authorize(&ctx.http, &ctx.state, &ctx.config, channel_id)
         .await
-        .map_err(|_| MessagingErrorKind::OutboundDenied(channel_id).into())
+        .map_err(|refusal| {
+            match refusal {
+                OutboundRefusal::NotAllowed => MessagingErrorKind::OutboundDenied(channel_id),
+                OutboundRefusal::Lookup(source) => MessagingErrorKind::OutboundLookup {
+                    channel: channel_id,
+                    source,
+                },
+            }
+            .into()
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +627,7 @@ enum OutboundSurface {
     EditMessage,
     SendFileCaption,
     SendDm,
+    ForumPost,
     VoiceBeforeTts,
 }
 
@@ -471,6 +646,7 @@ impl OutboundSurface {
             Self::EditMessage => "edit-message",
             Self::SendFileCaption => "send-file-caption",
             Self::SendDm => "send-dm",
+            Self::ForumPost => "forum-post",
             Self::VoiceBeforeTts => "voice-before-tts",
         }
     }
@@ -489,6 +665,7 @@ impl SurfacePolicy {
             }
             OutboundSurface::EditMessage => Some(RedirectRestrictedSurface::Edit),
             OutboundSurface::VoiceBeforeTts => Some(RedirectRestrictedSurface::Voice),
+            OutboundSurface::ForumPost => Some(RedirectRestrictedSurface::ForumPost),
         };
         Self { redirect_error }
     }
@@ -574,6 +751,12 @@ async fn prepare_outbound(
 ) -> Result<PreparedOutbound, MessagingError> {
     let version = ctx.config.delivery.evidence_marker_version;
     reject_raw_sentex_locators(draft.text)?;
+    if matches!(
+        draft.pre_send.surface,
+        OutboundSurface::Reply | OutboundSurface::EditMessage | OutboundSurface::ForumPost
+    ) {
+        reject_literal_newlines(draft.text)?;
+    }
     let disabled_handles = SentexHandles::empty();
     let sentex_handles = if ctx.config.delivery.evidence_markers_enabled {
         draft.sentex_handles
@@ -593,7 +776,9 @@ async fn prepare_outbound(
     // The `auto` rewrite runs first, so the hooks judge, and the evidence
     // markers are appended to, the text that will be sent.
     let rewritten = match draft.pre_send.surface {
-        OutboundSurface::Reply | OutboundSurface::SendDm => apply_auto_rewrites(ctx, draft.text),
+        OutboundSurface::Reply | OutboundSurface::SendDm | OutboundSurface::ForumPost => {
+            apply_auto_rewrites(ctx, draft.text)
+        }
         _ => None,
     };
     let (rewritten_text, auto) = match rewritten {
@@ -622,7 +807,7 @@ async fn prepare_outbound(
         OutboundDestination::DmRecipient(_) => HookChannelType::DirectMessage,
         OutboundDestination::Channel(channel_id) => {
             let state = ctx.state.read().await;
-            if state.dm_channel_ids.contains(&channel_id.get()) {
+            if state.is_dm_channel(channel_id) {
                 HookChannelType::DirectMessage
             } else if state
                 .thread_parents
@@ -702,6 +887,25 @@ fn reject_raw_sentex_locators(content: &str) -> Result<(), MessagingError> {
         return Ok(());
     }
     Err(MessagingErrorKind::RawSentexLocators.into())
+}
+
+/// Refuses a literal backslash-n in prose. Code is left alone, and the text is
+/// never rewritten.
+fn reject_literal_newlines(content: &str) -> Result<(), MessagingError> {
+    let mut scanner = BlockScanner::block_scoped();
+    for line in content.split('\n') {
+        let mut spans = Vec::new();
+        let class = scanner.push_with_spans(line, |begin, end| spans.push((begin, end)));
+        let prose = matches!(class, LineClass::Content | LineClass::Quote);
+        if prose
+            && line
+                .match_indices(r"\n")
+                .any(|(at, _)| !spans.iter().any(|&(begin, end)| (begin..end).contains(&at)))
+        {
+            return Err(MessagingErrorKind::LiteralNewline.into());
+        }
+    }
+    Ok(())
 }
 
 /// Applies the same pre-send seam to text before a voice backend performs TTS.
@@ -789,7 +993,7 @@ pub(crate) async fn reply_with_evidence_and_hook_overrides(
     check_outbound(ctx, channel_id).await?;
 
     if let Some(ref_id) = reply_to_message_id {
-        let own_send = ctx.state.read().await.is_own_send(ref_id.get());
+        let own = ctx.state.read().await.own_authorship(ref_id);
         if let Err(error) = verify_message_target(
             &ctx.ingress_ledger,
             &ctx.http,
@@ -797,7 +1001,7 @@ pub(crate) async fn reply_with_evidence_and_hook_overrides(
             ref_id,
             channel_id,
             TargetOperation::ReplyTo,
-            TargetPolicy::CanonicalReplyOrReact(own_send),
+            TargetPolicy::CanonicalReplyOrReact(own),
         )
         .await
         {
@@ -839,9 +1043,121 @@ pub(crate) async fn reply_with_evidence_and_hook_overrides(
         ReplyTransportOptions {
             suppress_ping: options.suppress_ping,
             suppress_embeds: options.suppress_embeds,
+            forum_post: None,
         },
     )
     .await
+}
+
+// ── forum posts ───────────────────────────────────────────────────────────────
+
+/// A forum post as asked for. Each tag is a tag's name or its ID.
+pub(crate) struct ForumPostDraft<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) content: &'a str,
+    pub(crate) tags: Vec<&'a str>,
+}
+
+/// Opens a forum post. Its text goes through the checks a reply goes through.
+pub(crate) async fn create_forum_post(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    draft: ForumPostDraft<'_>,
+) -> Result<Report<ReplyOutcome>, MessagingError> {
+    check_outbound(ctx, channel_id).await?;
+    let applied_tags = forum_tags(ctx, channel_id, &draft.tags).await?;
+    let prepared = prepare_outbound(
+        ctx,
+        OutboundDraft::channel(
+            channel_id,
+            draft.content,
+            None,
+            PreSendOptions {
+                surface: OutboundSurface::ForumPost,
+                bypasses: &[],
+            },
+        ),
+    )
+    .await?;
+    deliver_prepared_reply(
+        ctx,
+        ChannelPrepared {
+            channel_id,
+            prepared,
+        },
+        ReplyTransportOptions {
+            suppress_ping: ReplyPing::Allow,
+            suppress_embeds: LinkPreviews::Allow,
+            forum_post: Some(ForumPost {
+                name: draft.name.to_owned(),
+                applied_tags,
+            }),
+        },
+    )
+    .await
+}
+
+/// The part of a channel that says whether it takes forum posts. The SDK can't
+/// decode a media channel.
+#[derive(Deserialize)]
+struct ForumChannel {
+    #[serde(rename = "type")]
+    kind: u8,
+    #[serde(default)]
+    available_tags: Vec<AvailableTag>,
+}
+
+#[derive(Deserialize)]
+struct AvailableTag {
+    id: ForumTagId,
+    name: String,
+}
+
+/// Resolves `tags` against the forum's own. Refuses any other channel: Discord
+/// would drop the text there and create an empty private thread.
+async fn forum_tags(
+    ctx: &MessagingCtx,
+    channel_id: ChannelId,
+    tags: &[&str],
+) -> Result<Vec<ForumTagId>, MessagingError> {
+    const FORUM: u8 = 15;
+    const MEDIA: u8 = 16;
+    let channel: ForumChannel = ctx
+        .http
+        .fire(Request::new(
+            Route::Channel { channel_id },
+            LightMethod::Get,
+        ))
+        .await
+        .map_err(|source| MessagingErrorKind::ForumLookup {
+            channel: channel_id,
+            source: Box::new(source),
+        })?;
+    if !matches!(channel.kind, FORUM | MEDIA) {
+        return Err(MessagingErrorKind::NotForum(channel_id).into());
+    }
+    let available = channel.available_tags;
+    tags.iter()
+        .map(|tag| {
+            let wanted = tag.trim().to_lowercase();
+            available
+                .iter()
+                .find(|tag| tag.id.to_string() == wanted || tag.name.to_lowercase() == wanted)
+                .map(|tag| tag.id)
+                .ok_or_else(|| {
+                    let names: Vec<_> = available.iter().map(|tag| tag.name.as_str()).collect();
+                    MessagingErrorKind::UnknownForumTag {
+                        tag: (*tag).to_owned(),
+                        available: if names.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            names.join(", ")
+                        },
+                    }
+                    .into()
+                })
+        })
+        .collect()
 }
 
 /// The coordinator (and its config-block name) for a channel, if one is
@@ -986,6 +1302,7 @@ struct ChannelPrepared {
 struct ReplyTransportOptions {
     suppress_ping: ReplyPing,
     suppress_embeds: LinkPreviews,
+    forum_post: Option<ForumPost>,
 }
 
 /// Attach rewrite metadata at the delivery stage, including holds and failures.
@@ -1021,11 +1338,18 @@ async fn deliver_prepared_text(
     } = resolved;
     debug_assert!(matches!(
         prepared.surface,
-        OutboundSurface::Reply | OutboundSurface::SendDm
+        OutboundSurface::Reply | OutboundSurface::SendDm | OutboundSurface::ForumPost
     ));
     let reply_to_message_id = prepared.reply_to;
     let content = prepared.text;
     validate_evidence_chunking(&ctx.config, &content)?;
+    if options.forum_post.is_some() {
+        // Before the judge, so a post that can't go out is never held.
+        let (limit, mode) = effective_chunking(&ctx.config.delivery);
+        let chunks = chunk_preserving_fences(&content, limit, mode)
+            .map_err(|error| MessagingErrorKind::Delivery(DeliveryCause::Chunking(error)))?;
+        require_one_message(&chunks).map_err(MessagingErrorKind::Delivery)?;
+    }
 
     // A rewritten send owes its `auto` records alongside the usual send-side
     // ones, all written once every chunk lands.
@@ -1044,6 +1368,7 @@ async fn deliver_prepared_text(
         pending_diary_records,
         fence_context: None,
         first_posted: None,
+        forum_post: options.forum_post,
     };
 
     if let Some(ref judge) = ctx.config.contradictionary
@@ -1111,19 +1436,46 @@ async fn deliver_prepared_text(
 }
 
 fn validate_evidence_chunking(config: &LoadedConfig, content: &str) -> Result<(), MessagingError> {
-    if !config.delivery.evidence_markers_enabled {
-        return Ok(());
-    }
-    if parse_sentex_locators(content).is_empty() {
-        return Ok(());
-    }
     let (limit, mode) = effective_chunking(&config.delivery);
-    let fits_one_message =
-        chunk_preserving_fences(content, limit, mode).is_ok_and(|chunks| chunks.len() == 1);
-    if !fits_one_message {
-        return Err(MessagingErrorKind::SentexRequiresSingleMessage.into());
+    let chunks = chunk_preserving_fences(content, limit, mode);
+    let has_evidence =
+        config.delivery.evidence_markers_enabled && !parse_sentex_locators(content).is_empty();
+    if has_evidence {
+        if !chunks.is_ok_and(|chunks| chunks.len() == 1) {
+            return Err(MessagingErrorKind::SentexRequiresSingleMessage.into());
+        }
+        return Ok(());
+    }
+    // Text that cannot be split is left for the send to report.
+    if let Ok(chunks) = chunks {
+        reject_sentex_chunk_ends(&chunks).map_err(MessagingErrorKind::Delivery)?;
     }
     Ok(())
+}
+
+/// Refuses a split that leaves hand-written sentex syntax at the end of a chunk.
+///
+/// A single chunk passes: its end was checked before Dione attached its own
+/// markers, and only a single-chunk message can carry those.
+fn reject_sentex_chunk_ends(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> {
+    if chunks.len() < 2 {
+        return Ok(());
+    }
+    match chunks
+        .iter()
+        .position(|chunk| has_terminal_sentex_syntax(&chunk.rendered))
+    {
+        Some(index) => Err(DeliveryCause::SentexEndsChunk { part: index + 1 }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a forum post whose text isn't exactly one message.
+fn require_one_message(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> {
+    match chunks.len() {
+        1 => Ok(()),
+        parts => Err(DeliveryCause::ForumPostSize { parts }),
+    }
 }
 
 /// The chunk limit and mode a send uses: a `text_chunk_limit` of 0 means
@@ -1198,7 +1550,10 @@ async fn deliver_reply(
     }
 
     // Fire typing indicator now that we've committed to sending a reply.
-    let _ = ctx.http.broadcast_typing(ch).await;
+    // Nobody can type in a forum itself.
+    if request.forum_post.is_none() {
+        let _ = ctx.http.broadcast_typing(ch).await;
+    }
 
     let (limit, mode) = effective_chunking(&ctx.config.delivery);
     let reply_mode = ctx.config.delivery.reply_to_mode;
@@ -1206,6 +1561,11 @@ async fn deliver_reply(
     let chunks =
         chunk_preserving_fences_with_context(content, limit, mode, request.fence_context.clone())
             .map_err(|error| DeliverError::total(DeliveryCause::Chunking(error)))?;
+    // A rephrased or resumed message reaches this point without the earlier check.
+    reject_sentex_chunk_ends(&chunks).map_err(DeliverError::total)?;
+    if request.forum_post.is_some() {
+        require_one_message(&chunks).map_err(DeliverError::total)?;
+    }
     let mut sent_ids: Vec<MessageId> = Vec::new();
     let mut first_posted = request.first_posted;
     let mut bot_author: Option<(UserId, BotDisplayName)> = None;
@@ -1235,20 +1595,37 @@ async fn deliver_reply(
             builder = builder.allowed_mentions(CreateAllowedMentions::new().replied_user(false));
         }
 
-        match ch.send_message(&ctx.http, builder).await {
-            Ok(msg) => {
-                let mid = msg.id.get();
-                sent_ids.push(msg.id);
-                first_posted.get_or_insert(msg.id);
+        let posted = match &request.forum_post {
+            None => ch.send_message(&ctx.http, builder).await.map(|msg| {
+                let name = BotDisplayName::from_discord(&msg.author.name);
+                (msg.id, Some((msg.author.id, name)))
+            }),
+            Some(post) => {
+                let post = CreateForumPost::new(&post.name, builder)
+                    .set_applied_tags(post.applied_tags.iter().copied());
+                match ch.create_forum_post(&ctx.http, post).await {
+                    Ok(thread) => {
+                        ctx.state
+                            .write()
+                            .await
+                            .record_thread_parent(thread.id.get(), Some(ch.get()));
+                        // The thread has its first message's ID.
+                        Ok((MessageId::new(thread.id.get()), None))
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        match posted {
+            Ok((id, author)) => {
+                sent_ids.push(id);
+                first_posted.get_or_insert(id);
                 if i == 0 {
-                    bot_author = Some((
-                        msg.author.id,
-                        BotDisplayName::from_discord(&msg.author.name),
-                    ));
+                    bot_author = author;
                 }
                 // Record sent IDs in state.
                 let mut state = ctx.state.write().await;
-                state.note_sent(mid);
+                state.note_sent(id.get());
             }
             Err(e) => {
                 tracing::warn!(channel_id = ch.get(), chunk = i, error = %e, "failed to send chunk");
@@ -1333,9 +1710,37 @@ async fn deliver_reply(
     Ok(sent_ids)
 }
 
+/// The send behind `no_rly` and `rephrase`. A held reply claims its target
+/// here, when it is about to go out, not when it was held (#637). A refusal is
+/// a failed send, so the handle stays live.
 impl DeliverReply for MessagingCtx {
     async fn deliver(&self, request: &ReplyRequest) -> Result<Vec<MessageId>, DeliverError> {
-        deliver_reply(self, request).await
+        let channel_id = request.channel_id;
+        // A reply that has posted a part is already this seat's answer, and
+        // was reported done when that part posted.
+        let claimed = match request.reply_to_message_id {
+            Some(ref_id) if request.first_posted.is_none() => {
+                coordinate_reply(self, channel_id, ref_id)
+                    .await
+                    .map_err(|error| DeliverError::total(DeliveryCause::Claim(error.to_string())))?
+                    .then_some(ref_id)
+            }
+            _ => None,
+        };
+        let result = deliver_reply(self, request).await;
+        if let Some(ref_id) = claimed {
+            let report = match &result {
+                Ok(sent_ids) => sent_ids
+                    .first()
+                    .map_or(ClaimReport::Release, |first| ClaimReport::Done(*first)),
+                Err(DeliverError::Partial(failure)) => ClaimReport::Done(failure.sent.first()),
+                // Also when the first part may have posted: two answers are
+                // better than none (#1076).
+                Err(DeliverError::Total(_)) => ClaimReport::Release,
+            };
+            report_claim(self, channel_id, ref_id, report).await;
+        }
+        result
     }
 }
 
@@ -1390,6 +1795,7 @@ pub(crate) async fn rephrase_held_through<D: DeliverReply>(
         return Err(MessagingErrorKind::EmptyRephrase.into());
     }
     reject_raw_sentex_locators(content)?;
+    reject_literal_newlines(content)?;
     let report = ctx.consent().rephrase(deliver, handle, content).await;
     match report.result {
         Ok(outcome) => Ok(Report {
@@ -1464,7 +1870,7 @@ pub async fn react(
 ) -> Result<(), MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
-    let own_send = ctx.state.read().await.is_own_send(message_id.get());
+    let own = ctx.state.read().await.own_authorship(message_id);
     if let Err(e) = verify_message_target(
         &ctx.ingress_ledger,
         &ctx.http,
@@ -1472,7 +1878,7 @@ pub async fn react(
         message_id,
         channel_id,
         TargetOperation::React,
-        TargetPolicy::CanonicalReplyOrReact(own_send),
+        TargetPolicy::CanonicalReplyOrReact(own),
     )
     .await
     {
@@ -1776,6 +2182,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
             ReplyTransportOptions {
                 suppress_ping: ReplyPing::Allow,
                 suppress_embeds,
+                forum_post: None,
             },
         )
         .await
@@ -1789,10 +2196,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
 
     let channel_id = channel.id;
 
-    {
-        let mut state = ctx.state.write().await;
-        state.record_dm_channel(channel_id.get());
-    }
+    remember_dm_channel(&ctx.state, channel_id, user_id).await;
 
     let result = deliver_prepared_reply(
         ctx,
@@ -1803,6 +2207,7 @@ pub(crate) async fn send_dm_with_evidence_and_hook_overrides(
         ReplyTransportOptions {
             suppress_ping: ReplyPing::Allow,
             suppress_embeds,
+            forum_post: None,
         },
     )
     .await;
@@ -1865,12 +2270,13 @@ pub(crate) mod tests {
     use crate::{
         config::{ChannelConfig, Config, EvidenceMarkerVersion, ReplyToMode},
         contradictionary::{Action, Entry, MatchMode},
+        ingress_ledger::QueuedMessage,
         mute_store::{GuildMute, MuteState, MuteStore},
         pre_send::{
             Assessment, AuditTrail, ConstructFeedback, HookContext, HookDecision, HookOutput,
             PipelineMode, PreSendHook, PreSendPipeline,
         },
-        state::new_state,
+        state::{new_state, restored_state},
     };
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1878,6 +2284,28 @@ pub(crate) mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[test]
+    fn a_literal_backslash_n_is_refused_only_in_prose() {
+        for text in [
+            r"first\n\nsecond",
+            r"> quoted\nline",
+            r"saved to C:\new",
+            r"`code` then\nprose",
+        ] {
+            let error = reject_literal_newlines(text).unwrap_err();
+            assert!(error.to_string().contains("backticks"), "{text}: {error}");
+        }
+        for text in [
+            "first\nsecond",
+            r"use `\n` here",
+            r"saved to `C:\new`",
+            "```\nprintf(\"a\\n\");\n```",
+            "text\n\n    printf(\"a\\n\");",
+        ] {
+            assert!(reject_literal_newlines(text).is_ok(), "{text}");
+        }
+    }
 
     #[test]
     fn outbound_surface_strings_are_canonical() {
@@ -1888,6 +2316,7 @@ pub(crate) mod tests {
             "send-file-caption"
         );
         assert_eq!(OutboundSurface::SendDm.as_str(), "send-dm");
+        assert_eq!(OutboundSurface::ForumPost.as_str(), "forum-post");
         assert_eq!(OutboundSurface::VoiceBeforeTts.as_str(), "voice-before-tts");
     }
 
@@ -2073,7 +2502,7 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             false,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a channel mismatch must be blocked");
@@ -2101,14 +2530,14 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             false,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("an unknown target must be blocked");
 
         assert_eq!(unknown["reason"], "target_not_found");
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].0, ChannelId::new(99));
+        assert_eq!(alerts[0].destination, ChannelId::new(99));
     }
 
     /// dione#334: the acting seat's own-authored targets are exempt from the
@@ -2130,7 +2559,7 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             true, // authenticated own-send
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect("an own-authored target must be exempt from the phantom canary");
@@ -2151,13 +2580,13 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             false, // no authenticated own-send record
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a target with no authenticated own-send record must be blocked");
         assert_eq!(spoof["reason"], "target_not_found");
         assert_eq!(alerts.len(), 1, "the spoof case must page exactly once");
-        assert_eq!(alerts[0].0, ChannelId::new(99));
+        assert_eq!(alerts[0].destination, ChannelId::new(99));
 
         // (3) scope: own_send must NOT rescue a channel mismatch — the exemption
         // is `Unknown`-only. Admitted in channel 41, claimed in 42, own_send=true
@@ -2176,7 +2605,7 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::React,
             true,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("own_send must not exempt a channel mismatch");
@@ -2295,7 +2724,7 @@ pub(crate) mod tests {
             MessageId::new(9001),
             ChannelId::new(42),
             TargetOperation::DeleteMessage,
-            TargetPolicy::IngressOrOwnSend(false),
+            TargetPolicy::IngressOrOwnMessage(OwnAuthorship::Unknown),
         )
         .await
         .map_err(crate::discord::messaging_wire::target_error)
@@ -2316,6 +2745,59 @@ pub(crate) mod tests {
         assert!(seen[0].0.ends_with("/channels/99/messages"));
         assert!(seen[0].1.contains("absent from ingress ledger"));
         assert!(!seen[0].1.contains("Unknown Message"));
+        server.abort();
+    }
+
+    /// #356: the same blocked call posts one alarm, and is refused each time.
+    #[tokio::test]
+    async fn a_repeated_blocked_call_posts_one_alarm() {
+        let (http, requests, server) = fake_discord_http().await;
+        let config = configured_ingress_test_config();
+        let ledger = IngressLedger::new();
+        for id in [9001, 9001, 9002] {
+            let refused = verify_message_target(
+                &ledger,
+                &http,
+                &config,
+                MessageId::new(id),
+                ChannelId::new(42),
+                TargetOperation::DeleteMessage,
+                TargetPolicy::IngressOrOwnMessage(OwnAuthorship::Unknown),
+            )
+            .await;
+            assert!(matches!(refused, Err(TargetError::IngressRequired)));
+        }
+        let alarms_for = |id: &str| {
+            let requests = requests.lock().expect("request capture lock");
+            requests
+                .iter()
+                .filter(|(_, body)| body.contains(id))
+                .count()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while alarms_for("9001") == 0 || alarms_for("9002") == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both targets raise an alarm");
+        assert_eq!(alarms_for("9001"), 1);
+        assert_eq!(alarms_for("9002"), 1);
+        // A second alarm could still be on its way, so ask the count as well: the
+        // repeat was held back, and the next alarm would tell about it.
+        let window = config.phantom_canary.repeat_window();
+        let alarm = Alarm {
+            reason: AlarmReason::NotInLedger,
+            operation: TargetOperation::DeleteMessage,
+            message: MessageId::new(9001),
+            channel: ChannelId::new(42),
+            destination: ChannelId::new(99),
+        };
+        let next = ledger
+            .phantom_alarms
+            .raise(alarm, window, Instant::now() + window)
+            .expect("the window is over");
+        assert!(next.text.contains("without an alarm: 1 ("), "{}", next.text);
         server.abort();
     }
 
@@ -2448,7 +2930,7 @@ pub(crate) mod tests {
                 MessageId::new(id),
                 ChannelId::new(42),
                 TargetOperation::ReplyTo,
-                TargetPolicy::CanonicalReplyOrReact(false),
+                TargetPolicy::CanonicalReplyOrReact(OwnAuthorship::Unknown),
             )
             .await
             .map_err(crate::discord::messaging_wire::target_error)
@@ -2598,6 +3080,8 @@ pub(crate) mod tests {
             ledger,
         );
 
+        // Known not to be a thread, so its refusal needs no lookup.
+        ctx.state.write().await.record_thread_parent(43, None);
         let mismatch = crate::discord::messaging_wire::unit(
             react(&ctx, ChannelId::new(42), MessageId::new(7), "✅").await,
         );
@@ -2651,6 +3135,124 @@ pub(crate) mod tests {
             "rejections must not reach a Discord mutation: {seen:?}"
         );
         server.abort();
+    }
+
+    /// After a restart the bot's own messages are on no record. It can still
+    /// reply to one and react to it, in a channel that needs a mention, because
+    /// Discord names the bot as the author. Anyone else's message there stays
+    /// refused (#486).
+    #[tokio::test]
+    async fn own_messages_from_before_a_restart_accept_replies_and_reactions() {
+        // The author of every message this fake Discord returns.
+        const AUTHOR: u64 = 210987654321098765;
+        for (own_bot, accepted) in [(AUTHOR, true), (77, false)] {
+            let (http, requests, server) = fake_discord_http().await;
+            let mut raw = Config::default();
+            raw.channels.push(ChannelConfig {
+                id: "42".into(),
+                ..Default::default()
+            });
+            let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
+            ctx.state.write().await.set_own_bot(UserId::new(own_bot));
+            let channel = ChannelId::new(42);
+            let target = MessageId::new(9001);
+
+            // The reply is posted as 9001 too, which puts that ID on record.
+            let reacted = react(&ctx, channel, target, "✅").await;
+            let replied = reply(&ctx, channel, "again", Some(target), ReplyPing::Allow).await;
+
+            assert_eq!(replied.is_ok(), accepted, "reply as {own_bot}");
+            assert_eq!(reacted.is_ok(), accepted, "react as {own_bot}");
+            let seen = requests.lock().expect("request capture lock");
+            let changed = seen.iter().any(|(path, _)| {
+                path.ends_with("/channels/42/messages") || path.contains("/reactions/")
+            });
+            assert_eq!(changed, accepted, "requests as {own_bot}: {seen:?}");
+            server.abort();
+        }
+    }
+
+    /// A message that was queued before a restart has no record. Dione admits
+    /// it again only if it was in the inbox, its text is the same, and today's
+    /// rules allow it. This channel needs a mention, so nothing else lets the
+    /// reaction through (#355).
+    #[tokio::test]
+    async fn a_queued_message_is_admitted_again_under_todays_rules() {
+        const AUTHOR: &str = "210987654321098765";
+        let queued = |id, text| {
+            vec![QueuedMessage {
+                channel_id: ChannelId::new(42),
+                message_id: MessageId::new(id),
+                content_hash: content_hash(text),
+            }]
+        };
+        let same = "explicit read";
+        for (id, inbox, ignored, refusal) in [
+            (9001, queued(9001, same), None, None),
+            // Another message in the inbox doesn't help.
+            (
+                9001,
+                queued(9006, same),
+                None,
+                Some("canonical_requires_ingress"),
+            ),
+            (
+                9001,
+                queued(9001, "before an edit"),
+                None,
+                Some("queued_message_changed"),
+            ),
+            (
+                9001,
+                queued(9001, same),
+                Some(AUTHOR),
+                Some("queued_message_not_allowed"),
+            ),
+            // A bot that `access.allow_from` doesn't list.
+            (
+                9004,
+                queued(9004, same),
+                None,
+                Some("queued_message_not_allowed"),
+            ),
+            (
+                9018,
+                queued(9018, same),
+                None,
+                Some("queued_message_unverifiable"),
+            ),
+            (8, queued(8, same), None, Some("queued_message_deleted")),
+        ] {
+            let (http, requests, server) = fake_discord_http().await;
+            let mut raw = Config::default();
+            raw.channels.push(ChannelConfig {
+                id: "42".into(),
+                ..Default::default()
+            });
+            raw.access.ignore_from.extend(ignored.map(str::to_owned));
+            raw.phantom_canary.alert_channel_id = "99".into();
+            let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), http);
+            ctx.ingress_ledger.note_queued(inbox);
+            let (channel, target) = (ChannelId::new(42), MessageId::new(id));
+
+            let result =
+                crate::discord::messaging_wire::unit(react(&ctx, channel, target, "✅").await);
+
+            assert_eq!(result["reason"].as_str(), refusal, "{id}: {result}");
+            let admitted = matches!(
+                ctx.ingress_ledger.verify(target, channel),
+                VerifyResult::Admitted { .. }
+            );
+            assert_eq!(admitted, refusal.is_none(), "{id}");
+            let seen = requests.lock().expect("request capture lock");
+            let reacted = seen.iter().any(|(path, _)| path.contains("/reactions/"));
+            assert_eq!(reacted, refusal.is_none(), "{id}: {seen:?}");
+            assert!(
+                seen.iter().all(|(path, _)| !path.ends_with("/messages")),
+                "no phantom alert for {id}: {seen:?}"
+            );
+            server.abort();
+        }
     }
 
     /// dione#334 end-to-end through the real `react` call site: a recorded
@@ -2814,10 +3416,30 @@ pub(crate) mod tests {
                     )
                 } else if path.ends_with("/typing") {
                     ("204 No Content", String::new())
+                } else if request_line.starts_with("GET ") && path.ends_with("/channels/43") {
+                    (
+                        "200 OK",
+                        json!({"id": "43", "type": 16, "name": "forum", "available_tags": [
+                            {"id": "501", "name": "Bug", "moderated": false},
+                            {"id": "502", "name": "Idea", "moderated": false}
+                        ]})
+                        .to_string(),
+                    )
+                } else if path.ends_with("/channels/43/threads") && body.contains("answer-lost") {
+                    (
+                        "503 Service Unavailable",
+                        json!({ "message": "Service Unavailable", "code": 0 }).to_string(),
+                    )
+                } else if path.ends_with("/channels/43/threads") {
+                    (
+                        "201 Created",
+                        json!({"id": "8001", "guild_id": "7", "type": 11, "name": "post", "parent_id": "43"})
+                            .to_string(),
+                    )
                 } else if request_line.starts_with("GET ")
                     // 7001 is a source message whose id no posted reply
                     // shares (posted ids start at 9001).
-                    && [7001, 9001, 9004, 9006, 9007, 9008]
+                    && [7001, 9001, 9004, 9006, 9007, 9008, 9017, 9018, 9019, 9020, 9021]
                         .iter()
                         .any(|id| path.ends_with(&format!("/channels/42/messages/{id}")))
                 {
@@ -2838,6 +3460,24 @@ pub(crate) mod tests {
                     if id == 9007 {
                         message["message_reference"] =
                             json!({"message_id":"9006", "channel_id":"42", "guild_id":"500"});
+                    }
+                    if id == 9018 {
+                        message["webhook_id"] = json!("40");
+                    }
+                    if id == 9021 {
+                        message["webhook_id"] = message["author"]["id"].clone();
+                        message["application_id"] = message["author"]["id"].clone();
+                        message["interaction_metadata"] = json!({
+                            "type": 2,
+                            "id": "700",
+                            "user": message["author"].clone(),
+                            "authorizing_integration_owners": {},
+                        });
+                    }
+                    match id {
+                        9017 | 9019 => make_forward(&mut message, 9001),
+                        9020 => make_forward(&mut message, 8),
+                        _ => {}
                     }
                     ("200 OK", message.to_string())
                 } else if request_line.starts_with("GET ") && path.ends_with("/channels/42") {
@@ -2884,6 +3524,15 @@ pub(crate) mod tests {
                         }
                         message.to_string()
                     })
+                } else if request_line.starts_with("GET ") && path.ends_with("/messages?&limit=7") {
+                    let page = [(9019, 9001), (9020, 8)].map(|(id, original)| {
+                        let mut message =
+                            wire_message(id, "", "2026-08-15T09:00:01.000000+00:00", json!([]));
+                        message["channel_id"] = json!("42");
+                        make_forward(&mut message, original);
+                        message
+                    });
+                    ("200 OK", json!(page).to_string())
                 } else if request_line.starts_with("GET ") && path.contains("/messages?") {
                     let mut message = wire_message(
                         9002,
@@ -3454,6 +4103,127 @@ pub(crate) mod tests {
         (ctx, requests, server, dir)
     }
 
+    /// Opens a forum post in `channel` and returns the tool's answer.
+    async fn open_post(ctx: &MessagingCtx, channel: u64, content: &str, tags: &[&str]) -> Value {
+        crate::discord::messaging_wire::forum_post(
+            create_forum_post(
+                ctx,
+                ChannelId::new(channel),
+                ForumPostDraft {
+                    name: "Post title",
+                    content,
+                    tags: tags.to_vec(),
+                },
+            )
+            .await,
+        )
+    }
+
+    fn opened_posts(requests: &std::sync::Mutex<Vec<(String, String)>>) -> Vec<Value> {
+        requests
+            .lock()
+            .expect("request capture lock")
+            .iter()
+            .filter(|(path, _)| path.ends_with("/threads"))
+            .map(|(_, body)| multipart_payload(body))
+            .collect()
+    }
+
+    async fn forum_ctx() -> (
+        MessagingCtx,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let mut raw = auto_test_config();
+        raw.channels.push(ChannelConfig {
+            id: "43".into(),
+            ..Default::default()
+        });
+        auto_test_ctx_with(raw).await
+    }
+
+    #[tokio::test]
+    async fn a_forum_post_sends_its_title_text_and_tags_in_one_request() {
+        let (ctx, requests, server, _dir) = forum_ctx().await;
+        let response = open_post(&ctx, 43, "we utilize it", &["bug", "502"]).await;
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["thread_id"], "8001");
+        assert_eq!(response["message_ids"], json!([8001]));
+        assert!(response["auto_rewrites"].is_array(), "{response}");
+        let posts = opened_posts(&requests);
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["name"], "Post title");
+        assert_eq!(posts[0]["message"]["content"], "we use it");
+        assert_eq!(posts[0]["applied_tags"], json!(["501", "502"]));
+        let state = ctx.state.read().await;
+        assert!(state.is_own_send(8001));
+        assert_eq!(state.thread_parents.get(&8001), Some(&Some(43)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_forum_post_that_cannot_go_out_whole_posts_nothing() {
+        let (ctx, requests, server, _dir) = forum_ctx().await;
+        let long = format!("straightforward {}", "word ".repeat(600));
+        let no_tags: &[&str] = &[];
+        for (channel, content, tags, expected) in [
+            (42, "text", no_tags, "is not a forum"),
+            (43, "text", &["nope"][..], "its tags: Bug, Idea"),
+            // Too long comes before the hold: no_rly could never send it.
+            (43, long.as_str(), no_tags, "one Discord message"),
+            (43, r"first\nsecond", no_tags, "backticks"),
+            (44, "text", no_tags, "not a permitted outbound target"),
+        ] {
+            ctx.state.write().await.record_thread_parent(44, None);
+            let response = open_post(&ctx, channel, content, tags).await;
+            let error = response["error"].as_str().unwrap_or_default();
+            assert!(error.contains(expected), "{response}");
+            assert!(response.get("held").is_none(), "{response}");
+            assert!(response.get("delivery_ambiguous").is_none(), "{response}");
+        }
+        assert!(opened_posts(&requests).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_held_forum_post_keeps_its_title_and_tags() {
+        for rephrased in [None, Some("it is simple")] {
+            let (ctx, requests, server, _dir) = forum_ctx().await;
+            let held = open_post(&ctx, 43, "a straightforward post", &["Idea"]).await;
+            let handle = HoldHandle::new(held["held"]["handle"].as_str().expect("held"));
+            assert!(opened_posts(&requests).is_empty());
+            match rephrased {
+                None => {
+                    release_held(&ctx, &handle).await.expect("released");
+                }
+                Some(text) => {
+                    rephrase_held(&ctx, &handle, text).await.expect("rephrased");
+                }
+            }
+            let posts = opened_posts(&requests);
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["name"], "Post title");
+            assert_eq!(posts[0]["applied_tags"], json!(["502"]));
+            assert_eq!(
+                posts[0]["message"]["content"],
+                rephrased.unwrap_or("a straightforward post")
+            );
+            assert!(posted_contents(&requests).is_empty());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forum_post_whose_answer_is_lost_says_so_and_is_sent_once() {
+        let (ctx, requests, server, _dir) = forum_ctx().await;
+        let response = open_post(&ctx, 43, "answer-lost", &[]).await;
+        assert_eq!(response["delivery_ambiguous"], true, "{response}");
+        assert!(response.get("thread_id").is_none(), "{response}");
+        assert_eq!(opened_posts(&requests).len(), 1);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn a_last_part_that_may_have_posted_is_reported_and_never_sent_again() {
         let (ctx, requests, server, _dir) = auto_test_ctx_with(auto_test_config()).await;
@@ -3741,6 +4511,94 @@ pub(crate) mod tests {
         assert!(matches!(report.outcome, ReplyOutcome::Delivered(_)));
         server.abort();
         take_reply_targets(&requests)
+    }
+
+    /// Text whose split puts `marker` at the end of the first of two chunks,
+    /// with the limit that does so in `mode`.
+    fn marker_ending_first_chunk(mode: ChunkMode, marker: &str) -> (String, usize) {
+        let first = format!("forged {marker}");
+        match mode {
+            ChunkMode::Length => (format!("{first} and more text"), first.len()),
+            ChunkMode::Paragraph => (format!("{first}\n\nand more text"), first.len() + 2),
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_split_after_a_handwritten_marker_is_refused_before_anything_is_posted() {
+        for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+            for evidence_markers_enabled in [false, true] {
+                for marker in [
+                    "[🔍=v1:AAAAAAAAAAw]",
+                    "[🔍=v2:claim:AAAAAAAAAAw]",
+                    "[🔍=v3:claim:DA]",
+                ] {
+                    let (content, limit) = marker_ending_first_chunk(mode, marker);
+                    let mut raw = auto_test_config();
+                    raw.delivery.evidence_markers_enabled = evidence_markers_enabled;
+                    raw.delivery.chunk_mode = mode;
+                    raw.delivery.text_chunk_limit = limit;
+                    let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
+
+                    let error = reply(&ctx, ChannelId::new(42), &content, None, ReplyPing::Allow)
+                        .await
+                        .expect_err("a chunk must not end in a hand-written marker");
+
+                    assert!(matches!(
+                        error.kind,
+                        MessagingErrorKind::Delivery(DeliveryCause::SentexEndsChunk { part: 1 })
+                    ));
+                    assert!(posted_contents(&requests).is_empty());
+                    server.abort();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn split_reply_may_mention_a_marker_away_from_a_chunk_end() {
+        let mut raw = auto_test_config();
+        raw.delivery.chunk_mode = ChunkMode::Length;
+        raw.delivery.text_chunk_limit = 30;
+        let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let content = "forged [🔍=v3:claim:DA] and more text";
+
+        reply(&ctx, ChannelId::new(42), content, None, ReplyPing::Allow)
+            .await
+            .expect("a marker inside a chunk is ordinary text");
+
+        let posted = posted_contents(&requests);
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted.concat(), content);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rephrase_split_after_a_handwritten_marker_posts_nothing() {
+        let (content, limit) = marker_ending_first_chunk(ChunkMode::Length, "[🔍=v3:claim:DA]");
+        let mut raw = auto_test_config();
+        raw.delivery.chunk_mode = ChunkMode::Length;
+        raw.delivery.text_chunk_limit = limit;
+        let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let bounce = crate::discord::messaging_wire::reply(
+            reply(
+                &ctx,
+                ChannelId::new(42),
+                "straightforward",
+                None,
+                ReplyPing::Allow,
+            )
+            .await,
+        );
+        let handle = HoldHandle::new(bounce["held"]["handle"].as_str().expect("held"));
+
+        let response = crate::discord::messaging_wire::rephrase(
+            &handle,
+            rephrase_held(&ctx, &handle, &content).await,
+        );
+
+        assert_eq!(response["handle_still_live"], handle.as_str(), "{response}");
+        assert!(posted_contents(&requests).is_empty());
+        server.abort();
     }
 
     // TC-55: reply_to_mode=first threads only the first chunk.
@@ -5150,9 +6008,50 @@ pub(crate) mod tests {
         );
     }
 
+    /// `send_dm` opens channel 4242 with user 77, then Dione restarts. A reply
+    /// there still passes the gate, and the hooks still see a direct message,
+    /// not a public channel (#47).
+    #[tokio::test]
+    async fn a_dm_opened_by_send_dm_is_still_a_dm_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let config = || {
+            let mut raw = Config::default();
+            raw.access.allow_from = vec!["77".to_owned()];
+            LoadedConfig::from_raw(raw)
+        };
+        let (http, _requests, server) = fake_discord_http().await;
+        let mut before = messaging_ctx_with_http(config(), http);
+        before.state = restored_state(state_dir).await;
+        send_dm(&before, UserId::new(77), "hello").await.unwrap();
+        server.abort();
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let pipeline =
+            PreSendPipeline::new(vec![Box::new(ContextCaptureHook(Arc::clone(&captured)))])
+                .unwrap()
+                .with_mode(PipelineMode::Enforce);
+        let mut after = messaging_ctx(config()).with_pre_send_pipeline(Arc::new(pipeline));
+        after.state = restored_state(state_dir).await;
+        // Known not to be a thread, so its refusal needs no lookup.
+        after.state.write().await.record_thread_parent(4243, None);
+        let result = crate::discord::messaging_wire::reply(
+            reply(&after, ChannelId::new(4242), "text", None, ReplyPing::Allow).await,
+        );
+
+        assert_eq!(result["error"], "captured");
+        let context = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(context.channel_type(), HookChannelType::DirectMessage);
+        assert!(
+            check_outbound(&after, ChannelId::new(4243)).await.is_err(),
+            "a channel nobody opened must stay denied"
+        );
+    }
+
     #[tokio::test]
     async fn channel_not_in_config_or_state_is_denied() {
         let ctx = messaging_ctx(test_config());
+        ctx.state.write().await.record_thread_parent(999, None);
         assert!(
             check_outbound(&ctx, ChannelId::new(999)).await.is_err(),
             "channel absent from config and state must be denied"
@@ -5173,10 +6072,34 @@ pub(crate) mod tests {
         );
     }
 
+    /// Turns a wire message into a forward of `original` from channel 42.
+    pub(crate) fn make_forward(message: &mut Value, original: u64) {
+        message["content"] = json!("");
+        message["message_reference"] = json!({
+            "type": 1, "message_id": original.to_string(), "channel_id": "42", "guild_id": "500",
+        });
+        message["message_snapshots"] = json!([{"message": {
+            "type": 0,
+            "content": "forwarded <@999> words",
+            "timestamp": "2026-08-15T08:00:00.000000+00:00",
+            "edited_timestamp": null,
+            "mentions": [],
+            "mention_roles": [],
+            "attachments": [{
+                "id": "111", "filename": "notes.bin", "size": 2048,
+                "url": "https://cdn.discordapp.com/notes.bin",
+                "proxy_url": "https://media.discordapp.net/notes.bin",
+            }],
+            "embeds": [],
+            "flags": 0,
+            "components": [],
+        }}]);
+    }
+
     /// One message in the shape Discord's REST API returns from
     /// `GET /channels/{channel.id}/messages` (captured shape, trimmed to the
     /// fields serenity requires).
-    pub(super) fn wire_message(
+    pub(crate) fn wire_message(
         id: u64,
         content: &str,
         timestamp: &str,
@@ -5412,7 +6335,12 @@ pub(crate) mod tests {
     /// A `LoadedConfig` with channel 42 opted into a `claim-once` block at
     /// `addr`, identifying as `bot_id`.
     fn coordinated_config(addr: &str, bot_id: u64) -> LoadedConfig {
-        let mut raw = Config::default();
+        LoadedConfig::from_raw(coordinated(Config::default(), addr, bot_id))
+    }
+
+    /// `raw` with channel 42 set up as in [`coordinated_config`].
+    fn coordinated(mut raw: Config, addr: &str, bot_id: u64) -> Config {
+        raw.channels.clear();
         raw.pre_send.author_id = Some(UserId::new(bot_id));
         raw.coordination.insert(
             "claim-once".to_owned(),
@@ -5430,7 +6358,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         raw.phantom_canary.alert_channel_id = "99".into();
-        LoadedConfig::from_raw(raw)
+        raw
     }
 
     /// A thread under an opted-in channel resolves to its parent's policy (as
@@ -5565,6 +6493,95 @@ pub(crate) mod tests {
             "a refused reply must leave the message free for the other seat"
         );
         server.abort();
+    }
+
+    /// A held reply claims its target when it goes out, so it can't answer a
+    /// message another seat has answered since. It stays held (#637).
+    #[tokio::test]
+    async fn a_held_reply_does_not_answer_over_another_seats_claim() {
+        let (addr, log) = fake_claim_server().await;
+        let raw = coordinated(auto_test_config(), &addr, 111);
+        let (ctx_a, requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let ctx_b = messaging_ctx_with_http(coordinated_config(&addr, 222), ctx_a.http.clone());
+        let (channel, target) = (ChannelId::new(42), MessageId::new(9001));
+
+        let handle = held_reply(&ctx_a, target, "straightforward answer").await;
+        assert!(log.lock().unwrap().claimed.is_empty());
+        assert!(coordinate_reply(&ctx_b, channel, target).await.unwrap());
+
+        for attempt in 1..=2 {
+            let refused = release_held(&ctx_a, &handle).await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(RejectedHandle::SendFailed {
+                        error: DeliveryCause::Claim(_),
+                        ..
+                    })
+                ),
+                "attempt {attempt}: {refused:?}"
+            );
+        }
+        assert!(posted_contents(&requests).is_empty());
+        server.abort();
+    }
+
+    /// A released held reply is this seat's answer, and is reported done.
+    #[tokio::test]
+    async fn a_released_held_reply_claims_and_reports_done() {
+        let (addr, log) = fake_claim_server().await;
+        let raw = coordinated(auto_test_config(), &addr, 111);
+        let (ctx_a, _requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let ctx_b = messaging_ctx_with_http(coordinated_config(&addr, 222), ctx_a.http.clone());
+        let (channel, target) = (ChannelId::new(42), MessageId::new(9001));
+
+        let handle = held_reply(&ctx_a, target, "straightforward answer").await;
+        release_held(&ctx_a, &handle).await.unwrap();
+
+        assert!(eventually(&log, |log| log.done.iter().any(|mid| mid == "9001")).await);
+        assert!(coordinate_reply(&ctx_b, channel, target).await.is_err());
+        server.abort();
+    }
+
+    /// A held reply whose first part fails frees the message, also when that
+    /// part may have posted (#1076).
+    #[tokio::test]
+    async fn a_failed_held_reply_releases_the_claim() {
+        for marker in ["force-delivery-failure", "answer-lost"] {
+            let (addr, log) = fake_claim_server().await;
+            let raw = coordinated(auto_test_config(), &addr, 111);
+            let (ctx_a, _requests, server, _dir) = auto_test_ctx_with(raw).await;
+            let ctx_b = messaging_ctx_with_http(coordinated_config(&addr, 222), ctx_a.http.clone());
+            let (channel, target) = (ChannelId::new(42), MessageId::new(9001));
+
+            let content = format!("straightforward {marker}");
+            let handle = held_reply(&ctx_a, target, &content).await;
+            assert!(release_held(&ctx_a, &handle).await.is_err());
+
+            assert!(eventually(&log, |log| log.released.iter().any(|mid| mid == "9001")).await);
+            assert!(
+                coordinate_reply(&ctx_b, channel, target).await.unwrap(),
+                "{marker}"
+            );
+            server.abort();
+        }
+    }
+
+    /// Replies to `target` with text the judge holds, and returns the handle.
+    async fn held_reply(ctx: &MessagingCtx, target: MessageId, content: &str) -> HoldHandle {
+        let report = reply(
+            ctx,
+            ChannelId::new(42),
+            content,
+            Some(target),
+            ReplyPing::Allow,
+        )
+        .await
+        .expect("reply is held");
+        match report.outcome {
+            ReplyOutcome::Held(ticket) => ticket.handle,
+            other => panic!("expected a hold, got {other:?}"),
+        }
     }
 
     /// A claimed reply whose delivery fails releases the claim so the next seat
@@ -6208,6 +7225,7 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn registered_reply_reloads_discovery_and_policy_and_preserves_options() {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let dir = tempfile::tempdir().unwrap();
         let path = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
         std::fs::write(
@@ -6238,6 +7256,7 @@ pub(crate) mod tests {
         .unwrap()
         .with_module_tools(Vec::new())
         .unwrap();
+        server.state().write().await.record_thread_parent(42, None);
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
         let initial = crate::mcp::server::test_helpers::dispatch_request(&server, list.clone())
             .await

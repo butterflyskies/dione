@@ -9,6 +9,7 @@ use crate::{
         AttentionDeliveryGuard, AttentionDeliveryReceipt, AttentionGuardFailure,
     },
     durable::{EndpointId, QueueError, QueueErrorKind},
+    harness::LiveDelivery,
 };
 use camino::Utf8PathBuf;
 use futures_util::{SinkExt, StreamExt};
@@ -26,6 +27,10 @@ const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const EVENT_WAIT: Duration = Duration::from_secs(45);
+/// Looks that may find a running turn without an unanswered message before it
+/// is sent again, usually about 15 s with the retry delay. The turn may be
+/// waiting for that very message, so the wait has to end.
+const MAX_WAITING_LOOKS: u8 = 3;
 // Connection setup and the bounded idle or active request sequence can consume
 // several request-timeout windows. Keep the lease well beyond that sequence so
 // a successfully accepted turn can still be acknowledged.
@@ -33,7 +38,9 @@ const EVENT_LEASE: Duration = Duration::from_secs(5 * 60);
 const MAX_WEBSOCKET_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 /// Connection, timeout, preamble, and attention settings for one delivery worker.
-#[derive(Debug, Clone)]
+///
+/// It has no `Debug`, because the published configuration holds the bot token.
+#[derive(Clone)]
 pub struct CodexDeliveryConfig {
     /// Explicit owner of legacy attention payloads.
     legacy_scope: super::LegacyDiscordScope,
@@ -41,15 +48,21 @@ pub struct CodexDeliveryConfig {
     pub socket_path: Utf8PathBuf,
     /// Deadline for each handshake or request exchange.
     pub request_timeout: Duration,
-    /// Policy controlling when a delivery preamble is included.
-    pub preamble_mode: crate::config::PreambleMode,
-    /// Template rendered for the configured preamble policy.
-    pub preamble_template: crate::config::PreambleTemplate,
+    /// The published configuration. The preamble settings are read from it for
+    /// each delivery, so an edit needs no restart (#372). Don't copy a value
+    /// that can be reloaded into this struct.
+    pub published: tokio::sync::watch::Receiver<Arc<crate::config::LoadedConfig>>,
     /// Optional authority guard for managed attention deliveries.
     pub attention_guard: Option<Arc<dyn AttentionDeliveryGuard>>,
+    /// Where the worker records whether delivery works.
+    live: LiveDelivery,
 }
 
 impl CodexDeliveryConfig {
+    /// Records whether delivery works in `live`.
+    pub(crate) fn report_to(&mut self, live: LiveDelivery) {
+        self.live = live;
+    }
     /// Resolves an explicit socket path, environment override, or home-directory default.
     ///
     /// # Errors
@@ -57,6 +70,7 @@ impl CodexDeliveryConfig {
     pub fn resolve(
         socket_path: Option<Utf8PathBuf>,
         legacy_scope: super::LegacyDiscordScope,
+        published: tokio::sync::watch::Receiver<Arc<crate::config::LoadedConfig>>,
     ) -> Result<Self, CodexDeliveryError> {
         let socket_path = socket_path
             .or_else(|| {
@@ -66,14 +80,13 @@ impl CodexDeliveryConfig {
             })
             .or_else(default_socket_path)
             .ok_or(CodexDeliveryErrorKind::MissingHome)?;
-        let defaults = crate::config::DeliveryConfig::default();
         Ok(Self {
             legacy_scope,
             socket_path,
             request_timeout: REQUEST_TIMEOUT,
-            preamble_mode: defaults.preamble_mode,
-            preamble_template: defaults.preamble_template,
+            published,
             attention_guard: None,
+            live: LiveDelivery::default(),
         })
     }
 }
@@ -164,6 +177,8 @@ pub enum CodexDeliveryErrorKind {
         code: Option<i64>,
         /// JSON-RPC error message, when the server sent one.
         rpc_message: Option<String>,
+        /// Codex's `data.input_error_code`, sent when the input is at fault.
+        input_error_code: Option<String>,
     },
     /// The peer returned malformed JSON, retaining the decoding cause.
     #[error("Codex app-server rejected `{method}`: invalid JSON response: {source}")]
@@ -183,6 +198,12 @@ pub enum CodexDeliveryErrorKind {
         #[source]
         source: Box<WebSocketError>,
     },
+    /// An earlier send got no answer, and the running turn doesn't show the
+    /// message. A steered message is recorded late, so this proves nothing.
+    #[error(
+        "Codex may already have this message; waiting for the thread to be idle before sending it again"
+    )]
+    ArrivalUnknown,
     /// The active thread did not identify a unique current turn.
     #[error("codex thread is active but its current turn id is unavailable")]
     ActiveTurnUnknown,
@@ -207,8 +228,48 @@ fn rejected(method: &'static str, error: &Value) -> CodexDeliveryError {
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        input_error_code: error
+            .pointer("/data/input_error_code")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
     .into()
+}
+
+/// What a failed delivery says about the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    /// Codex will refuse this message however often it is sent.
+    AlwaysRefused,
+    /// Refused, or never sent: sending it again is safe.
+    ForNow,
+    /// Sent without an answer: Codex may have it.
+    Unknown,
+}
+
+/// Codex uses -32600 for nearly every refusal, so only a refusal known to be
+/// about the input itself counts as permanent.
+fn failure_class(error: &CodexDeliveryError) -> FailureClass {
+    let sends_input = |method| matches!(method, "turn/start" | "turn/steer");
+    match &error.kind {
+        CodexDeliveryErrorKind::Rejected {
+            method,
+            code: Some(-32602),
+            input_error_code: Some(input_error),
+            ..
+        } if sends_input(*method) && input_error == "input_too_large" => {
+            FailureClass::AlwaysRefused
+        }
+        CodexDeliveryErrorKind::Timeout { method }
+        | CodexDeliveryErrorKind::Disconnected { method }
+        | CodexDeliveryErrorKind::Decode { method, .. }
+        | CodexDeliveryErrorKind::Protocol { method, .. }
+            if sends_input(*method) =>
+        {
+            FailureClass::Unknown
+        }
+        _ => FailureClass::ForNow,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +290,19 @@ struct AppServerClient {
     next_request_id: u64,
     config: CodexDeliveryConfig,
     thread_id: CodexThreadId,
+    /// The turn the latest `turn/steer` named; `None` after a `turn/start`.
+    steered_turn: Option<String>,
+}
+
+/// An event whose latest send got no answer.
+#[derive(Debug, Clone, Default)]
+struct Unanswered {
+    /// The turn it was steered into. A start's turn isn't known.
+    turn: Option<String>,
+    /// Looks that have waited for it to show.
+    waits: u8,
+    /// The last look broke the connection, so send without looking.
+    send_blind: bool,
 }
 
 impl AppServerClient {
@@ -258,6 +332,7 @@ impl AppServerClient {
             next_request_id: 0,
             config,
             thread_id,
+            steered_turn: None,
         };
         client
             .request(
@@ -288,10 +363,12 @@ impl AppServerClient {
     /// for tracking and advancing that flag after a confirmed delivery.
     fn resolve_preamble(&self, preamble_sent: bool) -> Option<String> {
         use crate::config::PreambleMode;
-        match self.config.preamble_mode {
-            PreambleMode::Always => Some(self.config.preamble_template.as_str().to_owned()),
+        let published = self.config.published.borrow();
+        let delivery = &published.raw.delivery;
+        match delivery.preamble_mode {
+            PreambleMode::Always => Some(delivery.preamble_template.as_str().to_owned()),
             PreambleMode::First if !preamble_sent => {
-                Some(self.config.preamble_template.as_str().to_owned())
+                Some(delivery.preamble_template.as_str().to_owned())
             }
             PreambleMode::First => None,
             PreambleMode::Never => None,
@@ -305,7 +382,9 @@ impl AppServerClient {
         preamble: Option<&str>,
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
         let mut receipt = None;
-        let outcome = self.deliver_transport(event, preamble, &mut receipt).await;
+        let outcome = self
+            .deliver_transport(event, preamble, &mut receipt, None)
+            .await;
         persist_attention_receipt(receipt, event).await;
         outcome
     }
@@ -315,6 +394,7 @@ impl AppServerClient {
         event: &LeasedEvent,
         preamble: Option<&str>,
         pending_receipt: &mut Option<PendingAttentionReceipt>,
+        unanswered: Option<&mut Unanswered>,
     ) -> Result<DeliveryOutcome, CodexDeliveryError> {
         let descriptor =
             match super::legacy_delivery::decode_attention(&event.event, &self.config.legacy_scope)
@@ -348,6 +428,56 @@ impl AppServerClient {
             || format!("dione-{}", event.event_id),
             |attention| format!("dione-attention-{}", attention.record_id),
         );
+        if let Some(unanswered) = unanswered
+            && !std::mem::take(&mut unanswered.send_blind)
+        {
+            // Codex keeps a repeat of the same id, so look before sending.
+            // Without a clear answer, send: a double beats a lost message.
+            // The text ends with the event, whether or not a preamble led it.
+            match self
+                .thread_has_input(&client_message_id, &event.event.to_string())
+                .await
+            {
+                Ok(Some((true, _))) => {
+                    if let Some(descriptor) = descriptor.as_ref()
+                        && let Some(guard) = self.config.attention_guard.as_ref()
+                    {
+                        *pending_receipt = Some(PendingAttentionReceipt {
+                            guard: Arc::clone(guard),
+                            outcome: AttentionDeliveryReceipt::Accepted,
+                            record: descriptor.descriptor().record().clone(),
+                        });
+                    }
+                    return Ok(DeliveryOutcome::Dispatched);
+                }
+                // A steered message is recorded late, but by the time another
+                // turn runs, the one it was sent to has recorded it.
+                Ok(Some((false, newest)))
+                    if status == Some("active")
+                        && unanswered.waits < MAX_WAITING_LOOKS
+                        && unanswered.turn.as_ref().is_none_or(|turn| *turn == newest) =>
+                {
+                    unanswered.waits += 1;
+                    return Err(CodexDeliveryErrorKind::ArrivalUnknown.into());
+                }
+                Ok(Some((false, _))) => {}
+                Ok(None) => {
+                    tracing::warn!(event_id = %event.event_id, "Codex listed no client ids; sending again");
+                }
+                Err(
+                    error @ CodexDeliveryError {
+                        kind: CodexDeliveryErrorKind::Rejected { .. },
+                    },
+                ) => {
+                    tracing::warn!(event_id = %event.event_id, error = %error, "can't look for an earlier delivery; sending again");
+                }
+                // The connection may be gone. Send on the next one, unasked.
+                Err(error) => {
+                    unanswered.send_blind = true;
+                    return Err(error);
+                }
+            }
+        }
         match status {
             Some("idle") => {
                 let guard = if let Some(descriptor) = descriptor.as_ref() {
@@ -372,6 +502,7 @@ impl AppServerClient {
                 } else {
                     None
                 };
+                self.steered_turn = None;
                 let dispatch = self
                     .request(
                         "turn/start",
@@ -421,10 +552,12 @@ impl AppServerClient {
                     "clientUserMessageId": client_message_id,
                     "input": input
                 });
+                self.steered_turn = Some(turn_id.clone());
                 if let Err(error) = self.request("turn/steer", params.clone()).await {
                     let Some(current_turn_id) = stale_turn_mismatch(&error, &turn_id) else {
                         return Err(error);
                     };
+                    self.steered_turn = Some(current_turn_id.clone());
                     params["expectedTurnId"] = Value::String(current_turn_id);
                     self.request("turn/steer", params).await?;
                 }
@@ -437,6 +570,48 @@ impl AppServerClient {
             }
         }
         Ok(DeliveryOutcome::Dispatched)
+    }
+
+    /// Whether one of the thread's newest turns holds this user message.
+    /// `None` when they show no client id at all, so the answer says nothing.
+    /// Otherwise also the newest turn's id.
+    async fn thread_has_input(
+        &mut self,
+        client_message_id: &str,
+        body: &str,
+    ) -> Result<Option<(bool, String)>, CodexDeliveryError> {
+        let turns = self
+            .request(
+                "thread/turns/list",
+                json!({
+                    "threadId": self.thread_id,
+                    "limit": 3,
+                    "sortDirection": "desc",
+                    "itemsView": "full"
+                }),
+            )
+            .await?;
+        // The text must match too: event ids start again if the inbox is lost,
+        // and an old message must not stand in for a new one.
+        let items: Vec<&Value> = turns["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|turn| turn["items"].as_array())
+            .flatten()
+            .collect();
+        if items.iter().all(|item| item["clientId"].as_str().is_none()) {
+            return Ok(None);
+        }
+        let found = items.iter().any(|item| {
+            item["type"] == "userMessage"
+                && item["clientId"] == client_message_id
+                && item["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.ends_with(body))
+        });
+        let newest = turns["data"][0]["id"].as_str().unwrap_or_default();
+        Ok(Some((found, newest.to_owned())))
     }
 
     async fn request(
@@ -472,10 +647,9 @@ impl AppServerClient {
                             if let CodexDeliveryErrorKind::Rejected {
                                 method: "turn/steer",
                                 code: Some(-32600),
-                                rpc_message,
                                 ..
                             } = &rejection.kind
-                                && rpc_message.as_deref() != Some("no active turn to steer")
+                                && !no_active_turn(&rejection)
                                 && params
                                     .get("expectedTurnId")
                                     .and_then(Value::as_str)
@@ -577,6 +751,20 @@ fn active_turn_id(turns: &Value) -> Result<String, CodexDeliveryError> {
         .ok_or_else(|| CodexDeliveryErrorKind::ActiveTurnUnknown.into())
 }
 
+/// Codex refused a steer because no turn is active. It took no input, so the
+/// same message can be sent again. Any other failure may have delivered it.
+fn no_active_turn(error: &CodexDeliveryError) -> bool {
+    matches!(
+        &error.kind,
+        CodexDeliveryErrorKind::Rejected {
+            method: "turn/steer",
+            code: Some(-32600),
+            rpc_message: Some(message),
+            ..
+        } if message == "no active turn to steer"
+    )
+}
+
 fn stale_turn_mismatch(error: &CodexDeliveryError, expected_turn_id: &str) -> Option<String> {
     let CodexDeliveryErrorKind::Rejected {
         method: "turn/steer",
@@ -630,8 +818,12 @@ async fn run_delivery_worker_with_lease(
     let mut registration = Backoff::default();
     let consumer_id = loop {
         match queue.register_live_consumer().await {
-            Ok(consumer_id) => break consumer_id,
+            Ok(consumer_id) => {
+                config.live.running();
+                break consumer_id;
+            }
             Err(error) if storage_uncertain(&error) => {
+                config.live.failed(&error);
                 tracing::warn!(%error, "Codex live consumer registration awaits inbox directory sync");
                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, registration.current())
                     .await
@@ -683,6 +875,9 @@ impl Backoff {
 struct BindingSession {
     /// The disposable app-server connection.
     client: Option<AppServerClient>,
+    /// Events sent on this binding without an answer. Not saved: after a
+    /// restart they are sent again without looking.
+    unanswered: std::collections::HashMap<crate::durable::EventId, Unanswered>,
     /// A first-mode preamble was delivered on this binding. It survives
     /// reconnects, so it lives outside the client.
     preamble_sent: bool,
@@ -701,6 +896,11 @@ async fn run_resident_delivery_worker_with_lease(
     event_lease: Duration,
 ) -> Result<(), CodexDeliveryError> {
     let mut session = BindingSession::default();
+    let mut inbox_unconfirmed = false;
+    let mut last_binding: Option<EndpointId> = None;
+    // Events that have had their one immediate retry. Another event can be
+    // selected between two attempts of the same one.
+    let mut steer_retried = std::collections::HashSet::new();
 
     loop {
         let binding = {
@@ -710,6 +910,15 @@ async fn run_resident_delivery_worker_with_lease(
             }
             binding.clone()
         };
+        // An unreachable app server was the former thread's problem.
+        if !inbox_unconfirmed {
+            if binding.is_none() {
+                config.live.unbound();
+            } else if binding != last_binding {
+                config.live.running();
+            }
+        }
+        last_binding.clone_from(&binding);
         let Some(endpoint) = binding else {
             tokio::select! {
                 biased;
@@ -736,8 +945,17 @@ async fn run_resident_delivery_worker_with_lease(
             event = resident.next_event(&thread_id, EVENT_WAIT, event_lease) => event,
         };
         let event = match event {
-            Ok(event) => event,
+            Ok(event) => {
+                // Only the inbox failure is over. An unreachable app server
+                // stays reported until an event gets through.
+                if std::mem::take(&mut inbox_unconfirmed) {
+                    config.live.running();
+                }
+                event
+            }
             Err(error) if storage_uncertain(&error) => {
+                inbox_unconfirmed = true;
+                config.live.failed(&error);
                 tracing::error!(error = %error, "Codex inbox durability is unconfirmed; retrying before delivery");
                 match wait_to_retry_or_rebind(&cancel, &mut thread_binding, session.retry.current())
                     .await
@@ -796,6 +1014,7 @@ async fn run_resident_delivery_worker_with_lease(
                         continue;
                     }
                     Err(error) => {
+                        config.live.failed(&error);
                         tracing::warn!(event_id = %event.event_id, error = %error, "failed to connect Codex live delivery");
                         match wait_to_retry_or_rebind(
                             &cancel,
@@ -820,6 +1039,7 @@ async fn run_resident_delivery_worker_with_lease(
                 continue;
             };
             let preamble = active_client.resolve_preamble(session.preamble_sent);
+            let mut unanswered = session.unanswered.get(&event.event_id).cloned();
             let mut receipt = None;
             let delivery = tokio::select! {
                 biased;
@@ -835,11 +1055,23 @@ async fn run_resident_delivery_worker_with_lease(
                     &event,
                     preamble.as_deref(),
                     &mut receipt,
+                    unanswered.as_mut(),
                 ) => delivery,
             };
+            if let Some(unanswered) = unanswered {
+                session.unanswered.insert(event.event_id, unanswered);
+            }
             // Once transport has produced a receipt, complete its durable write
             // before observing cancellation, rebinding, retrying, or acknowledging.
             persist_attention_receipt(receipt, &event).await;
+            match &delivery {
+                Ok(_) => {
+                    config.live.running();
+                }
+                Err(error) => {
+                    config.live.failed(error);
+                }
+            }
             match delivery {
                 Ok(DeliveryOutcome::Dispatched) => {
                     // A successful request is only an app-server acceptance,
@@ -847,7 +1079,10 @@ async fn run_resident_delivery_worker_with_lease(
                     if preamble.is_some() {
                         session.preamble_sent = true;
                     }
-                    acknowledge_with_retry(&resident, &event, &cancel).await?;
+                    if acknowledge_with_retry(&resident, &event, &config.live, &cancel).await? {
+                        steer_retried.remove(&event.event_id);
+                        session.unanswered.remove(&event.event_id);
+                    }
                     session.retry.reset();
                     if event.attention.is_some() {
                         session.attention_retry.reset();
@@ -864,11 +1099,14 @@ async fn run_resident_delivery_worker_with_lease(
                     };
                     let delay = session.attention_retry.current();
                     let (resident, token) = (&resident, &event.delivery_token);
-                    let Some((deferral, uncertain)) =
-                        settle_with_retry("attention deferral", &event, &cancel, move || {
-                            resident.defer_attention(token, delay)
-                        })
-                        .await
+                    let Some((deferral, uncertain)) = settle_with_retry(
+                        "attention deferral",
+                        &event,
+                        &config.live,
+                        &cancel,
+                        move || resident.defer_attention(token, delay),
+                    )
+                    .await
                     else {
                         return Ok(());
                     };
@@ -910,15 +1148,22 @@ async fn run_resident_delivery_worker_with_lease(
                         .into());
                     };
                     let (queue, record) = (&queue, &attention.record_id);
-                    let Some((invalidation, uncertain)) =
-                        settle_with_retry("attention invalidation", &event, &cancel, move || {
+                    let Some((invalidation, uncertain)) = settle_with_retry(
+                        "attention invalidation",
+                        &event,
+                        &config.live,
+                        &cancel,
+                        move || {
                             queue.invalidate_attention(super::AttentionInvalidation::Record(record))
-                        })
-                        .await
+                        },
+                    )
+                    .await
                     else {
                         return Ok(());
                     };
                     let invalidated = invalidation?;
+                    // The event is gone, so no acknowledgement will clear this.
+                    session.unanswered.remove(&event.event_id);
                     if uncertain {
                         tracing::warn!(
                             event_id = %event.event_id,
@@ -932,6 +1177,7 @@ async fn run_resident_delivery_worker_with_lease(
                             record_id = %attention.record_id,
                             removed = invalidated.removed,
                             invalidated_leases = invalidated.invalidated_leases,
+                            still_unanswered = session.unanswered.len(),
                             reason,
                             "rejected stale attention-managed Codex event before dispatch"
                         );
@@ -940,8 +1186,28 @@ async fn run_resident_delivery_worker_with_lease(
                     session.attention_retry.reset();
                     break;
                 }
+                Err(error) if no_active_turn(&error) && steer_retried.insert(event.event_id) => {
+                    // The turn ended just before the steer, and Codex took no
+                    // input. Go round once without backoff: the top of the loop
+                    // takes an expired lease back before anything is sent.
+                    tracing::debug!(event_id = %event.event_id, "Codex turn ended before the steer; delivering again");
+                }
                 Err(error) => {
-                    tracing::warn!(event_id = %event.event_id, error = %error, "failed to deliver live Codex event; retrying before later events");
+                    let class = failure_class(&error);
+                    if class == FailureClass::Unknown {
+                        let turn = session
+                            .client
+                            .as_mut()
+                            .and_then(|client| client.steered_turn.take());
+                        session.unanswered.insert(
+                            event.event_id,
+                            Unanswered {
+                                turn,
+                                ..Unanswered::default()
+                            },
+                        );
+                    }
+                    tracing::warn!(event_id = %event.event_id, ?class, error = %error, "failed to deliver live Codex event; retrying before later events");
                     session.client = None;
                     match wait_to_retry_or_rebind(
                         &cancel,
@@ -963,22 +1229,24 @@ async fn run_resident_delivery_worker_with_lease(
     }
 }
 
+/// `true` when the queue confirmed the acknowledgement, so the event is gone.
 async fn acknowledge_with_retry(
     resident: &CodexResidentHandle,
     event: &LeasedEvent,
+    live: &LiveDelivery,
     cancel: &CancellationToken,
-) -> Result<(), CodexDeliveryError> {
+) -> Result<bool, CodexDeliveryError> {
     let token = &event.delivery_token;
     let Some((acknowledgement, _)) =
-        settle_with_retry("acknowledgement", event, cancel, move || {
+        settle_with_retry("acknowledgement", event, live, cancel, move || {
             resident.acknowledge(token)
         })
         .await
     else {
-        return Ok(());
+        return Ok(false);
     };
     match acknowledgement {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(error) if unknown_token(&error) => {
             // The durable event may already have been acknowledged, or a
             // newer lease may own it. In either case this token can never
@@ -988,7 +1256,7 @@ async fn acknowledge_with_retry(
                 event_id = %event.event_id,
                 "Codex live-delivery acknowledgement token is no longer current"
             );
-            Ok(())
+            Ok(false)
         }
         Err(error) => Err(error.into()),
     }
@@ -1000,6 +1268,7 @@ async fn acknowledge_with_retry(
 async fn settle_with_retry<T, F>(
     operation: &'static str,
     event: &LeasedEvent,
+    live: &LiveDelivery,
     cancel: &CancellationToken,
     mut settle: impl FnMut() -> F,
 ) -> Option<(Result<T, CodexQueueError>, bool)>
@@ -1013,6 +1282,7 @@ where
         match &result {
             Err(error) if storage_io(error) || storage_uncertain(error) => {
                 uncertain |= storage_uncertain(error);
+                live.failed(error);
                 tracing::warn!(event_id = %event.event_id, operation, %error, "retrying Codex inbox settlement after persistence failure");
                 wait_to_retry(cancel, backoff.current()).await;
                 if cancel.is_cancelled() {
@@ -1020,7 +1290,11 @@ where
                 }
                 backoff.next();
             }
-            Ok(_) | Err(_) => return Some((result, uncertain)),
+            // Even a refused settlement shows that the inbox answers again.
+            Ok(_) | Err(_) => {
+                live.running();
+                return Some((result, uncertain));
+            }
         }
     }
 }
@@ -1089,6 +1363,7 @@ mod tests {
         codex::{
             AttentionDelivery, AttentionScheduling, ConsumerId, DeliveryToken, PersistFailure,
         },
+        config::PreambleMode,
         delivery::ProviderEventKey,
     };
     use futures_util::future::BoxFuture;
@@ -1744,6 +2019,138 @@ mod tests {
         server.abort();
     }
 
+    /// Allows the first send and refuses the retry.
+    #[derive(Debug)]
+    struct RefusesTheRetry(AtomicUsize);
+
+    impl AttentionDeliveryGuard for RefusesTheRetry {
+        fn check(
+            &self,
+            _descriptor: &crate::attention::delivery::AttentionDescriptor<'_>,
+        ) -> Result<(), AttentionGuardFailure> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err(AttentionGuardFailure::Invalidated),
+            }
+        }
+
+        fn receipt<'a>(
+            self: Arc<Self>,
+            _record: &'a crate::attention::types::RecordId,
+            _outcome: AttentionDeliveryReceipt,
+        ) -> BoxFuture<'a, Result<(), crate::attention::delivery::AttentionReceiptError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct LogWriter(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalidated_event_is_no_longer_unanswered() {
+        let logs = Arc::new(StdMutex::new(Vec::new()));
+        let writer_logs = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || LogWriter(writer_logs.clone()))
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let dir = TempDir::new().unwrap();
+        let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let result = match request["method"].as_str().unwrap() {
+                        "thread/read" => json!({ "thread": { "status": { "type": "idle" } } }),
+                        "thread/turns/list" => json!({ "data": [] }),
+                        // Taken, but the answer never arrives.
+                        "turn/start" => break,
+                        _ => json!({}),
+                    };
+                    websocket
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let thread = CodexThreadId::parse("thread-lost-then-refused").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread.clone()))
+            .await
+            .unwrap();
+        let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
+        config.attention_guard = Some(Arc::new(RefusesTheRetry(AtomicUsize::new(0))));
+        let cancel = CancellationToken::new();
+        let (_binding_tx, binding_rx) = thread_channel(Some(thread));
+        let worker = tokio::spawn(run_delivery_worker(
+            queue.clone(),
+            config,
+            binding_rx,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        queue
+            .enqueue(managed_notification("201", "record-lost"))
+            .await
+            .unwrap();
+
+        let line = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+                if let Some(line) = text.lines().find(|line| line.contains("rejected stale")) {
+                    break line.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the retry is refused");
+        assert!(line.contains("still_unanswered=0"), "{line}");
+
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn uncertain_live_renewal_keeps_first_event_ahead_of_second() {
         exercise_live_renewal_recovery(false).await;
@@ -1972,8 +2379,327 @@ mod tests {
         server.abort();
     }
 
+    fn publish(
+        mode: PreambleMode,
+        template: &str,
+    ) -> (
+        tokio::sync::watch::Sender<Arc<crate::config::LoadedConfig>>,
+        tokio::sync::watch::Receiver<Arc<crate::config::LoadedConfig>>,
+    ) {
+        tokio::sync::watch::channel(crate::config::test_preamble_config(mode, template))
+    }
+
+    struct RefusedSteer {
+        /// The thread's status on every read after the first.
+        reread: &'static str,
+        rejection: &'static str,
+        later_steer_ok: bool,
+        /// Lets the first event's lease expire during the first steer, then
+        /// has another consumer poll, which clears it.
+        lose_lease: bool,
+        earlier_held: bool,
+    }
+
+    /// Runs the delivery worker over two queued events against an app-server
+    /// that starts active and refuses the first steer. Returns the first
+    /// `sends` steers and turn starts, each with its time and the number of the
+    /// connection it came on. A delivery that backs off reconnects.
+    ///
+    /// With `lose_lease` the queue reads a test clock, so that only the test
+    /// decides when a lease or a hold has run out.
+    async fn refused_steer_sends(
+        case: RefusedSteer,
+        sends: usize,
+    ) -> Vec<(Value, tokio::time::Instant, usize)> {
+        let dir = TempDir::new().unwrap();
+        let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let thread_id = CodexThreadId::parse("thread-ended-turn").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread_id.clone()))
+            .await
+            .unwrap();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server_release = Arc::clone(&release);
+        if !case.lose_lease {
+            release.notify_one();
+        }
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let RefusedSteer {
+            reread,
+            rejection,
+            later_steer_ok,
+            lose_lease,
+            earlier_held,
+        } = case;
+        let server = tokio::spawn(async move {
+            let (mut reads, mut steers, mut connection) = (0, 0, 0);
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(stream).await.unwrap();
+                connection += 1;
+                while let Some(Ok(message)) = websocket.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let turn = if reads == 1 {
+                        "turn-ended"
+                    } else {
+                        "turn-next"
+                    };
+                    let response = match request["method"].as_str().unwrap() {
+                        "thread/read" => {
+                            reads += 1;
+                            let status = if reads == 1 || (earlier_held && [2, 4].contains(&reads))
+                            {
+                                "active"
+                            } else {
+                                reread
+                            };
+                            json!({ "id": id, "result": { "thread": { "status": { "type": status } } } })
+                        }
+                        "thread/turns/list" => json!({
+                            "id": id,
+                            "result": { "data": [{ "id": turn, "status": "inProgress" }] }
+                        }),
+                        "turn/start" => {
+                            sent_tx
+                                .send((request.clone(), tokio::time::Instant::now(), connection))
+                                .unwrap();
+                            json!({ "id": id, "result": {} })
+                        }
+                        "turn/steer" => {
+                            steers += 1;
+                            sent_tx
+                                .send((request.clone(), tokio::time::Instant::now(), connection))
+                                .unwrap();
+                            if steers == 1 {
+                                server_release.notified().await;
+                            }
+                            if steers > 1 && later_steer_ok {
+                                json!({ "id": id, "result": {} })
+                            } else {
+                                json!({ "id": id, "error": { "code": -32600, "message": rejection } })
+                            }
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    if websocket
+                        .send(Message::Text(response.to_string()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let cancel = CancellationToken::new();
+        let (_binding_tx, binding_rx) = thread_channel(Some(thread_id));
+        let lease = if lose_lease {
+            // Long enough that a slow runner sends before it runs out.
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(30)
+        };
+        let worker = tokio::spawn(run_delivery_worker_with_lease(
+            queue.clone(),
+            test_delivery_config(socket_path, Duration::from_secs(15)),
+            binding_rx,
+            cancel.clone(),
+            lease,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let start = chrono::Utc::now();
+        if lose_lease {
+            queue.test_set_now(start);
+        }
+        if earlier_held {
+            // Admitted first, but due only after the next one is leased.
+            queue
+                .enqueue_live_after(
+                    json!({
+                        "method": "notifications/claude/channel",
+                        "params": { "content": "100", "meta": { "message_id": "100" } }
+                    }),
+                    ProviderEventKey::teams(
+                        "tenant".parse().unwrap(),
+                        "bot".parse().unwrap(),
+                        "conversation".parse().unwrap(),
+                        "held".parse().unwrap(),
+                    ),
+                    Some(start + chrono::Duration::milliseconds(500)),
+                )
+                .await
+                .unwrap();
+        }
+        let ids: &[&str] = if earlier_held {
+            &["102"]
+        } else {
+            &["101", "102"]
+        };
+        for message_id in ids {
+            queue
+                .enqueue(json!({
+                    "method": "notifications/claude/channel",
+                    "params": { "content": message_id, "meta": { "message_id": message_id } }
+                }))
+                .await
+                .unwrap();
+        }
+        let mut seen = Vec::new();
+        while seen.len() < sends {
+            seen.push(
+                tokio::time::timeout(Duration::from_secs(10), sent.recv())
+                    .await
+                    .expect("timed out waiting for a send")
+                    .unwrap(),
+            );
+            if lose_lease && seen.len() == 1 {
+                // The worker checks its lease against real time, so wait for
+                // that, then let the queue see it gone and the held one due.
+                // Later leases are far enough ahead not to run out.
+                tokio::time::sleep(lease + Duration::from_millis(100)).await;
+                queue.test_set_now(start + chrono::Duration::seconds(60));
+                let other = queue
+                    .register_consumer("other".to_owned(), Duration::from_secs(60), false, false)
+                    .await
+                    .unwrap()
+                    .consumer_id;
+                let polled = queue
+                    .next_event(&other, Duration::ZERO, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                assert!(polled.is_none());
+                assert!(
+                    queue
+                        .test_snapshot()
+                        .await
+                        .entries
+                        .iter()
+                        .all(|entry| entry.lease.is_none())
+                );
+                release.notify_one();
+            }
+        }
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+        seen
+    }
+
+    fn sent_ids(seen: &[(Value, tokio::time::Instant, usize)]) -> Vec<(&str, &str)> {
+        seen.iter()
+            .map(|(request, _, _)| {
+                (
+                    request["method"].as_str().unwrap(),
+                    request["params"]["clientUserMessageId"].as_str().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    const NO_ACTIVE_TURN: &str = "no active turn to steer";
+
+    #[tokio::test]
+    async fn steer_retry_takes_a_lost_lease_back_so_the_event_is_sent_once() {
+        let case = RefusedSteer {
+            reread: "idle",
+            rejection: NO_ACTIVE_TURN,
+            later_steer_ok: false,
+            lose_lease: true,
+            earlier_held: false,
+        };
+        // Without the lease taken back, the third entry repeats dione-0.
+        let seen = refused_steer_sends(case, 3).await;
+        assert_eq!(
+            sent_ids(&seen),
+            [
+                ("turn/steer", "dione-0"),
+                ("turn/start", "dione-0"),
+                ("turn/start", "dione-1"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_retry_stays_with_its_event_while_another_is_selected() {
+        let case = RefusedSteer {
+            reread: "idle",
+            rejection: NO_ACTIVE_TURN,
+            later_steer_ok: false,
+            lose_lease: true,
+            earlier_held: true,
+        };
+        // A's lease expires during its first steer, and B, now due, goes first.
+        let seen = refused_steer_sends(case, 5).await;
+        assert_eq!(
+            sent_ids(&seen),
+            [
+                ("turn/steer", "dione-1"),
+                ("turn/steer", "dione-0"),
+                ("turn/start", "dione-0"),
+                ("turn/steer", "dione-1"),
+                ("turn/start", "dione-1"),
+            ]
+        );
+        // B's first refusal is retried on the same connection; A's second one
+        // waits and reconnects.
+        assert_eq!(seen[2].2, seen[1].2);
+        assert_ne!(seen[4].2, seen[3].2);
+    }
+
+    #[tokio::test]
+    async fn steer_with_no_active_turn_is_retried_once_without_backoff() {
+        let retried = |reread, rejection, later_steer_ok| RefusedSteer {
+            reread,
+            rejection,
+            later_steer_ok,
+            lose_lease: false,
+            earlier_held: false,
+        };
+        let backoff = Duration::from_millis(900);
+
+        // A new turn is active: steer it, with the same id and input.
+        let seen = refused_steer_sends(retried("active", NO_ACTIVE_TURN, true), 2).await;
+        assert_eq!(seen[1].2, seen[0].2, "retried without backing off");
+        let (first, second) = (&seen[0].0["params"], &seen[1].0["params"]);
+        assert_eq!(second["expectedTurnId"], "turn-next");
+        assert_eq!(second["clientUserMessageId"], first["clientUserMessageId"]);
+        assert_eq!(second["input"], first["input"]);
+
+        // A second refusal is left to the retry delay.
+        let seen = refused_steer_sends(retried("active", NO_ACTIVE_TURN, false), 3).await;
+        assert_eq!(seen[1].2, seen[0].2);
+        assert!(seen[2].1 - seen[1].1 >= backoff);
+
+        // Only that exact refusal proves that Codex took nothing.
+        let seen = refused_steer_sends(retried("active", "unrelated rejection", true), 2).await;
+        assert!(seen[1].1 - seen[0].1 >= backoff);
+    }
+
     fn test_delivery_config(socket_path: Utf8PathBuf, timeout: Duration) -> CodexDeliveryConfig {
-        let defaults = crate::config::DeliveryConfig::default();
         CodexDeliveryConfig {
             legacy_scope: crate::codex::LegacyDiscordScope::new(
                 crate::core::ModuleInstanceId::new(
@@ -1983,9 +2709,9 @@ mod tests {
             ),
             socket_path,
             request_timeout: timeout,
-            preamble_mode: defaults.preamble_mode,
-            preamble_template: defaults.preamble_template,
+            published: publish(PreambleMode::Always, "test preamble").1,
             attention_guard: None,
+            live: LiveDelivery::default(),
         }
     }
 
@@ -2051,8 +2777,7 @@ mod tests {
             }
         });
         let mut config = test_delivery_config(socket_path, Duration::from_secs(5));
-        config.preamble_mode = crate::config::PreambleMode::First;
-        config.preamble_template = crate::config::PreambleTemplate::new("binding preamble");
+        config.published = publish(PreambleMode::First, "binding preamble").1;
         let gate = Arc::new(SettlementGate::default());
         config.attention_guard = Some(gate.clone());
         let queue = CodexEventQueue::open(&root, config.legacy_scope.clone())
@@ -2209,6 +2934,39 @@ mod tests {
     }
 
     #[test]
+    fn only_an_input_refusal_is_permanent_and_only_a_lost_send_is_unknown() {
+        let too_large = |method, code| {
+            rejected(
+                method,
+                &json!({
+                    "code": code,
+                    "message": "Input exceeds the maximum length",
+                    "data": { "input_error_code": "input_too_large" }
+                }),
+            )
+        };
+        let lost = |method| CodexDeliveryError::from(CodexDeliveryErrorKind::Timeout { method });
+        for (error, class) in [
+            (too_large("turn/start", -32602), FailureClass::AlwaysRefused),
+            (too_large("turn/steer", -32602), FailureClass::AlwaysRefused),
+            (too_large("turn/start", -32600), FailureClass::ForNow),
+            (
+                rejected_error("turn/start", -32602, "bad params"),
+                FailureClass::ForNow,
+            ),
+            (
+                rejected_error("turn/start", -32600, "thread not found"),
+                FailureClass::ForNow,
+            ),
+            (lost("turn/start"), FailureClass::Unknown),
+            (lost("turn/steer"), FailureClass::Unknown),
+            (lost("thread/read"), FailureClass::ForNow),
+        ] {
+            assert_eq!(failure_class(&error), class, "{error}");
+        }
+    }
+
+    #[test]
     fn finds_in_progress_turn() {
         let turns = json!({
             "data": [{ "id": "live", "status": "inProgress" }]
@@ -2293,6 +3051,7 @@ mod tests {
                 message: "not JSON".to_owned(),
                 code: None,
                 rpc_message: None,
+                input_error_code: None,
             }),
         ];
         for error in near_misses {
@@ -3574,6 +4333,312 @@ mod tests {
         server.abort();
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Lookup {
+        /// Shows the message the second time it is asked.
+        Finds,
+        /// Lists other messages only.
+        Never,
+        Refused,
+        /// Lists the message without a client id.
+        NoClientIds,
+        /// Closes the connection.
+        Breaks,
+    }
+
+    /// One lost answer: what the app-server says at each delivery attempt. The
+    /// last status and turn repeat.
+    #[derive(Debug, Clone, Copy)]
+    struct LostAnswer {
+        lookup: Lookup,
+        status: &'static [&'static str],
+        turns: &'static [&'static str],
+        /// How many of the first sends get no answer.
+        lost: usize,
+        /// The first steer is refused: turn `b` has replaced turn `a`.
+        retarget: bool,
+    }
+
+    /// The first event's answer is lost on a `turn/start`, and a turn is
+    /// running at the next attempt.
+    const LOST_START: LostAnswer = LostAnswer {
+        lookup: Lookup::Never,
+        status: &["idle", "active", "idle"],
+        turns: &["a"],
+        lost: 1,
+        retarget: false,
+    };
+
+    #[tokio::test]
+    async fn a_lost_answer_is_looked_up_instead_of_sent_again() {
+        let case = LostAnswer {
+            lookup: Lookup::Finds,
+            ..LOST_START
+        };
+        assert_eq!(
+            sends_after_a_lost_answer(case, 2).await,
+            ["start dione-0 - 1", "start dione-1 - 4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unclear_look_up_sends_the_message_again() {
+        for lookup in [Lookup::Refused, Lookup::NoClientIds] {
+            let case = LostAnswer {
+                lookup,
+                ..LOST_START
+            };
+            assert_eq!(
+                sends_after_a_lost_answer(case, 3).await,
+                [
+                    "start dione-0 - 1",
+                    "steer dione-0 a 2",
+                    "start dione-1 - 3"
+                ],
+                "{lookup:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_look_up_that_breaks_the_connection_does_not_hold_the_queue() {
+        let case = LostAnswer {
+            lookup: Lookup::Breaks,
+            status: &["idle"],
+            ..LOST_START
+        };
+        assert_eq!(
+            sends_after_a_lost_answer(case, 3).await,
+            [
+                "start dione-0 - 1",
+                "start dione-0 - 3",
+                "start dione-1 - 4"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_steer_does_not_wait_on_a_turn_it_was_not_sent_to() {
+        let case = LostAnswer {
+            lookup: Lookup::Never,
+            status: &["active"],
+            turns: &["a", "b"],
+            lost: 1,
+            retarget: false,
+        };
+        assert_eq!(
+            sends_after_a_lost_answer(case, 3).await,
+            [
+                "steer dione-0 a 1",
+                "steer dione-0 b 2",
+                "steer dione-1 b 3"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_lost_steer_is_waited_for_on_its_own_turn() {
+        let case = LostAnswer {
+            lookup: Lookup::Never,
+            status: &["active", "active", "active", "active", "idle"],
+            turns: &["a", "a", "b"],
+            lost: 2,
+            retarget: false,
+        };
+        // Attempt 4 waits for turn b; it does not steer it a second time.
+        assert_eq!(
+            sends_after_a_lost_answer(case, 3).await,
+            [
+                "steer dione-0 a 1",
+                "steer dione-0 b 3",
+                "start dione-0 - 5"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_retargeted_steer_waits_on_its_new_turn() {
+        let case = LostAnswer {
+            status: &["active", "active", "idle"],
+            turns: &["a", "b"],
+            lost: 2,
+            retarget: true,
+            ..LOST_START
+        };
+        // Attempt 2 finds turn b running, the one steered, and waits.
+        assert_eq!(
+            sends_after_a_lost_answer(case, 3).await,
+            [
+                "steer dione-0 a 1",
+                "steer dione-0 b 1",
+                "start dione-0 - 3"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_a_running_turn_ends() {
+        let case = LostAnswer {
+            lookup: Lookup::Never,
+            status: &["active"],
+            turns: &["a"],
+            lost: 1,
+            retarget: false,
+        };
+        assert_eq!(
+            sends_after_a_lost_answer(case, 3).await,
+            [
+                "steer dione-0 a 1",
+                "steer dione-0 a 5",
+                "steer dione-1 a 6"
+            ]
+        );
+    }
+
+    /// Delivers two events and returns the first `sends` steers and turn
+    /// starts, each with its event, the turn it named and the attempt.
+    async fn sends_after_a_lost_answer(case: LostAnswer, sends: usize) -> Vec<String> {
+        let dir = TempDir::new().unwrap();
+        let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (mut reads, mut lists, mut sends, mut first) = (0, 0, 0, None::<Value>);
+            let at = |values: &[&'static str], read: usize| {
+                values[read.saturating_sub(1).min(values.len() - 1)]
+            };
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let method = request["method"].as_str().unwrap();
+                    let full = request["params"]["itemsView"] == "full";
+                    let turn = at(case.turns, reads);
+                    let mut error = None;
+                    let result = match method {
+                        "thread/read" => {
+                            reads += 1;
+                            json!({ "thread": { "status": { "type": at(case.status, reads) } } })
+                        }
+                        "thread/turns/list" if !full => {
+                            json!({ "data": [{ "id": turn, "status": "inProgress" }] })
+                        }
+                        "thread/turns/list" => {
+                            lists += 1;
+                            if case.lookup == Lookup::Breaks {
+                                break;
+                            }
+                            if case.lookup == Lookup::Refused {
+                                error = Some(json!({ "code": -32600, "message": "no" }));
+                            }
+                            let params = first.as_ref().unwrap();
+                            let client_id = match case.lookup {
+                                Lookup::NoClientIds => Value::Null,
+                                Lookup::Finds if lists > 1 => params["clientUserMessageId"].clone(),
+                                _ => json!("someone-else"),
+                            };
+                            let item = json!({
+                                "type": "userMessage",
+                                "id": "item",
+                                "clientId": client_id,
+                                "content": params["input"]
+                            });
+                            json!({ "data": [{ "id": turn, "items": [item] }] })
+                        }
+                        "turn/start" | "turn/steer" => {
+                            let params = request["params"].clone();
+                            sent_tx
+                                .send(format!(
+                                    "{} {} {} {reads}",
+                                    method.trim_start_matches("turn/"),
+                                    params["clientUserMessageId"].as_str().unwrap(),
+                                    params["expectedTurnId"].as_str().unwrap_or("-"),
+                                ))
+                                .unwrap();
+                            first.get_or_insert(params);
+                            sends += 1;
+                            if case.retarget && sends == 1 {
+                                error = Some(json!({
+                                    "code": -32600,
+                                    "message": "expected active turn id `a` but found `b`"
+                                }));
+                            } else if sends <= case.lost {
+                                // Taken, but the answer never arrives.
+                                break;
+                            }
+                            json!({})
+                        }
+                        _ => json!({}),
+                    };
+                    let response = match error {
+                        Some(error) => json!({ "id": id, "error": error }),
+                        None => json!({ "id": id, "result": result }),
+                    };
+                    websocket
+                        .send(Message::Text(response.to_string()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let thread = CodexThreadId::parse("thread-lost-answer").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread.clone()))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let (_binding_tx, binding_rx) = thread_channel(Some(thread));
+        let worker = tokio::spawn(run_delivery_worker(
+            queue.clone(),
+            test_delivery_config(socket_path, Duration::from_secs(5)),
+            binding_rx,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for message_id in ["first", "second"] {
+            queue
+                .enqueue(json!({ "params": { "meta": { "message_id": message_id } } }))
+                .await
+                .unwrap();
+        }
+
+        let mut seen = Vec::new();
+        while seen.len() < sends {
+            seen.push(
+                tokio::time::timeout(Duration::from_secs(30), sent.recv())
+                    .await
+                    .expect("timed out waiting for a send")
+                    .unwrap(),
+            );
+        }
+
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+        seen
+    }
+
     #[tokio::test]
     async fn transient_rejection_retries_same_event_before_later_events() {
         let dir = TempDir::new().unwrap();
@@ -3944,8 +5009,9 @@ mod tests {
         queue
             .test_set_persist_failure(Some(PersistFailure::AfterRename))
             .await;
+        let live = LiveDelivery::default();
         let cancel = CancellationToken::new();
-        let retry = acknowledge_with_retry(&consumer, &event, &cancel);
+        let retry = acknowledge_with_retry(&consumer, &event, &live, &cancel);
         tokio::pin!(retry);
         tokio::select! {
             result = &mut retry => panic!("acknowledgement finished before directory sync recovered: {result:?}"),
@@ -3995,13 +5061,19 @@ mod tests {
             .unwrap();
         assert_ne!(stale.delivery_token, current.delivery_token);
 
-        tokio::time::timeout(
+        let confirmed = tokio::time::timeout(
             Duration::from_millis(100),
-            acknowledge_with_retry(&consumer_id, &stale, &CancellationToken::new()),
+            acknowledge_with_retry(
+                &consumer_id,
+                &stale,
+                &LiveDelivery::default(),
+                &CancellationToken::new(),
+            ),
         )
         .await
         .unwrap()
         .unwrap();
+        assert!(!confirmed, "a stale token leaves the event pending");
         consumer_id
             .acknowledge(&current.delivery_token)
             .await
@@ -4036,6 +5108,7 @@ mod tests {
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap(),
             )),
+            crate::config::subscribe_config(),
         )
         .unwrap();
         let mut client =
@@ -4130,8 +5203,6 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_preamble_never_mode_returns_none() {
-        use crate::config::PreambleTemplate;
-
         let dir = TempDir::new().unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
@@ -4158,8 +5229,7 @@ mod tests {
         });
 
         let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
-        config.preamble_mode = crate::config::PreambleMode::Never;
-        config.preamble_template = PreambleTemplate::new("should never appear");
+        config.published = publish(PreambleMode::Never, "should never appear").1;
 
         let client =
             AppServerClient::connect(config, CodexThreadId::parse("thread-never").unwrap())
@@ -4173,8 +5243,6 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_preamble_first_mode_emits_once() {
-        use crate::config::PreambleTemplate;
-
         let dir = TempDir::new().unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
         let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
@@ -4201,8 +5269,7 @@ mod tests {
         });
 
         let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
-        config.preamble_mode = crate::config::PreambleMode::First;
-        config.preamble_template = PreambleTemplate::new("hello");
+        config.published = publish(PreambleMode::First, "hello").1;
 
         let client =
             AppServerClient::connect(config, CodexThreadId::parse("thread-first").unwrap())
@@ -4221,8 +5288,6 @@ mod tests {
     /// the second input omits the preamble.
     #[tokio::test]
     async fn first_mode_preamble_survives_reconnect() {
-        use crate::config::PreambleTemplate;
-
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
         let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
@@ -4297,8 +5362,7 @@ mod tests {
         let (_binding_tx, binding_rx) = thread_channel(Some(thread_id));
 
         let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
-        config.preamble_mode = crate::config::PreambleMode::First;
-        config.preamble_template = PreambleTemplate::new("preamble-text");
+        config.published = publish(PreambleMode::First, "preamble-text").1;
 
         let worker = tokio::spawn(run_delivery_worker_with_lease(
             queue.clone(),
@@ -4348,6 +5412,106 @@ mod tests {
             !second_input.contains("preamble-text"),
             "second delivery after reconnect should omit preamble, got: {second_input}"
         );
+
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    /// Edits to the preamble settings reach a running worker (#372).
+    #[tokio::test]
+    async fn a_running_worker_follows_edits_to_the_preamble_settings() {
+        let dir = TempDir::new().unwrap();
+        let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+        let socket_path = root.join("app-server.sock");
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let (input_tx, mut inputs) = mpsc::unbounded_channel::<String>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut websocket = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = request.get("id") else {
+                    continue;
+                };
+                let result = if request["method"] == "thread/read" {
+                    json!({"thread":{"status":{"type":"idle"},"turns":[]}})
+                } else {
+                    json!({})
+                };
+                if request["method"] == "turn/start" {
+                    let input = request["params"]["input"][0]["text"].as_str().unwrap();
+                    input_tx.send(input.to_owned()).unwrap();
+                }
+                websocket
+                    .send(Message::Text(json!({"id":id,"result":result}).to_string()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let (settings, published) = publish(PreambleMode::Never, "first text");
+        let mut config = test_delivery_config(socket_path, Duration::from_secs(5));
+        config.published = published;
+        let queue = CodexEventQueue::open(&root, config.legacy_scope.clone())
+            .await
+            .unwrap();
+        let thread_id = CodexThreadId::parse("thread-live-preamble").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread_id.clone()))
+            .await
+            .unwrap();
+        let (_binding, watched) = thread_channel(Some(thread_id));
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_delivery_worker(
+            queue.clone(),
+            config,
+            watched,
+            cancel.clone(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for (index, (edit, expected)) in [
+            (None, None),
+            (
+                Some((PreambleMode::Always, "first text")),
+                Some("first text"),
+            ),
+            (
+                Some((PreambleMode::Always, "second text")),
+                Some("second text"),
+            ),
+            (Some((PreambleMode::Never, "second text")), None),
+            // This binding has already had a preamble.
+            (Some((PreambleMode::First, "third text")), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some((mode, template)) = edit {
+                settings.send_replace(crate::config::test_preamble_config(mode, template));
+            }
+            queue
+                .enqueue(json!({"params":{"content":format!("event {index}")}}))
+                .await
+                .unwrap();
+            let input = tokio::time::timeout(Duration::from_secs(5), inputs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(input.contains(&format!("event {index}")), "{input}");
+            for text in ["first text", "second text", "third text"] {
+                assert_eq!(input.contains(text), expected == Some(text), "{input}");
+            }
+        }
 
         cancel.cancel();
         worker.await.unwrap().unwrap();

@@ -482,6 +482,7 @@ fn duplicate_overlap_edit_delete_and_reconnect_never_reintroduce_an_old_excerpt(
                 message_id: source.message_id,
                 user: "fixture".into(),
                 user_id: UserId::new(7),
+                sender_verified: true,
                 new_content: edit_text.into(),
                 timestamp: crate::timestamp::Timestamp::parse("2026-09-21T10:00:01Z").unwrap(),
                 thread_parent_id: None,
@@ -2182,8 +2183,12 @@ fn accepted_live_turn_is_not_replayed_after_real_receipt_write_failure() {
             }
         });
         let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut config =
-            crate::codex::CodexDeliveryConfig::resolve(Some(socket_path), scope).unwrap();
+        let mut config = crate::codex::CodexDeliveryConfig::resolve(
+            Some(socket_path),
+            scope,
+            crate::config::subscribe_config(),
+        )
+        .unwrap();
         config.attention_guard = Some(Arc::new(ReceiptObserver {
             runtime: fixture.attention.clone(),
             outcomes: outcomes.clone(),

@@ -750,6 +750,20 @@ async fn a_retry_after_past_the_clock_fails_the_reply_without_panicking() {
     assert!(slack.posts().is_empty());
 }
 
+#[test]
+fn a_full_name_cache_drops_the_oldest_name() {
+    let cache = name_cache();
+    let mut names = cache.lock().unwrap();
+    let now = Instant::now();
+    let user = |number: usize| -> SlackUserId { format!("U{number}").parse().unwrap() };
+    for number in 0..=NAME_CAP {
+        names.insert(user(number), None, now);
+    }
+    assert_eq!(names.len(), NAME_CAP);
+    assert!(names.get(&user(0), now).is_none());
+    assert!(names.get(&user(NAME_CAP), now).is_some());
+}
+
 #[tokio::test]
 async fn the_sender_is_named_from_the_event_profile_or_one_cached_lookup() {
     let slack = FakeSlack::start().await;

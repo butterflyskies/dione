@@ -1,7 +1,7 @@
 use super::{
     EnabledPlatforms, PlatformIngresses, SecretEnvironmentError, StartupErrorKind, StopTrigger,
-    await_stop, drain_shutdown, load_plugins, prepare_slack, prepare_teams, stop_outcome,
-    validate_teams_control,
+    await_stop, drain_shutdown, end_session, load_plugins, prepare_slack, prepare_teams,
+    stop_outcome, validate_teams_control,
 };
 use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
@@ -9,6 +9,7 @@ use crate::harness::{
 };
 use crate::{
     mcp::server::StdioEnd,
+    no_rly::{ConsentGate, RejectReason, consent::ReplyRequest},
     plugins::contain::{
         self,
         test_support::{idle, looping, no_environment, plugin},
@@ -198,6 +199,37 @@ async fn assert_shutdown_drains(fail: bool) {
     } else {
         assert_eq!(result.unwrap(), StdioEnd::ClientClosed);
     }
+}
+
+#[tokio::test]
+async fn what_is_still_held_when_the_session_has_ended_is_drained() {
+    let directory = tempfile::tempdir().unwrap();
+    let gate = ConsentGate::new(Utf8Path::from_path(directory.path()).unwrap());
+    let request = ReplyRequest {
+        channel_id: serenity::model::id::ChannelId::new(42),
+        content: "held text".to_owned(),
+        reply_to_message_id: None,
+        suppress_ping: false,
+        suppress_embeds: false,
+        pending_diary_records: Vec::new(),
+        fence_context: None,
+        first_posted: None,
+        forum_post: None,
+    };
+    let reason = RejectReason {
+        matches: Vec::new(),
+    };
+    let ttl = Duration::from_secs(60);
+    let _ticket = gate
+        .bounce(request, reason, ttl, 5, std::time::Instant::now())
+        .await;
+
+    let session = async {
+        assert_eq!(gate.pending().await, 1, "the drain waits for the session");
+        "ended"
+    };
+    assert_eq!(end_session(session, &gate).await, "ended");
+    assert_eq!(gate.pending().await, 0);
 }
 
 #[test]

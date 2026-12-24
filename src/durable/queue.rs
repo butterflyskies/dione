@@ -3,7 +3,7 @@ use super::{
     ConsumerId, ConsumerRegistrationResult, DeliveryToken, EndpointId, HandoffResult, LeasedEvent,
     QueueCodec, QueueError, QueueErrorKind, QueueOptions, QueueStatus, RemovalResult,
     engine::{self, Access, AdmissionRoute, RegistrationRequest},
-    state::ConsumerKind,
+    state::{ConsumerKind, FirstBinding},
     store::DurableStore,
 };
 #[cfg(test)]
@@ -110,6 +110,16 @@ fn wakes_commit<T>(result: &Result<T, QueueError>) -> bool {
                 ..
             })
         )
+}
+/// Tells the delivery worker which endpoint the store retains, if that changed.
+fn publish_endpoint(retained: Option<&EndpointId>, sender: &watch::Sender<Option<EndpointId>>) {
+    sender.send_if_modified(|published| {
+        if published.as_ref() == retained {
+            return false;
+        }
+        *published = retained.cloned();
+        true
+    });
 }
 /// An enqueue wakes consumers when it made an event visible: a new insert, or
 /// one whose directory sync failed. A duplicate inserts nothing.
@@ -401,6 +411,19 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
         )
         .await
         .map_err(completion_error)?
+    }
+    /// Reads the queued entries in order, leasing and changing none.
+    pub(crate) async fn read_entries<T>(
+        &self,
+        mut read: impl FnMut(&P, &[K]) -> Option<T>,
+    ) -> Vec<T> {
+        let store = self.store.lock().await;
+        store
+            .state
+            .entries
+            .iter()
+            .filter_map(|entry| read(&entry.payload, &entry.replay_keys))
+            .collect()
     }
     /// Reads current queue and registration diagnostics.
     pub async fn status(&self) -> QueueStatus {
@@ -747,6 +770,24 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         endpoint: Option<EndpointId>,
         sender: watch::Sender<Option<EndpointId>>,
     ) -> Result<(), QueueError> {
+        self.bind_where(endpoint, sender, false).await
+    }
+    /// Binds what this process was started with, unless something was bound
+    /// meanwhile, even the endpoint the store already named.
+    pub(crate) async fn bind_at_startup_and_publish(
+        &self,
+        endpoint: Option<EndpointId>,
+        sender: watch::Sender<Option<EndpointId>>,
+    ) -> Result<(), QueueError> {
+        self.bind_where(endpoint, sender, true).await
+    }
+    /// The check that a startup bind needs and the change are one owned operation.
+    async fn bind_where(
+        &self,
+        endpoint: Option<EndpointId>,
+        sender: watch::Sender<Option<EndpointId>>,
+        startup: bool,
+    ) -> Result<(), QueueError> {
         #[cfg(test)]
         let gate = self
             .queue
@@ -757,22 +798,56 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         self.queue
             .run_owned(
                 move |store| {
-                    let result = store.transaction(|state, _| {
-                        state.endpoint = endpoint;
-                        Ok(())
-                    });
+                    if startup {
+                        if store.bound {
+                            return Ok(());
+                        }
+                        store.startup = endpoint.clone();
+                        // Set before the save, so that a failed one leaves it in
+                        // memory: what arrives meanwhile isn't an earlier
+                        // process's.
+                        store.state.endpoint = endpoint.clone();
+                    }
+                    let result = store.bind(endpoint);
                     #[cfg(test)]
                     if let Some(gate) = gate {
                         let _ = gate.reached.send(());
                         let _ = gate.release.blocking_recv();
                     }
-                    sender.send_if_modified(|published| {
-                        if *published == store.state.endpoint {
-                            return false;
-                        }
-                        *published = store.state.endpoint.clone();
-                        true
-                    });
+                    publish_endpoint(store.state.endpoint.as_ref(), &sender);
+                    result
+                },
+                wakes_commit,
+            )
+            .await
+            .map_err(completion_error)?
+    }
+    /// Like [`Self::bind_and_publish`], but never replaces another endpoint that
+    /// this process has bound or was started for. One that only an earlier
+    /// process bound doesn't count.
+    /// The check and the change are one owned operation.
+    pub(crate) async fn bind_first_and_publish(
+        &self,
+        endpoint: EndpointId,
+        sender: watch::Sender<Option<EndpointId>>,
+    ) -> Result<FirstBinding, QueueError> {
+        self.queue
+            .run_owned(
+                move |store| {
+                    let current = if store.bound {
+                        &store.state.endpoint
+                    } else {
+                        &store.startup
+                    };
+                    let found = match current {
+                        Some(current) if *current != endpoint => return Ok(FirstBinding::Taken),
+                        Some(_) => FirstBinding::Current,
+                        None => FirstBinding::Bound {
+                            unbound: engine::unbound(&store.state),
+                        },
+                    };
+                    let result = store.bind(Some(endpoint)).map(|()| found);
+                    publish_endpoint(store.state.endpoint.as_ref(), &sender);
                     result
                 },
                 wakes_commit,

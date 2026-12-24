@@ -433,6 +433,10 @@ mod unix {
         Ok(())
     }
 
+    /// `S_ISVTX` as the `u32` that `Metadata::mode` returns on every platform;
+    /// `libc` types it as `mode_t`, which is 16 bits on macOS.
+    const STICKY_BIT: u32 = 0o1000;
+
     fn effective_uid() -> u32 {
         // SAFETY: geteuid has no arguments or memory preconditions.
         unsafe { libc::geteuid() }
@@ -450,11 +454,13 @@ mod unix {
         CString::new(name).map_err(|_| StorageError::new(StorageErrorKind::UnsafeLayout))
     }
 
+    /// `mode` is a C `unsigned int` because `openat` takes it as a variadic
+    /// argument, and `mode_t` is only 16 bits on macOS.
     fn open_at(
         parent: &File,
         name: &CStr,
         flags: i32,
-        mode: libc::mode_t,
+        mode: libc::c_uint,
     ) -> Result<File, StorageError> {
         // SAFETY: parent is live, name is NUL terminated, and mode is supplied for O_CREAT.
         let descriptor = unsafe {
@@ -495,7 +501,7 @@ mod unix {
                     let metadata = directory.metadata()?;
                     let trusted_owner = metadata.uid() == 0 || metadata.uid() == effective_uid();
                     let replaceable =
-                        metadata.mode() & 0o022 != 0 && metadata.mode() & libc::S_ISVTX == 0;
+                        metadata.mode() & 0o022 != 0 && metadata.mode() & STICKY_BIT == 0;
                     if !trusted_owner || replaceable {
                         return Err(StorageError::new(StorageErrorKind::UnsafeLayout));
                     }

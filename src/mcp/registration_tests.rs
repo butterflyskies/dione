@@ -581,6 +581,20 @@ async fn private_controls_require_transport_assigned_origin_and_remain_undiscove
 }
 
 #[tokio::test]
+async fn initialize_tells_the_seat_when_another_process_has_its_token() {
+    let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{}});
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let alone = handle_request(&server, initialize.clone()).await.unwrap();
+    assert!(alone["result"].get("instructions").is_none());
+    let server = server.with_shared_token(true);
+    let shared = handle_request(&server, initialize).await.unwrap();
+    assert_eq!(
+        shared["result"]["instructions"],
+        crate::second_process::WARNING
+    );
+}
+
+#[tokio::test]
 async fn private_controls_are_unavailable_without_harness_capability() {
     let (_dir, server) = server(HarnessConnection::claude()).await;
     for name in PRIVATE_CONTROL_TOOLS {
@@ -927,6 +941,10 @@ async fn discord_query_registration_preserves_discovery_and_resident_authority()
         ("fetch_pins", json!(["channel_id"])),
         ("download_attachment", json!(["channel_id", "message_id"])),
         ("get_message", json!(["channel_id", "message_id"])),
+        (
+            "get_reactions",
+            json!(["channel_id", "message_id", "emoji"]),
+        ),
         ("search_messages", json!(["guild_id"])),
     ] {
         let found: Vec<_> = definitions
@@ -1196,4 +1214,108 @@ async fn a_panic_in_a_plugin_tool_returns_an_error_and_its_thread_serves_the_nex
         .await
         .unwrap();
     assert_eq!(result_value(&served), json!({"absent": "no"}));
+}
+
+/// Answers after a delay, as a tool waiting on a slow or silent service does.
+struct SlowTool(Duration);
+impl McpTool for SlowTool {
+    fn call<'a>(&'a self, _: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.0).await;
+            Ok(json!({"slept": true}))
+        })
+    }
+}
+
+/// Runs `slow` then `extension` through the stdio loop and returns how it ended
+/// and what it wrote. Stdin closes unless `stop_after` says to stop instead.
+async fn stop_during_a_call(
+    delay: Duration,
+    stop_after: Option<Duration>,
+) -> (StdioEnd, Vec<Value>) {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+    let (_dir, server) = server(harness).await;
+    let slow = RegisteredTool::new(
+        ToolDefinition::new(
+            const { ToolName::fixed("slow") },
+            "Test tool",
+            json!({"type":"object"}),
+        ),
+        Arc::new(SlowTool(delay)),
+    );
+    let server = server
+        .with_module_tools(vec![fake("extension", false), slow])
+        .unwrap();
+    let (mut client, stdin) = tokio::io::duplex(64 * 1024);
+    for (id, name) in [(1, "slow"), (2, "extension")] {
+        let mut call = request(name, json!({"message": "next"}));
+        call["id"] = json!(id);
+        client
+            .write_all(format!("{call}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let cancel = CancellationToken::new();
+    let client = match stop_after {
+        Some(after) => {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                cancel.cancel();
+            });
+            Some(client)
+        }
+        None => {
+            drop(client);
+            None
+        }
+    };
+    let (_events, receiver) = mpsc::channel(1);
+    let end = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel,
+            StdioExitPolicy::ShutdownProcess,
+            BufReader::new(stdin),
+        ),
+    )
+    .await
+    .expect("a hung call must not keep the loop running");
+    drop(client);
+
+    let mut lines = BufReader::new(reader).lines();
+    let mut responses = Vec::new();
+    // A task left running may still hold the output, so don't wait for its end.
+    while let Ok(line) = tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await {
+        let Some(line) = line.unwrap() else { break };
+        responses.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    (end, responses)
+}
+
+#[test_case::test_case(None, StdioEnd::ClientClosed; "client closes stdin")]
+#[test_case::test_case(Some(Duration::from_secs(1)), StdioEnd::Stopped; "told to stop")]
+#[tokio::test(start_paused = true)]
+async fn a_hung_call_is_cut_off_with_an_unknown_outcome(
+    stop_after: Option<Duration>,
+    expected: StdioEnd,
+) {
+    let (end, responses) = stop_during_a_call(Duration::from_secs(3600), stop_after).await;
+    assert_eq!(end, expected);
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses[0]["id"], json!(1));
+    let message = responses[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("unknown"), "{message}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_that_finish_in_time_are_answered_after_stdin_closes() {
+    let (end, responses) = stop_during_a_call(Duration::from_secs(1), None).await;
+    assert_eq!(end, StdioEnd::ClientClosed);
+    let ids: Vec<&Value> = responses.iter().map(|response| &response["id"]).collect();
+    assert_eq!(ids, [&json!(1), &json!(2)]);
+    assert!(responses.iter().all(|response| response["error"].is_null()));
 }

@@ -103,6 +103,7 @@ fn observed_message(attachments: Value) -> Value {
 
 #[tokio::test]
 async fn registered_queries_parse_execute_project_and_reload_policy() {
+    let _configuration = crate::config::config_cache_guard_async().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let attachment_url = format!("{base}/bytes");
@@ -127,6 +128,8 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
                 "attachment bytes".to_owned()
             } else if path.starts_with("/api/v10/guilds/7/messages/search?") {
                 json!({"messages":[[message]]}).to_string()
+            } else if path == "/api/v10/guilds/7/channels" {
+                json!([{"id":"42","guild_id":"7","name":"fixture","type":0,"parent_id":null,"position":0,"permission_overwrites":[]}]).to_string()
             } else if path == "/api/v10/channels/42/messages/8" {
                 {
                     let mut message = observed_message(
@@ -157,6 +160,9 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
     .unwrap();
     let (_, error) = crate::config::reload_config(&state_dir).await;
     assert!(error.is_none(), "{error:?}");
+    // Refusing the revoked channel must not need a lookup of its own.
+    let state = crate::state::new_state();
+    state.write().await.record_thread_parent(42, None);
     let services = Arc::new(ReplyServices::new(
         Arc::new(
             serenity::http::HttpBuilder::new("fake")
@@ -164,7 +170,7 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
                 .ratelimiter_disabled(true)
                 .build(),
         ),
-        crate::state::new_state(),
+        state,
         state_dir.clone(),
         Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),
@@ -188,6 +194,7 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         "fetch_pins",
         "download_attachment",
         "get_message",
+        "get_reactions",
         "search_messages",
     ] {
         let error = registry
@@ -281,11 +288,12 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         json!({"messages":[searched_message],"count":1,"offset":0,"has_more":false})
     );
     let observed = requests.lock().unwrap().clone();
-    assert_eq!(observed.len(), 7);
+    assert_eq!(observed.len(), 8);
     assert!(observed[0].contains("limit=20"));
     assert!(observed[1].contains("limit=1"));
     assert!(observed[1].contains("after=7"));
-    assert!(observed[6].contains("content=needle"));
+    assert!(observed[7].contains("content=needle"));
+    assert!(observed[7].contains("channel_id=42"));
     tokio::fs::write(
         state_dir.join("config.toml"),
         "channels = []\n[delivery]\nevidence_markers_enabled = false\n",
@@ -301,17 +309,23 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
         .await
         .unwrap();
     assert!(denied["error"].as_str().unwrap().contains("42"));
-    assert_eq!(requests.lock().unwrap().len(), 7);
-    assert_eq!(
-        registry
-            .find("search_messages")
-            .unwrap()
-            .call(&json!({"guild_id":"7","content":"needle"}))
-            .await
-            .unwrap(),
-        json!({"messages":[],"count":0,"offset":0,"has_more":false})
-    );
     assert_eq!(requests.lock().unwrap().len(), 8);
+    let refused = registry
+        .find("search_messages")
+        .unwrap()
+        .call(&json!({"guild_id":"7","content":"needle"}))
+        .await
+        .unwrap();
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("nothing to search"),
+        "{refused}"
+    );
+    let observed = requests.lock().unwrap().clone();
+    assert_eq!(observed.len(), 9, "no search without a readable channel");
+    assert!(observed[8].contains("/guilds/7/channels"));
     server.abort();
 }
 
@@ -353,6 +367,7 @@ fn malformed_search_retains_field_path_and_concrete_cause() {
 
 #[tokio::test]
 async fn registered_queries_reject_wrong_observations_before_receipts_or_downloads() {
+    let _configuration = crate::config::config_cache_guard_async().await;
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         wrong_observation_exchange(),

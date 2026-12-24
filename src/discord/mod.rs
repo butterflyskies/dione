@@ -13,6 +13,9 @@ pub(crate) mod management_wire;
 mod message_tests;
 pub mod messaging;
 pub(crate) mod observation;
+pub(crate) mod outbound;
+pub(crate) mod permission_click;
+pub(crate) mod phantom_alarm;
 pub mod presence;
 pub mod rook_context;
 pub(crate) mod rook_observation;
@@ -23,6 +26,7 @@ pub(crate) mod visibility;
 #[cfg(test)]
 mod visibility_contract_tests;
 pub(crate) mod visibility_read;
+pub(crate) mod webhook_fault;
 
 pub(crate) use chunker::{FenceContext, chunk_preserving_fences_with_context};
 pub use chunker::{chunk, chunk_preserving_fences};

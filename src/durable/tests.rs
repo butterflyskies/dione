@@ -1829,3 +1829,54 @@ async fn checked_resident_ack_requires_both_entry_and_lease_ownership() {
             .unwrap()
     );
 }
+
+/// #657: a process that couldn't save its startup binding stays up. What arrives
+/// before the next try belongs to it, not to the endpoint an earlier one saved.
+#[tokio::test]
+async fn an_event_after_a_failed_startup_bind_is_not_the_earlier_endpoints() {
+    let earlier = EndpointId::new("kiln earlier outlet").unwrap();
+    let own = EndpointId::new("kiln startup outlet").unwrap();
+    for startup in [Some(own), None] {
+        let dir = TempDir::new().unwrap();
+        let before = open(&dir);
+        before
+            .register_resident()
+            .await
+            .unwrap()
+            .bind(Some(earlier.clone()))
+            .await
+            .unwrap();
+        drop(before);
+
+        let queue = open(&dir);
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let controller = queue.binding_controller();
+        queue
+            .test_set_persist_failure(Some(PersistFailure::BeforeWrite))
+            .await;
+        assert!(
+            controller
+                .bind_at_startup_and_publish(startup.clone(), sender.clone())
+                .await
+                .is_err()
+        );
+        queue.test_set_persist_failure(None).await;
+        assert!(queue.enqueue(admission(WorkKey::Batch(7))).await.unwrap());
+        assert_eq!(queue.test_snapshot().await.entries[0].endpoint, startup);
+        assert_eq!(queue.status().await.unbound, usize::from(startup.is_none()));
+
+        controller
+            .bind_at_startup_and_publish(startup.clone(), sender)
+            .await
+            .unwrap();
+        assert_eq!(*receiver.borrow(), startup);
+        let resident = queue.register_resident().await.unwrap();
+        if let Some(endpoint) = &startup {
+            let event = resident
+                .next_event(endpoint, Duration::ZERO, LEASE)
+                .await
+                .unwrap();
+            assert!(event.is_some(), "the new session gets the event");
+        }
+    }
+}

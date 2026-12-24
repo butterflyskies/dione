@@ -46,13 +46,19 @@ pub(crate) struct EventBinding {
 
 impl EventBinding {
     /// Binds a webhook message to its own coordinates. `None` when the message
-    /// did not arrive through a webhook.
+    /// did not arrive through a webhook. That includes the answer to a bot's
+    /// slash command: its webhook ID is the application's own, and no webhook
+    /// with that ID can be looked up.
     pub(crate) fn from_message(message: &Message) -> Option<Self> {
         Some(Self {
             message_id: message.id,
             channel_id: message.channel_id,
             context: EventContext::of(message.guild_id),
-            webhook_id: message.webhook_id?,
+            webhook_id: message.webhook_id.filter(|webhook| {
+                message
+                    .application_id
+                    .is_none_or(|application| application.get() != webhook.get())
+            })?,
         })
     }
 
@@ -167,9 +173,10 @@ impl RepresentedPrincipal {
 /// The one outcome of principal resolution.
 #[derive(Debug)]
 enum ResolvedState {
-    AppOnly,
+    AppOnly { creator: UserId },
     Represented(RepresentedPrincipal),
     Unavailable,
+    Unverified,
 }
 
 /// One verified, resolved app action. Linear: no `Clone`, private fields,
@@ -182,12 +189,16 @@ pub(crate) struct VerifiedAppAction {
 }
 
 impl VerifiedAppAction {
-    /// The app acted only as itself.
-    pub(super) fn app_only(binding: EventBinding, provider: TransportProvider) -> Self {
+    /// The app acted only as itself. `creator` made the webhook it posted through.
+    pub(super) fn app_only(
+        binding: EventBinding,
+        provider: TransportProvider,
+        creator: UserId,
+    ) -> Self {
         Self {
             provider,
             binding,
-            state: ResolvedState::AppOnly,
+            state: ResolvedState::AppOnly { creator },
         }
     }
 
@@ -210,6 +221,16 @@ impl VerifiedAppAction {
             provider,
             binding,
             state: ResolvedState::Unavailable,
+        }
+    }
+
+    /// Discord didn't say who made the webhook, so its provider is unknown too.
+    /// It counts as generic, which never carries a represented principal.
+    pub(super) fn unverified(binding: EventBinding) -> Self {
+        Self {
+            provider: TransportProvider::GenericWebhook,
+            binding,
+            state: ResolvedState::Unverified,
         }
     }
 
@@ -250,13 +271,14 @@ impl VerifiedActionGate {
             state,
         } = action;
         let provenance = match state {
-            ResolvedState::AppOnly => LifecycleProvenance::AppOnly,
+            ResolvedState::AppOnly { creator } => LifecycleProvenance::AppOnly { creator },
             ResolvedState::Represented(principal) => LifecycleProvenance::Represented {
                 discord_user_id: principal.discord_user_id,
                 system_id: principal.system_id,
                 member_id: principal.member_id,
             },
             ResolvedState::Unavailable => LifecycleProvenance::Unavailable,
+            ResolvedState::Unverified => LifecycleProvenance::Unverified,
         };
         if !admits(&provenance) {
             return VerifiedGateVerdict::Deny;
@@ -272,23 +294,44 @@ impl VerifiedActionGate {
 /// Durable semantic facts retained independently of identity-cache TTL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LifecycleProvenance {
-    AppOnly,
+    /// A generic webhook. `creator` controls what it posts, so
+    /// `access.ignore_from` applies to them. They are never shown as the sender.
+    AppOnly { creator: UserId },
     Represented {
         discord_user_id: UserId,
         system_id: Option<Uuid>,
         member_id: Option<Uuid>,
     },
+    /// PluralKit posted it, but couldn't say for whom.
     Unavailable,
+    /// Who made the webhook is unknown, so it may be anyone's (#639).
+    Unverified,
+}
+
+impl LifecycleProvenance {
+    /// Whether it is known who controls the message. If not, it could be
+    /// someone that access policy refuses.
+    pub(crate) fn sender_known(&self) -> bool {
+        match self {
+            Self::AppOnly { .. } | Self::Represented { .. } => true,
+            Self::Unavailable | Self::Unverified => false,
+        }
+    }
 }
 
 /// The participant a message speaks for: the represented user when one was
-/// verified, otherwise the observed author (direct, app-only and unavailable).
+/// verified, otherwise the observed author.
 pub(crate) fn effective_user_id(provenance: Option<&LifecycleProvenance>, actor: UserId) -> UserId {
     match provenance {
         Some(LifecycleProvenance::Represented {
             discord_user_id, ..
         }) => *discord_user_id,
-        Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable) | None => actor,
+        Some(
+            LifecycleProvenance::AppOnly { .. }
+            | LifecycleProvenance::Unavailable
+            | LifecycleProvenance::Unverified,
+        )
+        | None => actor,
     }
 }
 
@@ -315,8 +358,9 @@ impl LifecycleAdmissionFacts {
         self.provider == other.provider
             && self.binding.webhook_id == other.binding.webhook_id
             && match (&self.provenance, &other.provenance) {
-                (LifecycleProvenance::AppOnly, LifecycleProvenance::AppOnly)
-                | (LifecycleProvenance::Unavailable, LifecycleProvenance::Unavailable) => true,
+                (LifecycleProvenance::AppOnly { .. }, LifecycleProvenance::AppOnly { .. })
+                | (LifecycleProvenance::Unavailable, LifecycleProvenance::Unavailable)
+                | (LifecycleProvenance::Unverified, LifecycleProvenance::Unverified) => true,
                 (
                     LifecycleProvenance::Represented {
                         discord_user_id: a_user,
@@ -379,13 +423,18 @@ mod tests {
 
     fn action(kind: u8) -> VerifiedAppAction {
         match kind {
-            0 => VerifiedAppAction::app_only(binding(), TransportProvider::PluralKit),
+            0 => VerifiedAppAction::app_only(
+                binding(),
+                TransportProvider::GenericWebhook,
+                UserId::new(60),
+            ),
             1 => VerifiedAppAction::represented(
                 binding(),
                 TransportProvider::PluralKit,
                 principal(50, None, None),
             ),
-            _ => VerifiedAppAction::unavailable(binding(), TransportProvider::PluralKit),
+            2 => VerifiedAppAction::unavailable(binding(), TransportProvider::PluralKit),
+            _ => VerifiedAppAction::unverified(binding()),
         }
     }
 
@@ -428,11 +477,12 @@ mod tests {
         match verdict {
             VerifiedGateVerdict::Deny => (false, 0, None),
             VerifiedGateVerdict::Allow(facts) => match facts.provenance() {
-                LifecycleProvenance::AppOnly => (true, 1, None),
+                LifecycleProvenance::AppOnly { .. } => (true, 1, None),
                 LifecycleProvenance::Represented {
                     discord_user_id, ..
                 } => (true, 2, Some(discord_user_id.get())),
                 LifecycleProvenance::Unavailable => (true, 3, None),
+                LifecycleProvenance::Unverified => (true, 4, None),
             },
         }
     }
@@ -489,7 +539,12 @@ mod tests {
             VerifiedGateVerdict::Deny
         ));
         let facts = allow_facts(evaluate(action(0), &policy(false, None)));
-        assert_eq!(facts.provenance(), &LifecycleProvenance::AppOnly);
+        assert_eq!(
+            facts.provenance(),
+            &LifecycleProvenance::AppOnly {
+                creator: UserId::new(60)
+            }
+        );
 
         assert!(matches!(
             evaluate(action(2), &policy(true, None)),
@@ -542,7 +597,7 @@ mod tests {
 
         #[test]
         fn gate_is_deterministic_for_identical_linear_inputs(
-            kind in 0u8..3,
+            kind in 0u8..4,
             restricted in any::<bool>(),
             represented_matches in any::<bool>(),
         ) {
