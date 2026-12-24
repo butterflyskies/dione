@@ -1269,12 +1269,26 @@ mod tests {
         let other = std::fs::File::create(&log).unwrap();
         other.lock().unwrap();
 
-        let mute =
-            tokio::spawn(
-                async move { store.mute_guild(3, 60, "admin".into(), None).await.is_ok() },
-            );
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let mute = tokio::spawn(async move {
+            started.send(()).unwrap();
+            store.mute_guild(3, 60, "admin".into(), None).await.is_ok()
+        });
+        has_started.await.unwrap();
+
+        // Mutes with a log of their own show how long one takes on this machine.
+        let free_dir = tempfile::TempDir::new().unwrap();
+        let free_path = camino::Utf8Path::from_path(free_dir.path()).unwrap();
+        let free = MuteStore::load(free_path)
+            .await
+            .expect("load should succeed");
+        for guild in 1..=20 {
+            free.mute_guild(guild, 60, "admin".into(), None)
+                .await
+                .unwrap();
+        }
         assert!(!mute.is_finished());
+        assert_eq!(other.metadata().unwrap().len(), 0, "nothing is written yet");
 
         other.unlock().unwrap();
         assert!(mute.await.unwrap());

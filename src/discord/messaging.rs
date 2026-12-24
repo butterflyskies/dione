@@ -2740,6 +2740,21 @@ pub(crate) mod tests {
         .expect("both targets raise an alarm");
         assert_eq!(alarms_for("9001"), 1);
         assert_eq!(alarms_for("9002"), 1);
+        // A second alarm could still be on its way, so ask the count as well: the
+        // repeat was held back, and the next alarm would tell about it.
+        let window = config.phantom_canary.repeat_window();
+        let alarm = Alarm {
+            reason: AlarmReason::NotInLedger,
+            operation: TargetOperation::DeleteMessage,
+            message: MessageId::new(9001),
+            channel: ChannelId::new(42),
+            destination: ChannelId::new(99),
+        };
+        let next = ledger
+            .phantom_alarms
+            .raise(alarm, window, Instant::now() + window)
+            .expect("the window is over");
+        assert!(next.text.contains("without an alarm: 1 ("), "{}", next.text);
         server.abort();
     }
 
