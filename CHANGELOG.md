@@ -331,6 +331,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   nickname, global name or username, as it would have the first time (#1032). It
   showed `<@id>`. A forward from the same channel is no longer shown as a reply
   (#1006).
+- `dione-send` runs the pre-send hooks when `[pre_send]` is enabled, as its
+  documentation says (#1009). It ran none. The hooks only log, at `info` and to
+  stderr, so `dione-send` prints and sends the same as before.
 - With Codex, a Discord message that was still in the saved inbox when Dione
   restarted can be answered again (#355). Replies, reactions and the other
   message tools were refused in most channels, because Dione had lost its record

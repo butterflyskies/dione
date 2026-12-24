@@ -52,7 +52,9 @@ the last one.
    fence-preserving chunker as `reply`; more than one chunk refuses
    (`would_chunk`) unless `--allow-multi-chunk`.
 6. Pre-send pipeline (when `pre_send.enabled`) and the contradictionary
-   judge, in-process (`contradictionary_bounce`).
+   judge, in-process (`contradictionary_bounce`). The pipeline runs the same
+   hooks as Dione. They only log, at `info`, so set `RUST_LOG=info` to see what
+   they found.
 
 ## Output
 

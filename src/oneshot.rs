@@ -26,7 +26,7 @@ use crate::{
     no_rly::Verdict,
     pre_send::{
         self, ChannelType, Decided, HookContext, OutboundDestination, PipelineError,
-        observe_pipeline,
+        production_pipeline,
     },
     state::SharedState,
 };
@@ -486,7 +486,7 @@ pub fn judge_message(
         .raw
         .pre_send
         .enabled
-        .then(|| observe_pipeline(Vec::new()))
+        .then(production_pipeline)
         .transpose()
         .map_err(|e| {
             Refusal::new(
@@ -1077,6 +1077,41 @@ mod tests {
             judge_message(&config, 42, &identity(), "hello").unwrap(),
             "hello"
         );
+    }
+
+    /// #1009: the hooks Dione itself runs. They only log, and never the text.
+    #[test]
+    fn pre_send_runs_the_production_hooks_and_sends_the_text_unchanged() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let text = "\u{26A0}\u{FE0F} **dione** blocked on issue 12345";
+        for enabled in [true, false] {
+            let config = config_with("42", |raw| raw.pre_send.enabled = enabled);
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let sent = tracing::subscriber::with_default(subscriber, || {
+                judge_message(&config, 42, &identity(), text)
+            });
+            assert_eq!(sent.unwrap(), text);
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(log.contains("status-lint/missing-link"), enabled, "{log}");
+            assert!(!log.contains("12345"), "{log}");
+        }
     }
 
     #[test]
