@@ -138,6 +138,7 @@ mod tests {
                 Availability::Known(Some(edited_at)),
                 Availability::Unavailable(UnavailableReason::NotReported),
                 Availability::Known(vec![]),
+                Availability::Unavailable(UnavailableReason::Unsupported),
                 ObservationExtent::new(ObservationOrigin::History),
             ),
         )

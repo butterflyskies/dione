@@ -4,7 +4,7 @@ use crate::core::{
     ActorRef, ConversationRef, MessageRef, SourceEventIdentity, WorkspaceRef,
     context::{
         AttachmentSummary, Availability, ContextMetadata, ContextObservation, ObservationExtent,
-        ReferenceObservation, SenderObservation,
+        ReferenceObservation, SenderObservation, UnavailableReason,
     },
     observation::MessageObservation,
 };
@@ -286,6 +286,7 @@ impl RetainedObservation {
                 self.edited_at.clone(),
                 self.relation.clone(),
                 self.attachments.clone(),
+                Availability::Unavailable(UnavailableReason::Unsupported),
                 self.extent.clone(),
             ),
         );
@@ -342,10 +343,7 @@ mod tests {
     use crate::core::{
         ActorId, ConversationId, MessageId, MessageOccurrence, ModuleInstanceId, ModuleSlotId,
         ProviderId, WorkspaceId,
-        context::{
-            ObservationOrigin, ReferenceConsistency, ReferenceRelation, ResolvedReference,
-            UnavailableReason,
-        },
+        context::{ObservationOrigin, ReferenceConsistency, ReferenceRelation, ResolvedReference},
     };
     use std::num::NonZeroU64;
 
@@ -401,6 +399,7 @@ mod tests {
                     Availability::Unavailable(UnavailableReason::NotReported),
                     u64::MAX,
                 )]),
+                Availability::Unavailable(UnavailableReason::Unsupported),
                 ObservationExtent::new(if edited {
                     ObservationOrigin::GatewayEdit
                 } else {

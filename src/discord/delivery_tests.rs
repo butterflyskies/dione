@@ -32,6 +32,7 @@ fn fixture() -> MessageEvent {
                 )
             })
             .collect(),
+        embeds: Default::default(),
         is_voice_message: true,
         thread_parent_id: Some(ChannelId::new(9)),
         thread_starter_message_id: None,
@@ -167,6 +168,35 @@ fn ordered_evidence_keeps_legacy_spelling_and_original_author_text() {
                 .is_empty()
         );
     }
+}
+
+/// TC-07: sentex locators are parsed from content only, never from embed text.
+#[test]
+fn embed_text_is_never_parsed_for_evidence_locators() {
+    let locator_text = "claim [🔍=v1:AAAAAAAAAAw]";
+    let embeds = |text: &str| {
+        crate::discord::events::RichEmbeds::from_discord(
+            &serde_json::from_value::<Vec<serenity::model::channel::Embed>>(
+                serde_json::json!([{"type": "rich", "description": text}]),
+            )
+            .unwrap(),
+        )
+    };
+    let mut event = fixture();
+    event.content = "plain".into();
+    event.embeds = embeds(locator_text);
+    let converted = message(&test_support::module(), event);
+    assert_eq!(converted.embeds().len(), 1);
+    assert!(converted.content().locators().is_empty());
+    let mut control = fixture();
+    control.content = locator_text.into();
+    assert_eq!(
+        message(&test_support::module(), control)
+            .content()
+            .locators()
+            .len(),
+        1
+    );
 }
 
 #[test]

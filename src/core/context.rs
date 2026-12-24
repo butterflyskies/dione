@@ -4,7 +4,7 @@
 //! The serde forms are Rook's retained snapshot format: renaming a field or
 //! variant changes retained bytes.
 
-use super::{ActorRef, ConversationRef, MessageRef, WorkspaceRef};
+use super::{ActorRef, ConversationRef, MessageRef, WorkspaceRef, events::RichEmbeds};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -263,6 +263,7 @@ pub(crate) struct ContextMetadata {
     edited_at: Availability<Option<DateTime<Utc>>>,
     relation: Availability<ReferenceObservation>,
     attachments: Availability<Vec<AttachmentSummary>>,
+    embeds: Availability<RichEmbeds>,
     observation: ObservationExtent,
 }
 impl ContextMetadata {
@@ -271,6 +272,7 @@ impl ContextMetadata {
         edited_at: Availability<Option<DateTime<Utc>>>,
         relation: Availability<ReferenceObservation>,
         attachments: Availability<Vec<AttachmentSummary>>,
+        embeds: Availability<RichEmbeds>,
         observation: ObservationExtent,
     ) -> Self {
         Self {
@@ -278,6 +280,7 @@ impl ContextMetadata {
             edited_at,
             relation,
             attachments,
+            embeds,
             observation,
         }
     }
@@ -292,6 +295,9 @@ impl ContextMetadata {
     }
     pub(crate) fn attachments(&self) -> &Availability<Vec<AttachmentSummary>> {
         &self.attachments
+    }
+    pub(crate) fn embeds(&self) -> &Availability<RichEmbeds> {
+        &self.embeds
     }
     pub(crate) fn observation(&self) -> &ObservationExtent {
         &self.observation
@@ -347,6 +353,9 @@ impl ContextObservation {
     }
     pub(crate) fn attachments(&self) -> &Availability<Vec<AttachmentSummary>> {
         self.metadata.attachments()
+    }
+    pub(crate) fn embeds(&self) -> &Availability<RichEmbeds> {
+        self.metadata.embeds()
     }
     pub(crate) fn observation(&self) -> &ObservationExtent {
         self.metadata.observation()

@@ -71,6 +71,7 @@ fn message(id: &str, room: &str, slot: &str) -> ContextObservation {
             Availability::Known(None),
             Availability::Unavailable(UnavailableReason::NotReported),
             Availability::Known(Vec::new()),
+            Availability::Unavailable(UnavailableReason::Unsupported),
             ObservationExtent::new(ObservationOrigin::History),
         ),
     )

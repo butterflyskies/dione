@@ -8,6 +8,7 @@ use crate::{
             ProviderCompleteness, ReferenceConsistency, ReferenceObservation, ReferenceRelation,
             UnavailableReason,
         },
+        events::{ObservedEmbed, RichEmbeds},
     },
     discord::{
         messaging::{
@@ -260,12 +261,18 @@ fn context_message(
         "attachments": availability(context.attachments(), |attachments| json!(attachments.iter().map(|attachment| json!({
             "name": attachment.name(), "media_type": availability(attachment.media_type(), |media_type| json!(media_type)), "size_bytes": attachment.size_bytes(),
         })).collect::<Vec<_>>())),
+        "embeds": availability(context.embeds(), embed_list),
         "observation": {"origin": match context.observation().origin() {
             ObservationOrigin::GatewayCreate => "gateway_create", ObservationOrigin::GatewayEdit => "gateway_edit", ObservationOrigin::Exact => "exact_read", ObservationOrigin::History => "history", ObservationOrigin::Pins => "pins", ObservationOrigin::NewSince => "new_since", ObservationOrigin::Search => "search",
         }, "local_truncation": match context.observation().local_truncation() { LocalTruncation::None => "none" },
         "provider_completeness": match context.observation().provider_completeness() { ProviderCompleteness::Unknown => "unknown" }},
         "native": native(message.native()),
     });
+    if let Availability::Known(embeds) = context.embeds()
+        && embeds.is_truncated()
+    {
+        projected["embeds_truncated"] = json!(true);
+    }
     project_forwarded(&mut projected, message, &AttachmentProjection::Details);
     project_reactions(&mut projected, message);
     Ok(projected)
@@ -387,6 +394,35 @@ pub(crate) fn retrieved(result: Result<RetrievedMessage, MessagingError>) -> Val
     projected
 }
 
+/// Projects shown embeds, omitting the parts a sender left out.
+fn embed_list(embeds: &RichEmbeds) -> Value {
+    json!(embeds.embeds().iter().map(embed).collect::<Vec<_>>())
+}
+
+fn embed(embed: &ObservedEmbed) -> Value {
+    let mut projected = json!({});
+    for (key, text) in [
+        ("title", embed.title()),
+        ("description", embed.description()),
+        ("footer", embed.footer()),
+        ("url", embed.url()),
+    ] {
+        if let Some(text) = text {
+            projected[key] = json!(text);
+        }
+    }
+    if !embed.fields().is_empty() {
+        projected["fields"] = json!(
+            embed
+                .fields()
+                .iter()
+                .map(|field| json!({"name": field.name(), "value": field.value()}))
+                .collect::<Vec<_>>()
+        );
+    }
+    projected
+}
+
 enum AttachmentProjection {
     Summary,
     Details,
@@ -445,6 +481,13 @@ fn project_message(message: &MessageView, attachments: AttachmentProjection) -> 
     if let Some(id) = message.reply_to_user_id() {
         projected["reply_to_user_id"] = json!(id.get().to_string());
     }
+    // Absent for messages without shown embeds, so their v1 output is unchanged.
+    if !message.embeds().is_empty() {
+        projected["embeds"] = embed_list(message.embeds());
+        if message.embeds().is_truncated() {
+            projected["embeds_truncated"] = json!(true);
+        }
+    }
     project_offered_sentexes(&mut projected, message.offered_sentexes());
     project_forwarded(&mut projected, message, &attachments);
     project_reactions(&mut projected, message);
@@ -485,6 +528,22 @@ mod context_tests {
         assert_eq!(
             message_reference(&opaque)["message"],
             json!({"kind": "opaque", "value": "1002"})
+        );
+    }
+
+    /// TC-03: sources without embeds, such as Rook contexts, report them as unsupported.
+    #[test]
+    fn context_embeds_without_a_source_report_unsupported() {
+        assert_eq!(
+            availability(
+                &Availability::Unavailable(UnavailableReason::Unsupported),
+                embed_list
+            ),
+            json!({"status": "unavailable", "reason": "unsupported"})
+        );
+        assert_eq!(
+            availability(&Availability::Known(RichEmbeds::default()), embed_list),
+            json!({"status": "known", "value": []})
         );
     }
 

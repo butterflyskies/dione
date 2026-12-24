@@ -52,6 +52,7 @@ pub(crate) fn message(module: &ModuleInstanceId, event: MessageEvent) -> Message
         event.timestamp,
     )
     .with_attachments(event.attachments, event.is_voice_message)
+    .with_embeds(event.embeds)
     .with_context(
         event
             .thread_parent_id

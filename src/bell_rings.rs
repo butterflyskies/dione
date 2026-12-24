@@ -704,6 +704,7 @@ mod tests {
             targeting,
             timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
             attachments: vec![],
+            embeds: Default::default(),
             is_voice_message: false,
             thread_parent_id: None,
             thread_starter_message_id: None,
@@ -765,6 +766,37 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].scope, "scope-a");
         assert_eq!(requests[0].limit, 3);
+    }
+
+    /// TC-07: embed text neither rings an ambient message nor joins the recall query.
+    #[tokio::test]
+    async fn recall_query_never_includes_embed_text() {
+        let mut event = message(MessageTargeting::DirectMessage);
+        event.embeds = crate::discord::events::RichEmbeds::from_discord(
+            &serde_json::from_value::<Vec<serenity::model::channel::Embed>>(json!([
+                {"type": "rich", "title": "embed-only words"}
+            ]))
+            .unwrap(),
+        );
+        assert_eq!(event.embeds.len(), 1);
+        let mut ambient = event.clone();
+        ambient.targeting = MessageTargeting::Ambient;
+        let (url, calls) = spawn_memory_mcp(envelope(vec![])).await;
+        let (_, bells, status) = BellEvaluator::default()
+            .evaluate(NotificationEvent::Message(ambient), &fixture_config(url))
+            .await;
+        assert!(bells.is_empty());
+        assert_eq!(status, None);
+        assert!(calls.lock().unwrap().is_empty());
+
+        let provider = Arc::new(MockProvider::value(envelope(vec![])));
+        let config = config();
+        let providers: Vec<(BellProviderConfig, Arc<dyn BellProvider>)> =
+            vec![(config.providers[0].clone(), provider.clone())];
+        evaluate_multi_provider(&event, &config, &providers).await;
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].query, "query text");
     }
 
     #[tokio::test]

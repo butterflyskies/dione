@@ -17,6 +17,7 @@ use crate::{
             ReferenceObservation, ReferenceRelation, ResolvedReference, SenderObservation,
             UnavailableReason,
         },
+        events::RichEmbeds,
     },
     evidence::{OfferedSentex, parse_offered_sentexes},
     http_bounds::{CappedReadError, read_capped},
@@ -121,6 +122,7 @@ fn check_page_channel(messages: &[Message], channel_id: ChannelId) -> Result<(),
 pub struct MessageView {
     content: String,
     timestamp: Timestamp,
+    embeds: RichEmbeds,
     offered_sentexes: Vec<OfferedSentex>,
     native: DiscordNativeObservation,
     origin: ObservationOrigin,
@@ -212,6 +214,7 @@ impl MessageView {
             }),
             content: message.content.clone(),
             timestamp,
+            embeds: RichEmbeds::from_discord(&message.embeds),
             offered_sentexes: if config.delivery.evidence_markers_enabled {
                 parse_offered_sentexes(&message.content, message.author.id)
             } else {
@@ -246,6 +249,10 @@ impl MessageView {
     /// Returns attachments in Discord's order.
     pub fn attachments(&self) -> &[Attachment] {
         &self.native.attachments
+    }
+    /// Returns the shown rich embeds in Discord's order.
+    pub(crate) fn embeds(&self) -> &RichEmbeds {
+        &self.embeds
     }
     /// Returns the referenced message identity, preferring the explicit reference.
     pub fn reply_to_message_id(&self) -> Option<MessageId> {
@@ -956,6 +963,7 @@ impl MessageView {
                 Availability::Known(edited_at),
                 self.native.relation(source),
                 Availability::Known(attachments),
+                Availability::Known(self.embeds.clone()),
                 ObservationExtent::new(self.origin),
             ),
         ))
@@ -2674,6 +2682,27 @@ mod observation_tests {
             local.timestamp().to_rfc3339(),
             "2026-07-15T02:04:56.123456789-05:00"
         );
+    }
+
+    #[test]
+    fn v1_projection_marks_cut_embed_text_and_omits_the_key_without_embeds() {
+        let mut wire = wire_message(7, "", "2026-07-15T12:00:00Z", json!([]));
+        wire["embeds"] = json!([{"type": "rich", "title": "t".repeat(300)}]);
+        let message: Message = serde_json::from_value(wire).unwrap();
+        let view =
+            MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact).unwrap();
+        let projected = crate::discord::query_wire::message(&view);
+        assert_eq!(projected["embeds"], json!([{"title": "t".repeat(256)}]));
+        assert_eq!(projected["embeds_truncated"], json!(true));
+
+        let mut wire = wire_message(8, "plain", "2026-07-15T12:00:00Z", json!([]));
+        wire["embeds"] = json!([{"type": "link", "title": "unfurl"}]);
+        let message: Message = serde_json::from_value(wire).unwrap();
+        let view =
+            MessageView::from_discord(&test_config(), &message, ObservationOrigin::Exact).unwrap();
+        let projected = crate::discord::query_wire::message(&view);
+        assert!(projected.get("embeds").is_none());
+        assert!(projected.get("embeds_truncated").is_none());
     }
 
     #[test]

@@ -66,6 +66,15 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - A notification for a message with files now says, in an `attachment_retrieval`
   field, that the files aren't included and that `download_attachment` saves
   them to the inbox. A batch says it once (#351).
+- Show the text of inbound `rich` embeds, such as Alertmanager webhook alerts
+  (#787). Live and batch delivery append each embed's title, description,
+  fields, footer and URL to the body under an `[embed]` label, and single live
+  delivery sets `embed_count`; v1 reads carry an `embeds` array only when one
+  is shown, and v2 context reports `embeds` with explicit availability. Text
+  past Discord's embed limits is cut and marked `embeds_truncated`. Link
+  unfurls and other Discord-generated embed types, embed authors, providers
+  and media are not shown, and neither is PluralKit's quote of the message a
+  proxied reply answers, which can carry an ignored person's words.
 
 ### Changed
 
@@ -186,6 +195,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `Cargo.lock` gives the root package another version or is removed, and a version with
   characters SemVer doesn't allow. Branch protection has to require the new
   status for it to hold a merge back.
+- Embed text never affects mention targeting, bell recall queries or evidence
+  locators. A message with a shown embed is not sent to the attention provider,
+  as for attachments.
 
 ### Removed
 
