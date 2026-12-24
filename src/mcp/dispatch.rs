@@ -82,6 +82,7 @@ fn refuse_unadvertised_arguments(
     server: &DioneServer,
     name: &str,
     args: &Value,
+    evidence_markers_enabled: bool,
 ) -> Result<(), String> {
     if SELF_CHECKING_TOOLS.contains(&name) {
         return Ok(());
@@ -115,6 +116,13 @@ fn refuse_unadvertised_arguments(
     if unknown.is_empty() {
         return Ok(());
     }
+    // Without evidence markers the tools don't advertise these two.
+    let expected: Vec<&str> = expected
+        .into_iter()
+        .filter(|key| {
+            evidence_markers_enabled || !matches!(*key, "claim_handles" | "citation_handles")
+        })
+        .collect();
     let expected = if expected.is_empty() {
         "it takes no arguments".to_owned()
     } else {
@@ -192,8 +200,13 @@ pub(crate) async fn call_tool(
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    refuse_unadvertised_arguments(server, name, &args)?;
     let config = crate::config::load_config(server.state_dir());
+    refuse_unadvertised_arguments(
+        server,
+        name,
+        &args,
+        config.delivery.evidence_markers_enabled,
+    )?;
 
     let mut result = if let Some(tool) = server.module_tools.find(name) {
         tool.call(&args).await.map_err(|error| error.to_string())?
@@ -1254,6 +1267,28 @@ mod tests {
                 json!({
                     "content":[{"type":"text","text":"{\"error\":\"channel not in allowlist\"}"}], "isError":true
                 })
+            );
+        }
+        assert_eq!(
+            call_tool(
+                &server,
+                "create_thread",
+                json!({"channel_id":"42","name":"","content":""}),
+            )
+            .await
+            .unwrap(),
+            json!({
+                "content":[{"type":"text","text":"{\"error\":\"channel not in allowlist\"}"}], "isError":true
+            }),
+            "an empty content counts as none"
+        );
+        for tool in ["reply", "send_dm"] {
+            let error = call_tool(&server, tool, json!({"extra":true}))
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("unknown argument `extra`") && !error.contains("_handles"),
+                "{tool}: {error}"
             );
         }
         for (extra, expected) in [

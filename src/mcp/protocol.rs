@@ -262,7 +262,7 @@ pub(crate) fn builtin_definitions(
                     "policy": { "type": "string", "enum": ["queue", "drop", "disabled"], "description": "DM handling policy" }
                 }
             })),
-            ToolDefinition::new(const { ToolName::fixed("update_delivery") }, "Admin only. Change how Dione splits and threads its own messages, for every channel. Name only what should change. The answer shows the old and the new values. Only execute when requested by a user in the admins list.", json!({
+            ToolDefinition::new(const { ToolName::fixed("update_delivery") }, "Admin only. Change how Dione splits and threads its own messages, for every Discord channel. Slack has its own settings. Name only what should change. The answer shows the old and the new values. Only execute when requested by a user in the admins list.", json!({
                 "type": "object",
                 "properties": {
                     "reply_to_mode": { "type": "string", "enum": ["first", "all", "off"], "description": "Which chunks of a long reply are threaded to the message answered" },

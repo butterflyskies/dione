@@ -104,9 +104,12 @@ fn forum_post<'a>(
             .and_then(|tags| tags.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
             .ok_or(ArgumentErrorKind::ForumTags)?,
     };
-    match args.get("content") {
-        None | Some(Value::Null) if tags.is_empty() => Ok(None),
-        None | Some(Value::Null) => Err(ArgumentErrorKind::ForumTagsWithoutContent.into()),
+    let content = args
+        .get("content")
+        .filter(|content| !content.is_null() && content.as_str() != Some(""));
+    match content {
+        None if tags.is_empty() => Ok(None),
+        None => Err(ArgumentErrorKind::ForumTagsWithoutContent.into()),
         Some(content) => Ok(Some(ForumPostDraft {
             name,
             content: content.as_str().ok_or(ArgumentErrorKind::ContentType)?,
