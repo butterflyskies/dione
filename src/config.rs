@@ -1285,7 +1285,7 @@ impl Default for DeliveryConfig {
 
 /// Which messages to thread chunked replies to.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyToMode {
     /// Reply to the first message in a chunk sequence.
@@ -1299,7 +1299,7 @@ pub enum ReplyToMode {
 
 /// How to split long messages.
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ChunkMode {
     /// Split at `\n\n`, then `\n`, then space, then hard cut.

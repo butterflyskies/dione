@@ -11,6 +11,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Added
 
+- A new `update_delivery` tool changes `reply_to_mode`, `text_chunk_limit`
+  (1 to 2000) and `chunk_mode` for every channel, and answers with the old and
+  new values (#44). It is admin only, like the other config tools.
 - Messages read with `get_message`, `fetch_messages` and the other read tools
   now carry `reactions` (emoji, count, and whether this bot reacted), and a new
   `get_reactions` tool lists the IDs of everyone who reacted with one emoji
