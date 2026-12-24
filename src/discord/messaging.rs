@@ -1285,6 +1285,21 @@ enum ClaimReport {
     Release,
 }
 
+impl ClaimReport {
+    /// The report for a send that ended as `result`, whether it was held or not.
+    fn of(result: &Result<Vec<MessageId>, DeliverError>) -> Self {
+        match result {
+            Ok(sent_ids) => sent_ids
+                .first()
+                .map_or(Self::Release, |first| Self::Done(*first)),
+            Err(DeliverError::Partial(failure)) => Self::Done(failure.sent.first()),
+            // Also when the first part may have posted: two answers are better
+            // than none (#1076).
+            Err(DeliverError::Total(_)) => Self::Release,
+        }
+    }
+}
+
 /// Report how a claimed reply ended. Fire-and-forget: the report runs in a
 /// background task, so a slow or blackholed server never delays the reply;
 /// failures only log inside the client.
@@ -1411,15 +1426,12 @@ async fn deliver_prepared_text(
         None => None,
     };
 
-    match deliver_reply(ctx, &request).await {
+    let result = deliver_reply(ctx, &request).await;
+    if let Some(ref_id) = claimed {
+        report_claim(ctx, channel_id, ref_id, ClaimReport::of(&result)).await;
+    }
+    match result {
         Ok(sent_ids) => {
-            if let Some(ref_id) = claimed {
-                let report = match sent_ids.first() {
-                    Some(reply_id) => ClaimReport::Done(*reply_id),
-                    None => ClaimReport::Release,
-                };
-                report_claim(ctx, channel_id, ref_id, report).await;
-            }
             let locators = if ctx.config.delivery.evidence_markers_enabled {
                 parse_sentex_locators(&content)
             } else {
@@ -1431,16 +1443,9 @@ async fn deliver_prepared_text(
             }))
         }
         Err(DeliverError::Total(failure)) => {
-            if let Some(ref_id) = claimed {
-                report_claim(ctx, channel_id, ref_id, ClaimReport::Release).await;
-            }
             Err(MessagingErrorKind::Delivery(failure.cause).into())
         }
         Err(DeliverError::Partial(failure)) => {
-            if let Some(ref_id) = claimed {
-                let report = ClaimReport::Done(failure.sent.first());
-                report_claim(ctx, channel_id, ref_id, report).await;
-            }
             ctx.consent()
                 .record(due(failure.diary, Landed::PartAbandoned))
                 .await;
@@ -1473,7 +1478,8 @@ fn validate_evidence_chunking(config: &LoadedConfig, content: &str) -> Result<()
 /// Refuses a split that leaves hand-written sentex syntax at the end of a chunk.
 ///
 /// A single chunk passes: its end was checked before Dione attached its own
-/// markers, and only a single-chunk message can carry those.
+/// markers, and only a single-chunk message can carry those. `dione-send` has
+/// its own form, [`crate::oneshot::refuse_marker_ends`]: change both together.
 fn reject_sentex_chunk_ends(chunks: &[FenceChunk]) -> Result<(), DeliveryCause> {
     if chunks.len() < 2 {
         return Ok(());
@@ -1746,16 +1752,7 @@ impl DeliverReply for MessagingCtx {
         };
         let result = deliver_reply(self, request).await;
         if let Some(ref_id) = claimed {
-            let report = match &result {
-                Ok(sent_ids) => sent_ids
-                    .first()
-                    .map_or(ClaimReport::Release, |first| ClaimReport::Done(*first)),
-                Err(DeliverError::Partial(failure)) => ClaimReport::Done(failure.sent.first()),
-                // Also when the first part may have posted: two answers are
-                // better than none (#1076).
-                Err(DeliverError::Total(_)) => ClaimReport::Release,
-            };
-            report_claim(self, channel_id, ref_id, report).await;
+            report_claim(self, channel_id, ref_id, ClaimReport::of(&result)).await;
         }
         result
     }

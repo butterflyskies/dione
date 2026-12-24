@@ -523,6 +523,7 @@ pub fn judge_message(
 /// Step 6: refuses the whole send if any part would end in a hand-written
 /// evidence marker, as `reply` does (#1132). A reader takes a marker there for
 /// one Dione attached. It checks every part before the first is posted.
+/// `reply` does this in `reject_sentex_chunk_ends`: change both together.
 pub fn refuse_marker_ends(chunks: &[String]) -> Result<(), Refusal> {
     let Some(index) = chunks
         .iter()
