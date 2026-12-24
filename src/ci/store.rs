@@ -1,19 +1,16 @@
 //! Single-process, private wait records; inbox delivery remains the existing host's job.
 use super::model::{CiScope, JobStatus, Pins, Selection, WaitId};
-use camino::{Utf8Path, Utf8PathBuf};
-use fs2::FileExt;
+use crate::private_dir::{Legacy, OwnerLock, PrivateDir, StorageError, StorageErrorKind};
+use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-};
+use std::io;
 use thiserror::Error;
 
 const MAX_RECORDS: usize = 128;
-const MAX_BYTES: u64 = 256 * 1024;
+const MAX_BYTES: usize = 256 * 1024;
 const FILE_NAME: &str = "ci-selected-waits.json";
 const TEMP_NAME: &str = "ci-selected-waits.tmp";
+const LOCK_NAME: &str = "ci-selected-waits.lock";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,53 +37,33 @@ struct Snapshot {
     waits: Vec<Wait>,
 }
 pub(super) struct Store {
-    directory: Utf8PathBuf,
+    /// The directory that was locked. Every read and write goes through it, so
+    /// a new directory at the same path is never touched.
+    directory: PrivateDir,
     snapshot: Snapshot,
-    _lock: File,
+    _lock: OwnerLock,
     uncertain: bool,
-}
-impl Drop for Store {
-    fn drop(&mut self) {
-        // A child forked meanwhile shares the lock until its `exec`, so closing
-        // our descriptor alone could leave it held.
-        let _ = FileExt::unlock(&self._lock);
-    }
 }
 impl Store {
     pub(super) fn load(directory: &Utf8Path, scope: CiScope) -> Result<Self, StoreError> {
-        let metadata = std::fs::symlink_metadata(directory)?;
-        if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o022 != 0 {
-            return Err(StoreError {
-                kind: StoreErrorKind::UnsafeFile,
-            });
-        }
-        let lock = open_private(&directory.join("ci-selected-waits.lock"), true)?;
-        lock.try_lock_exclusive()?;
-        match std::fs::symlink_metadata(directory.join(TEMP_NAME)) {
-            Ok(_) => {
+        let directory = PrivateDir::open(directory.as_std_path())?;
+        let lock = directory.lock(LOCK_NAME, Legacy::Refuse)?;
+        // Whatever stands there, safe or not, is left for the operator.
+        match directory.existing(TEMP_NAME, Legacy::Refuse) {
+            Ok(None) => {}
+            Ok(Some(_))
+            | Err(StorageError {
+                kind: StorageErrorKind::UnsafeLayout,
+                ..
+            }) => {
                 return Err(StoreError {
                     kind: StoreErrorKind::Uncertain,
                 });
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let snapshot = match open_private(&directory.join(FILE_NAME), false) {
-            Ok(mut file) => {
-                if file.metadata()?.len() > MAX_BYTES {
-                    return Err(StoreError {
-                        kind: StoreErrorKind::Invalid,
-                    });
-                }
-                let mut bytes = Vec::new();
-                Read::by_ref(&mut file)
-                    .take(MAX_BYTES + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() > usize::try_from(MAX_BYTES).map_err(|_| StoreErrorKind::Invalid)? {
-                    return Err(StoreError {
-                        kind: StoreErrorKind::Invalid,
-                    });
-                }
+        let snapshot = match directory.read(FILE_NAME, Legacy::Refuse, MAX_BYTES)? {
+            Some(bytes) => {
                 let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
                 if snapshot.version != 1
                     || snapshot.scope != scope
@@ -108,17 +85,14 @@ impl Store {
                 }
                 snapshot
             }
-            Err(StoreError {
-                kind: StoreErrorKind::Io(error),
-            }) if error.kind() == io::ErrorKind::NotFound => Snapshot {
+            None => Snapshot {
                 version: 1,
                 scope,
                 waits: Vec::new(),
             },
-            Err(error) => return Err(error),
         };
         Ok(Self {
-            directory: directory.into(),
+            directory,
             snapshot,
             _lock: lock,
             uncertain: false,
@@ -191,61 +165,25 @@ impl Store {
             });
         }
         let bytes = serde_json::to_vec(&next)?;
-        if bytes.len() > usize::try_from(MAX_BYTES).map_err(|_| StoreErrorKind::Invalid)? {
+        if bytes.len() > MAX_BYTES {
             return Err(StoreError {
                 kind: StoreErrorKind::Invalid,
             });
         }
-        let temporary_path = self.directory.join(TEMP_NAME);
-        let mut temporary = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary_path)?;
-        let committed = temporary
-            .write_all(&bytes)
-            .and_then(|()| temporary.sync_all())
-            .and_then(|()| std::fs::rename(&temporary_path, self.directory.join(FILE_NAME)));
-        if let Err(error) = committed {
+        let temporary = self.directory.create_new(TEMP_NAME)?;
+        if let Err(error) = self
+            .directory
+            .commit(temporary, TEMP_NAME, FILE_NAME, &bytes)
+        {
             self.uncertain = true;
+            if error.kind == StorageErrorKind::VisibleDurabilityUncertain {
+                self.snapshot = next;
+            }
             return Err(error.into());
         }
         self.snapshot = next;
-        let synced = File::open(&self.directory).and_then(|directory| directory.sync_all());
-        if synced.is_err() {
-            self.uncertain = true;
-            return Err(StoreError {
-                kind: StoreErrorKind::Uncertain,
-            });
-        }
         Ok(())
     }
-}
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no arguments or memory-safety preconditions.
-    unsafe { libc::geteuid() }
-}
-fn open_private(path: &Utf8Path, create: bool) -> Result<File, StoreError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(create)
-        .create(create)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != effective_uid()
-        || metadata.mode() & 0o077 != 0
-        || metadata.nlink() != 1
-    {
-        return Err(StoreError {
-            kind: StoreErrorKind::UnsafeFile,
-        });
-    }
-    Ok(file)
 }
 #[derive(Debug, Error)]
 #[error(transparent)]
@@ -259,6 +197,17 @@ impl From<io::Error> for StoreError {
         Self {
             kind: StoreErrorKind::Io(source),
         }
+    }
+}
+impl From<StorageError> for StoreError {
+    fn from(source: StorageError) -> Self {
+        let kind = match source.kind {
+            StorageErrorKind::UnsafeLayout => StoreErrorKind::UnsafeFile,
+            StorageErrorKind::TooLarge => StoreErrorKind::Invalid,
+            StorageErrorKind::VisibleDurabilityUncertain => StoreErrorKind::Uncertain,
+            _ => StoreErrorKind::Io(source.into_io()),
+        };
+        Self { kind }
     }
 }
 impl From<serde_json::Error> for StoreError {
@@ -288,6 +237,8 @@ pub enum StoreErrorKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private_dir::PersistFailure;
+    use camino::Utf8PathBuf;
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
     fn scope() -> CiScope {
@@ -412,5 +363,59 @@ mod tests {
         snapshot["waits"][0]["pins"]["task"] = 0.into();
         std::fs::write(root.join(FILE_NAME), serde_json::to_vec(&snapshot).unwrap()).unwrap();
         assert!(Store::load(&root, scope()).is_err());
+    }
+    #[test]
+    fn a_store_never_writes_to_a_new_directory_at_its_old_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (path, moved) = (root(&dir).join("state"), root(&dir).join("moved"));
+        let create = || {
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        create();
+        let mut first = Store::load(&path, scope()).unwrap();
+        first.add(id(), pins(), JobStatus::Running).unwrap();
+
+        std::fs::rename(&path, &moved).unwrap();
+        create();
+        let mut second = Store::load(&path, scope()).unwrap();
+        second.add(id(), pins(), JobStatus::Running).unwrap();
+        let written = std::fs::read(path.join(FILE_NAME)).unwrap();
+
+        first.set(&id(), WaitState::Withdrawn).unwrap();
+        assert_eq!(std::fs::read(path.join(FILE_NAME)).unwrap(), written);
+        assert!(!path.join(TEMP_NAME).exists());
+        assert!(
+            Store::load(&moved, scope()).is_err(),
+            "the first store still holds the lock of its own directory"
+        );
+        drop(first);
+        let reopened = Store::load(&moved, scope()).unwrap();
+        assert_eq!(reopened.find(&id()).unwrap().state, WaitState::Withdrawn);
+    }
+    #[test]
+    fn a_failed_write_freezes_the_store_until_it_is_opened_again() {
+        for (failure, on_disk) in [
+            (PersistFailure::BeforeRename, WaitState::Pending),
+            (PersistFailure::AfterRename, WaitState::Committed),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let root = root(&dir);
+            let mut store = Store::load(&root, scope()).unwrap();
+            store.add(id(), pins(), JobStatus::Running).unwrap();
+            store.directory.failure = Some(failure);
+            assert!(store.set(&id(), WaitState::Committed).is_err());
+            store.directory.failure = None;
+            assert!(store.healthy().is_err());
+            assert!(matches!(
+                store.set(&id(), WaitState::Withdrawn),
+                Err(StoreError {
+                    kind: StoreErrorKind::Uncertain
+                })
+            ));
+            drop(store);
+            let reopened = Store::load(&root, scope()).unwrap();
+            assert_eq!(reopened.find(&id()).unwrap().state, on_disk);
+        }
     }
 }

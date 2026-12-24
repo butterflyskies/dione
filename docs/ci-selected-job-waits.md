@@ -96,7 +96,9 @@ known duplicate admission advances to `committed`. Any definite `InboxError` pre
 refusal restores `pending` (without an automatic retry). An ambiguous admission outcome, crash, or lost completion
 leaves unknown, which never automatically retries; a new explicit wait is a new
 user decision and could duplicate an earlier uncertain notification. Storage
-uncertainty freezes mutations; a retained temporary file blocks startup of the entire Dione process, including
+uncertainty freezes mutations until a restart. A write that fails before the new file is in place removes
+its temporary file, and the previous file stays valid. A temporary file that a crash left behind blocks
+startup of the entire Dione process, including
 Discord, pending operator review, with no automatic cleanup. Accepted operations outlive caller
 cancellation. A single synchronized admission seal covers the open check, permit
 acquisition, and tracked spawn; sealing rejects later commands before any source,
