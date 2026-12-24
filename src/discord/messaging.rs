@@ -765,10 +765,8 @@ async fn prepare_outbound(
 ) -> Result<PreparedOutbound, MessagingError> {
     let version = ctx.config.delivery.evidence_marker_version;
     reject_raw_sentex_locators(draft.text)?;
-    if matches!(
-        draft.pre_send.surface,
-        OutboundSurface::Reply | OutboundSurface::EditMessage | OutboundSurface::ForumPost
-    ) {
+    // Speech never shows the text.
+    if draft.pre_send.surface != OutboundSurface::VoiceBeforeTts {
         reject_literal_newlines(draft.text)?;
     }
     let disabled_handles = SentexHandles::empty();
@@ -2321,6 +2319,54 @@ pub(crate) mod tests {
         ] {
             assert!(reject_literal_newlines(text).is_ok(), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn every_text_tool_refuses_a_literal_backslash_n() {
+        let (http, requests, server) = fake_discord_http().await;
+        let (ctx, _dir, file) = send_file_fixture(http, b"attachment body");
+        let channel = ChannelId::new(42);
+        let text = r"first\nsecond";
+        let handle = HoldHandle::new("nr-missing-1");
+        for (tool, error) in [
+            (
+                "reply",
+                reply(&ctx, channel, text, None, ReplyPing::Allow)
+                    .await
+                    .err(),
+            ),
+            (
+                "edit_message",
+                edit_message(&ctx, channel, MessageId::new(9001), text)
+                    .await
+                    .err(),
+            ),
+            ("send_dm", send_dm(&ctx, UserId::new(77), text).await.err()),
+            (
+                "send_file",
+                send_file(&ctx, channel, &file, Some(text)).await.err(),
+            ),
+            ("rephrase", rephrase_held(&ctx, &handle, text).await.err()),
+        ] {
+            assert!(
+                matches!(
+                    &error,
+                    Some(MessagingError {
+                        kind: MessagingErrorKind::LiteralNewline,
+                        ..
+                    })
+                ),
+                "{tool}: {error:?}"
+            );
+        }
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| path.contains("/messages"))
+        );
+        server.abort();
     }
 
     #[test]

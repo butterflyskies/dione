@@ -14,6 +14,8 @@ use super::{
 use crate::{
     config::LoadedConfig,
     contradictionary::AutoRewrite,
+    discord::messaging::MessagingErrorKind,
+    markdown::has_literal_newline,
     no_rly::{
         BounceTicket, ConsentGate, SlackReplyRequest, Verdict,
         delivery::DeliveryCause,
@@ -53,6 +55,9 @@ pub(crate) struct SlackReplyReport {
 pub(crate) enum SlackOutboundError {
     #[error(transparent)]
     Slack(#[from] SlackRuntimeError),
+    /// The text has a literal backslash-n outside code. Nothing posted.
+    #[error("{}", MessagingErrorKind::LiteralNewline)]
+    LiteralNewline,
     /// A pre-send hook halted the reply. Nothing posted.
     #[error("{reason}")]
     HookHalted {
@@ -94,6 +99,10 @@ impl SlackOutbound {
     ) -> Result<SlackReplyReport, SlackOutboundError> {
         let config = crate::config::load_config(&self.state_dir);
         let destination = self.bridge.check_reply(handle, text)?;
+        // As `rephrase` does for a held reply.
+        if has_literal_newline(text) {
+            return Err(SlackOutboundError::LiteralNewline);
+        }
         let (written, auto_rewrites) = match config
             .contradictionary
             .as_ref()

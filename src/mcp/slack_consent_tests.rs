@@ -163,6 +163,27 @@ async fn a_held_slack_reply_posts_nothing_until_no_rly_releases_it_once() {
 }
 
 #[tokio::test]
+async fn a_slack_reply_with_a_literal_backslash_n_is_refused_not_held() {
+    let thread = thread().await;
+    let refused = handle_request(
+        &thread.server,
+        request(
+            "slack_reply",
+            json!({"reply_handle": thread.reply_handle, "text": r"the service is degraded\nstill"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|error| error.contains("outside code, so nothing was sent")),
+        "{refused}"
+    );
+    assert!(thread.slack.posts().is_empty());
+}
+
+#[tokio::test]
 async fn a_rephrased_slack_reply_is_rechecked_and_posts_only_the_clean_replacement() {
     let thread = thread().await;
     let held = thread.reply("the service is degraded").await;

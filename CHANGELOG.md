@@ -186,11 +186,14 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   never the text. What Dione delivers doesn't change. It stays silent for your
   bot's own messages, ignored bots, muted servers and channels it isn't
   configured for.
-- **Breaking:** `reply`, `edit_message` and `rephrase` now refuse content with a
-  literal `\n` outside code, and send nothing (#52). It reached the channel as
-  two characters. Use real newlines, or put an intended `\n`, such as the one in
-  `C:\new`, in backticks. Dione never rewrites the text. `rephrase` refuses it
-  for held DMs and Slack replies too.
+- **Breaking:** `reply`, `edit_message`, `send_dm`, `send_file` captions, forum
+  posts, `slack_reply` and `rephrase` now refuse text with a literal `\n`
+  outside code, and send nothing (#52). It reached the channel as two
+  characters. Use real newlines, or put an intended `\n`, such as the one in
+  `C:\new`, in backticks. Dione never rewrites the text. Three places have no
+  such check: `dione-send`, because a script can't reword a refused message;
+  `teams_reply`, which has none of the checks a Discord reply goes through; and
+  speech, which nobody reads.
 - **Breaking:** Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR`
   (#1123). Its link is plain WebSocket, so any other address sent the body token
   and the speech across the network unencrypted. If yours listens on another
