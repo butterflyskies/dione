@@ -795,7 +795,7 @@ async fn a_full_timed_store_forgets_its_oldest_receipt_and_never_a_queued_key() 
     queue.test_set_now(now() + chrono::Duration::seconds(1));
     assert!(
         queue
-            .enqueue(admission(WorkKey::Reservation(1)))
+            .enqueue(admission(WorkKey::Reservation(2)))
             .await
             .unwrap()
     );
