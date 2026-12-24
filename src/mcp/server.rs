@@ -44,7 +44,7 @@ use crate::{
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
     no_rly::{consent::ConsentGate, outbound::Platforms},
-    rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter},
+    rate_limiter::{ChannelRef, ParticipantId, RateLimitConfig, RateLimitDecision, RateLimiter},
     slack::outbound::SlackHeld,
 };
 use camino::Utf8PathBuf;
@@ -323,7 +323,7 @@ async fn run_with_input(
     // via the ArcSwap config cache. Rate limiter config is refreshed per
     // new message; a bucket restarts when its resolved scope changes.
     let config = crate::config::load_config(server.state_dir());
-    let mut rate_limiter = RateLimiter::new(config.rate_limit_runtime().clone());
+    let mut rate_limits = InboundRateLimits::new(config.rate_limit_runtime());
     let mut delivery_buffer = DeliveryBuffer::new();
     let bell_evaluator = Arc::new(BellEvaluator::new());
 
@@ -529,31 +529,27 @@ async fn run_with_input(
 
                     // MessageEvent.user_id is already the admitted effective
                     // participant, independent of transport.
-                    if let Some(key) = message_rate_limit_key(&event) {
-                        match rate_limiter.admit_post(
-                            cfg.rate_limit_runtime(),
-                            &key.participant,
-                            &key.channel,
-                            &[],
-                            Instant::now(),
-                        ) {
+                    if let Some((key, decision)) =
+                        rate_limits.admit(cfg.rate_limit_runtime(), &event, Instant::now())
+                    {
+                        match decision {
                             RateLimitDecision::Allowed { remaining, .. } => {
                                 tracing::trace!(
                                     user_id = key.user_id,
                                     chat_id = key.chat_id,
                                     remaining,
-                                    "rate limiter: message allowed"
+                                    "rate limiter: event allowed"
                                 );
                             }
                             RateLimitDecision::Denied { retry_after, overflow: _ } => {
-                                // All denied messages are dropped for now.
+                                // All denied events are dropped for now.
                                 // OverflowPolicy::Buffer is accepted by config but not
                                 // yet implemented — see #79 for sender class wiring.
                                 tracing::info!(
                                     user_id = key.user_id,
                                     chat_id = key.chat_id,
                                     retry_after_ms = %retry_after.as_millis(),
-                                    "rate limiter: message denied, dropping"
+                                    "rate limiter: event denied, dropping"
                                 );
                                 continue;
                             }
@@ -1138,28 +1134,66 @@ async fn deliver_flushed(
     }
 }
 
-struct MessageRateLimitKey {
+struct RateLimitKey {
     participant: ParticipantId,
     channel: ChannelRef,
     user_id: u64,
     chat_id: u64,
 }
 
-fn message_rate_limit_key(event: &NotificationEvent) -> Option<MessageRateLimitKey> {
-    let NotificationEvent::Message(MessageEvent {
-        user_id, chat_id, ..
-    }) = event
-    else {
-        return None;
+/// Who and where an inbound event counts against. Only messages and other
+/// people's reactions are limited: the bot's own reactions are free.
+fn rate_limit_key(event: &NotificationEvent) -> Option<RateLimitKey> {
+    let (user_id, chat_id) = match event {
+        NotificationEvent::Message(MessageEvent {
+            user_id, chat_id, ..
+        })
+        | NotificationEvent::Reaction {
+            user_id,
+            chat_id,
+            self_react: false,
+            ..
+        } => (user_id.get(), chat_id.get()),
+        _ => return None,
     };
-    let user_id = user_id.get();
-    let chat_id = chat_id.get();
-    Some(MessageRateLimitKey {
+    Some(RateLimitKey {
         participant: ParticipantId::new(user_id.to_string()),
         channel: ChannelRef::new(chat_id.to_string()),
         user_id,
         chat_id,
     })
+}
+
+/// The inbound `[rate_limit]` buckets. Reactions have their own, under the same
+/// limits, so that reacting never costs someone a message (#404).
+struct InboundRateLimits {
+    messages: RateLimiter,
+    reactions: RateLimiter,
+}
+
+impl InboundRateLimits {
+    fn new(config: &RateLimitConfig) -> Self {
+        Self {
+            messages: RateLimiter::new(config.clone()),
+            reactions: RateLimiter::new(config.clone()),
+        }
+    }
+
+    /// Spends from the event's bucket. `None` when the event isn't limited.
+    fn admit(
+        &mut self,
+        config: &RateLimitConfig,
+        event: &NotificationEvent,
+        now: Instant,
+    ) -> Option<(RateLimitKey, RateLimitDecision)> {
+        let key = rate_limit_key(event)?;
+        let limiter = match event {
+            NotificationEvent::Reaction { .. } => &mut self.reactions,
+            _ => &mut self.messages,
+        };
+        let decision = limiter.admit_post(config, &key.participant, &key.channel, &[], now);
+        Some((key, decision))
+    }
 }
 
 /// The configured coalescing delay for a Discord conversation, whose local
@@ -1218,7 +1252,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{ChannelConfig, Config, EvidenceMarkerVersion, LoadedConfig},
-        rate_limiter::{OverflowPolicy, RateLimitConfig, ScopeConfig},
+        rate_limiter::{OverflowPolicy, ScopeConfig},
         teams::ReplyHandle,
         timestamp::Timestamp,
     };
@@ -1835,9 +1869,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn direct_and_represented_same_human_share_the_actual_rate_limit_bucket() {
-        let mut limiter = RateLimiter::new(RateLimitConfig {
+    fn one_event_per_hour() -> RateLimitConfig {
+        RateLimitConfig {
             enabled: true,
             default: ScopeConfig {
                 max_tokens: 1,
@@ -1848,7 +1881,12 @@ mod tests {
             classes: Vec::new(),
             individuals: HashMap::new(),
             channels: HashMap::new(),
-        });
+        }
+    }
+
+    #[test]
+    fn direct_and_represented_same_human_share_the_actual_rate_limit_bucket() {
+        let mut limiter = RateLimiter::new(one_event_per_hour());
         let direct = message_event(42);
         let mut represented = message_event(42);
         let NotificationEvent::Message(represented_message) = &mut represented else {
@@ -1857,9 +1895,8 @@ mod tests {
         represented_message.message_id = MessageId::new(2);
         represented_message.user = "visible PK member".into();
 
-        let direct_key = message_rate_limit_key(&direct).expect("direct message key");
-        let represented_key =
-            message_rate_limit_key(&represented).expect("represented message key");
+        let direct_key = rate_limit_key(&direct).expect("direct message key");
+        let represented_key = rate_limit_key(&represented).expect("represented message key");
         let now = Instant::now();
 
         assert!(matches!(
@@ -1875,6 +1912,35 @@ mod tests {
             ),
             RateLimitDecision::Denied { .. }
         ));
+    }
+
+    /// Toggling an emoji re-sends the reaction, so reactions are limited too,
+    /// but apart from the user's messages (#404).
+    #[test]
+    fn reactions_are_limited_without_costing_the_user_a_message() {
+        let config = one_event_per_hour();
+        let mut limits = InboundRateLimits::new(&config);
+        let now = Instant::now();
+        let mut admitted = |event| {
+            limits
+                .admit(&config, &event, now)
+                .map(|(_, decision)| matches!(decision, RateLimitDecision::Allowed { .. }))
+        };
+        // The same user and channel as `message_event(42)`.
+        let reaction = |self_react| NotificationEvent::Reaction {
+            chat_id: ChannelId::new(42),
+            message_id: MessageId::new(1),
+            user: "u".into(),
+            user_id: UserId::new(1),
+            emoji: "👍".into(),
+            self_react,
+        };
+
+        assert_eq!(admitted(reaction(false)), Some(true));
+        assert_eq!(admitted(reaction(false)), Some(false));
+        assert_eq!(admitted(message_event(42)), Some(true));
+        assert_eq!(admitted(message_event(42)), Some(false));
+        assert_eq!(admitted(reaction(true)), None, "the bot's own reaction");
     }
 
     #[test]
