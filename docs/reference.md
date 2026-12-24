@@ -222,7 +222,9 @@ a saved inbox, gives the `state` (`starting`, `running`, `retrying` or
 `stopped`), and for the last two the `reason` and `since`. While it is down,
 every tool result also carries a second text item saying so. Another live
 consumer that is still primary counts as a failure: delivery starts by itself
-once that registration ends. `stopped` means the worker crashed, and only a
+once that registration ends. Discord messages that arrive before then are saved
+for that consumer, and live delivery doesn't pick them up later: read them in
+Discord. `stopped` means the worker crashed, and only a
 restart brings it back.
 
 Attention-managed ambient deliveries wait for an idle turn and never steer or

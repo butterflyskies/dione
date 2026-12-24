@@ -449,7 +449,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `get_version` give the reason and the time in a new `live_delivery` field,
   every tool result says it, and Claude also gets a channel message when
   delivery goes down and when it works again. A crashed delivery worker is
-  reported the same way, but needs a restart. An inbox that can't be opened, and
+  reported the same way, but needs a restart. Discord messages that arrive while
+  another consumer holds the Codex inbox are saved for that consumer and not
+  delivered later (#659). An inbox that can't be opened, and
   settings that aren't valid, still stop the start. Watch `live_delivery` if you
   relied on the process ending: a service manager no longer sees these failures.
 - A panic in an MCP tool becomes that call's error, and the next call works.
