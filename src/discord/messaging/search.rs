@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_results_omits_unconfigured_channels() {
+    fn a_hit_outside_the_searched_channels_is_left_out() {
         let configured_msg = json!({
             "id": "1",
             "type": 0,
@@ -1089,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_results_passes_thread_of_configured_channel() {
+    fn a_hit_in_a_thread_of_a_searched_channel_is_kept() {
         let thread_msg = wire_search_message("100", "77");
 
         let raw_messages = vec![json!([thread_msg])];
@@ -1124,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn query_contract_filter_results_preserves_complete_payloads_and_transport_order() {
+    fn query_contract_hits_keep_complete_payloads_and_transport_order() {
         let raw_messages = vec![
             json!([
                 wire_search_message("30", "42"),
@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_results_produces_distinct_messages() {
+    fn hits_of_two_pages_stay_distinct() {
         fn make_msg(id: &str) -> Value {
             json!({
                 "id": id,
