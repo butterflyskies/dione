@@ -5,6 +5,7 @@ pub mod dispatch;
 pub(crate) mod presence_wire;
 pub mod protocol;
 pub mod server;
+mod stdio_input;
 pub mod tools;
 
 pub(crate) mod harness_wire;
