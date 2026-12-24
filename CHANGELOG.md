@@ -513,21 +513,22 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   keeps running). A service unit with `Restart=on-failure` now restarts it.
   SIGINT, SIGTERM and the MCP client closing stdin still exit 0. Before, every
   stop exited 0 and the failure showed only in the log (#1023).
-- **Breaking:** a failure in live delivery no longer stops Dione (#657). Its
-  MCP tools stay up, and it tries again after 1 to 30 seconds: when another
-  consumer still holds the Codex inbox, when the Codex or Claude inbox can't be
-  saved, and when the Codex thread can't be saved at startup. Before, the first
-  two ended the process, and the last refused to start. Oh My Pi already
-  retried, but only the log said so. While delivery is down,
-  `event_queue_status` and `get_version` give the reason and the time in a new
-  `live_delivery` field, every tool result says it (the start hook's inside its
-  answer), and Claude also gets a channel message when delivery goes down and
-  when it works again. A crashed delivery worker is reported the same way, but
-  needs a restart. Discord messages that arrive while another consumer holds
-  the Codex inbox are saved for that consumer and not delivered later (#659).
-  An inbox that can't be opened, and settings that aren't valid, still stop the
-  start. Watch `live_delivery` if you relied on the process ending: a service
-  manager no longer sees these failures.
+- **Breaking:** a failure in live delivery no longer stops Dione (#657). Its MCP
+  tools stay up, and it tries again after 1 to 30 seconds: when another consumer
+  still holds the Codex inbox, when the worker that hands saved messages to
+  Codex or Claude can't save the inbox, and when the Codex thread can't be saved
+  at startup. Before, the first two ended the process, and the last refused to
+  start. Oh My Pi already retried, but only the log said so. While delivery is
+  down, `event_queue_status` and `get_version` give the reason and the time in a
+  new `live_delivery` field, every tool result says it (the start hook's inside
+  its answer), and Claude also gets a channel message when delivery goes down
+  and when it works again. A crashed delivery worker is reported the same way,
+  but needs a restart. Discord messages that arrive while another consumer holds
+  the Codex inbox are saved for that consumer and not delivered later (#659). A
+  Discord message that can't be saved for Codex, for example because the disk is
+  full, still stops Dione, as before. An inbox that can't be opened, and
+  settings that aren't valid, still stop the start. Watch `live_delivery` if you
+  relied on the process ending: a service manager no longer sees these failures.
 - A panic in an MCP tool becomes that call's error, and the next call works.
   Before, it ended the stdio loop: Dione stayed up and messages still arrived,
   but the seat had no tools until a restart. The error says the call may have

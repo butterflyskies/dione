@@ -140,6 +140,10 @@ that channel push it out. The log says
 why at info level, `ignored-author` or `unresolvable-source`, and names nobody.
 With an empty list every forward arrives.
 
+Only `ignore_from` decides this, not which bots may write. If someone forwards a
+message from a bot that `allow_from` doesn't list, its words arrive, although a
+reply to that message doesn't quote them.
+
 A forwarded message arrives under a `[forwarded message]` line, with
 `forwarded` set when it is delivered alone and `|fwd` in a batch. Its words
 never count as a mention or ring a bell. Reads (`get_message`, `fetch_messages`,
