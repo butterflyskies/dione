@@ -9,6 +9,8 @@ pub(crate) mod introspection_wire;
 pub(crate) mod management;
 pub(crate) mod management_tools;
 pub(crate) mod management_wire;
+#[cfg(test)]
+mod message_tests;
 pub mod messaging;
 pub(crate) mod observation;
 pub mod presence;

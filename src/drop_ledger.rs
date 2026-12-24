@@ -1,11 +1,14 @@
 //! Recently-dropped inbound message ledger (#361, reply-inheritance atom).
 //!
-//! When the inbound gate drops a guild message — muted guild, mention
-//! required, sender outside the identity lists — the message id is recorded
-//! here. A later message that is a **direct reply** to a recorded id
-//! inherits the drop unconditionally, and its own id is recorded in turn,
-//! so a reply chain rooted in a dropped message stays dropped without any
-//! per-hop policy re-derivation.
+//! When the inbound gate drops a guild message — muted guild, sender outside
+//! the identity lists — the message id is recorded here. A later message that
+//! is a **direct reply** to a recorded id inherits the drop unconditionally,
+//! and its own id is recorded in turn, so a reply chain rooted in a dropped
+//! message stays dropped without any per-hop policy re-derivation.
+//!
+//! Two drops are not recorded, because each message is judged for them on its
+//! own: a missing mention from a sender the channel would otherwise admit
+//! (#702), and a sender on the identity ignore list (#369).
 //!
 //! The ledger is bounded in-memory state: no receipts, no persistence, no
 //! TTL. Restart forgets it — a reply that arrives after a restart is judged

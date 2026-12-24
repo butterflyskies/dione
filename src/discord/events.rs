@@ -1050,9 +1050,13 @@ impl EventHandler for Handler {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// The preflight authority for direct guild messages: the #361
-/// reply-inheritance check runs **before** every policy check, and every
-/// drop in a **configured** gate scope — inherited or root — is recorded in
-/// the ledger so later replies inherit it.
+/// reply-inheritance check runs **before** every policy check, and an
+/// inherited or muted drop in a **configured** gate scope is recorded in the
+/// ledger so later replies inherit it.
+///
+/// `MentionRequired` is reported but not recorded here. Only
+/// [`admit_direct_guild_message`], which also judges the sender, can tell
+/// whether the missing mention was the sole reason for the drop (#702).
 ///
 /// Unconfigured channels record nothing: their replies are suppressed by the
 /// same `NotOptedIn` check that suppressed the parent, and refusing to
@@ -1076,7 +1080,7 @@ fn guild_message_preflight(
     }
     match channel_envelope(config, gate_scope.get(), guild_muted, mentioned) {
         Ok(_) => GuildPreflight::Proceed,
-        Err(GuildPreflight::NotOptedIn) => GuildPreflight::NotOptedIn,
+        Err(reason @ (GuildPreflight::NotOptedIn | GuildPreflight::MentionRequired)) => reason,
         Err(reason) => {
             ledger.record(gate_scope, message_id);
             reason
@@ -1220,10 +1224,11 @@ enum DirectGuildAdmission {
     /// Deliver with the targeting derived from mention classification.
     Deliver { targeting: MessageTargeting },
     /// Suppressed by the preflight authority (recorded as that authority
-    /// dictates).
+    /// dictates). `MentionRequired` means the missing mention was the only
+    /// reason, and is never recorded: a reply is judged on its own mention.
     Preflight(GuildPreflight),
     /// Bot author outside the identity allow list (recorded for reply
-    /// inheritance — the scope is configured once preflight proceeds).
+    /// inheritance — preflight already refused unconfigured scopes).
     BotAuthor,
     /// Dropped by the inbound gate (recorded for reply inheritance).
     GateDrop,
@@ -1239,6 +1244,10 @@ enum DirectGuildAdmission {
 /// The full admission authority for direct guild messages: preflight
 /// (inheritance + policy + mute + mention), bot-author filtering, and the
 /// inbound gate, with every ledger write that reply inheritance depends on.
+///
+/// A missing mention takes effect only after the sender checks. A refused
+/// sender's message is therefore recorded whether or not it carried a
+/// mention, and a mention in a reply to it cannot bring it back (#702).
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is one admission fact; bundling them would hide which check consumes which fact"
@@ -1255,7 +1264,7 @@ fn admit_direct_guild_message(
     author_id: u64,
     mention_kind: Option<MentionKind>,
 ) -> DirectGuildAdmission {
-    let preflight = guild_message_preflight(
+    let mention_missing = match guild_message_preflight(
         ledger,
         config,
         gate_scope,
@@ -1263,24 +1272,26 @@ fn admit_direct_guild_message(
         reply_parent_id,
         guild_muted,
         mention_kind.is_some(),
-    );
-    if preflight != GuildPreflight::Proceed {
-        return DirectGuildAdmission::Preflight(preflight);
-    }
+    ) {
+        GuildPreflight::Proceed => false,
+        GuildPreflight::MentionRequired => true,
+        reason @ (GuildPreflight::InheritedDrop
+        | GuildPreflight::NotOptedIn
+        | GuildPreflight::GuildMuted) => return DirectGuildAdmission::Preflight(reason),
+    };
     if bot_author_dropped(config, author_is_bot, author_id) {
-        // Preflight returned Proceed above, so this scope is configured:
+        // Preflight returned NotOptedIn for an unconfigured scope above, so
         // recording here cannot mint an untrusted scope. Identity-list
         // drops are roots like any other — replies inherit them.
         ledger.record(gate_scope, message_id);
         return DirectGuildAdmission::BotAuthor;
     }
-    match InboundGate::check_guild(
-        config,
-        gate_scope.get(),
-        author_id,
-        mention_kind.is_some(),
-        guild_id,
-    ) {
+    // Preflight already judged the mention. Passing `true` leaves this gate to
+    // judge the sender alone, so a missing mention can't pass for a refusal.
+    match InboundGate::check_guild(config, gate_scope.get(), author_id, true, guild_id) {
+        GateDecision::Deliver if mention_missing => {
+            DirectGuildAdmission::Preflight(GuildPreflight::MentionRequired)
+        }
         GateDecision::Deliver => DirectGuildAdmission::Deliver {
             targeting: mention_kind
                 .map_or(MessageTargeting::Ambient, MessageTargeting::GuildDirected),
@@ -1891,10 +1902,10 @@ mod tests {
         )
     }
 
-    /// The configured drop roots — guild muted, mention required — are
-    /// recorded, and a direct reply to any of them inherits the drop even
-    /// when the reply itself would pass every policy check. Chains stay
-    /// dropped hop by hop.
+    /// A muted-guild drop is recorded, and a direct reply to it inherits the
+    /// drop even when the reply itself would pass every policy check. Chains
+    /// stay dropped hop by hop. A missing mention is not recorded here:
+    /// admission decides that once it has judged the sender.
     #[test]
     fn preflight_records_configured_drop_roots_and_replies_inherit() {
         let ledger = crate::drop_ledger::DropLedger::new();
@@ -1906,23 +1917,13 @@ mod tests {
             preflight(&ledger, mid(3), None, true, true, false, false),
             GuildPreflight::MentionRequired
         );
-        // Replies to each recorded root inherit, even with a mention and a
+        assert!(!ledger.contains(scope(), mid(3)));
+        // A reply to the recorded root inherits, even with a mention and a
         // fully clean policy state.
-        for parent in [2u64, 3] {
-            assert_eq!(
-                preflight(
-                    &ledger,
-                    mid(100 + parent),
-                    Some(mid(parent)),
-                    true,
-                    false,
-                    false,
-                    true
-                ),
-                GuildPreflight::InheritedDrop,
-                "reply to dropped root {parent} must inherit the drop"
-            );
-        }
+        assert_eq!(
+            preflight(&ledger, mid(102), Some(mid(2)), true, false, false, true),
+            GuildPreflight::InheritedDrop
+        );
         // A reply to an inherited-drop hop stays dropped: the chain holds.
         assert_eq!(
             preflight(&ledger, mid(201), Some(mid(102)), true, false, false, true),
@@ -2162,7 +2163,8 @@ mod tests {
             DirectGuildAdmission::Preflight(GuildPreflight::InheritedDrop)
         );
 
-        // Mention-required root is recorded; the mentioning reply inherits.
+        // A drop for a missing mention alone is not a root: the mentioning
+        // reply delivers (#702).
         let ledger2 = crate::drop_ledger::DropLedger::new();
         assert_eq!(
             admit(&mention_gated, &ledger2, 5, None, false, 42, false),
@@ -2170,7 +2172,9 @@ mod tests {
         );
         assert_eq!(
             admit(&mention_gated, &ledger2, 6, Some(5), false, 42, true),
-            DirectGuildAdmission::Preflight(GuildPreflight::InheritedDrop)
+            DirectGuildAdmission::Deliver {
+                targeting: MessageTargeting::GuildDirected(MentionKind::DirectMention)
+            }
         );
 
         // Muted-guild root is recorded; the post-unmute reply inherits.
@@ -2225,6 +2229,73 @@ mod tests {
             DirectGuildAdmission::Preflight(GuildPreflight::InheritedDrop),
             "the chain rooted in a bot drop stays dropped hopwise"
         );
+    }
+
+    /// Every way a parent can be dropped in a configured `require_mention`
+    /// channel, with and without its own mention, and whether an allowed
+    /// person's mentioning reply inherits the drop. The reply is judged both
+    /// directly under the parent and below an unmentioned reply in between.
+    #[test_case::test_case(false, 42, false, false, DirectGuildAdmission::Preflight(GuildPreflight::MentionRequired), false; "missing mention alone")]
+    #[test_case::test_case(false, 7, false, false, DirectGuildAdmission::GateDrop, true; "refused person without a mention")]
+    #[test_case::test_case(false, 7, false, true, DirectGuildAdmission::GateDrop, true; "refused person with a mention")]
+    #[test_case::test_case(false, 800, true, false, DirectGuildAdmission::BotAuthor, true; "blocked bot without a mention")]
+    #[test_case::test_case(false, 800, true, true, DirectGuildAdmission::BotAuthor, true; "blocked bot with a mention")]
+    #[test_case::test_case(true, 42, false, false, DirectGuildAdmission::Preflight(GuildPreflight::GuildMuted), true; "muted guild without a mention")]
+    #[test_case::test_case(true, 42, false, true, DirectGuildAdmission::Preflight(GuildPreflight::GuildMuted), true; "muted guild with a mention")]
+    #[test_case::test_case(false, 900, false, false, DirectGuildAdmission::IdentityIgnored, false; "ignored person without a mention")]
+    #[test_case::test_case(false, 900, false, true, DirectGuildAdmission::IdentityIgnored, false; "ignored person with a mention")]
+    fn a_mentioning_reply_inherits_every_drop_but_a_missing_mention(
+        muted: bool,
+        author: u64,
+        author_is_bot: bool,
+        mentioned: bool,
+        dropped: DirectGuildAdmission,
+        inherited: bool,
+    ) {
+        let config = ignore_channel_config(SCOPE, &[42], &[900], true);
+        let ledger = crate::drop_ledger::DropLedger::new();
+        let admit = |id: u64,
+                     reply_to: Option<u64>,
+                     muted: bool,
+                     (author, author_is_bot): (u64, bool),
+                     mentioned: bool| {
+            admit_direct_guild_message(
+                &ledger,
+                &config,
+                scope(),
+                mid(id),
+                reply_to.map(mid),
+                Some(60),
+                muted,
+                author_is_bot,
+                author,
+                mentioned.then_some(MentionKind::DirectMention),
+            )
+        };
+        let allowed = (42, false);
+
+        assert_eq!(
+            admit(1, None, muted, (author, author_is_bot), mentioned),
+            dropped
+        );
+        assert!(matches!(
+            admit(2, Some(1), false, allowed, false),
+            DirectGuildAdmission::Preflight(_)
+        ));
+        for (id, parent) in [(3, 1), (4, 2)] {
+            let expected = if inherited {
+                DirectGuildAdmission::Preflight(GuildPreflight::InheritedDrop)
+            } else {
+                DirectGuildAdmission::Deliver {
+                    targeting: MessageTargeting::GuildDirected(MentionKind::DirectMention),
+                }
+            };
+            assert_eq!(
+                admit(id, Some(parent), false, allowed, true),
+                expected,
+                "mentioning reply {id} to {parent}"
+            );
+        }
     }
 
     fn config_with_allow_from(ids: Vec<&str>) -> LoadedConfig {

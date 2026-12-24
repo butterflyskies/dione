@@ -152,6 +152,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `invalid type`. It no longer lists the accepted values, or says which Dione
   rule refused one. `dione-send` adds the kind to its config error detail. The
   public `ConfigError::Parse` now holds a `ConfigParseError` (#1017).
+- In a `require_mention` channel, a Discord message that mentions the bot is
+  delivered even when it replies to a message that was dropped only for
+  having no mention. Before, the reply was dropped too. Replies to a message
+  dropped for any other reason are judged as before, whether or not that
+  message mentioned the bot, with one exception: a reply to an ignored
+  person's message is now delivered without the quoted text, as it already was
+  when their message mentioned the bot (#702).
 - Dione exits non-zero when an internal failure stopped it: a failed owned
   worker or notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin
