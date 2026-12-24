@@ -114,6 +114,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Fix the type errors that kept Dione from compiling on macOS. The private
+  store code mixed `mode_t`, which is 16 bits there, with 32-bit file modes.
+  Linux behaviour is unchanged (#1127).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
