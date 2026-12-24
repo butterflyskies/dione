@@ -120,6 +120,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   connect that outlasts the deadline continues in the background for up to
   5 s. Bells from a provider that was slow to connect can start on a later
   message instead of the first one (#1012).
+- A half-written last line in `guild_mute_receipts.jsonl`, left by a crash
+  during a guild mute, no longer stops Dione from starting. Dione logs a
+  warning and ignores that line, and the next mute change removes it.
+  Corruption anywhere else in the file still stops startup (#987).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
