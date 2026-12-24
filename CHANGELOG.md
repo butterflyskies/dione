@@ -11,6 +11,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Added
 
+- A notification for a message with files now says, in an `attachment_retrieval`
+  field, that the files aren't included and that `download_attachment` saves
+  them to the inbox. A batch says it once (#351).
 - A plugin can be turned off and keep its settings, or be left out of the build
   (#1080). With `[plugins] off = ["periapsis"]`, Dione starts no Periapsis
   listener or `periapsis_say`, and a mistake in `[periapsis]` no longer stops

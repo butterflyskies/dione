@@ -101,6 +101,19 @@ impl ChannelPresentation {
     }
 }
 
+/// Says how to get a message's files, which a notification only lists (#351).
+/// It goes in the metadata, which only Dione writes.
+pub(crate) const ATTACHMENT_HINT: &str = "Attachment bytes are not included here. Before saying an attachment \
+is unavailable, call download_attachment with channel_id (shown here as chat_id, or ch in a batch) \
+and message_id; it saves all of that message's attachments to the inbox.";
+
+fn has_attachments(message: &MessageCreated) -> bool {
+    !message.attachments().is_empty()
+        || message
+            .forwarded()
+            .is_some_and(|forwarded| !forwarded.attachments.is_empty())
+}
+
 pub(crate) fn project(delivery: &Delivery) -> Presentation {
     let context = delivery.presentation();
     match delivery.kind() {
@@ -155,6 +168,9 @@ fn message_projection(
     if !message.attachments().is_empty() {
         result.text("attachment_count", message.attachments().len());
         result.text("attachments", attachment_list(message.attachments()));
+    }
+    if has_attachments(message) {
+        result.text("attachment_retrieval", ATTACHMENT_HINT);
     }
     if let Some(text) = message.bells().text() {
         result.text("bells", text);
@@ -352,6 +368,13 @@ fn batch(
     }
     if multiple {
         result.text("format", "multi_channel");
+    }
+    // Once for the whole batch, whichever message or channel has the files.
+    if std::iter::once(first)
+        .chain(rest)
+        .any(|event| matches!(event, OrdinaryEvent::Message(message) if has_attachments(message)))
+    {
+        result.text("attachment_retrieval", ATTACHMENT_HINT);
     }
     result
 }
@@ -972,6 +995,65 @@ mod single_tests {
              x.png (unknown, 1KB) secrets.txt (image/png, 2KB); \
              batchline.txt (image/png, 2KB)"
         );
+        let hint = meta["attachment_retrieval"].as_str().unwrap();
+        assert!(hint.contains("download_attachment"), "{hint}");
+        assert!(hint.contains("not included"), "{hint}");
+    }
+
+    #[test]
+    fn a_batch_with_a_file_says_once_how_to_get_it() {
+        let message = |chat: u64, id: u64, files: usize| {
+            NotificationEvent::Message(MessageEvent {
+                chat_id: ChannelId::new(chat),
+                message_id: MessageId::new(id),
+                user: "alice".into(),
+                user_id: UserId::new(300),
+                author_kind: crate::attention::types::SourceAuthorKind::DirectHuman,
+                content: "text".into(),
+                targeting: MessageTargeting::Ambient,
+                timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+                attachments: (0..files)
+                    .map(|_| {
+                        AttachmentSummary::new(
+                            "stranger-named.png".into(),
+                            Availability::Known("image/png".into()),
+                            2048,
+                        )
+                    })
+                    .collect(),
+                is_voice_message: false,
+                thread_parent_id: None,
+                reply_to_message_id: None,
+                reply_to_user_id: None,
+                reply_to_user: None,
+                reply_to_content_preview: None,
+                bells: None,
+                bells_status: None,
+                forwarded: None,
+            })
+        };
+        let hint = |second_files| {
+            let delivery = crate::discord::delivery::batch(
+                &crate::harness::test_support::module(),
+                message(100, 200, 0),
+                // The file is in another channel than the first message.
+                vec![message(101, 201, second_files)],
+                crate::core::delivery::PresentationContext::new(
+                    None,
+                    crate::core::delivery::EvidenceVisibility::Disabled,
+                ),
+            )
+            .unwrap();
+            match super::project(&delivery) {
+                super::Presentation::Channel(shown) => {
+                    shown.into_parts().1.get("attachment_retrieval").cloned()
+                }
+                other => panic!("channel presentation, got {other:?}"),
+            }
+        };
+
+        assert_eq!(hint(2), Some(json!(super::ATTACHMENT_HINT)));
+        assert_eq!(hint(0), None);
     }
 
     #[test]
