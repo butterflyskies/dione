@@ -15,7 +15,9 @@
 //! - a successful release or rephrase kills the handle (no replay);
 //! - a *failed* send (outbound gate, Discord error) leaves the handle live
 //!   until its deadline, because consuming it would strand the message with
-//!   nothing sent and nothing retrievable;
+//!   nothing sent and nothing retrievable. The exception is a long message
+//!   that stopped part-way on an error that may still have posted the failed
+//!   part: that handle dies, so the part is not sent twice;
 //! - two concurrent actions on the same handle serialize on the reservation:
 //!   the second sees the entry in-flight and loses with a dead handle, so only
 //!   one send ever reaches the wire.
@@ -359,6 +361,18 @@ pub enum RejectedHandle {
         /// Time remaining before the handle expires.
         expires_in: Duration,
     },
+    /// Part of the message posted, and the part that failed may have posted
+    /// too. The handle is dead, so nothing sends that part a second time.
+    #[error("send failed: {error} (handle {handle} can't be used again)")]
+    Unconfirmed {
+        /// The dead handle.
+        handle: HoldHandle,
+        /// The delivery error.
+        #[source]
+        error: DeliveryCause,
+        /// The parts this attempt is known to have posted.
+        sent: PostedMessages,
+    },
 }
 
 /// The consent gate: hold queue plus the audit journal's single-writer handle.
@@ -463,6 +477,18 @@ impl ConsentGate {
                     latency_ms,
                 })
             }
+            Err(HeldFailure::Deliver(DeliverError::Partial(failure)))
+                if failure.cause.may_have_posted() =>
+            {
+                self.queue.lock().await.settle(handle);
+                let latency_ms = entry.latency(now).as_millis() as u64;
+                self.journal_release(handle, &entry, latency_ms);
+                Err(RejectedHandle::Unconfirmed {
+                    handle: handle.clone(),
+                    error: failure.cause,
+                    sent: failure.sent,
+                })
+            }
             Err(failure) => {
                 let progress = failure.progress();
                 let mut queue = self.queue.lock().await;
@@ -562,6 +588,18 @@ impl ConsentGate {
                     self.journal_rephrase(handle, &entry, replacement.send, latency_ms);
                     Ok(Rephrased::Sent {
                         delivered: delivered.after(&entry.sent_ids),
+                    })
+                }
+                Err(HeldFailure::Deliver(DeliverError::Partial(failure)))
+                    if failure.cause.may_have_posted() =>
+                {
+                    self.queue.lock().await.settle(handle);
+                    let latency_ms = entry.latency(now).as_millis() as u64;
+                    self.journal_rephrase(handle, &entry, replacement.send, latency_ms);
+                    Err(RejectedHandle::Unconfirmed {
+                        handle: handle.clone(),
+                        error: failure.cause,
+                        sent: failure.sent,
                     })
                 }
                 Err(failure) => {

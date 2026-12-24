@@ -38,6 +38,12 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
             }
             value
         }
+        RejectedHandle::Unconfirmed { ref sent, .. } => {
+            let mut value = json!({ "error": error.to_string() });
+            add_partial_receipt(&mut value, sent);
+            mark_delivery_ambiguous(&mut value);
+            value
+        }
         RejectedHandle::Unknown(_) | RejectedHandle::Expired { .. } => {
             json!({ "error": error.to_string() })
         }

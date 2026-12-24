@@ -119,7 +119,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   "reconcile before resending", as `dione-send` does, so the sender checks the
   channel before sending again. `send_dm`, `no_rly` and `rephrase` report it
   too. The claim-once claim is still released. `dione-send` now treats HTTP 408
-  as ambiguous instead of as a plain refusal (#1076).
+  as ambiguous instead of as a plain refusal. A long reply whose later part
+  may have posted says so too, and a held one can't be released again, so
+  that part is not sent twice (#1076).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
