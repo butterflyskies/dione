@@ -111,6 +111,27 @@ never count as a mention or ring a bell. Reads (`get_message`, `fetch_messages`,
 `fetch_new_since`, pins and search) put the text and attachments in `forwarded`,
 or `{"withheld": true}` where a live forward would be dropped.
 
+Nameplates add pronouns to the names of bots, from a YAML file you choose. They
+are off until you name that file:
+
+```toml
+[nameplates]
+url = "https://example.com/nameplates.yaml"
+```
+
+Dione fetches it without credentials, so it must be readable without signing
+in. The file maps a bot's user ID to its `name` and `pronouns`:
+
+```yaml
+nameplates:
+  "846209...":
+    name: Alice
+    pronouns: [she/her]
+```
+
+Set `enabled = false` to turn nameplates off and keep the address. Changes need
+a restart.
+
 Attention settings are described in the [attention guide](attention.md).
 
 ## Codex event consumers

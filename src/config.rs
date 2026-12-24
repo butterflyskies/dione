@@ -427,7 +427,7 @@ pub struct Config {
     pub archive: ArchiveConfig,
     /// Pronoun enforcement via PronounDB.
     pub pronouns: PronounConfig,
-    /// Construct nameplate enrichment from construct-nameplates repo.
+    /// Construct nameplate enrichment, off until a source is set.
     pub nameplates: NameplateConfig,
     /// Ingress ledger phantom canary configuration.
     pub phantom_canary: PhantomCanaryConfig,
@@ -584,10 +584,11 @@ impl Default for PronounConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct NameplateConfig {
-    /// Enables nameplate lookups for bot users.
+    /// Turns lookups for bot users off while keeping `url`.
     pub enabled: bool,
-    /// URL to fetch nameplates.yaml from. Defaults to the project's nameplates repository.
-    pub url: String,
+    /// URL to fetch nameplates.yaml from, without credentials. There is no
+    /// default, so nameplates are off until this is set (#374).
+    pub url: Option<String>,
     /// Bot user IDs excluded from nameplate enrichment.
     #[serde(deserialize_with = "deserialize_id_vec")]
     pub exclude_for: Vec<u64>,
@@ -601,11 +602,21 @@ impl Default for NameplateConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            url: crate::nameplates::DEFAULT_NAMEPLATES_URL.to_string(),
+            url: None,
             exclude_for: Vec::new(),
             deadline_ms: 500,
             cache_ttl_seconds: 3600,
         }
+    }
+}
+
+impl NameplateConfig {
+    /// The URL to fetch from, or `None` when nameplates are off.
+    pub(crate) fn source(&self) -> Option<&str> {
+        self.url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| self.enabled && !url.is_empty())
     }
 }
 
@@ -5124,6 +5135,17 @@ enabled = true
     fn test_loaded_config_is_allowed_false_for_unknown_user() {
         let cfg = make_loaded();
         assert!(!cfg.is_allowed(9999), "unknown user must not be allowed");
+    }
+
+    /// #374: nothing is fetched until the operator names a source.
+    #[test_case::test_case("", None; "no section")]
+    #[test_case::test_case("[nameplates]\nenabled = true", None; "enabled without a source")]
+    #[test_case::test_case("[nameplates]\nurl = \" \"", None; "blank source")]
+    #[test_case::test_case("[nameplates]\nurl = \"https://example.com/n.yaml\"", Some("https://example.com/n.yaml"); "source")]
+    #[test_case::test_case("[nameplates]\nenabled = false\nurl = \"https://example.com/n.yaml\"", None; "turned off")]
+    fn nameplates_are_off_until_a_source_is_set(text: &str, source: Option<&str>) {
+        let config: Config = toml::from_str(text).unwrap();
+        assert_eq!(config.nameplates.source(), source);
     }
 
     // #369: ignore_from is parsed into ignored_ids and is_ignored answers O(1).
