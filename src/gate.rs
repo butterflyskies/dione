@@ -5,7 +5,10 @@ use crate::{
 };
 use camino::Utf8Path;
 use regex::RegexSet;
-use std::fs;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 // ── Decision type ─────────────────────────────────────────────────────────────
 
@@ -279,47 +282,87 @@ impl OutboundGate {
     }
 
     /// Returns `true` if `path` may be sent as a file attachment.
-    ///
-    /// Files inside `state_dir` are rejected except those under `state_dir/inbox/`.
-    /// Uses `fs::canonicalize` to resolve symlinks.
     pub fn check_file_send(path: &Utf8Path, state_dir: &Utf8Path) -> bool {
-        // Canonicalize both paths to resolve symlinks.
-        let canon_path = match fs::canonicalize(path.as_std_path()) {
-            Ok(p) => p,
+        Self::resolve_file_send(path, state_dir).is_some()
+    }
+
+    /// The real path of a file that may be sent as an attachment, with every
+    /// link followed, or `None` when it may not be sent. Open this path rather
+    /// than `path`, so that what is sent is what was checked.
+    ///
+    /// Refused are the system's own folders (see [`SYSTEM_FOLDERS`]), the config
+    /// file in use with its copies, and everything in `state_dir` except
+    /// `state_dir/inbox/`.
+    pub(crate) fn resolve_file_send(path: &Utf8Path, state_dir: &Utf8Path) -> Option<PathBuf> {
+        Self::resolve_file_send_with(path, state_dir, &crate::config::config_path(state_dir))
+    }
+
+    fn resolve_file_send_with(
+        path: &Utf8Path,
+        state_dir: &Utf8Path,
+        config_path: &Utf8Path,
+    ) -> Option<PathBuf> {
+        let resolved = match fs::canonicalize(path.as_std_path()) {
+            Ok(resolved) => resolved,
             Err(e) => {
                 tracing::warn!(path = %path, error = %e, "file send rejected: cannot canonicalize");
-                return false;
+                return None;
             }
         };
-
-        let canon_state_dir = match fs::canonicalize(state_dir.as_std_path()) {
-            Ok(p) => p,
-            Err(_) => {
-                // State dir may not exist yet — if it can't be canonicalized,
-                // treat its prefix check as non-applicable and allow.
-                return true;
-            }
-        };
-
-        // Allow inbox/ subdirectory.
-        let inbox = canon_state_dir.join("inbox");
-        if canon_path.starts_with(&inbox) {
-            return true;
+        if SYSTEM_FOLDERS
+            .iter()
+            .any(|folder| resolved.starts_with(folder))
+        {
+            tracing::warn!(path = %path, "file send rejected: path is in a system folder");
+            return None;
+        }
+        if is_config_file(&resolved, config_path) {
+            tracing::warn!(path = %path, "file send rejected: path is Dione's config file");
+            return None;
         }
 
-        // Reject anything else inside the state directory.
-        if canon_path.starts_with(&canon_state_dir) {
+        // A state dir that can't be resolved, such as one that doesn't exist
+        // yet, holds nothing to protect.
+        if let Ok(state_dir) = fs::canonicalize(state_dir.as_std_path())
+            && resolved.starts_with(&state_dir)
+            && !resolved.starts_with(state_dir.join("inbox"))
+        {
             tracing::warn!(
                 path = %path,
-                state_dir = %state_dir,
+                state_dir = %state_dir.display(),
                 "file send rejected: path is inside state dir"
             );
-            return false;
+            return None;
         }
-
-        // Path is outside the state directory — allowed.
-        true
+        Some(resolved)
     }
+}
+
+/// Folders where the system shows processes and devices as files. Nothing in
+/// them is a file to share, and some of it is secret (#1155).
+const SYSTEM_FOLDERS: [&str; 3] = ["/proc", "/sys", "/dev"];
+
+/// Whether `resolved` is the config file, or one of the copies Dione keeps
+/// beside it under its name and a further ending. All of them can hold secrets.
+fn is_config_file(resolved: &Path, config_path: &Utf8Path) -> bool {
+    if fs::canonicalize(config_path.as_std_path()).is_ok_and(|config| config == resolved) {
+        return true;
+    }
+    let Some(name) = config_path.file_name() else {
+        return false;
+    };
+    let folder = match config_path.parent() {
+        Some(folder) if !folder.as_str().is_empty() => folder,
+        _ => Utf8Path::new("."),
+    };
+    let beside = resolved
+        .file_name()
+        .and_then(|file| file.to_str())
+        .and_then(|file| file.strip_prefix(name))
+        .is_some_and(|ending| ending.is_empty() || ending.starts_with('.'));
+    beside
+        && fs::canonicalize(folder.as_std_path())
+            .is_ok_and(|folder| resolved.parent() == Some(folder.as_path()))
 }
 
 /// Detects whether a message constitutes a mention of the bot.
@@ -1042,6 +1085,53 @@ mod tests {
             !OutboundGate::check_file_send(file_path, state_dir),
             "symlink whose canonical path is inside state_dir must be rejected"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_file_send_system_folders_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(dir.path()).unwrap();
+        let inbox = state_dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let link = inbox.join("notes.txt");
+        std::os::unix::fs::symlink("/proc/self/environ", &link).unwrap();
+        let by_id = camino::Utf8PathBuf::from(format!("/proc/{}/environ", std::process::id()));
+
+        for path in [
+            Utf8Path::new("/proc/self/environ"),
+            &by_id,
+            &link,
+            Utf8Path::new("/dev/null"),
+        ] {
+            assert!(!OutboundGate::check_file_send(path, state_dir), "{path}");
+            // A state dir that doesn't exist changes nothing.
+            let missing = state_dir.join("missing");
+            assert!(!OutboundGate::check_file_send(path, &missing), "{path}");
+        }
+    }
+
+    // `--config` can put the file, and so its copies, outside the state dir.
+    #[test]
+    fn test_file_send_config_outside_state_dir_rejected() {
+        let state = tempfile::TempDir::new().unwrap();
+        let state_dir = Utf8Path::from_path(state.path()).unwrap();
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        let folder = Utf8Path::from_path(elsewhere.path()).unwrap();
+        let config = folder.join("seat.toml");
+        for name in ["seat.toml", "seat.toml.lkg", "seat.tomlx", "report.md"] {
+            std::fs::write(folder.join(name), b"text").unwrap();
+        }
+        let resolve = |name: &str| {
+            OutboundGate::resolve_file_send_with(&folder.join(name), state_dir, &config)
+        };
+
+        assert_eq!(resolve("seat.toml"), None);
+        assert_eq!(resolve("seat.toml.lkg"), None);
+        for name in ["seat.tomlx", "report.md"] {
+            let real = std::fs::canonicalize(folder.join(name)).unwrap();
+            assert_eq!(resolve(name), Some(real));
+        }
     }
 
     // ── Thread-aware outbound gate tests ────────────────────────────────────

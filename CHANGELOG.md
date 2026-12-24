@@ -118,6 +118,7 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#1147). Deny still works. Until you upgrade, don't click Allow on a request
   that Discord marks as edited: answer in the session's terminal.
 - A permission request always shows its whole text, in code blocks (#1147).
+- `send_file` refuses files that hold Dione's own secrets (#1155).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

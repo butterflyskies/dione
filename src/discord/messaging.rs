@@ -1645,14 +1645,18 @@ pub async fn send_file_with_hook_overrides(
     check_outbound(ctx, channel_id).await?;
 
     let utf8_path = camino::Utf8Path::new(file_path);
-    if !OutboundGate::check_file_send(utf8_path, &ctx.state_dir) {
+    let Some(resolved) = OutboundGate::resolve_file_send(utf8_path, &ctx.state_dir) else {
         return Err(MessagingErrorKind::FileNotPermitted.into());
-    }
+    };
 
-    let attachment = match CreateAttachment::path(path).await {
+    let mut attachment = match CreateAttachment::path(&resolved).await {
         Ok(a) => a,
         Err(e) => return Err(MessagingErrorKind::ReadFile(e.into()).into()),
     };
+    // A link's file goes out under the name that was asked for.
+    if let Some(name) = path.file_name() {
+        attachment.filename = name.to_string_lossy().into_owned();
+    }
 
     send_attachment_with_hook_overrides(
         ctx,
@@ -4646,6 +4650,44 @@ mod tests {
             assert_eq!(payload.get("content").and_then(Value::as_str), caption);
             server.abort();
         }
+    }
+
+    /// A link in the inbox passes for a harmless file until it is followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_file_follows_a_link_before_it_decides() {
+        let (http, requests, server) = fake_discord_http().await;
+        let (ctx, dir, _file) = send_file_fixture(http, b"attachment body");
+        let link = |name: &str, target: &str| {
+            let path = dir.path().join("inbox").join(name);
+            std::os::unix::fs::symlink(target, &path).expect("symlink");
+            path.to_str().expect("UTF-8 link path").to_owned()
+        };
+
+        let environment = link("notes.txt", "/proc/self/environ");
+        if cfg!(target_os = "linux") {
+            for path in ["/proc/self/environ", &environment] {
+                let error = send_file(&ctx, ChannelId::new(42), path, None)
+                    .await
+                    .expect_err("the file is refused");
+                assert_eq!(error.to_string(), "file_path is not permitted for upload");
+            }
+            assert!(message_posts(&requests).is_empty());
+        }
+
+        let harmless = link("renamed.txt", "attachment.txt");
+        send_file(&ctx, ChannelId::new(42), &harmless, None)
+            .await
+            .expect("a link to a permitted file is sent");
+        let posts = message_posts(&requests);
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].contains("attachment body"), "{}", posts[0]);
+        assert!(
+            posts[0].contains("filename=\"renamed.txt\""),
+            "{}",
+            posts[0]
+        );
+        server.abort();
     }
 
     #[tokio::test]
