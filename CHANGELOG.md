@@ -138,7 +138,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   you've configured (or a thread in one), from someone its `allow_from` admits,
   or in a DM from someone in `access.allow_from`. Another bot's reaction needs
   that bot in `access.allow_from`. If `[rate_limit]` is on, reactions count
-  towards it with the user's messages. In a `require_mention` channel a
+  towards it with the user's messages, so someone who reacts a lot can have
+  their next messages dropped. In a `require_mention` channel a
   reaction on the bot's own message counts as a mention, so those still arrive.
   To get back reactions you now miss, add the channel under `[[channels]]`, or
   the person's Discord user ID to that channel's `allow_from`. For DMs, use

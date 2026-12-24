@@ -74,7 +74,8 @@ apply, and another bot must be in `access.allow_from`. Such a reaction counts
 as a mention, so it passes `require_mention`. A reaction always comes from the
 Discord account itself, so PluralKit selectors never match it. A DM reaction
 from an unknown sender is dropped, never queued. Reactions spend the same rate
-limit as the user's messages.
+limit as the user's messages, so many reactions can get the next messages
+dropped.
 
 Channel identity filter: if any of a channel's `allow_from`,
 `allow_pk_systems` or `allow_pk_members` lists is non-empty, only matching
