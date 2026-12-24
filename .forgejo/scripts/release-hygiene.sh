@@ -195,5 +195,8 @@ if git cat-file -e "${AFTER}:Cargo.lock" 2>/dev/null; then
     echo "::error::Version bumped to ${new_version} but Cargo.lock does not give the root package that version."
     exit 1
   fi
+elif git cat-file -e "${VERSION_BASE}:Cargo.lock" 2>/dev/null; then
+  echo "::error::Version bumped to ${new_version} but Cargo.lock is gone; a release can't remove Cargo.lock."
+  exit 1
 fi
 echo "Version ${old_version} -> ${new_version} with a matching changelog entry. ✅"

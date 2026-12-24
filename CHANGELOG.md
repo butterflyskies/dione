@@ -13,7 +13,7 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 - Release metadata is also checked by the base branch's own scripts, which a
   pull request can't change (#623). The check refuses a release whose
-  `Cargo.lock` gives the root package another version, and a version with
+  `Cargo.lock` gives the root package another version or is removed, and a version with
   characters SemVer doesn't allow. Branch protection has to require the new
   status for it to hold a merge back.
 - Prepare protected `develop` for work PRs with CI and six-lens review
