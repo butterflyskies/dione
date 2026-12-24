@@ -1129,6 +1129,26 @@ fn github_native_build_rejects_targeted_or_moved_build_steps() {
     assert!(!github_native_build_contract(&commented_msrv));
 }
 
+/// #623: a pull request can't change what checks its release metadata.
+#[test]
+fn release_metadata_is_checked_by_the_base_branch() {
+    let workflow = include_str!("../.forgejo/workflows/release-metadata.yml");
+    assert!(workflow.contains("on:\n  pull_request_target:\n"));
+    assert!(!workflow.contains("\n  pull_request:\n"));
+    assert!(workflow.contains("ref: ${{ forgejo.event.pull_request.base.ref }}"));
+    assert_eq!(workflow.matches("uses: ").count(), 1);
+    assert_eq!(workflow.matches("run: ").count(), 1);
+    assert!(workflow.contains("run: sh .forgejo/scripts/release-metadata.sh"));
+
+    let script = include_str!("../.forgejo/scripts/release-metadata.sh");
+    for command in ["git checkout", "git switch", "git reset", "git worktree"] {
+        assert!(
+            !script.contains(command),
+            "the head must stay data: {command}"
+        );
+    }
+}
+
 #[test]
 fn forgejo_workflows_reject_ignored_permissions_fields() {
     for entry in fs::read_dir(".forgejo/workflows").expect("Forgejo workflows must be readable") {

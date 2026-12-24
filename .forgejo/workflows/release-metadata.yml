@@ -1,0 +1,36 @@
+name: Release Metadata
+
+# The release check again, out of the pull request's reach. Forgejo loads this
+# file from the base branch, and the run checks out that branch: a pull request
+# can't change what checks it. Its head is read as git data only.
+#
+# The same check in linux.yml and release-hygiene.yml runs the head's own copy.
+# This one protects a branch only once branch protection requires its status.
+on:
+  pull_request_target:
+    branches: [main, develop]
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: release-metadata-${{ forgejo.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  metadata:
+    name: Release metadata, checked by the base branch
+    runs-on: docker
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ forgejo.event.pull_request.base.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the head as data
+        env:
+          FETCH_TOKEN: ${{ forgejo.token }}
+          PR_NUMBER: ${{ forgejo.event.pull_request.number }}
+          PR_BASE: ${{ forgejo.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ forgejo.event.pull_request.base.ref }}
+          PR_HEAD: ${{ forgejo.event.pull_request.head.sha }}
+        run: sh .forgejo/scripts/release-metadata.sh

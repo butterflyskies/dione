@@ -11,6 +11,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- Release metadata is also checked by the base branch's own scripts, which a
+  pull request can't change (#623). The check refuses a release whose
+  `Cargo.lock` gives the root package another version, and a version with
+  characters SemVer doesn't allow. Branch protection has to require the new
+  status for it to hold a merge back.
 - Prepare protected `develop` for work PRs with CI and six-lens review
   (#849). A release PR carries reviewed changes into `main`, where the
   tag job remains. See CODING_STANDARDS.md for rollout and merge rules.
