@@ -208,16 +208,37 @@ fn take_back(file: &mut std::fs::File, end: u64, line: &[u8]) -> io::Result<()> 
 }
 
 /// Reads the log while no Dione is writing to it: a line whose save fails is
-/// taken back before the writer lets go of its lock. Where files can't be locked,
-/// it reads without: a start shouldn't fail over this.
+/// taken back before the writer lets go of its lock.
 fn read_settled(path: &Utf8Path) -> io::Result<Vec<u8>> {
     let mut file = std::fs::File::open(path)?;
-    if let Err(error) = file.lock_shared() {
+    if let Some(error) = take_lock(|| file.lock_shared())? {
         tracing::warn!(%path, %error, "reading the guild mute receipt log without a lock");
     }
     let mut log = Vec::new();
     file.read_to_end(&mut log)?;
     Ok(log)
+}
+
+/// Takes a lock, or returns why files can't be locked here. Reading without one
+/// is safe then: a writer that can't lock the log writes nothing to it. Any other
+/// failure is an error, because a writer may hold the lock.
+fn take_lock(mut lock: impl FnMut() -> io::Result<()>) -> io::Result<Option<io::Error>> {
+    // Having no locks free can pass. A network share without locks says the same.
+    let mut waits = 4;
+    loop {
+        let Err(error) = lock() else {
+            return Ok(None);
+        };
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::ENOLCK) if waits > 0 => {
+                waits -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(Some(error)),
+            _ => return Err(error),
+        }
+    }
 }
 
 /// Replay every receipt line in the log to rebuild the projection.
@@ -1297,6 +1318,27 @@ mod tests {
         let started = starting.unwrap().await.unwrap();
         assert!(started.is_guild_muted(1));
         assert!(!started.is_guild_muted(2));
+    }
+
+    #[test]
+    fn a_start_goes_without_the_lock_only_where_files_cannot_be_locked() {
+        let run = |errors: &[i32]| {
+            let mut errors = errors.iter();
+            take_lock(|| {
+                errors
+                    .next()
+                    .map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(*code)))
+            })
+            .map(|without| without.and_then(|error| error.raw_os_error()))
+            .map_err(|error| error.raw_os_error())
+        };
+        assert_eq!(run(&[]), Ok(None));
+        assert_eq!(run(&[libc::EINTR; 20]), Ok(None));
+        assert_eq!(run(&[libc::ENOLCK]), Ok(None), "it passed");
+        assert_eq!(run(&[libc::ENOLCK; 5]), Ok(Some(libc::ENOLCK)));
+        assert_eq!(run(&[libc::EOPNOTSUPP]), Ok(Some(libc::EOPNOTSUPP)));
+        assert_eq!(run(&[libc::ENOSYS]), Ok(Some(libc::ENOSYS)));
+        assert_eq!(run(&[libc::EIO]), Err(Some(libc::EIO)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

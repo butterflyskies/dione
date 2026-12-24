@@ -639,7 +639,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   posted, and the reason is `contradictionary_bounce`.
 - A guild mute or unmute that failed because the disk refused it no longer takes
   effect at the next start (#1136). Its line is removed from the log again. If
-  that fails too, the error says that the change may still take effect.
+  that fails too, the error says that the change may still take effect. While
+  another Dione writes to that log, a start waits. Where files can't be locked,
+  it reads the log without waiting and logs a warning. If locking fails for
+  another reason, Dione doesn't start and says why.
 - A held message whose send was cut off while Dione was stopping now gets its
   row in the journal (#1136).
 - When too many messages are held, Dione first drops one whose send was cut off
