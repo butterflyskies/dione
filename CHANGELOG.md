@@ -144,6 +144,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   opened the channel to everyone. An explicit `[]` still means everyone.
   `add_channel`, `update_channel` and `remove_channel` also accept a numeric
   channel `id`, which they used to report as `missing id` (#1011).
+- A `text_chunk_limit` smaller than one character no longer panics on
+  non-ASCII text. The character is sent whole as its own chunk, on Discord
+  and Slack. The check that a message with sentex locators fits in one
+  Discord message now splits the text the way the send does, so it no longer
+  passes a message that the send would split or refuse (#1013).
 
 ## [0.92.2]
 
