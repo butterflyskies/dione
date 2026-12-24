@@ -9,7 +9,9 @@ use crate::{
     config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig},
     contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
-    discord::{chunk, chunk_preserving_fences_with_context, events::NotificationEvent},
+    discord::{
+        chunk_preserving_fences, chunk_preserving_fences_with_context, events::NotificationEvent,
+    },
     evidence::{
         SentexHandles, SentexRole, append_markers, has_terminal_sentex_syntax, locator_metadata,
         parse_sentex_locators,
@@ -1109,7 +1111,9 @@ fn validate_evidence_chunking(config: &LoadedConfig, content: &str) -> Result<()
         return Ok(());
     }
     let (limit, mode) = effective_chunking(&config.delivery);
-    if chunk(content, limit, mode).len() > 1 {
+    let fits_one_message =
+        chunk_preserving_fences(content, limit, mode).is_ok_and(|chunks| chunks.len() == 1);
+    if !fits_one_message {
         return Err(MessagingErrorKind::SentexRequiresSingleMessage.into());
     }
     Ok(())
@@ -2001,6 +2005,28 @@ mod tests {
         });
         raw.phantom_canary.alert_channel_id = "99".into();
         LoadedConfig::from_raw(raw)
+    }
+
+    #[test]
+    fn sentex_fit_check_splits_like_the_send() {
+        // 67 bytes. The 24 backticks open a fence, so the send has to close
+        // and reopen it and needs 71.
+        let content = format!(
+            "`{}\n{}\n` [🔍=v3:claim:DA]",
+            "a".repeat(20),
+            "`".repeat(24)
+        );
+        let check = |limit| {
+            let mut raw = Config::default();
+            raw.delivery.evidence_markers_enabled = true;
+            raw.delivery.text_chunk_limit = limit;
+            validate_evidence_chunking(&LoadedConfig::from_raw(raw), &content)
+        };
+        assert!(matches!(
+            check(67).map_err(|error| error.kind),
+            Err(MessagingErrorKind::SentexRequiresSingleMessage)
+        ));
+        assert!(check(71).is_ok());
     }
 
     #[test]

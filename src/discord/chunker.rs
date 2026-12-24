@@ -7,7 +7,7 @@ use thiserror::Error;
 
 /// Splits `text` into chunks of at most `limit` bytes, respecting UTF-8
 /// character boundaries and (in `Paragraph` mode) preferring paragraph or
-/// line boundaries.
+/// line boundaries. A character wider than `limit` becomes its own chunk.
 ///
 /// If `text.len() <= limit`, returns `vec![text]` without allocation.
 pub fn chunk(text: &str, limit: usize, mode: ChunkMode) -> Vec<&str> {
@@ -25,7 +25,8 @@ pub fn chunk(text: &str, limit: usize, mode: ChunkMode) -> Vec<&str> {
             chunks.push(remaining);
             break;
         }
-        let split_at = split_piece(remaining, limit, mode).unwrap_or(1);
+        let split_at =
+            split_piece(remaining, limit, mode).unwrap_or_else(|| remaining.ceil_char_boundary(1));
         let (next, rest) = remaining.split_at(split_at);
         chunks.push(next);
         remaining = rest.trim_start_matches(['\n', '\r']);
@@ -319,6 +320,14 @@ mod tests {
                 .iter()
                 .all(|chunk| std::str::from_utf8(chunk.as_bytes()).is_ok())
         );
+    }
+
+    #[test]
+    fn a_character_wider_than_the_limit_is_its_own_chunk() {
+        for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+            assert_eq!(chunk("aé😀b", 1, mode), vec!["a", "é", "😀", "b"]);
+            assert_eq!(chunk("aé😀b", 3, mode), vec!["aé", "😀", "b"]);
+        }
     }
 
     #[test]
