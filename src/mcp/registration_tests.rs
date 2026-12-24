@@ -24,6 +24,16 @@ use futures_util::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::AsyncWriteExt;
 
+/// Holds the lock on the process-wide config, which these tests change.
+fn scenario<F: std::future::Future<Output = ()>>(run: impl FnOnce() -> F) {
+    let _configuration = crate::config::config_cache_guard();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run());
+}
+
 struct FakeTool;
 impl McpTool for FakeTool {
     fn call<'a>(&'a self, arguments: &'a Value) -> BoxFuture<'a, Result<Value, ToolCallError>> {
@@ -1105,66 +1115,68 @@ async fn plugin_tools(
         .tools
 }
 
-#[tokio::test]
-async fn a_plugin_tool_that_never_returns_leaves_the_next_reply_working() {
-    let (writer, reader) = tokio::io::duplex(64 * 1024);
-    let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
-    let (http, _requests, discord) = fake_discord_http().await;
-    let (_dir, server) = server_with_http(harness, http).await;
-    std::fs::write(
-        server.state_dir().join("config.toml"),
-        "[[channels]]\nid = \"42\"\nrequire_mention = false\n[delivery]\nevidence_markers_enabled = false\n",
-    )
-    .unwrap();
-    assert!(
-        crate::config::reload_config(server.state_dir())
-            .await
-            .1
-            .is_none()
-    );
-    let (_release, spin) = looping();
-    let tools = plugin_tools("stuck", LoopingTool(spin), Duration::from_millis(500)).await;
-    let server = server.with_module_tools(tools).unwrap();
-    let mut input = String::new();
-    for (id, name, arguments) in [
-        (1, "stuck", json!({})),
-        (2, "reply", json!({"channel_id": "42", "content": "hello"})),
-    ] {
-        let mut call = request(name, arguments);
-        call["id"] = json!(id);
-        input.push_str(&format!("{call}\n"));
-    }
-    let (_events, receiver) = mpsc::channel(1);
+#[test]
+fn a_plugin_tool_that_never_returns_leaves_the_next_reply_working() {
+    scenario(|| async {
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
+        let (http, _requests, discord) = fake_discord_http().await;
+        let (_dir, server) = server_with_http(harness, http).await;
+        std::fs::write(
+            server.state_dir().join("config.toml"),
+            "[[channels]]\nid = \"42\"\nrequire_mention = false\n[delivery]\nevidence_markers_enabled = false\n",
+        )
+        .unwrap();
+        assert!(
+            crate::config::reload_config(server.state_dir())
+                .await
+                .1
+                .is_none()
+        );
+        let (_release, spin) = looping();
+        let tools = plugin_tools("stuck", LoopingTool(spin), Duration::from_millis(500)).await;
+        let server = server.with_module_tools(tools).unwrap();
+        let mut input = String::new();
+        for (id, name, arguments) in [
+            (1, "stuck", json!({})),
+            (2, "reply", json!({"channel_id": "42", "content": "hello"})),
+        ] {
+            let mut call = request(name, arguments);
+            call["id"] = json!(id);
+            input.push_str(&format!("{call}\n"));
+        }
+        let (_events, receiver) = mpsc::channel(1);
 
-    let end = tokio::time::timeout(
-        Duration::from_secs(10),
-        run_with_input(
-            Arc::new(server),
-            receiver,
-            CancellationToken::new(),
-            StdioExitPolicy::ShutdownProcess,
-            input.as_bytes(),
-        ),
-    )
-    .await
-    .expect("the stuck call does not hold the loop");
-    assert_eq!(end, StdioEnd::ClientClosed);
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_with_input(
+                Arc::new(server),
+                receiver,
+                CancellationToken::new(),
+                StdioExitPolicy::ShutdownProcess,
+                input.as_bytes(),
+            ),
+        )
+        .await
+        .expect("the stuck call does not hold the loop");
+        assert_eq!(end, StdioEnd::ClientClosed);
 
-    let mut lines = BufReader::new(reader).lines();
-    let mut responses = Vec::new();
-    for _ in 0..2 {
-        let line = lines.next_line().await.unwrap().unwrap();
-        responses.push(serde_json::from_str::<Value>(&line).unwrap());
-    }
-    let message = responses[0]["error"]["message"].as_str().unwrap();
-    assert!(message.contains("outcome unknown"), "{message}");
-    assert_eq!(
-        result_value(&responses[1])["message_ids"],
-        json!([9001]),
-        "{}",
-        responses[1]
-    );
-    discord.abort();
+        let mut lines = BufReader::new(reader).lines();
+        let mut responses = Vec::new();
+        for _ in 0..2 {
+            let line = lines.next_line().await.unwrap().unwrap();
+            responses.push(serde_json::from_str::<Value>(&line).unwrap());
+        }
+        let message = responses[0]["error"]["message"].as_str().unwrap();
+        assert!(message.contains("outcome unknown"), "{message}");
+        assert_eq!(
+            result_value(&responses[1])["message_ids"],
+            json!([9001]),
+            "{}",
+            responses[1]
+        );
+        discord.abort();
+    });
 }
 
 #[tokio::test]
