@@ -1110,6 +1110,8 @@ async fn run_resident_delivery_worker_with_lease(
                         return Ok(());
                     };
                     let invalidated = invalidation?;
+                    // The event is gone, so no acknowledgement will clear this.
+                    session.unanswered.remove(&event.event_id);
                     if uncertain {
                         tracing::warn!(
                             event_id = %event.event_id,
@@ -1123,6 +1125,7 @@ async fn run_resident_delivery_worker_with_lease(
                             record_id = %attention.record_id,
                             removed = invalidated.removed,
                             invalidated_leases = invalidated.invalidated_leases,
+                            still_unanswered = session.unanswered.len(),
                             reason,
                             "rejected stale attention-managed Codex event before dispatch"
                         );
@@ -1951,6 +1954,137 @@ mod tests {
                 .unwrap(),
             "later dispatch must follow invalidation of the rejected first event"
         );
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    /// Allows the first send and refuses the retry.
+    struct RefusesTheRetry(AtomicUsize);
+
+    impl AttentionDeliveryGuard for RefusesTheRetry {
+        fn check(
+            &self,
+            _descriptor: &crate::attention::delivery::AttentionDescriptor<'_>,
+        ) -> Result<(), AttentionGuardFailure> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err(AttentionGuardFailure::Invalidated),
+            }
+        }
+
+        fn receipt<'a>(
+            self: Arc<Self>,
+            _record: &'a crate::attention::types::RecordId,
+            _outcome: AttentionDeliveryReceipt,
+        ) -> BoxFuture<'a, Result<(), crate::attention::delivery::AttentionReceiptError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct LogWriter(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalidated_event_is_no_longer_unanswered() {
+        let logs = Arc::new(StdMutex::new(Vec::new()));
+        let writer_logs = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || LogWriter(writer_logs.clone()))
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let dir = TempDir::new().unwrap();
+        let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let result = match request["method"].as_str().unwrap() {
+                        "thread/read" => json!({ "thread": { "status": { "type": "idle" } } }),
+                        "thread/turns/list" => json!({ "data": [] }),
+                        // Taken, but the answer never arrives.
+                        "turn/start" => break,
+                        _ => json!({}),
+                    };
+                    websocket
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let thread = CodexThreadId::parse("thread-lost-then-refused").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread.clone()))
+            .await
+            .unwrap();
+        let mut config = test_delivery_config(socket_path, Duration::from_secs(1));
+        config.attention_guard = Some(Arc::new(RefusesTheRetry(AtomicUsize::new(0))));
+        let cancel = CancellationToken::new();
+        let (_binding_tx, binding_rx) = thread_channel(Some(thread));
+        let worker = tokio::spawn(run_delivery_worker(
+            queue.clone(),
+            config,
+            binding_rx,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        queue
+            .enqueue(managed_notification("201", "record-lost"))
+            .await
+            .unwrap();
+
+        let line = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+                if let Some(line) = text.lines().find(|line| line.contains("rejected stale")) {
+                    break line.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the retry is refused");
+        assert!(line.contains("still_unanswered=0"), "{line}");
+
         cancel.cancel();
         worker.await.unwrap().unwrap();
         server.abort();
