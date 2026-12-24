@@ -1236,16 +1236,13 @@ async fn stop_during_a_call(
     stop_with_waiting(delay, stop_after, &[2]).await
 }
 
-/// [`stop_during_a_call`] with an `extension` request for each id in `waiting`
-/// behind the slow one.
-async fn stop_with_waiting(
+/// A server with a `slow` tool and a quick one called `extension`.
+async fn slow_server(
     delay: Duration,
-    stop_after: Option<Duration>,
-    waiting: &[u64],
-) -> (StdioEnd, Vec<Value>) {
-    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    writer: tokio::io::DuplexStream,
+) -> (tempfile::TempDir, DioneServer) {
     let harness = HarnessConnection::claude_with_output(ProtocolOutput::new(writer));
-    let (_dir, server) = server(harness).await;
+    let (dir, server) = server(harness).await;
     let slow = RegisteredTool::new(
         ToolDefinition::new(
             const { ToolName::fixed("slow") },
@@ -1257,6 +1254,14 @@ async fn stop_with_waiting(
     let server = server
         .with_module_tools(vec![fake("extension", false), slow])
         .unwrap();
+    (dir, server)
+}
+
+/// A client that has sent `slow` and an `extension` request for each id in
+/// `waiting`, and the stdin they arrive on.
+async fn client_with_waiting(
+    waiting: &[u64],
+) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
     let (mut client, stdin) = tokio::io::duplex(64 * 1024);
     let behind = waiting.iter().map(|id| (*id, "extension"));
     for (id, name) in std::iter::once((1, "slow")).chain(behind) {
@@ -1267,6 +1272,19 @@ async fn stop_with_waiting(
             .await
             .unwrap();
     }
+    (client, stdin)
+}
+
+/// [`stop_during_a_call`] with an `extension` request for each id in `waiting`
+/// behind the slow one.
+async fn stop_with_waiting(
+    delay: Duration,
+    stop_after: Option<Duration>,
+    waiting: &[u64],
+) -> (StdioEnd, Vec<Value>) {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let (_dir, server) = slow_server(delay, writer).await;
+    let (client, stdin) = client_with_waiting(waiting).await;
     let cancel = CancellationToken::new();
     let client = match stop_after {
         Some(after) => {
@@ -1367,6 +1385,35 @@ async fn a_hung_call_with_a_full_read_ahead_still_sees_stdin_close(waiting: u64,
         .find(|response| response["id"] == json!(1))
         .unwrap();
     assert!(message(cut_off).contains("unknown"), "{cut_off}");
+}
+
+/// The refusal of the 65th waiting request finds the output broken. Stdin stays
+/// open and the call never returns, so nothing else ends the loop.
+#[tokio::test(start_paused = true)]
+async fn an_output_that_breaks_during_a_hung_call_stops_the_process() {
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    drop(reader);
+    let (_dir, server) = slow_server(Duration::from_secs(3600), writer).await;
+    let waiting: Vec<u64> = (2..67).collect();
+    let (client, stdin) = client_with_waiting(&waiting).await;
+    let (_events, receiver) = mpsc::channel(1);
+    let cancel = CancellationToken::new();
+    let end = tokio::time::timeout(
+        // 5 seconds until the refusal, 5 more for the call, and some room.
+        Duration::from_secs(15),
+        run_with_input(
+            Arc::new(server),
+            receiver,
+            cancel.clone(),
+            StdioExitPolicy::ShutdownProcess,
+            BufReader::new(stdin),
+        ),
+    )
+    .await
+    .expect("a broken output must end a hung call");
+    assert_eq!(end, StdioEnd::Stopped);
+    assert!(cancel.is_cancelled());
+    drop(client);
 }
 
 #[tokio::test(start_paused = true)]

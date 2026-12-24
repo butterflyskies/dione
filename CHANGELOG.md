@@ -271,11 +271,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   that the MCP client closed stdin (#46). Once that call has run for 5 seconds,
   a further request is answered as not run, and requests still waiting when
   Dione stops are answered the same way. Notifications, permission requests
-  included, have room for 64 more; past that Dione ends the connection.
-  Stopping has two clocks: with a full queue, Dione reads past it once the
-  running call has taken 5 seconds, and calls then get 5 seconds from the moment
-  it sees that stdin closed. Calls that each finish sooner are served first, so
-  the close is seen later. With a request to stop, those 5 seconds start at once.
+  included, have room for 64 more; past that Dione ends the connection. Stopping
+  has two clocks: with a full queue, Dione reads past it once the running call
+  has taken 5 seconds, and calls then get 5 seconds from the moment it sees that
+  stdin closed. Calls that each finish sooner are served first, so the close is
+  seen later. With a request to stop, or when the output breaks, those 5 seconds
+  start at once.
 - Dione keeps taking in Slack, Teams and Periapsis messages when the list that
   recognises repeats is full (#1160). It now forgets the oldest entry for a
   message your session already took; before, it refused new messages. A message

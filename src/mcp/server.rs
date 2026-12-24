@@ -678,7 +678,20 @@ async fn run_with_input(
                                     .pointer("/params/name")
                                     .and_then(Value::as_str)
                                     .map(str::to_owned);
-                                let call = handle_request(&server, req);
+                                let call = async {
+                                    let mut call = std::pin::pin!(handle_request(&server, req));
+                                    tokio::select! {
+                                        biased;
+                                        resp = &mut call => resp,
+                                        // Nobody can read the answer any more.
+                                        // `run` gives the call the usual grace.
+                                        () = stdout.failed() => {
+                                            tracing::error!("MCP output failed during a request; shutting down");
+                                            cancel.cancel();
+                                            call.await
+                                        }
+                                    }
+                                };
                                 let refuse = |line| answer_unrun(&stdout, line, REFUSED_BUSY);
                                 let resp = match input.run(call, refuse).await {
                                     Some(resp) => resp,
