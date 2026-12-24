@@ -241,11 +241,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   again at the next blocked call. Set `repeat_window_seconds` under
   `[phantom_canary]` for a longer or shorter time, or to 0 for every alert.
   Rust callers of the library: `PhantomCanaryConfig` has a new field.
-- A click on Allow is refused if the permission request was edited after Dione
-  posted it. A session could rewrite a waiting request with `edit_message`, its
-  own or that of another session with the same bot token, and an admin would
-  allow a command they couldn't see. Putting the text back doesn't help. Deny
-  still works, and so do the other admins' unedited copies.
 - An answered permission request keeps its DM, with the tool, description and
   input preview, and gains a line saying who answered (#8). It was replaced and
   then deleted. The other admins' copies are still deleted. A request close to
@@ -369,8 +364,7 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#164). It used to be dropped, and the session waited in its terminal. The
   message says it shows only part of the request, and a file with everything
   Dione received is attached. If Claude Code had already cut the request, the
-  message says that too. The description is now in a code block, so formatting
-  marks in it, such as `||`, can't hide part of the command.
+  message says that too.
 - A long message is refused, before anything is posted, when splitting it would
   end a part in a hand-written evidence marker. A reader could have taken that
   marker for one Dione attached. The error names the part (#685).
@@ -438,6 +432,15 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   or it is told to stop (#46). Calls already received get 5 seconds; one that is
   still running then is answered as of unknown outcome, since it may have partly
   taken effect. Before, the process stayed up and kept taking events.
+- A click on Allow is refused if the permission request was edited after Dione
+  posted it (#1147). A session could rewrite a waiting request with
+  `edit_message`, its own or that of another session with the same bot, and an
+  admin would allow a command they never saw. Putting the text back doesn't
+  help. Deny still works. Until you upgrade, don't click Allow on a request that
+  Discord marks as edited: answer in the session's terminal.
+- A permission request shows its whole text (#1147). The description was read as
+  formatting, and a command could close its own code block, so a part could be
+  hidden behind a spoiler. Both are now in code blocks they can't close.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
