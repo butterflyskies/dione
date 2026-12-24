@@ -2,8 +2,8 @@
 
 use super::{
     introspection::IntrospectionCtx,
-    visibility::{CanView, ViewVerdict, compute_can_view},
-    visibility_read::{PreparedVisibility, VisibilityError, prepare_visibility},
+    visibility::{CanView, PreparedVisibility, ViewVerdict, compute_can_view},
+    visibility_read::{VisibilityError, prepare_visibility},
 };
 use crate::timestamp::Timestamp;
 use serenity::model::{
@@ -20,28 +20,18 @@ const MEMBER_PAGE_SIZE: u8 = 100;
 const MAX_MEMBER_PAGES: usize = 11;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A member's permission verdict, or missing role data that prevents a verdict.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum AudiencePermission {
-    Determined(ViewVerdict),
-    MissingRoles,
-}
-
 /// Minimal member metadata and effective visibility in the observed context.
 #[derive(Debug)]
 pub(crate) struct AudienceMember {
     pub(crate) user: UserId,
     pub(crate) username: String,
     pub(crate) nick: Option<String>,
-    pub(crate) permission: AudiencePermission,
+    pub(crate) verdict: ViewVerdict,
 }
 
 impl AudienceMember {
     pub(crate) fn is_unknown(&self) -> bool {
-        match self.permission {
-            AudiencePermission::Determined(verdict) => verdict.can_view() == CanView::Unknown,
-            AudiencePermission::MissingRoles => true,
-        }
+        self.verdict.can_view() == CanView::Unknown
     }
 }
 
@@ -183,20 +173,20 @@ fn classify(prepared: &PreparedVisibility, member: Member) -> AudienceMember {
             .roles
             .iter()
             .any(|role| !prepared.roles.contains_key(role));
-    let permission = if member.user.id != prepared.owner && missing_roles {
-        AudiencePermission::MissingRoles
+    let verdict = if member.user.id != prepared.owner && missing_roles {
+        ViewVerdict::ROLE_PERMISSIONS_MISSING
     } else {
-        AudiencePermission::Determined(compute_can_view(
-            &prepared.context(),
+        compute_can_view(
+            prepared,
             member.user.id,
             Some(&member.roles),
             prepared.initial_access(),
-        ))
+        )
     };
     AudienceMember {
         user: member.user.id,
         username: member.user.name,
         nick: member.nick,
-        permission,
+        verdict,
     }
 }

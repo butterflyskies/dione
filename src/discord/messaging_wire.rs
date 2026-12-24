@@ -7,9 +7,9 @@ use crate::{
     },
     evidence::SentexRole,
     no_rly::{
-        consent::{BounceTicket, Delivered, RejectedHandle, Released, Rephrased},
-        delivery::{DeliveryProgress, PostedMessages},
+        consent::{BounceTicket, RejectedHandle, Released, Rephrased},
         queue::HoldHandle,
+        wire::{add_partial_receipt, delivered_json, rejected_handle_json},
     },
 };
 use serde_json::{Value, json};
@@ -44,41 +44,10 @@ pub(crate) fn bounce_json(ticket: &BounceTicket) -> Value {
     })
 }
 
-/// Map a handle rejection to the construct-facing error shape. A still-live
-/// handle (failed send) says so explicitly, so the construct knows a retry
-/// is possible.
-pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
-    match error {
-        RejectedHandle::SendFailed {
-            ref handle,
-            ref expires_in,
-            ref progress,
-            ..
-        } => {
-            let mut value = json!({
-                "error": error.to_string(),
-                "handle_still_live": handle,
-                "expires_in_secs": expires_in.as_secs(),
-            });
-            match progress {
-                DeliveryProgress::None => {}
-                DeliveryProgress::Partial(sent) => add_partial_receipt(&mut value, sent),
-                DeliveryProgress::Slack(posted) => {
-                    value["partially_delivered"] = json!(true);
-                    value["chunk_ts"] = json!(posted);
-                }
-            }
-            value
-        }
-        RejectedHandle::Unknown(_) | RejectedHandle::Expired { .. } => {
-            json!({ "error": error.to_string() })
-        }
-    }
-}
-
-fn add_partial_receipt(value: &mut Value, sent: &PostedMessages) {
-    value["partially_delivered"] = json!(true);
-    value["message_ids"] = json!(sent.iter().map(|id| id.get()).collect::<Vec<_>>());
+/// A pre-send hook's halt: its reason, and the construct feedback even when
+/// empty. Discord and Slack replies report a halt in this one shape.
+pub(crate) fn hook_halted_json(reason: &str, feedback: &[String]) -> Value {
+    json!({"error": reason, "pre_send_feedback": feedback})
 }
 
 fn receipt(delivery: DeliveryReceipt) -> Value {
@@ -104,9 +73,7 @@ pub(crate) fn error(error: MessagingError) -> Value {
     let mut value = match error.kind {
         MessagingErrorKind::Target(target) => target_error(target),
         MessagingErrorKind::Handle(handle) => rejected_handle_json(handle),
-        MessagingErrorKind::HookHalted { reason, feedback } => {
-            json!({"error": reason, "pre_send_feedback": feedback})
-        }
+        MessagingErrorKind::HookHalted { reason, feedback } => hook_halted_json(&reason, &feedback),
         cause @ (MessagingErrorKind::OutboundDenied(_)
         | MessagingErrorKind::Pipeline(_)
         | MessagingErrorKind::PipelineTask(_)
@@ -209,21 +176,6 @@ pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
             value
         }
         Err(cause) => error(cause),
-    }
-}
-
-/// A released or rephrased send: Discord message IDs, or the Slack reply
-/// fields `slack_reply` returns.
-fn delivered_json(delivered: &Delivered) -> Value {
-    match delivered {
-        Delivered::Discord(ids) => {
-            json!({"ok": true, "message_ids": ids.iter().map(|id| id.get()).collect::<Vec<_>>()})
-        }
-        Delivered::Slack(receipt) => {
-            let mut value = receipt.to_json();
-            value["ok"] = json!(true);
-            value
-        }
     }
 }
 
@@ -523,7 +475,7 @@ mod tests {
 
     #[test]
     fn target_operation_spellings_and_mismatch_fields_are_literal() {
-        use crate::{discord::messaging::TargetOperation, ingress_ledger::ChannelRef};
+        use crate::{discord::messaging::TargetOperation, rate_limiter::ChannelRef};
         for (operation, spelling) in [
             (TargetOperation::ReplyTo, "reply_to"),
             (TargetOperation::React, "react"),
@@ -535,8 +487,8 @@ mod tests {
         ] {
             let rendered = target_error(TargetError::ChannelMismatch {
                 message: MessageId::new(7),
-                admitted: ChannelRef::new(42),
-                claimed: ChannelRef::new(43),
+                admitted: ChannelRef::new("42"),
+                claimed: ChannelRef::new("43"),
                 operation,
             });
             assert_eq!(

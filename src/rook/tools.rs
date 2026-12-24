@@ -6,7 +6,10 @@ use super::{
         ContextService, PageLimit,
     },
     model::AuthenticatedRecipient,
-    observation::{ConversationKey, EventKey, MessageKey},
+};
+use crate::{
+    core::{ConversationRef, MessageRef, SourceEventIdentity},
+    mcp::tool_registry::{ToolDefinition, ToolName},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,14 +17,14 @@ use serde_json::{Value, json};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExactArguments {
-    event: EventKey,
-    target: MessageKey,
+    event: SourceEventIdentity,
+    target: MessageRef,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryArguments {
-    event: EventKey,
-    room: ConversationKey,
+    event: SourceEventIdentity,
+    room: ConversationRef,
     direction: ContextDirection,
     limit: PageLimit,
 }
@@ -46,14 +49,22 @@ impl ContextTools {
         let mut definitions = Vec::new();
         let defs = identity_definitions();
         if capabilities.exact {
-            definitions.push(json!({"name":"rook_get_message","description":"Read the current original by exact ID within an admitted event conversation. Returns authoritative common and native metadata, not the event preview.","inputSchema":{
-                "type":"object","additionalProperties":false,"required":["event","target"],"properties":{"event":{"$ref":"#/$defs/event"},"target":{"$ref":"#/$defs/message"}},"$defs":defs.clone()
-            }}));
+            definitions.push(json!(ToolDefinition::new(
+                const { ToolName::fixed("rook_get_message") },
+                "Read the current original by exact ID within an admitted event conversation. Returns authoritative common and native metadata, not the event preview.",
+                json!({
+                    "type":"object","additionalProperties":false,"required":["event","target"],"properties":{"event":{"$ref":"#/$defs/event"},"target":{"$ref":"#/$defs/message"}},"$defs":defs.clone()
+                }),
+            )));
         }
         if capabilities.history && capabilities.max_page_size > 0 {
-            definitions.push(json!({"name":"rook_get_context","description":"Read an oldest-first page in the admitted event conversation. Before/after anchors are exclusive; has_more_hint is not a completeness guarantee.","inputSchema":{
-                "type":"object","additionalProperties":false,"required":["event","room","direction","limit"],"properties":{"event":{"$ref":"#/$defs/event"},"room":{"$ref":"#/$defs/room"},"direction":{"$ref":"#/$defs/direction"},"limit":{"type":"integer","minimum":1,"maximum":capabilities.max_page_size.min(100)}},"$defs":defs
-            }}));
+            definitions.push(json!(ToolDefinition::new(
+                const { ToolName::fixed("rook_get_context") },
+                "Read an oldest-first page in the admitted event conversation. Before/after anchors are exclusive; has_more_hint is not a completeness guarantee.",
+                json!({
+                    "type":"object","additionalProperties":false,"required":["event","room","direction","limit"],"properties":{"event":{"$ref":"#/$defs/event"},"room":{"$ref":"#/$defs/room"},"direction":{"$ref":"#/$defs/direction"},"limit":{"type":"integer","minimum":1,"maximum":capabilities.max_page_size.min(100)}},"$defs":defs
+                }),
+            )));
         }
         definitions
     }
@@ -113,4 +124,34 @@ pub(super) fn identity_definitions() -> Value {
             {"type":"object","additionalProperties":false,"required":["kind","anchor"],"properties":{"kind":{"enum":["before","after"]},"anchor":{"$ref":"#/$defs/message"}}}
         ]}
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_event_argument_bytes_are_pinned() {
+        let event = concat!(
+            r#"{"message":{"conversation":{"source":{"provider":"discord","slot":"primary"},"#,
+            r#""local":{"kind":"numeric","value":10}},"local":{"kind":"numeric","value":30}},"#,
+            r#""occurrence":{"kind":"edited","revision":"2026-10-13T12:00:01.123456789Z"}}"#,
+        );
+        let target = concat!(
+            r#"{"conversation":{"source":{"provider":"discord","slot":"primary"},"#,
+            r#""local":{"kind":"numeric","value":10}},"local":{"kind":"opaque","value":"29"}}"#,
+        );
+        let golden = format!(r#"{{"event":{event},"target":{target}}}"#);
+        let args: ExactArguments = serde_json::from_str(&golden).unwrap();
+        assert_eq!(serde_json::to_string(&args.event).unwrap(), event);
+        assert_eq!(serde_json::to_string(&args.target).unwrap(), target);
+        let value: Value = serde_json::from_str(&golden).unwrap();
+        let mut created = value.clone();
+        created["event"]["occurrence"] = json!({"kind": "created"});
+        let args: ExactArguments = serde_json::from_value(created.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&args.event).unwrap(), created["event"]);
+        let mut extra = value;
+        extra["event"]["occurrence"]["surprise"] = true.into();
+        assert!(serde_json::from_value::<ExactArguments>(extra).is_err());
+    }
 }

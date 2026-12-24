@@ -160,6 +160,10 @@ pub enum CodexDeliveryErrorKind {
         method: &'static str,
         /// Original rendered rejection.
         message: String,
+        /// JSON-RPC error code, when the server sent one.
+        code: Option<i64>,
+        /// JSON-RPC error message, when the server sent one.
+        rpc_message: Option<String>,
     },
     /// The peer returned malformed JSON, retaining the decoding cause.
     #[error("Codex app-server rejected `{method}`: invalid JSON response: {source}")]
@@ -193,69 +197,18 @@ pub enum CodexDeliveryErrorKind {
     Queue(#[from] CodexQueueError),
 }
 
-#[derive(Debug, Error)]
-#[error("{kind}")]
-struct AppServerRequestError {
-    #[source]
-    kind: AppServerRequestErrorKind,
-}
-
-#[derive(Debug, Error)]
-enum AppServerRequestErrorKind {
-    #[error(transparent)]
-    Delivery(#[from] CodexDeliveryError),
-    #[error("Codex app-server rejected `{method}`: {rendered}")]
-    Rejected {
-        method: &'static str,
-        rendered: String,
-        code: Option<i64>,
-        rpc_message: Option<String>,
-    },
-}
-
-impl AppServerRequestError {
-    fn rejected(method: &'static str, error: &Value) -> Self {
-        Self {
-            kind: AppServerRequestErrorKind::Rejected {
-                method,
-                rendered: error.to_string(),
-                code: error.get("code").and_then(Value::as_i64),
-                rpc_message: error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            },
-        }
+/// A JSON-RPC error response: a definite rejection, never a lost request.
+fn rejected(method: &'static str, error: &Value) -> CodexDeliveryError {
+    CodexDeliveryErrorKind::Rejected {
+        method,
+        message: error.to_string(),
+        code: error.get("code").and_then(Value::as_i64),
+        rpc_message: error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
-}
-
-impl From<CodexDeliveryError> for AppServerRequestError {
-    fn from(error: CodexDeliveryError) -> Self {
-        Self {
-            kind: AppServerRequestErrorKind::Delivery(error),
-        }
-    }
-}
-
-impl From<CodexDeliveryErrorKind> for AppServerRequestError {
-    fn from(kind: CodexDeliveryErrorKind) -> Self {
-        Self::from(CodexDeliveryError::from(kind))
-    }
-}
-
-impl From<AppServerRequestError> for CodexDeliveryError {
-    fn from(error: AppServerRequestError) -> Self {
-        match error.kind {
-            AppServerRequestErrorKind::Delivery(error) => error,
-            AppServerRequestErrorKind::Rejected {
-                method, rendered, ..
-            } => CodexDeliveryErrorKind::Rejected {
-                method,
-                message: rendered,
-            }
-            .into(),
-        }
-    }
+    .into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,14 +385,12 @@ impl AppServerClient {
                 if let Some((guard, record)) = guard {
                     let outcome = match &dispatch {
                         Ok(_) => Some(AttentionDeliveryReceipt::Accepted),
-                        Err(AppServerRequestError {
-                            kind: AppServerRequestErrorKind::Delivery(_),
-                        }) => Some(AttentionDeliveryReceipt::Uncertain),
                         // A JSON-RPC error response is a definitive negative
                         // acknowledgement, not an ambiguous transport loss.
-                        Err(AppServerRequestError {
-                            kind: AppServerRequestErrorKind::Rejected { .. },
+                        Err(CodexDeliveryError {
+                            kind: CodexDeliveryErrorKind::Rejected { .. },
                         }) => None,
+                        Err(_) => Some(AttentionDeliveryReceipt::Uncertain),
                     };
                     if let Some(outcome) = outcome {
                         *pending_receipt = Some(PendingAttentionReceipt {
@@ -472,7 +423,7 @@ impl AppServerClient {
                 });
                 if let Err(error) = self.request("turn/steer", params.clone()).await {
                     let Some(current_turn_id) = stale_turn_mismatch(&error, &turn_id) else {
-                        return Err(error.into());
+                        return Err(error);
                     };
                     params["expectedTurnId"] = Value::String(current_turn_id);
                     self.request("turn/steer", params).await?;
@@ -492,7 +443,7 @@ impl AppServerClient {
         &mut self,
         method: &'static str,
         params: Value,
-    ) -> Result<Value, AppServerRequestError> {
+    ) -> Result<Value, CodexDeliveryError> {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         self.send(
@@ -504,26 +455,21 @@ impl AppServerClient {
         tokio::time::timeout(self.config.request_timeout, async {
             loop {
                 let Some(message) = self.stream.next().await else {
-                    return Err(AppServerRequestError::from(
-                        CodexDeliveryErrorKind::Disconnected { method },
-                    ));
+                    return Err(CodexDeliveryError::from(CodexDeliveryErrorKind::Disconnected { method }));
                 };
-                match message.map_err(|source| {
-                    AppServerRequestError::from(CodexDeliveryErrorKind::Protocol {
-                        method,
-                        source: Box::new(source),
-                    })
+                match message.map_err(|source| CodexDeliveryErrorKind::Protocol {
+                    method,
+                    source: Box::new(source),
                 })? {
                     Message::Text(text) => {
-                        let message: Value = serde_json::from_str(&text).map_err(|source| {
-                            AppServerRequestError::from(CodexDeliveryErrorKind::Decode { method, source })
-                        })?;
+                        let message: Value = serde_json::from_str(&text)
+                            .map_err(|source| CodexDeliveryErrorKind::Decode { method, source })?;
                         if message.get("id").and_then(Value::as_u64) != Some(request_id) {
                             continue;
                         }
                         if let Some(error) = message.get("error") {
-                            let rejection = AppServerRequestError::rejected(method, error);
-                            if let AppServerRequestErrorKind::Rejected {
+                            let rejection = rejected(method, error);
+                            if let CodexDeliveryErrorKind::Rejected {
                                 method: "turn/steer",
                                 code: Some(-32600),
                                 rpc_message,
@@ -550,23 +496,19 @@ impl AppServerClient {
                         .stream
                         .send(Message::Pong(payload))
                         .await
-                        .map_err(|source| {
-                            AppServerRequestError::from(CodexDeliveryErrorKind::Protocol {
-                                method,
-                                source: Box::new(source),
-                            })
+                        .map_err(|source| CodexDeliveryErrorKind::Protocol {
+                            method,
+                            source: Box::new(source),
                         })?,
                     Message::Close(_) => {
-                        return Err(AppServerRequestError::from(
-                            CodexDeliveryErrorKind::Disconnected { method },
-                        ));
+                        return Err(CodexDeliveryError::from(CodexDeliveryErrorKind::Disconnected { method }));
                     }
                     Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
                 }
             }
         })
         .await
-        .map_err(|_| AppServerRequestError::from(CodexDeliveryErrorKind::Timeout { method }))?
+        .map_err(|_| CodexDeliveryErrorKind::Timeout { method })?
     }
 
     async fn send(
@@ -635,8 +577,8 @@ fn active_turn_id(turns: &Value) -> Result<String, CodexDeliveryError> {
         .ok_or_else(|| CodexDeliveryErrorKind::ActiveTurnUnknown.into())
 }
 
-fn stale_turn_mismatch(error: &AppServerRequestError, expected_turn_id: &str) -> Option<String> {
-    let AppServerRequestErrorKind::Rejected {
+fn stale_turn_mismatch(error: &CodexDeliveryError, expected_turn_id: &str) -> Option<String> {
+    let CodexDeliveryErrorKind::Rejected {
         method: "turn/steer",
         code,
         rpc_message,
@@ -685,29 +627,18 @@ async fn run_delivery_worker_with_lease(
     cancel: CancellationToken,
     event_lease: Duration,
 ) -> Result<(), CodexDeliveryError> {
-    let mut registration_delay = INITIAL_RETRY_DELAY;
+    let mut registration = Backoff::default();
     let consumer_id = loop {
         match queue.register_live_consumer().await {
             Ok(consumer_id) => break consumer_id,
-            Err(
-                error @ CodexQueueError {
-                    kind:
-                        CodexQueueErrorKind::Durable(QueueError {
-                            kind:
-                                QueueErrorKind::DurabilityUncertain(_) | QueueErrorKind::PriorSync(_),
-                            ..
-                        }),
-                },
-            ) => {
+            Err(error) if storage_uncertain(&error) => {
                 tracing::warn!(%error, "Codex live consumer registration awaits inbox directory sync");
-                match wait_to_retry_or_rebind(&cancel, &mut thread_binding, registration_delay)
+                match wait_to_retry_or_rebind(&cancel, &mut thread_binding, registration.current())
                     .await
                 {
                     RetryWait::Stopped => return Ok(()),
-                    RetryWait::BindingChanged => registration_delay = INITIAL_RETRY_DELAY,
-                    RetryWait::Elapsed => {
-                        registration_delay = (registration_delay * 2).min(MAX_RETRY_DELAY);
-                    }
+                    RetryWait::BindingChanged => registration.reset(),
+                    RetryWait::Elapsed => registration.next(),
                 }
             }
             Err(error) => return Err(error.into()),
@@ -724,6 +655,43 @@ async fn run_delivery_worker_with_lease(
     .await
 }
 
+/// A retry delay that doubles after each failure, from 1 s up to 30 s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Backoff(Duration);
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self(INITIAL_RETRY_DELAY)
+    }
+}
+
+impl Backoff {
+    fn current(self) -> Duration {
+        self.0
+    }
+    fn next(&mut self) {
+        self.0 = (self.0 * 2).min(MAX_RETRY_DELAY);
+    }
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What the worker keeps for one thread binding. Every observed rebind
+/// replaces it with a fresh one.
+#[derive(Default)]
+struct BindingSession {
+    /// The disposable app-server connection.
+    client: Option<AppServerClient>,
+    /// A first-mode preamble was delivered on this binding. It survives
+    /// reconnects, so it lives outside the client.
+    preamble_sent: bool,
+    /// Delay before the next delivery attempt after a failure.
+    retry: Backoff,
+    /// Delay before a deferred attention-managed event is offered again.
+    attention_retry: Backoff,
+}
+
 async fn run_resident_delivery_worker_with_lease(
     queue: CodexEventQueue,
     resident: CodexResidentHandle,
@@ -732,21 +700,13 @@ async fn run_resident_delivery_worker_with_lease(
     cancel: CancellationToken,
     event_lease: Duration,
 ) -> Result<(), CodexDeliveryError> {
-    let mut client = None;
-    let mut retry_delay = INITIAL_RETRY_DELAY;
-    let mut attention_retry_delay = INITIAL_RETRY_DELAY;
-    // Track first-mode preamble state outside the disposable WebSocket
-    // client so it survives reconnects within the same thread binding.
-    // Reset when the thread binding changes.
-    let mut preamble_sent = false;
+    let mut session = BindingSession::default();
 
     loop {
         let binding = {
             let binding = thread_binding.borrow_and_update();
             if binding.has_changed() {
-                client = None;
-                preamble_sent = false;
-                attention_retry_delay = INITIAL_RETRY_DELAY;
+                session = BindingSession::default();
             }
             binding.clone()
         };
@@ -770,37 +730,21 @@ async fn run_resident_delivery_worker_with_lease(
                 if changed.is_err() {
                     return Ok(());
                 }
-                client = None;
-                preamble_sent = false;
-                attention_retry_delay = INITIAL_RETRY_DELAY;
+                session = BindingSession::default();
                 continue;
             },
             event = resident.next_event(&thread_id, EVENT_WAIT, event_lease) => event,
         };
         let event = match event {
             Ok(event) => event,
-            Err(
-                error @ CodexQueueError {
-                    kind:
-                        CodexQueueErrorKind::Durable(QueueError {
-                            kind:
-                                QueueErrorKind::DurabilityUncertain(_) | QueueErrorKind::PriorSync(_),
-                            ..
-                        }),
-                },
-            ) => {
+            Err(error) if storage_uncertain(&error) => {
                 tracing::error!(error = %error, "Codex inbox durability is unconfirmed; retrying before delivery");
-                match wait_to_retry_or_rebind(&cancel, &mut thread_binding, retry_delay).await {
+                match wait_to_retry_or_rebind(&cancel, &mut thread_binding, session.retry.current())
+                    .await
+                {
                     RetryWait::Stopped => return Ok(()),
-                    RetryWait::BindingChanged => {
-                        client = None;
-                        preamble_sent = false;
-                        retry_delay = INITIAL_RETRY_DELAY;
-                        attention_retry_delay = INITIAL_RETRY_DELAY;
-                    }
-                    RetryWait::Elapsed => {
-                        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-                    }
+                    RetryWait::BindingChanged => session = BindingSession::default(),
+                    RetryWait::Elapsed => session.retry.next(),
                 }
                 continue;
             }
@@ -815,15 +759,7 @@ async fn run_resident_delivery_worker_with_lease(
                     .await
                 {
                     Ok(event) => event,
-                    Err(CodexQueueError {
-                        kind:
-                            CodexQueueErrorKind::Durable(QueueError {
-                                kind:
-                                    QueueErrorKind::DurabilityUncertain(_)
-                                    | QueueErrorKind::PriorSync(_),
-                                ..
-                            }),
-                    }) => break,
+                    Err(error) if storage_uncertain(&error) => break,
                     Err(error) => return Err(error.into()),
                 };
                 let Some(replacement) = replacement else {
@@ -839,7 +775,7 @@ async fn run_resident_delivery_worker_with_lease(
                 event = replacement;
             }
 
-            if client.is_none() {
+            if session.client.is_none() {
                 let connection = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(()),
@@ -847,32 +783,30 @@ async fn run_resident_delivery_worker_with_lease(
                         if changed.is_err() {
                             return Ok(());
                         }
-                        preamble_sent = false;
-                        attention_retry_delay = INITIAL_RETRY_DELAY;
+                        session = BindingSession::default();
                         break;
                     },
                     connection = AppServerClient::connect(config.clone(), thread_id.clone()) => connection,
                 };
                 match connection {
                     Ok(connected) => {
-                        client = Some(connected);
+                        session.client = Some(connected);
                         // Recheck the lease after connection setup, which can
                         // consume several request timeouts during an outage.
                         continue;
                     }
                     Err(error) => {
                         tracing::warn!(event_id = %event.event_id, error = %error, "failed to connect Codex live delivery");
-                        match wait_to_retry_or_rebind(&cancel, &mut thread_binding, retry_delay)
-                            .await
+                        match wait_to_retry_or_rebind(
+                            &cancel,
+                            &mut thread_binding,
+                            session.retry.current(),
+                        )
+                        .await
                         {
-                            RetryWait::Elapsed => {
-                                retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-                            }
+                            RetryWait::Elapsed => session.retry.next(),
                             RetryWait::BindingChanged => {
-                                client = None;
-                                preamble_sent = false;
-                                retry_delay = INITIAL_RETRY_DELAY;
-                                attention_retry_delay = INITIAL_RETRY_DELAY;
+                                session = BindingSession::default();
                                 break;
                             }
                             RetryWait::Stopped => return Ok(()),
@@ -882,10 +816,10 @@ async fn run_resident_delivery_worker_with_lease(
                 }
             }
 
-            let Some(active_client) = client.as_mut() else {
+            let Some(active_client) = session.client.as_mut() else {
                 continue;
             };
-            let preamble = active_client.resolve_preamble(preamble_sent);
+            let preamble = active_client.resolve_preamble(session.preamble_sent);
             let mut receipt = None;
             let delivery = tokio::select! {
                 biased;
@@ -894,9 +828,7 @@ async fn run_resident_delivery_worker_with_lease(
                     if changed.is_err() {
                         return Ok(());
                     }
-                    client = None;
-                    preamble_sent = false;
-                    attention_retry_delay = INITIAL_RETRY_DELAY;
+                    session = BindingSession::default();
                     break;
                 },
                 delivery = active_client.deliver_transport(
@@ -913,12 +845,12 @@ async fn run_resident_delivery_worker_with_lease(
                     // A successful request is only an app-server acceptance,
                     // not proof that the recipient observed the notification.
                     if preamble.is_some() {
-                        preamble_sent = true;
+                        session.preamble_sent = true;
                     }
                     acknowledge_with_retry(&resident, &event, &cancel).await?;
-                    retry_delay = INITIAL_RETRY_DELAY;
+                    session.retry.reset();
                     if event.attention.is_some() {
-                        attention_retry_delay = INITIAL_RETRY_DELAY;
+                        session.attention_retry.reset();
                     }
                     break;
                 }
@@ -930,85 +862,43 @@ async fn run_resident_delivery_worker_with_lease(
                         ))
                         .into());
                     };
-                    let mut settlement_delay = INITIAL_RETRY_DELAY;
-                    let mut uncertain_deferral = false;
-                    let deferred = loop {
-                        match resident
-                            .defer_attention(&event.delivery_token, attention_retry_delay)
-                            .await
-                        {
-                            Ok(()) => break true,
-                            Err(CodexQueueError {
-                                kind:
-                                    CodexQueueErrorKind::Durable(QueueError {
-                                        kind: QueueErrorKind::UnknownDeliveryToken,
-                                        ..
-                                    }),
-                            }) => {
-                                if uncertain_deferral {
-                                    tracing::debug!(
-                                        event_id = %event.event_id,
-                                        "reconciled retained uncertain Codex attention deferral"
-                                    );
-                                    break true;
-                                }
-                                tracing::debug!(
-                                    event_id = %event.event_id,
-                                    "attention-managed Codex event was already settled while being deferred"
-                                );
-                                break false;
-                            }
-                            Err(
-                                error @ (CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::Io(_),
-                                            ..
-                                        }),
-                                }
-                                | CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind:
-                                                QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        }),
-                                }),
-                            ) => {
-                                uncertain_deferral |= matches!(
-                                    &error,
-                                    CodexQueueError {
-                                        kind: CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        })
-                                    }
-                                );
-                                tracing::warn!(event_id = %event.event_id, %error, "retrying attention deferral after inbox persistence failure");
-                                wait_to_retry(&cancel, settlement_delay).await;
-                                if cancel.is_cancelled() {
-                                    return Ok(());
-                                }
-                                settlement_delay = (settlement_delay * 2).min(MAX_RETRY_DELAY);
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
+                    let delay = session.attention_retry.current();
+                    let (resident, token) = (&resident, &event.delivery_token);
+                    let Some((deferral, uncertain)) =
+                        settle_with_retry("attention deferral", &event, &cancel, move || {
+                            resident.defer_attention(token, delay)
+                        })
+                        .await
+                    else {
+                        return Ok(());
                     };
-                    if !deferred {
-                        retry_delay = INITIAL_RETRY_DELAY;
-                        attention_retry_delay = INITIAL_RETRY_DELAY;
-                        break;
+                    match deferral {
+                        Ok(()) => {}
+                        Err(error) if unknown_token(&error) && uncertain => {
+                            tracing::debug!(
+                                event_id = %event.event_id,
+                                "reconciled retained uncertain Codex attention deferral"
+                            );
+                        }
+                        Err(error) if unknown_token(&error) => {
+                            tracing::debug!(
+                                event_id = %event.event_id,
+                                "attention-managed Codex event was already settled while being deferred"
+                            );
+                            session.retry.reset();
+                            session.attention_retry.reset();
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                     tracing::debug!(
                         event_id = %event.event_id,
                         scheduling = ?attention.delivery,
-                        retry_after_ms = attention_retry_delay.as_millis(),
+                        retry_after_ms = delay.as_millis(),
                         "deferred attention-managed Codex event while its thread is active"
                     );
-                    attention_retry_delay = (attention_retry_delay * 2).min(MAX_RETRY_DELAY);
-                    retry_delay = INITIAL_RETRY_DELAY;
+                    session.attention_retry.next();
+                    session.retry.reset();
                     break;
                 }
                 Ok(DeliveryOutcome::RejectedAttention { reason }) => {
@@ -1019,55 +909,17 @@ async fn run_resident_delivery_worker_with_lease(
                         ))
                         .into());
                     };
-                    let mut settlement_delay = INITIAL_RETRY_DELAY;
-                    let mut uncertain_invalidation = false;
-                    let invalidated = loop {
-                        match queue
-                            .invalidate_attention(super::AttentionInvalidation::Record(
-                                &attention.record_id,
-                            ))
-                            .await
-                        {
-                            Ok(invalidated) => break invalidated,
-                            Err(
-                                error @ (CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::Io(_),
-                                            ..
-                                        }),
-                                }
-                                | CodexQueueError {
-                                    kind:
-                                        CodexQueueErrorKind::Durable(QueueError {
-                                            kind:
-                                                QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        }),
-                                }),
-                            ) => {
-                                uncertain_invalidation |= matches!(
-                                    &error,
-                                    CodexQueueError {
-                                        kind: CodexQueueErrorKind::Durable(QueueError {
-                                            kind: QueueErrorKind::DurabilityUncertain(_)
-                                                | QueueErrorKind::PriorSync(_),
-                                            ..
-                                        })
-                                    }
-                                );
-                                tracing::warn!(event_id = %event.event_id, %error, "retrying attention invalidation after inbox persistence failure");
-                                wait_to_retry(&cancel, settlement_delay).await;
-                                if cancel.is_cancelled() {
-                                    return Ok(());
-                                }
-                                settlement_delay = (settlement_delay * 2).min(MAX_RETRY_DELAY);
-                            }
-                            Err(error) => return Err(error.into()),
-                        }
+                    let (queue, record) = (&queue, &attention.record_id);
+                    let Some((invalidation, uncertain)) =
+                        settle_with_retry("attention invalidation", &event, &cancel, move || {
+                            queue.invalidate_attention(super::AttentionInvalidation::Record(record))
+                        })
+                        .await
+                    else {
+                        return Ok(());
                     };
-                    if uncertain_invalidation {
+                    let invalidated = invalidation?;
+                    if uncertain {
                         tracing::warn!(
                             event_id = %event.event_id,
                             record_id = %attention.record_id,
@@ -1084,21 +936,23 @@ async fn run_resident_delivery_worker_with_lease(
                             "rejected stale attention-managed Codex event before dispatch"
                         );
                     }
-                    retry_delay = INITIAL_RETRY_DELAY;
-                    attention_retry_delay = INITIAL_RETRY_DELAY;
+                    session.retry.reset();
+                    session.attention_retry.reset();
                     break;
                 }
                 Err(error) => {
                     tracing::warn!(event_id = %event.event_id, error = %error, "failed to deliver live Codex event; retrying before later events");
-                    client = None;
-                    match wait_to_retry_or_rebind(&cancel, &mut thread_binding, retry_delay).await {
-                        RetryWait::Elapsed => {
-                            retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
-                        }
+                    session.client = None;
+                    match wait_to_retry_or_rebind(
+                        &cancel,
+                        &mut thread_binding,
+                        session.retry.current(),
+                    )
+                    .await
+                    {
+                        RetryWait::Elapsed => session.retry.next(),
                         RetryWait::BindingChanged => {
-                            preamble_sent = false;
-                            retry_delay = INITIAL_RETRY_DELAY;
-                            attention_retry_delay = INITIAL_RETRY_DELAY;
+                            session = BindingSession::default();
                             break;
                         }
                         RetryWait::Stopped => return Ok(()),
@@ -1114,56 +968,85 @@ async fn acknowledge_with_retry(
     event: &LeasedEvent,
     cancel: &CancellationToken,
 ) -> Result<(), CodexDeliveryError> {
-    let mut delay = INITIAL_RETRY_DELAY;
+    let token = &event.delivery_token;
+    let Some((acknowledgement, _)) =
+        settle_with_retry("acknowledgement", event, cancel, move || {
+            resident.acknowledge(token)
+        })
+        .await
+    else {
+        return Ok(());
+    };
+    match acknowledgement {
+        Ok(()) => Ok(()),
+        Err(error) if unknown_token(&error) => {
+            // The durable event may already have been acknowledged, or a
+            // newer lease may own it. In either case this token can never
+            // succeed. Return to the queue; a still-pending event will be
+            // redelivered with the same clientUserMessageId.
+            tracing::warn!(
+                event_id = %event.event_id,
+                "Codex live-delivery acknowledgement token is no longer current"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Runs one settlement of a leased event, retrying with its own backoff while
+/// the inbox write failed or its durability is unconfirmed. Returns the last
+/// result and whether any attempt was uncertain, or `None` when cancelled.
+async fn settle_with_retry<T, F>(
+    operation: &'static str,
+    event: &LeasedEvent,
+    cancel: &CancellationToken,
+    mut settle: impl FnMut() -> F,
+) -> Option<(Result<T, CodexQueueError>, bool)>
+where
+    F: Future<Output = Result<T, CodexQueueError>>,
+{
+    let mut backoff = Backoff::default();
+    let mut uncertain = false;
     loop {
-        match resident.acknowledge(&event.delivery_token).await {
-            Ok(()) => return Ok(()),
-            Err(CodexQueueError {
-                kind:
-                    CodexQueueErrorKind::Durable(QueueError {
-                        kind: QueueErrorKind::UnknownDeliveryToken,
-                        ..
-                    }),
-            }) => {
-                // The durable event may already have been acknowledged, or a
-                // newer lease may own it. In either case this token can never
-                // succeed. Return to the queue; a still-pending event will be
-                // redelivered with the same clientUserMessageId.
-                tracing::warn!(
-                    event_id = %event.event_id,
-                    "Codex live-delivery acknowledgement token is no longer current"
-                );
-                return Ok(());
-            }
-            Err(error)
-                if !matches!(
-                    error,
-                    CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::Io(_),
-                            ..
-                        })
-                    } | CodexQueueError {
-                        kind: CodexQueueErrorKind::Durable(QueueError {
-                            kind: QueueErrorKind::DurabilityUncertain(_)
-                                | QueueErrorKind::PriorSync(_),
-                            ..
-                        })
-                    }
-                ) =>
-            {
-                return Err(error.into());
-            }
-            Err(error) => {
-                tracing::error!(event_id = %event.event_id, error = %error, "failed to persist live Codex acknowledgement; retrying");
-                wait_to_retry(cancel, delay).await;
+        let result = settle().await;
+        match &result {
+            Err(error) if storage_io(error) || storage_uncertain(error) => {
+                uncertain |= storage_uncertain(error);
+                tracing::warn!(event_id = %event.event_id, operation, %error, "retrying Codex inbox settlement after persistence failure");
+                wait_to_retry(cancel, backoff.current()).await;
                 if cancel.is_cancelled() {
-                    return Ok(());
+                    return None;
                 }
-                delay = (delay * 2).min(MAX_RETRY_DELAY);
+                backoff.next();
             }
+            Ok(_) | Err(_) => return Some((result, uncertain)),
         }
     }
+}
+
+fn unknown_token(error: &CodexQueueError) -> bool {
+    matches!(
+        &error.kind,
+        CodexQueueErrorKind::Durable(QueueError {
+            kind: QueueErrorKind::UnknownDeliveryToken,
+            ..
+        })
+    )
+}
+
+fn storage_uncertain(error: &CodexQueueError) -> bool {
+    matches!(&error.kind, CodexQueueErrorKind::Durable(error) if error.kind.durability_uncertain())
+}
+
+fn storage_io(error: &CodexQueueError) -> bool {
+    matches!(
+        &error.kind,
+        CodexQueueErrorKind::Durable(QueueError {
+            kind: QueueErrorKind::Io(_),
+            ..
+        })
+    )
 }
 
 async fn wait_to_retry(cancel: &CancellationToken, delay: Duration) {
@@ -1358,10 +1241,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            receipt,
-            crate::codex::LiveAdmissionOutcome::Committed
-        ));
+        assert!(matches!(receipt, crate::delivery::Admission::Committed));
         let request = tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .expect("old inbox must not stall new live delivery")
@@ -1602,7 +1482,11 @@ mod tests {
         server.abort();
     }
 
-    #[tokio::test]
+    // The worker's settlement backoff doubles on each failed retry while the
+    // test is still observing the first deferral. On a real clock a slow
+    // observer lets it grow past the bound below. Paused, the clock moves only
+    // when every task is idle, so the observer always runs before the retry.
+    #[tokio::test(start_paused = true)]
     async fn uncertain_deferral_keeps_attention_backoff_after_token_reconciliation() {
         let dir = TempDir::new().unwrap();
         let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
@@ -2320,8 +2204,8 @@ mod tests {
         method: &'static str,
         code: i64,
         message: impl Into<String>,
-    ) -> AppServerRequestError {
-        AppServerRequestError::rejected(method, &json!({ "code": code, "message": message.into() }))
+    ) -> CodexDeliveryError {
+        rejected(method, &json!({ "code": code, "message": message.into() }))
     }
 
     #[test]
@@ -2404,9 +2288,11 @@ mod tests {
                 "expected active turn id `turn-stale` but found `turn-stale`",
             ),
             rejected_error("turn/steer", -32600, "unrelated rejection"),
-            AppServerRequestError::from(CodexDeliveryErrorKind::Rejected {
+            CodexDeliveryError::from(CodexDeliveryErrorKind::Rejected {
                 method: "turn/steer",
                 message: "not JSON".to_owned(),
+                code: None,
+                rpc_message: None,
             }),
         ];
         for error in near_misses {
@@ -3787,6 +3673,114 @@ mod tests {
             );
         }
         assert_eq!(starts, ["dione-0", "dione-0", "dione-1"]);
+
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rebind_during_a_failing_delivery_resets_the_retry_delay() {
+        let dir = TempDir::new().unwrap();
+        let state_path = Utf8PathBuf::from_path_buf(dir.path().join("state")).unwrap();
+        let socket_path = Utf8PathBuf::from_path_buf(dir.path().join("app-server.sock")).unwrap();
+        let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut starts = 0;
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut websocket = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                    let request: Value = serde_json::from_str(&text).unwrap();
+                    let Some(id) = request.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let response = match request["method"].as_str().unwrap() {
+                        "thread/read" => {
+                            json!({ "id": id, "result": { "thread": { "status": { "type": "idle" } } } })
+                        }
+                        "turn/start" => {
+                            starts += 1;
+                            started_tx.send(tokio::time::Instant::now()).unwrap();
+                            // The third attempt stays in flight while the test rebinds.
+                            if starts == 3 {
+                                continue;
+                            }
+                            json!({ "id": id, "error": { "message": "transient" } })
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    websocket
+                        .send(Message::Text(response.to_string()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let queue = CodexEventQueue::load(
+            &state_path,
+            crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
+                crate::core::ProviderId::new("discord").unwrap(),
+                crate::core::ModuleSlotId::new("primary").unwrap(),
+            )),
+        )
+        .unwrap();
+        let thread = CodexThreadId::parse("thread-rebind-retry").unwrap();
+        queue
+            .binding_controller()
+            .bind_live_thread(Some(thread.clone()))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let (binding_tx, binding_rx) = thread_channel(Some(thread.clone()));
+        let worker = tokio::spawn(run_delivery_worker_with_lease(
+            queue.clone(),
+            test_delivery_config(socket_path, Duration::from_secs(10)),
+            binding_rx,
+            cancel.clone(),
+            Duration::from_millis(500),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while queue.status().await.primary_consumer.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        queue
+            .enqueue(json!({ "params": { "meta": { "message_id": "first" } } }))
+            .await
+            .unwrap();
+        let mut next_start = async || {
+            tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        // Two rejections grow the retry delay to 4 s.
+        let first = next_start().await;
+        let second = next_start().await;
+        let third = next_start().await;
+        assert!(second - first >= Duration::from_secs(1));
+        assert!(third - second >= Duration::from_secs(2));
+        binding_tx
+            .send(Some(EndpointId::new(thread.as_str()).unwrap()))
+            .unwrap();
+        // The queue wakes a waiting lease on new work, not on lease expiry, so
+        // new work after the held lease expires hands the first event back.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        queue
+            .enqueue(json!({ "params": { "meta": { "message_id": "second" } } }))
+            .await
+            .unwrap();
+
+        // The rebind starts a new session, so the next rejection waits 1 s again.
+        let fourth = next_start().await;
+        let fifth = next_start().await;
+        assert!(fifth - fourth >= Duration::from_secs(1));
+        assert!(fifth - fourth < Duration::from_secs(3));
 
         cancel.cancel();
         worker.await.unwrap().unwrap();

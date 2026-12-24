@@ -29,21 +29,18 @@
 //! its TTL is dead even if the background sweep has not caught it yet.
 
 use crate::{
-    contradictionary::DiaryRecord,
+    contradictionary::{Contradictionary, DiaryRecord},
     discord::FenceContext,
     no_rly::{
         journal::{self, JournalHandle, Outcome},
-        judge::{OutboundJudge, RejectReason, Verdict},
+        judge::{RejectReason, Verdict},
         queue::{ClaimError, Held, HoldHandle, HoldQueue},
     },
     slack::{SlackReplyHandle, SlackTs, runtime::SlackReplyReceipt},
 };
 use camino::Utf8Path;
 use serenity::model::id::{ChannelId, MessageId};
-use std::{
-    sync::Mutex as StdMutex,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -66,50 +63,7 @@ pub struct ReplyRequest {
     /// partial chunked delivery. This is internal retry context, not wire data.
     pub(crate) pending_diary_records: Vec<DiaryRecord>,
     /// Fence state active before `content`, retained across a partial retry.
-    pub(crate) fence_context: ReplyFenceContext,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct ReplyFenceContext(StdMutex<Option<FenceContext>>);
-
-impl ReplyFenceContext {
-    fn get(&self) -> Option<FenceContext> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn set(&self, context: Option<FenceContext>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = context;
-    }
-}
-
-impl Clone for ReplyFenceContext {
-    fn clone(&self) -> Self {
-        Self(StdMutex::new(self.get()))
-    }
-}
-
-impl PartialEq for ReplyFenceContext {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other) || self.get() == other.get()
-    }
-}
-
-impl Eq for ReplyFenceContext {}
-
-impl ReplyRequest {
-    pub(crate) fn fence_context(&self) -> Option<FenceContext> {
-        self.fence_context.get()
-    }
-
-    pub(crate) fn set_fence_context(&self, context: Option<FenceContext>) {
-        self.fence_context.set(context);
-    }
+    pub(crate) fence_context: Option<FenceContext>,
 }
 
 /// A held Slack reply: the sealed handle that names its thread, and the text.
@@ -130,7 +84,7 @@ pub struct SlackReplyRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackResume {
     /// The chunks already in the thread, in order.
-    pub(crate) posted: Vec<SlackTs>,
+    pub(crate) posted: PostedMessages<SlackTs>,
     /// The rendered chunks still to post, in order.
     pub(crate) chunks: Vec<String>,
 }
@@ -154,7 +108,7 @@ pub enum HeldReply {
 }
 
 impl HeldReply {
-    fn content(&self) -> &str {
+    pub(crate) fn content(&self) -> &str {
         match self {
             Self::Discord(request) => &request.content,
             Self::Slack(request) => &request.content,
@@ -171,7 +125,7 @@ impl HeldReply {
                 suppress_ping: request.suppress_ping,
                 suppress_embeds: request.suppress_embeds,
                 pending_diary_records: diary,
-                fence_context: ReplyFenceContext::default(),
+                fence_context: None,
             }),
             Self::Slack(request) => Self::Slack(SlackReplyRequest {
                 handle: request.handle.clone(),
@@ -183,12 +137,18 @@ impl HeldReply {
     }
 
     /// What a partial send left to deliver. Discord keeps the fence state the
-    /// attempt recorded, so the retry renders the remainder the same way.
-    fn with_remainder(&self, remainder: String, diary: Vec<DiaryRecord>) -> Self {
+    /// failure reported, so the retry renders the remainder the same way.
+    fn with_remainder(
+        &self,
+        remainder: String,
+        diary: Vec<DiaryRecord>,
+        fence: Option<FenceContext>,
+    ) -> Self {
         match self {
             Self::Discord(request) => Self::Discord(ReplyRequest {
                 content: remainder,
                 pending_diary_records: diary,
+                fence_context: fence,
                 ..request.clone()
             }),
             Self::Slack(_) => self.with_content(remainder, diary),
@@ -262,7 +222,7 @@ enum HeldFailure {
     /// A Slack send posted some chunks. `remainder` posts only the rest.
     SlackPartial {
         cause: DeliveryCause,
-        posted: Vec<SlackTs>,
+        posted: PostedMessages<SlackTs>,
         remainder: Box<HeldReply>,
     },
 }
@@ -271,7 +231,7 @@ impl HeldFailure {
     fn progress(&self) -> DeliveryProgress {
         match self {
             Self::Deliver(failure) => failure.progress(),
-            Self::SlackPartial { posted, .. } => DeliveryProgress::Slack(posted.clone()),
+            Self::SlackPartial { posted, .. } => DeliveryProgress::Slack(Box::new(posted.clone())),
         }
     }
 }
@@ -512,9 +472,11 @@ impl ConsentGate {
                     .unwrap_or_else(|| entry.payload.content().to_owned());
                 let cause = match failure {
                     HeldFailure::Deliver(DeliverError::Partial(failure)) => {
-                        let remainder_req = entry
-                            .payload
-                            .with_remainder(failure.remainder, failure.diary);
+                        let remainder_req = entry.payload.with_remainder(
+                            failure.remainder,
+                            failure.diary,
+                            failure.fence.map(|fence| *fence),
+                        );
                         queue.record_partial(
                             handle,
                             remainder_req,
@@ -561,10 +523,10 @@ impl ConsentGate {
     /// the replacement as written ([`Replacement::written`]), so a release
     /// sends it verbatim; only a partial delivery, whose sent text is already
     /// in the room, keeps the remainder of the text that was sent.
-    pub async fn rephrase<'r, D: DeliverReply, J: OutboundJudge + ?Sized>(
+    pub async fn rephrase<'r, D: DeliverReply>(
         &self,
         deliver: &D,
-        judge: &J,
+        judge: Option<&Contradictionary>,
         handle: &HoldHandle,
         replacement: impl Into<Replacement<'r>>,
         ttl: Duration,
@@ -587,7 +549,9 @@ impl ConsentGate {
             .payload
             .with_content(replacement.send.to_string(), diary);
 
-        match judge.judge(replacement.send) {
+        // With no contradictionary configured, the replacement judges clear.
+        let verdict = judge.map_or(Verdict::Clear, |judge| judge.judge(replacement.send));
+        match verdict {
             Verdict::Clear => match deliver_held(deliver, &request).await {
                 Ok(delivered) => {
                     {
@@ -610,8 +574,11 @@ impl ConsentGate {
                     queue.set_withdrawn_original(handle, original);
                     let cause = match failure {
                         HeldFailure::Deliver(DeliverError::Partial(failure)) => {
-                            let remainder_req =
-                                request.with_remainder(failure.remainder, failure.diary);
+                            let remainder_req = request.with_remainder(
+                                failure.remainder,
+                                failure.diary,
+                                failure.fence.map(|fence| *fence),
+                            );
                             queue.record_partial(
                                 handle,
                                 remainder_req,
@@ -637,7 +604,7 @@ impl ConsentGate {
                             failure.cause
                         }
                     };
-                    queue.refresh_deadline(handle, now.checked_add(ttl).unwrap_or(now));
+                    queue.refresh_deadline(handle, now + ttl);
                     drop(queue);
                     Err(RejectedHandle::SendFailed {
                         handle: handle.clone(),
@@ -814,7 +781,7 @@ mod tests {
         discord::{chunk_preserving_fences, chunk_preserving_fences_with_context},
         no_rly::{
             journal::{BounceRecord, JournalRecord, StatsFilter},
-            judge::{AlwaysClear, ReasonEntry},
+            judge::ReasonEntry,
         },
     };
     use camino::Utf8PathBuf;
@@ -888,7 +855,7 @@ mod tests {
             channel_id: ChannelId::new(42),
             content: content.into(),
             pending_diary_records: Vec::new(),
-            fence_context: ReplyFenceContext::default(),
+            fence_context: None,
             reply_to_message_id: Some(MessageId::new(7)),
             suppress_ping: true,
             suppress_embeds: true,
@@ -1060,7 +1027,14 @@ mod tests {
             .await;
 
         match gate
-            .rephrase(&deliver, &judge(), &ticket.handle, "a solid plan", TTL, now)
+            .rephrase(
+                &deliver,
+                Some(&judge()),
+                &ticket.handle,
+                "a solid plan",
+                TTL,
+                now,
+            )
             .await
         {
             Err(RejectedHandle::SendFailed { handle, .. }) => assert_eq!(handle, ticket.handle),
@@ -1119,14 +1093,21 @@ mod tests {
             )
             .await;
 
-        gate.rephrase(&deliver, &judge(), &ticket.handle, "a solid plan", TTL, now)
-            .await
-            .expect_err("first delivery is scripted to fail");
+        gate.rephrase(
+            &deliver,
+            Some(&judge()),
+            &ticket.handle,
+            "a solid plan",
+            TTL,
+            now,
+        )
+        .await
+        .expect_err("first delivery is scripted to fail");
 
         let result = gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 "a revised plan",
                 TTL,
@@ -1160,7 +1141,7 @@ mod tests {
         let result = gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 "a solid plan",
                 TTL,
@@ -1208,7 +1189,7 @@ mod tests {
         let result = gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 "still a straightforward plan",
                 TTL,
@@ -1257,7 +1238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rephrase_with_always_clear_judge_sends() {
+    async fn rephrase_without_a_judge_sends() {
         let (_dir, gate) = gate();
         let deliver = MockDeliver::ok();
         let now = Instant::now();
@@ -1273,7 +1254,7 @@ mod tests {
         let result = gate
             .rephrase(
                 &deliver,
-                &AlwaysClear,
+                None,
                 &ticket.handle,
                 "still a straightforward plan",
                 TTL,
@@ -1463,12 +1444,11 @@ mod tests {
                 &request.content,
                 28,
                 ChunkMode::Paragraph,
-                request.fence_context(),
+                request.fence_context.clone(),
             )
             .expect("fenced chunks");
             if *calls == 1 {
                 let failed = &chunks[1];
-                request.set_fence_context(failed.incoming.clone());
                 Err(DeliverError::partial(
                     DeliveryCause::ChunkSend {
                         index: 1,
@@ -1477,6 +1457,7 @@ mod tests {
                     PostedMessages::new(MessageId::new(100), Vec::new()),
                     request.content[failed.source.start..].to_string(),
                     Vec::new(),
+                    failed.incoming.clone(),
                 ))
             } else {
                 *self.retry_rendered.lock().unwrap() =
@@ -1502,6 +1483,7 @@ mod tests {
                     self.diary_records
                         .clone()
                         .unwrap_or_else(|| request.pending_diary_records.clone()),
+                    None,
                 ))
             } else {
                 Ok(vec![MessageId::new(101)])
@@ -1532,7 +1514,14 @@ mod tests {
             diary_records: records.clone(),
         };
         match gate
-            .rephrase(&deliver, &judge(), &ticket.handle, replacement, TTL, now)
+            .rephrase(
+                &deliver,
+                Some(&judge()),
+                &ticket.handle,
+                replacement,
+                TTL,
+                now,
+            )
             .await
         {
             Err(RejectedHandle::SendFailed { .. }) => {}
@@ -1635,7 +1624,7 @@ mod tests {
 
         let requests = deliver.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests[1].fence_context().is_some());
+        assert!(requests[1].fence_context.is_some());
         let rendered = deliver.retry_rendered.lock().unwrap();
         assert!(
             rendered
@@ -1676,7 +1665,7 @@ mod tests {
         match gate
             .rephrase(
                 &deliver,
-                &judge(),
+                Some(&judge()),
                 &ticket.handle,
                 replacement.content.as_str(),
                 TTL,
@@ -1689,7 +1678,7 @@ mod tests {
         }
         gate.rephrase(
             &deliver,
-            &judge(),
+            Some(&judge()),
             &ticket.handle,
             replacement.content.as_str(),
             TTL,
@@ -1722,9 +1711,16 @@ mod tests {
             )
             .await;
 
-        gate.rephrase(&deliver, &judge(), &ticket.handle, "a solid plan", ttl, now)
-            .await
-            .expect_err("scripted to fail delivery");
+        gate.rephrase(
+            &deliver,
+            Some(&judge()),
+            &ticket.handle,
+            "a solid plan",
+            ttl,
+            now,
+        )
+        .await
+        .expect_err("scripted to fail delivery");
 
         // The refreshed deadline is now + ttl; let it lapse.
         let expired = gate.expire_due(now + ttl + Duration::from_secs(1)).await;
@@ -1763,7 +1759,7 @@ mod tests {
         // Rephrase near the very end of the original window; delivery fails.
         gate.rephrase(
             &deliver,
-            &judge(),
+            Some(&judge()),
             &ticket.handle,
             "a solid plan",
             ttl,
@@ -1945,6 +1941,7 @@ mod tests {
                     PostedMessages::new(MessageId::new(100), vec![]),
                     "second third".into(),
                     request.pending_diary_records.clone(),
+                    None,
                 )),
                 2 => Err(DeliverError::total(cause)),
                 3 => Err(DeliverError::partial(
@@ -1952,6 +1949,7 @@ mod tests {
                     PostedMessages::new(MessageId::new(101), vec![]),
                     "third".into(),
                     request.pending_diary_records.clone(),
+                    None,
                 )),
                 4 => Ok(vec![MessageId::new(102)]),
                 _ => panic!("unexpected retry"),

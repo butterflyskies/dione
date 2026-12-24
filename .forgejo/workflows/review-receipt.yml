@@ -1,25 +1,43 @@
 name: Dione review receipt
 
-# This workflow is loaded from main for PR and comment events. It reads receipt
-# text from official review bodies, never from editable issue comments.
+# Forgejo loads this file from the PR's base branch (main or develop) or, for
+# comments, the default branch. Every run checks out and executes the checker
+# from main. It reads receipt text from official review bodies, never from
+# editable issue comments.
+#
+# Submitting a review cannot start it directly: Forgejo loads
+# pull_request_review workflows from the reviewed PR head, not from the base
+# branch. The unprivileged review-nudge.yml instead dispatches this file at main
+# with only a PR number. The checker validates that number and re-reads the PR,
+# head, base and reviews from the API, exactly as for a pull_request_target
+# event. A dispatched run's job status lands on main's commit, so the checker
+# reports a dispatched run's errors on the PR head and exits successfully.
 on:
   push:
     branches: [main]
   pull_request_target:
-    branches: [main]
+    branches: [main, develop]
     types: [opened, synchronize, reopened, edited]
   issue_comment:
     types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      pr: {description: PR number to re-check, type: string, required: true}
 
 concurrency:
-  group: dione-six-lens-${{ forgejo.repository }}-${{ forgejo.event.number || forgejo.event.issue.number || forgejo.ref }}
+  group: dione-six-lens-${{ forgejo.repository }}-${{ forgejo.event.number || forgejo.event.issue.number || forgejo.event.inputs.pr || forgejo.ref }}
   cancel-in-progress: true
 
 jobs:
   receipt:
     name: Six lenses
     enable-openid-connect: true
-    runs-on: docker
+    # The checker reaches Forgejo through its in-cluster service, which only a
+    # runner inside the cluster can resolve. Requiring both labels keeps it off
+    # the off-cluster contabo runner (labels docker and contabo), whose receipt
+    # runs failed closed on DNS. docs-release is the in-cluster runner's only
+    # unique label today; a dedicated cluster label would be cleaner.
+    runs-on: [docker, docs-release]
     timeout-minutes: 30
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -43,7 +43,7 @@ Slack events use this same path. Enable [Slack](../../docs/slack.md) in Dione an
 
 Set `DIONE_RESIDENT_SESSION_STORAGE=file` in the OMP host environment only when using OMP's local `FileSessionStorage`. OMP 18.10's readonly extension API exposes no authoritative backend discriminator. This explicit setting declares the supported storage configuration; it does not bypass checks of the actual saved JSONL, native file identity, header, or SDK entries. Other backends remain paused.
 
-The main session must already have a saved transcript. OMP allocates a path before it creates the file; the bridge waits visibly until the file exists. It does not call nonexistent extension flush APIs or change OMP's storage implementation.
+The main session must already have a saved transcript. OMP allocates a path before it creates the file; the bridge waits visibly until the file exists. Interactive OMP starts MCP servers after `session_start`, so the Dione child may not have created its control socket when the bridge first tries to bind. The bridge retries quietly for 30 seconds while the socket is absent or refuses connections, then reports the pause. A repeated warning is not shown again until delivery resumes. When delivery binds or recovers after a pause or wait, the bridge shows "Dione delivery resumed.", so a later pause shows again. Waiting for a saved transcript receipt is not a pause: its warning never leads to "Dione delivery resumed.", and once shown it stays quiet for later events until a pause and recovery come between. It does not call nonexistent extension flush APIs or change OMP's storage implementation.
 
 Teams notifications exclusively enter the typed Teams bridge. Exact native tenant, bot, conversation, and activity identities form a SHA-256 receipt key. The bridge requests one displayed `dione.teams.receipt` custom message, with native identity details and the saved session ID. A successful private ACK requires that exact receipt in both the actual complete saved transcript and current SDK history, followed by file synchronization and unchanged file/session identity. Linux also synchronizes the containing directory. Receipt means durable assistant admission, not inference success or a reply.
 
@@ -81,6 +81,8 @@ Copy-Item /absolute/path/to/dione/extensions/oh-my-pi/dione.test.ts ./dione.test
 $env:DIONE_EXTENSION_PATH = '/absolute/path/to/dione/extensions/oh-my-pi/dione.ts'
 bun test ./dione.test.ts
 ```
+
+The `OMP extension tests` job in `.forgejo/workflows/linux.yml` runs `teams.test.ts` and `dione.test.ts` this way on Linux for every pull request, with Bun 1.4.2. The pinned OMP package requires Bun 1.3.14 or later, and its CLI refuses older runtimes, so CI uses the same Bun as the local proof. It sets `DIONE_RESIDENT_FIXTURES` to the checkout's `tests/fixtures/resident-inbox` because the copied tests run outside the checkout.
 
 Run from the external proof directory. The fixture creates a `dione-runner-*` directory there for its empty auth database. Seven tests cover startup buffering, main and child contexts, schema rejection, hostile content, complete metadata, and separate runners. Idle and streaming contexts verify the requested submission options; they do not run inference.
 

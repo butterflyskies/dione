@@ -1,0 +1,24 @@
+{
+  "key": {
+    "provider": "periapsis",
+    "id": {
+      "body": "test-body",
+      "conversation": "00000000-0000-4000-8000-000000000001",
+      "turn": 3,
+      "kind": "played"
+    }
+  },
+  "content": "",
+  "meta": {
+    "body": "test-body",
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "kind": "played",
+    "notice_spoken": "Sorry, I lost my thread.",
+    "private": true,
+    "provider": "periapsis",
+    "source": "voice",
+    "timed_out": true,
+    "timestamp": "2026-01-01T00:00:08+00:00",
+    "turn": "3"
+  }
+}

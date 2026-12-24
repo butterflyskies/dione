@@ -110,7 +110,7 @@ fn test_approve_removes_entry_from_disk() {
     assert!(q.enqueue(make_request(7, "approve me"), 50));
     assert_eq!(AccessQueue::load(&state_dir).list().len(), 1);
     assert_eq!(
-        q.approve(7).map(|request| request.user_id),
+        q.remove(7).map(|request| request.user_id),
         Some(AccessRequester::Discord(7))
     );
 
@@ -132,7 +132,7 @@ fn test_deny_removes_entry_from_disk() {
     assert!(q.enqueue(make_request(8, "deny me"), 50));
     assert_eq!(AccessQueue::load(&state_dir).list().len(), 1);
     assert_eq!(
-        q.deny(8).map(|request| request.user_id),
+        q.remove(8).map(|request| request.user_id),
         Some(AccessRequester::Discord(8))
     );
 

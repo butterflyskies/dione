@@ -1,20 +1,23 @@
 //! Minimal live Microsoft Bot Connector edge used by the Teams canary.
 
 use super::{ActivityId, ApplicationId, ConversationId, TenantId};
-use crate::teams::{
-    AdmissionPolicy, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest, ProbeError,
-    authenticate_activity, correlated_reply, parse_connector_metadata,
+use crate::{
+    http_bounds::{CappedReadError, bounded_client_builder, read_capped},
+    teams::{
+        AdmissionPolicy, AuthenticatedTeamsEnvelope, CorrelatedReplyRequest, ProbeError,
+        authenticate_activity, correlated_reply, parse_connector_metadata,
+    },
 };
 use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 use thiserror::Error;
 
 const OPENID_URL: &str = "https://login.botframework.com/v1/.well-known/openidconfiguration";
 const SCOPE: &str = "https://api.botframework.com/.default";
-const MAX_METADATA_BYTES: usize = 64 * 1024;
-const MAX_JWKS_BYTES: usize = 256 * 1024;
+const MAX_METADATA_BYTES: u64 = 64 * 1024;
+const MAX_JWKS_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug)]
 /// An acquired Bot Connector token, kept secret until an outbound request is prepared.
@@ -23,16 +26,9 @@ pub struct BotAccessToken {
     pub expires_in: Duration,
 }
 
-/// Supplies short-lived Bot Connector credentials for outbound replies.
-pub trait BotTokenProvider: Send + Sync {
-    /// Acquire a token without exposing its value to the resident notification.
-    fn access_token(&self) -> impl Future<Output = Result<BotAccessToken, TeamsEdgeError>> + Send;
-}
-
 #[derive(Clone, Debug)]
 /// Acquires Bot Connector tokens with a client-secret OAuth credential.
-pub struct ClientSecretTokenProvider {
-    client: Client,
+struct ClientSecretTokenProvider {
     endpoint: Url,
     client_id: ApplicationId,
     client_secret: SecretString,
@@ -40,8 +36,7 @@ pub struct ClientSecretTokenProvider {
 
 impl ClientSecretTokenProvider {
     /// Build a token provider for the specified Microsoft tenant.
-    pub fn new(
-        client: Client,
+    fn new(
         tenant_id: &TenantId,
         client_id: ApplicationId,
         client_secret: SecretString,
@@ -54,7 +49,6 @@ impl ClientSecretTokenProvider {
             })?
             .extend([tenant_id.as_str(), "oauth2", "v2.0", "token"]);
         Ok(Self {
-            client,
             endpoint,
             client_id,
             client_secret,
@@ -62,38 +56,17 @@ impl ClientSecretTokenProvider {
     }
 
     #[cfg(test)]
-    fn with_endpoint(
-        client: Client,
-        endpoint: Url,
-        client_id: ApplicationId,
-        client_secret: SecretString,
-    ) -> Self {
+    fn with_endpoint(endpoint: Url, client_id: ApplicationId, client_secret: SecretString) -> Self {
         Self {
-            client,
             endpoint,
             client_id,
             client_secret,
         }
     }
-}
 
-#[derive(Serialize)]
-struct TokenForm<'a> {
-    grant_type: &'static str,
-    client_id: &'a str,
-    client_secret: &'a str,
-    scope: &'static str,
-}
-#[derive(Deserialize)]
-struct TokenResponse {
-    access_token: SecretString,
-    expires_in: u64,
-}
-
-impl BotTokenProvider for ClientSecretTokenProvider {
-    async fn access_token(&self) -> Result<BotAccessToken, TeamsEdgeError> {
-        let body = self
-            .client
+    /// Acquire a token without exposing its value to the resident notification.
+    async fn access_token(&self, client: &Client) -> Result<BotAccessToken, TeamsEdgeError> {
+        let body = client
             .post(self.endpoint.clone())
             .form(&TokenForm {
                 grant_type: "client_credentials",
@@ -113,36 +86,53 @@ impl BotTokenProvider for ClientSecretTokenProvider {
     }
 }
 
+#[derive(Serialize)]
+struct TokenForm<'a> {
+    grant_type: &'static str,
+    client_id: &'a str,
+    client_secret: &'a str,
+    scope: &'static str,
+}
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: SecretString,
+    expires_in: u64,
+}
+
+/// The settings of the edge's one client: HTTPS only, no redirect, 15 s.
+fn connector_client() -> reqwest::ClientBuilder {
+    bounded_client_builder(Duration::from_secs(15)).https_only(true)
+}
+
 #[derive(Clone)]
 /// Authenticates inbound Teams Activities and sends replies through the trusted connector.
-pub struct TeamsEdge<P> {
+pub struct TeamsEdge {
     client: Client,
-    metadata_client: Client,
-    token_provider: P,
+    token_provider: ClientSecretTokenProvider,
     policy: AdmissionPolicy,
     openid_url: Url,
 }
 
-impl<P: BotTokenProvider> TeamsEdge<P> {
+impl TeamsEdge {
     pub(crate) fn admission_policy(&self) -> &AdmissionPolicy {
         &self.policy
     }
 
-    /// Create the production edge with HTTPS-only, nonredirecting metadata retrieval.
+    /// Create the production edge. One HTTPS-only, nonredirecting client with a
+    /// 15 s bound carries metadata, token, and reply requests. The token is
+    /// requested for the policy's app in the policy's tenant.
     pub fn new(
-        client: Client,
-        token_provider: P,
+        client_secret: SecretString,
         policy: AdmissionPolicy,
     ) -> Result<Self, TeamsEdgeError> {
-        let metadata_client = Client::builder()
-            .use_rustls_tls()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let client = connector_client().build()?;
+        let token_provider = ClientSecretTokenProvider::new(
+            &policy.tenant_id,
+            policy.app_id.clone(),
+            client_secret,
+        )?;
         Ok(Self {
             client,
-            metadata_client,
             token_provider,
             policy,
             openid_url: Url::parse(OPENID_URL)?,
@@ -152,13 +142,12 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
     #[cfg(test)]
     fn with_openid_url(
         client: Client,
-        token_provider: P,
+        token_provider: ClientSecretTokenProvider,
         policy: AdmissionPolicy,
         openid_url: Url,
     ) -> Self {
         Self {
-            client: client.clone(),
-            metadata_client: client,
+            client,
             token_provider,
             policy,
             openid_url,
@@ -211,40 +200,22 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         )?)
     }
 
-    async fn read_metadata(&self, url: Url, limit: usize) -> Result<Vec<u8>, TeamsEdgeError> {
-        let response = self.metadata_client.get(url.clone()).send().await?;
+    async fn read_metadata(&self, url: Url, limit: u64) -> Result<Vec<u8>, TeamsEdgeError> {
+        let response = self.client.get(url).send().await?;
         if response.status().is_redirection() {
             return Err(TeamsEdgeError {
                 kind: TeamsEdgeErrorKind::MetadataRedirect,
             });
         }
-        let mut response = response.error_for_status()?;
-        if response.url().scheme() != url.scheme()
-            || response.url().host_str() != url.host_str()
-            || response.url().port_or_known_default() != url.port_or_known_default()
-        {
-            return Err(TeamsEdgeError {
-                kind: TeamsEdgeErrorKind::MetadataRedirect,
-            });
-        }
-        if response
-            .content_length()
-            .is_some_and(|size| size > limit as u64)
-        {
-            return Err(TeamsEdgeError {
-                kind: TeamsEdgeErrorKind::MetadataTooLarge,
-            });
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > limit.saturating_sub(body.len()) {
-                return Err(TeamsEdgeError {
+        let response = response.error_for_status()?;
+        read_capped(response, limit)
+            .await
+            .map_err(|error| match error {
+                CappedReadError::TooLarge { .. } => TeamsEdgeError {
                     kind: TeamsEdgeErrorKind::MetadataTooLarge,
-                });
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+                },
+                CappedReadError::Transport(error) => error.into(),
+            })
     }
 
     /// Send one reply using only a previously authenticated, sealed envelope.
@@ -266,7 +237,7 @@ impl<P: BotTokenProvider> TeamsEdge<P> {
         reply_text: &str,
     ) -> Result<PreparedReply, TeamsEdgeError> {
         let request = correlated_reply(envelope, reply_text)?;
-        let token = self.token_provider.access_token().await?;
+        let token = self.token_provider.access_token(&self.client).await?;
         Ok(PreparedReply {
             request,
             token,
@@ -428,6 +399,22 @@ pub(crate) mod tests {
     struct FixtureState {
         token_forms: Arc<Mutex<Vec<HashMap<String, String>>>>,
         replies: Arc<Mutex<Vec<CapturedReply>>>,
+        token_route: TokenRoute,
+    }
+
+    /// How the fixture's token route answers. Every request is recorded first.
+    #[derive(Clone, Default)]
+    pub(crate) enum TokenRoute {
+        /// Issue a token.
+        #[default]
+        Issue,
+        /// Answer 500.
+        Fail,
+        /// Signal `started`, wait until `release` holds `true`, then answer 500.
+        Gated {
+            started: Arc<tokio::sync::Notify>,
+            release: tokio::sync::watch::Receiver<bool>,
+        },
     }
 
     #[derive(Debug)]
@@ -460,7 +447,6 @@ pub(crate) mod tests {
         let endpoint =
             Url::parse(&format!("http://{address}/tenant/oauth2/v2.0/token")).expect("fixture URL");
         let provider = ClientSecretTokenProvider::with_endpoint(
-            Client::new(),
             endpoint,
             "app-id".parse().unwrap(),
             SecretString::from("short-lived-secret".to_owned()),
@@ -468,7 +454,7 @@ pub(crate) mod tests {
 
         assert!(!format!("{provider:?}").contains("short-lived-secret"));
         let token = provider
-            .access_token()
+            .access_token(&Client::new())
             .await
             .expect("token acquisition succeeds");
         assert_eq!(token.value.expose_secret(), "test-access-token");
@@ -484,6 +470,110 @@ pub(crate) mod tests {
             Some("short-lived-secret")
         );
         assert_eq!(form.get("scope").map(String::as_str), Some(SCOPE));
+        server.abort();
+    }
+
+    /// #1028: a token endpoint that answers 307 or 308 must not get the
+    /// client secret resent to the redirect target.
+    #[tokio::test]
+    async fn token_request_never_follows_a_redirect() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let CertifiedKey { cert, key_pair } =
+            generate_simple_self_signed(vec!["login.microsoftonline.com".to_owned()])
+                .expect("generate fixture certificate");
+        let tls = RustlsConfig::from_pem(
+            cert.pem().into_bytes(),
+            key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .expect("load fixture TLS certificate");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture server");
+        listener
+            .set_nonblocking(true)
+            .expect("configure nonblocking TLS fixture listener");
+        let address = listener.local_addr().expect("fixture address");
+        let redirected = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route(
+                &format!("/{TENANT_ID}/oauth2/v2.0/token"),
+                post(|headers: HeaderMap| async move {
+                    let status = headers
+                        .get("x-fixture-redirect")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .unwrap_or(307);
+                    (
+                        StatusCode::from_u16(status).expect("fixture redirect status"),
+                        [("location", "https://login.microsoftonline.com/redirected")],
+                    )
+                }),
+            )
+            .route(
+                "/redirected",
+                post({
+                    let redirected = redirected.clone();
+                    move |body: String| async move {
+                        redirected.lock().expect("redirect capture lock").push(body);
+                        Json(json!({"access_token": "redirected-token", "expires_in": 3599}))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, tls)
+                .expect("configure TLS fixture server")
+                .serve(app.into_make_service())
+                .await
+        });
+        let envelope = AuthenticatedTeamsEnvelope {
+            reference: crate::teams::AuthenticatedConversationReference {
+                service_url: "https://connector.test/".parse().unwrap(),
+                channel_id: "msteams".to_owned(),
+                conversation_id: "conversation/id".parse().unwrap(),
+                incoming_activity_id: "activity/id".parse().unwrap(),
+                bot_id: "bot-id".parse().unwrap(),
+                sender_id: "sender-id".parse().unwrap(),
+                dione_authorized_tenant_id: TENANT_ID.parse().unwrap(),
+            },
+            text: "hello".to_owned(),
+        };
+        for status in [307_u16, 308] {
+            // The edge's own client settings; the test adds only its root and DNS.
+            let client = connector_client()
+                .add_root_certificate(
+                    reqwest::Certificate::from_pem(cert.pem().as_bytes())
+                        .expect("parse fixture certificate"),
+                )
+                .resolve("login.microsoftonline.com", address)
+                .default_headers(
+                    [(
+                        reqwest::header::HeaderName::from_static("x-fixture-redirect"),
+                        reqwest::header::HeaderValue::from(status),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .build()
+                .expect("build edge client");
+            let edge = TeamsEdge::with_openid_url(
+                client,
+                ClientSecretTokenProvider::new(
+                    &TENANT_ID.parse().unwrap(),
+                    APP_ID.parse().unwrap(),
+                    SecretString::from("redirect-secret-sentinel".to_owned()),
+                )
+                .expect("production token endpoint"),
+                fixture_policy(),
+                Url::parse("https://login.botframework.com/unused-openid").expect("OpenID URL"),
+            );
+            assert!(
+                edge.prepare_reply(&envelope, "reply").await.is_err(),
+                "a {status} token answer is not a token"
+            );
+        }
+        assert!(
+            redirected.lock().expect("redirect capture lock").is_empty(),
+            "the client followed a redirect and resent the token form"
+        );
         server.abort();
     }
 
@@ -523,20 +613,17 @@ pub(crate) mod tests {
                 .serve(app.into_make_service())
                 .await
         });
-        let client = Client::builder()
-            .use_rustls_tls()
+        let client = bounded_client_builder(Duration::from_secs(2))
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes())
                     .expect("parse fixture certificate"),
             )
             .resolve("login.botframework.com", address)
-            .timeout(Duration::from_secs(2))
             .build()
             .expect("build fixture client");
         let edge = TeamsEdge::with_openid_url(
-            client.clone(),
+            client,
             ClientSecretTokenProvider::with_endpoint(
-                client,
                 Url::parse("https://login.botframework.com/unused-token")
                     .expect("fixture token URL"),
                 APP_ID.parse().unwrap(),
@@ -598,21 +685,18 @@ pub(crate) mod tests {
                 .serve(app.into_make_service())
                 .await
         });
-        let client = Client::builder()
-            .use_rustls_tls()
+        let client = bounded_client_builder(Duration::from_secs(2))
             .add_root_certificate(
                 reqwest::Certificate::from_pem(cert.pem().as_bytes())
                     .expect("parse fixture certificate"),
             )
             .resolve("connector.test", address)
             .resolve("login.botframework.com", address)
-            .timeout(Duration::from_secs(2))
             .build()
             .expect("build fixture client");
         let edge = TeamsEdge::with_openid_url(
-            client.clone(),
+            client,
             ClientSecretTokenProvider::with_endpoint(
-                client,
                 Url::parse("https://login.botframework.com/unused-token")
                     .expect("fixture token URL"),
                 APP_ID.parse().unwrap(),
@@ -643,7 +727,6 @@ pub(crate) mod tests {
         let fixture = connector_fixture.state.clone();
         let edge = connector_fixture.edge.clone();
         let edge_for_legacy = edge.clone();
-        let edge_for_poison = edge.clone();
         let edge_for_failures = edge.clone();
         let authorization = signed_authorization("https://connector.test/");
 
@@ -1070,47 +1153,6 @@ pub(crate) mod tests {
             "legacy/activity"
         );
 
-        let poisoned = crate::teams::runtime::TeamsResidentBridge::new(
-            edge_for_poison,
-            crate::delivery::Inbox::new(queue.clone()),
-        );
-        poisoned.poison_pending_for_test();
-        let token_count = fixture.token_forms.lock().expect("token forms lock").len();
-        let reply_error = poisoned
-            .reply(
-                &crate::teams::ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000099")
-                    .unwrap(),
-                "reply",
-            )
-            .await
-            .expect_err("poisoned registry must return a tool error");
-        assert!(matches!(
-            reply_error,
-            crate::teams::runtime::TeamsRuntimeError {
-                kind: crate::teams::TeamsRuntimeErrorKind::RegistryPoisoned
-            }
-        ));
-        assert_eq!(
-            fixture.token_forms.lock().expect("token forms lock").len(),
-            token_count,
-            "registry poison must fail before token acquisition"
-        );
-        let queued_before = queue.status().await.queued;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "authorization",
-            authorization.parse().expect("signed Authorization header"),
-        );
-        let response = crate::teams::runtime::messages(
-            State(Arc::new(poisoned)),
-            headers,
-            Bytes::from(activity_with_id(TENANT_ID, "poisoned/activity")),
-        )
-        .await
-        .into_response();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(queue.status().await.queued, queued_before);
-
         consumer.acknowledge(&second.delivery_token).await.unwrap();
         bridge
             .admit(
@@ -1245,7 +1287,7 @@ pub(crate) mod tests {
                         cleanup.kind,
                         crate::teams::runtime::AuthorityCleanupErrorKind::Rejected(
                             crate::teams::ReplyStoreError {
-                                kind: crate::teams::ReplyStoreErrorKind::Io(_)
+                                kind: crate::teams::reply_store::ReplyStoreErrorKind::Io(_)
                             }
                         )
                     ));
@@ -1264,7 +1306,7 @@ pub(crate) mod tests {
     }
 
     async fn assert_owned_admission_completion(
-        edge: TeamsEdge<ClientSecretTokenProvider>,
+        edge: TeamsEdge,
         authorization: &str,
         fixture: &FixtureState,
     ) {
@@ -1454,10 +1496,9 @@ pub(crate) mod tests {
                 self.store
                     .get()
                     .unwrap()
-                    .set_persist_failure_for_test(
-                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
-                        false,
-                    )
+                    .set_persist_failure_for_test(Some(
+                        crate::teams::reply_store::PersistFailure::AfterRename,
+                    ))
                     .await;
                 match self.outcome {
                     StoreFaultOutcome::Pass => unreachable!(),
@@ -1491,7 +1532,7 @@ pub(crate) mod tests {
     }
 
     async fn assert_authority_commit_phases(
-        edge: TeamsEdge<ClientSecretTokenProvider>,
+        edge: TeamsEdge,
         authorization: &str,
         fixture: &FixtureState,
     ) {
@@ -1516,10 +1557,9 @@ pub(crate) mod tests {
             let before_sends = fixture.replies.lock().unwrap().len();
             if prior_commit {
                 store
-                    .set_persist_failure_for_test(
-                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
-                        true,
-                    )
+                    .set_persist_failure_for_test(Some(
+                        crate::teams::reply_store::PersistFailure::AfterRename,
+                    ))
                     .await;
                 let mint = bridge
                     .admit(
@@ -1542,10 +1582,9 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 store
-                    .set_persist_failure_for_test(
-                        Some(crate::teams::reply_store::PersistFailure::AfterRename),
-                        false,
-                    )
+                    .set_persist_failure_for_test(Some(
+                        crate::teams::reply_store::PersistFailure::AfterRename,
+                    ))
                     .await;
             }
             let handle = stored_handle(&path).await;
@@ -1555,7 +1594,7 @@ pub(crate) mod tests {
                 .unwrap_err();
             if prior_commit {
                 assert!(
-                    matches!(error.kind, crate::teams::TeamsRuntimeErrorKind::ReplyAuthority(crate::teams::ReplyStoreError { kind: crate::teams::ReplyStoreErrorKind::DurabilityUncertain(source) }) if source.kind() == std::io::ErrorKind::Other)
+                    matches!(error.kind, crate::teams::TeamsRuntimeErrorKind::ReplyAuthority(crate::teams::ReplyStoreError { kind: crate::teams::reply_store::ReplyStoreErrorKind::DurabilityUncertain(source) }) if source.kind() == std::io::ErrorKind::Other)
                 );
             } else {
                 assert!(
@@ -1563,7 +1602,7 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(fixture.replies.lock().unwrap().len(), before_sends);
-            store.set_persist_failure_for_test(None, false).await;
+            store.set_persist_failure_for_test(None).await;
             let recovered = bridge
                 .reply(&handle, "safe only after rejected consumption")
                 .await;
@@ -1646,7 +1685,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             assert_eq!(state["pending"].as_object().unwrap().len(), 0);
-            store.set_persist_failure_for_test(None, false).await;
+            store.set_persist_failure_for_test(None).await;
             let handle = captured_handle.get().unwrap().clone();
             let still_owned =
                 crate::teams::reply_store::AsyncTeamsReplyStore::load(&path, fixture_policy())
@@ -1655,7 +1694,7 @@ pub(crate) mod tests {
                     .expect("live authority owners must retain the lock");
             assert!(matches!(
                 still_owned.kind,
-                crate::teams::ReplyStoreErrorKind::Owned(ref source)
+                crate::teams::reply_store::ReplyStoreErrorKind::Owned(ref source)
                     if source.kind() == std::io::ErrorKind::WouldBlock
             ));
             drop(bridge);
@@ -1668,7 +1707,7 @@ pub(crate) mod tests {
             assert!(matches!(
                 reopened.get(handle, chrono::Utc::now()).await,
                 Err(crate::teams::ReplyStoreError {
-                    kind: crate::teams::ReplyStoreErrorKind::UnknownHandle
+                    kind: crate::teams::reply_store::ReplyStoreErrorKind::UnknownHandle
                 })
             ));
         }
@@ -1744,16 +1783,30 @@ pub(crate) mod tests {
     async fn token(
         State(state): State<FixtureState>,
         Form(form): Form<HashMap<String, String>>,
-    ) -> Json<serde_json::Value> {
+    ) -> Result<Json<serde_json::Value>, StatusCode> {
         state
             .token_forms
             .lock()
             .expect("token forms lock")
             .push(form);
-        Json(json!({
-            "access_token": "fixture-access-token",
-            "expires_in": 3599
-        }))
+        match state.token_route {
+            TokenRoute::Issue => Ok(Json(json!({
+                "access_token": "fixture-access-token",
+                "expires_in": 3599
+            }))),
+            TokenRoute::Fail => Err(StatusCode::INTERNAL_SERVER_ERROR),
+            TokenRoute::Gated {
+                started,
+                mut release,
+            } => {
+                started.notify_one();
+                release
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("token gate sender kept");
+                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
     }
 
     async fn reply(
@@ -1790,14 +1843,23 @@ pub(crate) mod tests {
         }
     }
     pub(crate) struct ConnectorFixture {
-        pub(crate) edge: TeamsEdge<ClientSecretTokenProvider>,
+        pub(crate) edge: TeamsEdge,
         state: FixtureState,
         task: tokio::task::JoinHandle<std::io::Result<()>>,
     }
     impl ConnectorFixture {
         pub(crate) async fn start() -> Self {
+            Self::start_with(fixture_policy(), TokenRoute::Issue).await
+        }
+
+        /// Start a fixture whose edge admits under `policy` and whose token
+        /// route answers as `token_route` says.
+        pub(crate) async fn start_with(policy: AdmissionPolicy, token_route: TokenRoute) -> Self {
             let _ = rustls::crypto::ring::default_provider().install_default();
-            let fixture = FixtureState::default();
+            let fixture = FixtureState {
+                token_route,
+                ..FixtureState::default()
+            };
             let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec![
                 "connector.test".to_owned(),
                 "login.botframework.com".to_owned(),
@@ -1829,16 +1891,13 @@ pub(crate) mod tests {
 
             let certificate = reqwest::Certificate::from_pem(cert.pem().as_bytes())
                 .expect("parse fixture certificate");
-            let client = Client::builder()
-                .use_rustls_tls()
+            let client = bounded_client_builder(Duration::from_secs(2))
                 .add_root_certificate(certificate)
                 .resolve("connector.test", address)
                 .resolve("login.botframework.com", address)
-                .timeout(Duration::from_secs(2))
                 .build()
                 .expect("build fixture client");
             let provider = ClientSecretTokenProvider::with_endpoint(
-                client.clone(),
                 Url::parse("https://connector.test/tenant/oauth2/v2.0/token").expect("token URL"),
                 APP_ID.parse().unwrap(),
                 SecretString::from("short-lived-secret".to_owned()),
@@ -1846,7 +1905,7 @@ pub(crate) mod tests {
             let edge = TeamsEdge::with_openid_url(
                 client,
                 provider,
-                fixture_policy(),
+                policy,
                 Url::parse("https://connector.test/openid").expect("OpenID URL"),
             );
 

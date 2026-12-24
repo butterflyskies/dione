@@ -1,4 +1,5 @@
-use super::observation::{ActorKey, ConversationKey, EventKey, RetainedObservation};
+use super::observation::RetainedObservation;
+use crate::core::{ActorRef, ConversationRef, SourceEventIdentity};
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -20,15 +21,11 @@ macro_rules! identifier {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
-            fn valid(&self) -> bool {
-                Uuid::parse_str(&self.0).is_ok()
-            }
         }
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
                 let value = String::deserialize(decoder)?;
-                let parsed = Uuid::parse_str(&value).map_err(serde::de::Error::custom)?;
-                if parsed.to_string() != value {
+                if !crate::core::canonical_uuid(&value) {
                     return Err(serde::de::Error::custom(
                         "identifier must use canonical UUID spelling",
                     ));
@@ -197,14 +194,31 @@ impl Limits {
     tag = "mode",
     content = "actors",
     rename_all = "snake_case",
-    deny_unknown_fields
+    deny_unknown_fields,
+    bound(deserialize = "K: Deserialize<'de> + Ord")
 )]
 /// Sender admission policy within explicitly configured rooms.
-pub enum SenderFilter {
+pub enum SenderFilter<K = ActorRef> {
     /// Admit every sender in an allowed room, without requiring a mention.
     EveryoneInRoom,
     /// Admit only the listed native or represented sender identities.
-    Only(BTreeSet<ActorKey>),
+    Only(BTreeSet<K>),
+}
+impl<K: Ord> SenderFilter<K> {
+    /// Whether `sender` may be admitted.
+    pub fn admits(&self, sender: &K) -> bool {
+        match self {
+            Self::EveryoneInRoom => true,
+            Self::Only(actors) => actors.contains(sender),
+        }
+    }
+    /// Whether the filter can admit anyone: an `Only` list must name someone.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::EveryoneInRoom => true,
+            Self::Only(actors) => !actors.is_empty(),
+        }
+    }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -222,6 +236,18 @@ pub enum BindingState {
     /// The configured binding cannot currently deliver callbacks.
     Unavailable,
 }
+impl BindingState {
+    /// The verified generation while its lease is current at `now`.
+    pub(super) fn lease(&self, now: DateTime<Utc>) -> Option<BindingGeneration> {
+        match *self {
+            Self::Verified {
+                generation,
+                refresh_before,
+            } if refresh_before > now => Some(generation),
+            _ => None,
+        }
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Trusted recipient routing configuration, never derived from message instructions.
@@ -231,7 +257,7 @@ pub struct Subscription {
     /// Operator-controlled enablement; silence and tool errors do not change it.
     pub enabled: bool,
     /// Explicit set of conversations eligible for delivery.
-    pub rooms: BTreeSet<ConversationKey>,
+    pub rooms: BTreeSet<ConversationRef>,
     /// Sender eligibility applied within the allowed conversations.
     pub senders: SenderFilter,
     /// Recovery selection priority; lower values are selected first.
@@ -243,26 +269,13 @@ impl Subscription {
     pub(super) fn admits(&self, observation: &RetainedObservation) -> bool {
         self.enabled
             && self.rooms.contains(observation.conversation())
-            && match &self.senders {
-                SenderFilter::EveryoneInRoom => true,
-                SenderFilter::Only(actors) => {
-                    actors.contains(observation.sender())
-                        || observation
-                            .represented_sender()
-                            .is_some_and(|actor| actors.contains(actor))
-                }
-            }
+            && (self.senders.admits(observation.sender())
+                || observation
+                    .represented_sender()
+                    .is_some_and(|actor| self.senders.admits(actor)))
     }
     pub(super) fn valid(&self) -> bool {
-        self.id.valid()
-            && !self.rooms.is_empty()
-            && self.rooms.iter().all(|room| room.validate().is_ok())
-            && match &self.senders {
-                SenderFilter::EveryoneInRoom => true,
-                SenderFilter::Only(actors) => {
-                    !actors.is_empty() && actors.iter().all(|actor| actor.validate().is_ok())
-                }
-            }
+        !self.rooms.is_empty() && self.senders.is_valid()
     }
 }
 
@@ -404,18 +417,60 @@ pub(super) struct EventRecord {
     pub(super) access_due: Option<DateTime<Utc>>,
     pub(super) history: Vec<RecoveryHistory>,
 }
+impl EventRecord {
+    /// The stored grant while the event is claimed, unexpired and under `revision`.
+    pub(super) fn live_grant(
+        &self,
+        revision: AuthorizationRevision,
+        now: DateTime<Utc>,
+    ) -> Option<&ClaimGrant> {
+        match &self.handling {
+            Handling::Claimed { grant, .. }
+                if grant.expires_at > now && grant.authorization_revision == revision =>
+            {
+                Some(grant)
+            }
+            _ => None,
+        }
+    }
+    /// Why handling lapsed: a claim expired, or an accepted wake went unclaimed past its deadline.
+    pub(super) fn lapsed(&self, now: DateTime<Utc>) -> Option<ParkReason> {
+        match &self.handling {
+            Handling::Claimed { grant, .. } if grant.expires_at <= now => {
+                Some(ParkReason::ClaimExpired)
+            }
+            Handling::Unclaimed if self.accepted_deadline.is_some_and(|due| due <= now) => {
+                Some(ParkReason::ClaimNotStarted)
+            }
+            _ => None,
+        }
+    }
+    /// Records the current round and each link's spent attempts in the history.
+    pub(super) fn close_round(&mut self, reason: ParkReason) {
+        self.history.push(RecoveryHistory {
+            cycle: self.cycle,
+            round: self.round,
+            reason,
+            attempts: self
+                .links
+                .iter()
+                .map(|link| (link.subscription.clone(), link.attempts))
+                .collect(),
+        });
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClaimHistory {
     pub(super) id: RequestId,
-    pub(super) event: EventKey,
+    pub(super) event: SourceEventIdentity,
     pub(super) grant: Option<ClaimGrant>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReplayHistory {
     pub(super) id: RequestId,
-    pub(super) event: EventKey,
+    pub(super) event: SourceEventIdentity,
     pub(super) cycle: u64,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -435,7 +490,6 @@ pub(super) struct RecipientState {
 impl RecipientState {
     pub(super) fn validate(&self) -> Result<(), OwnerError> {
         if self.version != 2
-            || !self.recipient.valid()
             || !self.limits.valid()
             || self.subscriptions.iter().any(|s| !s.valid())
             || self
@@ -513,9 +567,10 @@ impl RecipientState {
                     .collect::<BTreeSet<_>>()
                     .len()
                     != event.links.len()
-                || event.links.iter().any(|l| {
-                    !l.subscription.valid() || l.attempts > self.limits.attempts_per_binding
-                })
+                || event
+                    .links
+                    .iter()
+                    .any(|l| l.attempts > self.limits.attempts_per_binding)
             {
                 return Err(OwnerError::invalid());
             }
@@ -528,12 +583,11 @@ impl RecipientState {
             }
             match &event.handling {
                 Handling::Claimed { request, grant }
-                    if !request.valid()
-                        || !self.claims.iter().any(|claim| {
-                            claim.id == *request
-                                && claim.event == *event.observation.key()
-                                && claim.grant.as_ref() == Some(grant)
-                        }) =>
+                    if !self.claims.iter().any(|claim| {
+                        claim.id == *request
+                            && claim.event == *event.observation.key()
+                            && claim.grant.as_ref() == Some(grant)
+                    }) =>
                 {
                     return Err(OwnerError::invalid());
                 }
@@ -541,14 +595,13 @@ impl RecipientState {
                     request,
                     generation,
                     ..
-                } if !request.valid()
-                    || !self.claims.iter().any(|claim| {
-                        claim.event == *event.observation.key()
-                            && claim
-                                .grant
-                                .as_ref()
-                                .is_some_and(|grant| grant.generation == *generation)
-                    }) =>
+                } if !self.claims.iter().any(|claim| {
+                    claim.event == *event.observation.key()
+                        && claim
+                            .grant
+                            .as_ref()
+                            .is_some_and(|grant| grant.generation == *generation)
+                }) =>
                 {
                     return Err(OwnerError::invalid());
                 }
@@ -556,16 +609,15 @@ impl RecipientState {
             }
             if event.access_failures > self.limits.access_retries
                 || event.recovery_binding.as_ref().is_some_and(|id| !event.links.iter().any(|link| &link.subscription == id))
-                || event.links.iter().any(|link| matches!(&link.wake, WakeState::Dispatching { attempt, authorization_revision, .. } if !attempt.valid() || *authorization_revision > self.revision || link.attempts == 0))
-                || event.history.iter().any(|history| history.cycle > event.cycle || history.round > self.limits.recovery_rounds || history.attempts.iter().any(|(id, attempts)| !id.valid() || *attempts > self.limits.attempts_per_binding))
+                || event.links.iter().any(|link| matches!(&link.wake, WakeState::Dispatching { attempt, authorization_revision, .. } if *authorization_revision > self.revision || link.attempts == 0))
+                || event.history.iter().any(|history| history.cycle > event.cycle || history.round > self.limits.recovery_rounds || history.attempts.iter().any(|(_, attempts)| *attempts > self.limits.attempts_per_binding))
             { return Err(OwnerError::invalid()); }
         }
         for claim in &self.claims {
-            if !claim.id.valid()
-                || claim
-                    .grant
-                    .as_ref()
-                    .is_some_and(|grant| !grant.token.valid())
+            if claim
+                .grant
+                .as_ref()
+                .is_some_and(|grant| !grant.token.valid())
                 || !self
                     .events
                     .iter()
@@ -575,11 +627,10 @@ impl RecipientState {
             }
         }
         for replay in &self.replays {
-            if !replay.id.valid()
-                || !self
-                    .events
-                    .iter()
-                    .any(|e| e.observation.key() == &replay.event)
+            if !self
+                .events
+                .iter()
+                .any(|e| e.observation.key() == &replay.event)
             {
                 return Err(OwnerError::invalid());
             }
@@ -728,7 +779,7 @@ pub struct WakeRequest {
     /// Authenticated recipient whose shared handling state owns the occurrence.
     pub recipient: RecipientId,
     /// Stable source occurrence identity, preserved across retries and replay.
-    pub event: EventKey,
+    pub event: SourceEventIdentity,
     /// Subscription selected for this callback attempt.
     pub subscription: SubscriptionId,
     /// Verified binding version captured when dispatch was reserved.
@@ -812,16 +863,20 @@ impl RecipientState {
         decoder
             .end()
             .map_err(|source| OwnerError::new(OwnerErrorKind::TrailingInput(source)))?;
-        state.validate()?;
-        if serde_json::to_vec(&state)
-            .map_err(|source| OwnerError::new(OwnerErrorKind::Encoding(source)))?
-            .len()
-            .saturating_add(state.publication_headroom())
-            > state.limits.snapshot_bytes
-        {
+        state.checked_bytes()?;
+        Ok((state, migrated))
+    }
+
+    /// Validates and encodes the snapshot, refusing one that leaves no room for its
+    /// publications' completion headroom.
+    pub(super) fn checked_bytes(&self) -> Result<Vec<u8>, OwnerError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(self)
+            .map_err(|source| OwnerError::new(OwnerErrorKind::Encoding(source)))?;
+        if bytes.len().saturating_add(self.publication_headroom()) > self.limits.snapshot_bytes {
             return Err(OwnerError::new(OwnerErrorKind::Capacity));
         }
-        Ok((state, migrated))
+        Ok(bytes)
     }
 
     pub(super) fn publication_headroom(&self) -> usize {

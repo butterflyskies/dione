@@ -1,10 +1,11 @@
+use crate::recent_map::RecentMap;
 use chrono::{DateTime, Utc};
 use serenity::{
     http::Http,
     model::id::{ChannelId, MessageId, WebhookId},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,9 +24,7 @@ pub struct PendingPermission {
 pub struct SharedState {
     /// Recently sent Discord message IDs used for reply-to-bot detection.
     pub recent_sent_ids: BTreeSet<u64>,
-    /// Maps Discord user IDs to their DM channel IDs.
-    pub dm_channel_map: HashMap<u64, u64>,
-    /// Reverse index: set of all known DM channel IDs for O(1) outbound gate checks.
+    /// Known DM channel IDs, for O(1) outbound gate checks.
     pub dm_channel_ids: HashSet<u64>,
     /// Pending permission relay requests keyed by Discord message ID.
     pub pending_permissions: BTreeMap<u64, PendingPermission>,
@@ -38,26 +37,12 @@ pub struct SharedState {
     /// `None` means the channel was looked up and confirmed **not** to be a thread
     /// (negative cache), avoiding repeated HTTP calls.
     pub thread_parents: BTreeMap<u64, Option<u64>>,
-    /// Cache of webhook ID → observed creator facts (not a classification verdict).
-    /// Stores the creator bot's user ID so provider semantics can be re-derived
-    /// at use time under current policy (P3 — webhook cache stores facts).
-    ///
-    /// Uses HashMap + VecDeque for FIFO eviction (oldest insertion evicted
-    /// first), avoiding the BTreeMap bias of evicting by smallest key.
-    webhook_creators: HashMap<u64, WebhookCreatorInfo>,
-    webhook_creator_order: std::collections::VecDeque<u64>,
-}
-
-/// Observed facts about a webhook's creator.
-///
-/// Stores the creator's bot user ID (if available) rather than a derived
-/// classification verdict, so provider semantics can be re-evaluated under
-/// current policy without cache invalidation.
-#[derive(Debug, Clone)]
-struct WebhookCreatorInfo {
-    /// The Discord user ID of the bot that created the webhook, if available.
-    creator_bot_id: u64,
-    observed_at: Instant,
+    /// Cache of webhook ID → the Discord user ID of the bot that created it.
+    /// It stores an observed fact, not a classification verdict, so provider
+    /// semantics are re-derived at use time under current policy (P3 —
+    /// webhook cache stores facts). The oldest insertion is evicted first,
+    /// regardless of key value.
+    webhook_creators: RecentMap<u64, u64>,
 }
 
 /// Thread-safe shared state handle.
@@ -77,20 +62,17 @@ impl SharedState {
     pub fn new() -> Self {
         Self {
             recent_sent_ids: BTreeSet::new(),
-            dm_channel_map: HashMap::new(),
             dm_channel_ids: HashSet::new(),
             pending_permissions: BTreeMap::new(),
             non_bot_message_ids: BTreeSet::new(),
             user_names: BTreeMap::new(),
             thread_parents: BTreeMap::new(),
-            webhook_creators: HashMap::new(),
-            webhook_creator_order: std::collections::VecDeque::new(),
+            webhook_creators: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(WEBHOOK_CREATOR_TTL)),
         }
     }
 
-    /// Records a DM channel mapping and updates the reverse index.
-    pub fn record_dm_channel(&mut self, user_id: u64, channel_id: u64) {
-        self.dm_channel_map.insert(user_id, channel_id);
+    /// Records a known DM channel for the outbound gate.
+    pub fn record_dm_channel(&mut self, channel_id: u64) {
         self.dm_channel_ids.insert(channel_id);
     }
 
@@ -175,37 +157,14 @@ impl SharedState {
 
     /// Caches observed webhook creator facts (not a classification verdict).
     /// FIFO eviction: oldest insertion is evicted first, regardless of key value.
-    fn record_webhook_creator(&mut self, webhook_id: u64, creator_bot_id: u64) {
-        self.webhook_creator_order
-            .retain(|queued| *queued != webhook_id);
-        self.webhook_creator_order.push_back(webhook_id);
-        self.webhook_creators.insert(
-            webhook_id,
-            WebhookCreatorInfo {
-                creator_bot_id,
-                observed_at: Instant::now(),
-            },
-        );
-        while self.webhook_creators.len() > WEBHOOK_CACHE_CAP {
-            if let Some(oldest) = self.webhook_creator_order.pop_front() {
-                self.webhook_creators.remove(&oldest);
-            } else {
-                break;
-            }
-        }
+    fn record_webhook_creator(&mut self, webhook_id: u64, creator_bot_id: u64, now: Instant) {
+        self.webhook_creators
+            .insert(webhook_id, creator_bot_id, now);
     }
 
     /// Returns a fresh observed creator fact, physically removing stale facts.
-    fn cached_webhook_creator(&mut self, webhook_id: u64) -> Option<u64> {
-        let now = Instant::now();
-        self.webhook_creators.retain(|_, info| {
-            now.saturating_duration_since(info.observed_at) < WEBHOOK_CREATOR_TTL
-        });
-        self.webhook_creator_order
-            .retain(|queued| self.webhook_creators.contains_key(queued));
-        self.webhook_creators
-            .get(&webhook_id)
-            .map(|info| info.creator_bot_id)
+    fn cached_webhook_creator(&mut self, webhook_id: u64, now: Instant) -> Option<u64> {
+        self.webhook_creators.get(&webhook_id, now).copied()
     }
 
     /// Removes all pending permission entries matching a `request_id` and
@@ -246,7 +205,11 @@ pub(crate) async fn observe_webhook_creator(
     state: &State,
     webhook_id: WebhookId,
 ) -> Option<u64> {
-    if let Some(creator_bot_id) = state.write().await.cached_webhook_creator(webhook_id.get()) {
+    if let Some(creator_bot_id) = state
+        .write()
+        .await
+        .cached_webhook_creator(webhook_id.get(), Instant::now())
+    {
         return Some(creator_bot_id);
     }
 
@@ -265,7 +228,7 @@ pub(crate) async fn observe_webhook_creator(
     state
         .write()
         .await
-        .record_webhook_creator(webhook_id.get(), creator_bot_id);
+        .record_webhook_creator(webhook_id.get(), creator_bot_id, Instant::now());
     Some(creator_bot_id)
 }
 
@@ -487,19 +450,21 @@ mod tests {
     #[test]
     fn test_record_webhook_creator() {
         let mut state = SharedState::new();
-        state.record_webhook_creator(100, 466_378_653_216_014_359);
+        let now = Instant::now();
+        state.record_webhook_creator(100, 466_378_653_216_014_359, now);
         assert_eq!(
-            state.cached_webhook_creator(100),
+            state.cached_webhook_creator(100, now),
             Some(466_378_653_216_014_359)
         );
-        assert_eq!(state.cached_webhook_creator(300), None);
+        assert_eq!(state.cached_webhook_creator(300, now), None);
     }
 
     #[test]
     fn test_webhook_creator_cache_prunes() {
         let mut state = SharedState::new();
+        let now = Instant::now();
         for i in 0u64..210 {
-            state.record_webhook_creator(i, i + 1);
+            state.record_webhook_creator(i, i + 1, now);
         }
         assert!(
             state.webhook_creators.len() <= 200,
@@ -511,12 +476,13 @@ mod tests {
     #[test]
     fn webhook_creator_cache_physically_removes_expired_facts() {
         let mut state = SharedState::new();
-        state.record_webhook_creator(100, 200);
-        state.webhook_creators.get_mut(&100).unwrap().observed_at =
-            Instant::now() - WEBHOOK_CREATOR_TTL - Duration::from_secs(1);
+        let now = Instant::now();
+        state.record_webhook_creator(100, 200, now);
 
-        assert_eq!(state.cached_webhook_creator(100), None);
-        assert!(!state.webhook_creators.contains_key(&100));
-        assert!(!state.webhook_creator_order.contains(&100));
+        assert_eq!(
+            state.cached_webhook_creator(100, now + WEBHOOK_CREATOR_TTL),
+            None
+        );
+        assert_eq!(state.webhook_creators.len(), 0);
     }
 }

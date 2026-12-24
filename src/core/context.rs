@@ -1,37 +1,58 @@
 //! Provider-independent observations returned by context reads.
 
+//!
+//! The serde forms are Rook's retained snapshot format: renaming a field or
+//! variant changes retained bytes.
+
 use super::{ActorRef, ConversationRef, MessageRef, WorkspaceRef};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 /// Whether the provider observation supplies a value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Availability<T> {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "availability",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Availability<T> {
+    /// The provider reported this value.
     Known(T),
+    /// The value is absent, for this reason.
     Unavailable(UnavailableReason),
 }
+impl<T> Availability<T> {
+    /// Returns the value when the provider reported one.
+    pub fn known(&self) -> Option<&T> {
+        match self {
+            Self::Known(value) => Some(value),
+            Self::Unavailable(_) => None,
+        }
+    }
+}
 /// Why a value cannot be reported.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnavailableReason {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum UnavailableReason {
+    /// The provider did not include the value.
     NotReported,
+    /// The value needs a lookup that was not made or did not succeed.
     NotResolved,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The common availability vocabulary includes unsupported fields; the Discord REST projection reports modeled fields."
-        )
-    )]
+    /// The provider has no such field.
     Unsupported,
 }
 /// Meaning of a native message reference, independent of its consistency.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ReferenceRelation {
     Reply,
     Forward,
     Unknown,
 }
 /// Agreement between explicit coordinates and a resolved observation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ReferenceConsistency {
     NoResolvedObservation,
     ResolvedOnly,
@@ -40,7 +61,8 @@ pub(crate) enum ReferenceConsistency {
     Conflicts,
 }
 /// Read operation that supplied the observation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ObservationOrigin {
     GatewayCreate,
     GatewayEdit,
@@ -51,12 +73,14 @@ pub(crate) enum ObservationOrigin {
     Search,
 }
 /// Content removed locally from the observation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum LocalTruncation {
     None,
 }
 /// Whether the provider supplied all possible message fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ProviderCompleteness {
     Unknown,
 }
@@ -68,7 +92,8 @@ pub(crate) enum HistoryDirection {
     After(MessageRef),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SenderObservation {
     reference: ActorRef,
     name: String,
@@ -103,7 +128,8 @@ impl SenderObservation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ResolvedReference {
     reference: MessageRef,
     sender: ActorRef,
@@ -120,7 +146,8 @@ impl ResolvedReference {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReferenceObservation {
     kind: ReferenceRelation,
     target: Availability<MessageRef>,
@@ -155,34 +182,63 @@ impl ReferenceObservation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AttachmentSummary {
+/// One attachment: its file name, media type, and exact size, including empty files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentSummary {
     name: String,
     media_type: Availability<String>,
     size_bytes: u64,
 }
 impl AttachmentSummary {
-    pub(crate) fn new(name: String, media_type: Availability<String>, size_bytes: u64) -> Self {
+    /// Describes one attachment as the provider reported it.
+    pub fn new(name: String, media_type: Availability<String>, size_bytes: u64) -> Self {
         Self {
             name,
             media_type,
             size_bytes,
         }
     }
-    pub(crate) fn name(&self) -> &str {
+    /// Returns the original file name.
+    pub fn name(&self) -> &str {
         &self.name
     }
-    pub(crate) fn media_type(&self) -> &Availability<String> {
+    /// Returns the media type when the provider reported one.
+    pub fn media_type(&self) -> &Availability<String> {
         &self.media_type
     }
-    pub(crate) fn size_bytes(&self) -> u64 {
+    /// Returns the exact size in bytes.
+    pub fn size_bytes(&self) -> u64 {
         self.size_bytes
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ExtentWire", into = "ExtentWire")]
 pub(crate) struct ObservationExtent {
     origin: ObservationOrigin,
+}
+/// The retained extent spells out the two fixed dimensions beside the origin.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtentWire {
+    origin: ObservationOrigin,
+    local_truncation: LocalTruncation,
+    provider_completeness: ProviderCompleteness,
+}
+impl From<ExtentWire> for ObservationExtent {
+    fn from(wire: ExtentWire) -> Self {
+        Self::new(wire.origin)
+    }
+}
+impl From<ObservationExtent> for ExtentWire {
+    fn from(extent: ObservationExtent) -> Self {
+        Self {
+            origin: extent.origin(),
+            local_truncation: extent.local_truncation(),
+            provider_completeness: extent.provider_completeness(),
+        }
+    }
 }
 impl ObservationExtent {
     pub(crate) fn new(origin: ObservationOrigin) -> Self {

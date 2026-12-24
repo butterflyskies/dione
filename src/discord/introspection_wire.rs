@@ -1,10 +1,9 @@
 //! MCP result projection for Discord metadata reads.
 
 use crate::discord::{
-    audience::{AudienceError, AudienceMember, AudienceObservation, AudiencePermission, CensusEnd},
+    audience::{AudienceError, AudienceMember, AudienceObservation, CensusEnd},
     introspection::{
-        ChannelObservation, EmojiObservation, GuildObservation, IntrospectionError,
-        IntrospectionErrorKind, ListedChannel, MemberObservation, RoleObservation, UserObservation,
+        ChannelObservation, IntrospectionError, IntrospectionErrorKind, MemberObservation,
     },
     visibility::{CanView, Reason, ViewVerdict},
     visibility_read::{
@@ -13,8 +12,10 @@ use crate::discord::{
 };
 use serde_json::{Value, json};
 use serenity::model::{
-    channel::{PermissionOverwrite, PermissionOverwriteType},
+    channel::{GuildChannel, PermissionOverwrite, PermissionOverwriteType},
+    guild::{Emoji, GuildInfo, Role},
     id::UserId,
+    user::User,
 };
 
 fn error(error: IntrospectionError) -> Value {
@@ -24,7 +25,7 @@ fn error(error: IntrospectionError) -> Value {
 }
 
 /// Projects a guild listing into the MCP result shape.
-pub(crate) fn guilds(result: Result<Vec<GuildObservation>, IntrospectionError>) -> Value {
+pub(crate) fn guilds(result: Result<Vec<GuildInfo>, IntrospectionError>) -> Value {
     match result {
         Ok(guilds) => json!({"guilds": guilds.into_iter().map(|guild| json!({
             "id": guild.id.to_string(), "name": guild.name,
@@ -34,7 +35,7 @@ pub(crate) fn guilds(result: Result<Vec<GuildObservation>, IntrospectionError>) 
 }
 
 /// Projects channel subtypes using the historical SDK Debug vocabulary.
-pub(crate) fn channels(result: Result<Vec<ListedChannel>, IntrospectionError>) -> Value {
+pub(crate) fn channels(result: Result<Vec<GuildChannel>, IntrospectionError>) -> Value {
     match result {
         Ok(channels) => json!({"channels": channels.into_iter().map(|channel| json!({
             "id": channel.id.to_string(), "name": channel.name, "kind": format!("{:?}", channel.kind),
@@ -72,7 +73,7 @@ pub(crate) fn channel(result: Result<ChannelObservation, IntrospectionError>) ->
 }
 
 /// Projects a user's optional discriminator without padding.
-pub(crate) fn user(result: Result<UserObservation, IntrospectionError>) -> Value {
+pub(crate) fn user(result: Result<User, IntrospectionError>) -> Value {
     match result {
         Ok(user) => json!({
             "id": user.id.to_string(), "name": user.name,
@@ -96,11 +97,11 @@ pub(crate) fn member(result: Result<MemberObservation, IntrospectionError>) -> V
 }
 
 /// Projects a guild's role metadata.
-pub(crate) fn roles(result: Result<Vec<RoleObservation>, IntrospectionError>) -> Value {
+pub(crate) fn roles(result: Result<Vec<Role>, IntrospectionError>) -> Value {
     match result {
         Ok(roles) => json!({"roles": roles.into_iter().map(|role| json!({
             "id": role.id.to_string(), "name": role.name,
-            "position": role.position.get(), "mentionable": role.mentionable,
+            "position": role.position, "mentionable": role.mentionable,
             "permissions": role.permissions.bits().to_string(),
         })).collect::<Vec<_>>()}),
         Err(cause) => error(cause),
@@ -126,12 +127,7 @@ fn verdict_json(user: UserId, verdict: ViewVerdict) -> Value {
 }
 
 fn audience_member(member: AudienceMember) -> Value {
-    let mut value = match member.permission {
-        AudiencePermission::Determined(verdict) => verdict_json(member.user, verdict),
-        AudiencePermission::MissingRoles => json!({
-            "user_id":member.user.to_string(), "can_view":"unknown", "reason":"role_permissions_missing",
-        }),
-    };
+    let mut value = verdict_json(member.user, member.verdict);
     value["username"] = json!(member.username);
     value["nick"] = json!(member.nick);
     value
@@ -160,17 +156,12 @@ pub(crate) fn audience(result: Result<AudienceObservation, AudienceError>) -> Va
     let examined = observation.members.len();
     let mut non_viewers = 0;
     for member in observation.members {
-        match member.permission {
-            AudiencePermission::Determined(verdict) if verdict.can_view() == CanView::No => {
-                non_viewers += 1;
-            }
-            AudiencePermission::Determined(_) | AudiencePermission::MissingRoles => {
-                if member.is_unknown() {
-                    unknown.push(audience_member(member));
-                } else {
-                    members.push(audience_member(member));
-                }
-            }
+        if member.verdict.can_view() == CanView::No {
+            non_viewers += 1;
+        } else if member.is_unknown() {
+            unknown.push(audience_member(member));
+        } else {
+            members.push(audience_member(member));
         }
     }
     let mut value = json!({
@@ -210,7 +201,7 @@ pub(crate) fn visibility(result: Result<VisibilityObservation, VisibilityError>)
 }
 
 /// Projects emoji metadata, deriving its mention text at the wire boundary.
-pub(crate) fn emojis(result: Result<Vec<EmojiObservation>, IntrospectionError>) -> Value {
+pub(crate) fn emojis(result: Result<Vec<Emoji>, IntrospectionError>) -> Value {
     match result {
         Ok(emojis) => json!({"emojis": emojis.into_iter().map(|emoji| json!({
             "id": emoji.id.to_string(), "name": emoji.name, "animated": emoji.animated,

@@ -1,33 +1,9 @@
 //! Discord typing notifications with live channel authorization.
 
-use crate::{config::LoadedConfig, gate::OutboundGate, state::State};
-use serenity::{http::Http, model::id::ChannelId};
-use std::{future::Future, sync::Arc};
+use crate::{discord::management::ManagementCtx, gate::OutboundGate};
+use serenity::model::id::ChannelId;
 use thiserror::Error;
 
-/// Dependencies for an authorized typing notification.
-pub struct TypingCtx {
-    http: Arc<Http>,
-    state: State,
-    config: Arc<LoadedConfig>,
-}
-impl TypingCtx {
-    /// Supplies the Discord connection and current authorization state.
-    pub fn new(http: Arc<Http>, state: State, config: Arc<LoadedConfig>) -> Self {
-        Self {
-            http,
-            state,
-            config,
-        }
-    }
-}
-/// A Discord typing transport failure with its original cause.
-#[derive(Debug, Error)]
-#[error("{source}")]
-pub struct TypingFailure {
-    #[source]
-    source: Box<serenity::Error>,
-}
 /// Failure to authorize or send a typing notification.
 #[derive(Debug, Error)]
 pub enum TypingError {
@@ -35,146 +11,121 @@ pub enum TypingError {
     #[error("channel not in allowlist")]
     Denied,
     /// Discord rejected the typing request or could not be reached.
-    #[error(transparent)]
-    Transport(TypingFailure),
+    #[error("{0}")]
+    Transport(#[source] Box<serenity::Error>),
 }
-trait TypingTransport: Sync {
-    fn broadcast_typing(
-        &self,
-        channel: ChannelId,
-    ) -> impl Future<Output = Result<(), serenity::Error>> + Send;
-}
-impl TypingTransport for Http {
-    async fn broadcast_typing(&self, channel: ChannelId) -> Result<(), serenity::Error> {
-        Http::broadcast_typing(self, channel).await
-    }
-}
+
 /// Sends typing after checking current DM and thread authorization.
-pub async fn send_typing(ctx: &TypingCtx, channel: ChannelId) -> Result<(), TypingError> {
-    send_authorized_typing(ctx.http.as_ref(), &ctx.state, &ctx.config, channel).await
-}
-async fn send_authorized_typing(
-    transport: &impl TypingTransport,
-    state: &State,
-    config: &LoadedConfig,
+pub(crate) async fn send_typing(
+    ctx: &ManagementCtx,
     channel: ChannelId,
 ) -> Result<(), TypingError> {
-    let allowed = {
-        let state = state.read().await;
-        OutboundGate::check_channel_with_threads(
-            config,
-            channel.get(),
-            &state.dm_channel_ids,
-            &state.thread_parents,
-        )
-    };
-    if !allowed {
+    if !OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel.get()) {
         return Err(TypingError::Denied);
     }
-    transport.broadcast_typing(channel).await.map_err(|source| {
-        TypingError::Transport(TypingFailure {
-            source: Box::new(source),
-        })
-    })
+    ctx.http
+        .broadcast_typing(channel)
+        .await
+        .map_err(|source| TypingError::Transport(Box::new(source)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        config::{ChannelConfig, Config},
+        config::{ChannelConfig, Config, LoadedConfig},
+        discord::introspection_wire::tests::fixture,
+        ingress_ledger::IngressLedger,
         state::new_state,
     };
-    use std::{error::Error as _, sync::Mutex};
+    use serde_json::json;
+    use std::{error::Error as _, sync::Arc};
 
-    struct FakeTyping {
-        calls: Mutex<Vec<ChannelId>>,
-        fail: bool,
+    async fn typing_fixture(
+        config: Config,
+        responses: Vec<(&'static str, serde_json::Value)>,
+    ) -> (ManagementCtx, tokio::task::JoinHandle<Vec<String>>) {
+        let (introspection, server) = fixture(responses).await;
+        let ctx = ManagementCtx {
+            http: introspection.http,
+            state: new_state(),
+            config: Arc::new(LoadedConfig::from_raw(config)),
+            ingress_ledger: Arc::new(IngressLedger::new()),
+        };
+        (ctx, server)
     }
-    impl TypingTransport for FakeTyping {
-        async fn broadcast_typing(&self, channel: ChannelId) -> Result<(), serenity::Error> {
-            self.calls.lock().unwrap().push(channel);
-            if self.fail {
-                Err(serenity::Error::Other("typing unavailable"))
-            } else {
-                Ok(())
-            }
-        }
-    }
+
     #[tokio::test]
     async fn typing_checks_live_dm_and_thread_authorization() {
-        let state = new_state();
-        let config = LoadedConfig::from_raw(Config {
+        let config = Config {
             channels: vec![ChannelConfig {
                 id: "500".into(),
                 ..Default::default()
             }],
             ..Default::default()
-        });
-        let transport = FakeTyping {
-            calls: Mutex::new(Vec::new()),
-            fail: false,
         };
+        let (ctx, server) = typing_fixture(config, vec![("200 OK", json!({})); 3]).await;
         assert!(matches!(
-            send_authorized_typing(&transport, &state, &config, ChannelId::new(999)).await,
+            send_typing(&ctx, ChannelId::new(999)).await,
             Err(TypingError::Denied)
         ));
-        assert!(transport.calls.lock().unwrap().is_empty());
-        send_authorized_typing(&transport, &state, &config, ChannelId::new(500))
-            .await
-            .unwrap();
+        send_typing(&ctx, ChannelId::new(500)).await.unwrap();
         {
-            let mut state = state.write().await;
+            let mut state = ctx.state.write().await;
             state.dm_channel_ids.insert(600);
             state.thread_parents.insert(700, Some(500));
         }
         for channel in [600, 700] {
-            send_authorized_typing(&transport, &state, &config, ChannelId::new(channel))
-                .await
-                .unwrap();
+            send_typing(&ctx, ChannelId::new(channel)).await.unwrap();
         }
         {
-            let mut state = state.write().await;
+            let mut state = ctx.state.write().await;
             state.dm_channel_ids.remove(&600);
             state.thread_parents.insert(700, Some(999));
         }
         for channel in [600, 700] {
             assert!(matches!(
-                send_authorized_typing(&transport, &state, &config, ChannelId::new(channel)).await,
+                send_typing(&ctx, ChannelId::new(channel)).await,
                 Err(TypingError::Denied)
             ));
         }
         assert_eq!(
-            *transport.calls.lock().unwrap(),
+            server.await.unwrap(),
             [
-                ChannelId::new(500),
-                ChannelId::new(600),
-                ChannelId::new(700)
+                "POST /api/v10/channels/500/typing HTTP/1.1",
+                "POST /api/v10/channels/600/typing HTTP/1.1",
+                "POST /api/v10/channels/700/typing HTTP/1.1",
             ]
         );
     }
+
     #[tokio::test]
     async fn typing_failure_retains_sdk_source_and_wire_text() {
-        let state = new_state();
-        state.write().await.dm_channel_ids.insert(600);
-        let config = LoadedConfig::from_raw(Config::default());
-        let transport = FakeTyping {
-            calls: Mutex::new(Vec::new()),
-            fail: true,
-        };
-        let error = send_authorized_typing(&transport, &state, &config, ChannelId::new(600))
-            .await
-            .unwrap_err();
+        let (ctx, server) = typing_fixture(
+            Config::default(),
+            vec![(
+                "500 Internal Server Error",
+                json!({"code":0,"message":"typing unavailable"}),
+            )],
+        )
+        .await;
+        ctx.state.write().await.dm_channel_ids.insert(600);
+        let error = send_typing(&ctx, ChannelId::new(600)).await.unwrap_err();
         assert_eq!(error.to_string(), "typing unavailable");
         let source = error
             .source()
             .unwrap()
             .downcast_ref::<Box<serenity::Error>>()
             .expect("the original boxed SDK cause");
-        assert!(matches!(
-            source.as_ref(),
-            serenity::Error::Other("typing unavailable")
-        ));
-        assert_eq!(*transport.calls.lock().unwrap(), [ChannelId::new(600)]);
+        let serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)) =
+            source.as_ref()
+        else {
+            panic!("expected retained Discord response, got {source:?}");
+        };
+        assert_eq!(response.status_code.as_u16(), 500);
+        assert_eq!(
+            server.await.unwrap(),
+            ["POST /api/v10/channels/600/typing HTTP/1.1"]
+        );
     }
 }

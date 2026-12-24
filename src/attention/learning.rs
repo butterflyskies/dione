@@ -4,10 +4,13 @@
 //! wanted/timeliness feedback; neither Jev output nor another annotator is a training target.
 
 use super::{
-    store::{AttentionStore, StoreError, artifact_availability, same_source},
+    store::{
+        AttentionStore, StoreError, StoreState, ValidationEntry, artifact_availability,
+        latest_recipient_feedback, same_source,
+    },
     types::{
-        Admission, ArtifactDigest, Compatibility, DecisionRecord, EvaluationId, Feedback,
-        FeedbackLabel, ProviderTelemetry, RecipientId, RecordId, Scores, SourceVersion,
+        Admission, ArtifactDigest, Compatibility, DecisionRecord, EvaluationId, FeedbackLabel,
+        Probability, ProviderTelemetry, RawJudgment, RecipientId, RecordId, Scores, SourceVersion,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -46,7 +49,7 @@ impl FixedThresholdPolicy {
     fn validate(self) -> Result<(), LearningError> {
         if [self.wanted, self.prompt, self.participation, self.change]
             .into_iter()
-            .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+            .all(|value| Probability::try_from(value).is_ok())
         {
             Ok(())
         } else {
@@ -112,6 +115,48 @@ pub struct LearnedArtifact {
     pub ever_promoted: bool,
 }
 
+impl LearnedArtifact {
+    /// Every source the artifact rests on: training members, then promotion holdout sources.
+    pub fn evidence(&self) -> impl Iterator<Item = &SourceVersion> {
+        self.members.iter().chain(&self.promotion_sources)
+    }
+
+    /// An unpromoted candidate past its expiry; a promoted artifact never expires this way.
+    pub fn candidate_expired(&self, now_ms: u64) -> bool {
+        !self.ever_promoted && self.expires_at_ms <= now_ms
+    }
+
+    /// Members decide first; promotion sources count only once every member is available.
+    pub(super) fn evidence_availability(
+        &self,
+        validations: &[ValidationEntry],
+        now_ms: u64,
+        revalidation_interval_ms: u64,
+    ) -> ArtifactAvailability {
+        match artifact_availability(&self.members, validations, now_ms, revalidation_interval_ms) {
+            ArtifactAvailability::Available => artifact_availability(
+                &self.promotion_sources,
+                validations,
+                now_ms,
+                revalidation_interval_ms,
+            ),
+            unavailable => unavailable,
+        }
+    }
+
+    /// Usable now: recorded as available and every evidence source currently known.
+    pub(super) fn usable(
+        &self,
+        validations: &[ValidationEntry],
+        now_ms: u64,
+        revalidation_interval_ms: u64,
+    ) -> bool {
+        self.availability == ArtifactAvailability::Available
+            && self.evidence_availability(validations, now_ms, revalidation_interval_ms)
+                == ArtifactAvailability::Available
+    }
+}
+
 /// Explicit data sufficiency and optimization settings for fitting an unpromoted candidate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FitOptions {
@@ -172,7 +217,7 @@ impl PromotionLimits {
             || self.minimum_promptly == 0
             || !probabilities
                 .into_iter()
-                .all(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+                .all(|value| Probability::try_from(value).is_ok())
         {
             return Err(LearningError::InvalidLimits);
         }
@@ -202,6 +247,17 @@ pub struct OpenedEvaluation {
     pub opened_at_ms: u64,
     pub invalidated_for_tuning: bool,
     pub invalidated_source: bool,
+}
+
+impl OpenedEvaluation {
+    /// The holdout still belongs to the recipient and no fitting or source loss touched it.
+    fn usable_by(&self, recipient: &RecipientId) -> Result<(), LearningError> {
+        if &self.recipient != recipient || self.invalidated_for_tuning || self.invalidated_source {
+            Err(LearningError::HoldoutTouched)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// A weighted estimate with uncertainty and effective sample size; absent values are unknown.
@@ -329,8 +385,6 @@ pub struct PromotionResult {
 pub enum LearningError {
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("authenticated actor is not the recipient")]
-    ActorMismatch,
     #[error("invalid fixed or learned policy: {0}")]
     InvalidPolicy(&'static str),
     #[error("invalid predeclared promotion limits")]
@@ -380,32 +434,6 @@ impl AttentionStore {
         Ok(unknown_fallback(record, policy.decide(&judgment.scores)?))
     }
 
-    /// Replays compatible stored scores without selecting an artifact or authorizing delivery.
-    pub fn replay_artifact(
-        &self,
-        artifact_digest: &ArtifactDigest,
-        record_id: &RecordId,
-    ) -> Result<Admission, LearningError> {
-        let artifact = self
-            .artifact(artifact_digest)
-            .ok_or_else(|| LearningError::ArtifactNotFound(artifact_digest.to_owned()))?;
-        let record = self
-            .record(record_id)
-            .ok_or_else(|| StoreError::RecordNotFound(record_id.to_owned()))?;
-        if record.recipient != artifact.recipient || record.compatibility != artifact.compatibility
-        {
-            return Err(LearningError::IneligibleRecord(record_id.to_owned()));
-        }
-        let judgment = record
-            .judgment
-            .as_ref()
-            .ok_or_else(|| LearningError::IneligibleRecord(record_id.to_owned()))?;
-        Ok(unknown_fallback(
-            record,
-            artifact.model.predict(&judgment.scores),
-        ))
-    }
-
     /// Predict with the active artifact only while its identity and all source memberships remain
     /// current.  `Ok(None)` means no artifact is active; other failures require ordinary delivery.
     pub fn predict_active(
@@ -421,10 +449,11 @@ impl AttentionStore {
         if &artifact.compatibility != compatibility {
             return Err(LearningError::IncompatibleArtifact);
         }
-        if artifact.availability != ArtifactAvailability::Available
-            || !self.sources_are_known(&artifact.members, now_ms)
-            || !self.sources_are_known(&artifact.promotion_sources, now_ms)
-        {
+        if !artifact.usable(
+            &self.state.validations,
+            now_ms,
+            self.limits.revalidation_interval_ms,
+        ) {
             return Err(LearningError::InvalidMembership);
         }
         Ok(Some(artifact.model.predict(scores)))
@@ -480,11 +509,9 @@ impl AttentionStore {
     /// Seals recipient-owned holdout conversations and limits before any evaluation or tuning.
     pub fn open_evaluation(
         &mut self,
-        actor: &RecipientId,
         recipient: &RecipientId,
         mut plan: EvaluationPlan,
     ) -> Result<OpenedEvaluation, LearningError> {
-        require_recipient(actor, recipient)?;
         plan.fixed_baseline.validate()?;
         plan.limits.validate()?;
         if plan.id.as_str().is_empty() || plan.record_ids.is_empty() {
@@ -584,14 +611,12 @@ impl AttentionStore {
     /// Fits and persists an unpromoted candidate from eligible recipient labels only.
     pub fn fit(
         &mut self,
-        actor: &RecipientId,
         recipient: &RecipientId,
         record_ids: &[RecordId],
         compatibility: Compatibility,
         options: FitOptions,
         now_ms: u64,
     ) -> Result<LearnedArtifact, LearningError> {
-        require_recipient(actor, recipient)?;
         validate_fit_options(&options, self.limits.max_record_ttl_ms)?;
         let mut unique_ids = record_ids.to_vec();
         unique_ids.sort();
@@ -650,16 +675,7 @@ impl AttentionStore {
             let record = self
                 .record(id)
                 .ok_or_else(|| StoreError::RecordNotFound(id.clone()))?;
-            if &record.recipient != recipient
-                || record.compatibility != compatibility
-                || record.delivery == super::types::DeliveryState::Invalidated
-            {
-                return Err(LearningError::IneligibleRecord(id.clone()));
-            }
-            let judgment = record
-                .judgment
-                .as_ref()
-                .ok_or_else(|| LearningError::IneligibleRecord(id.clone()))?;
+            let judgment = learnable(record, recipient, &compatibility)?;
             let Some(target) = self.recipient_target(id) else {
                 continue;
             };
@@ -753,30 +769,23 @@ impl AttentionStore {
     /// Persists a reproducible held-out comparison; a passing result alone does not activate it.
     pub fn evaluate(
         &mut self,
-        actor: &RecipientId,
         recipient: &RecipientId,
         evaluation_id: &EvaluationId,
         artifact_digest: &ArtifactDigest,
         evaluated_at_ms: u64,
     ) -> Result<EvaluationReceipt, LearningError> {
-        require_recipient(actor, recipient)?;
         let opened = self
             .opened_evaluation(evaluation_id)
             .cloned()
             .ok_or_else(|| LearningError::EvaluationNotFound(evaluation_id.to_owned()))?;
-        if &opened.recipient != recipient
-            || opened.invalidated_for_tuning
-            || opened.invalidated_source
-        {
-            return Err(LearningError::HoldoutTouched);
-        }
+        opened.usable_by(recipient)?;
         let artifact = self
             .artifact(artifact_digest)
             .cloned()
             .ok_or_else(|| LearningError::ArtifactNotFound(artifact_digest.to_owned()))?;
         if &artifact.recipient != recipient
             || artifact.availability != ArtifactAvailability::Available
-            || (!artifact.ever_promoted && artifact.expires_at_ms <= evaluated_at_ms)
+            || artifact.candidate_expired(evaluated_at_ms)
             || !self.sources_are_known(&artifact.members, evaluated_at_ms)
         {
             return Err(LearningError::InvalidMembership);
@@ -790,17 +799,9 @@ impl AttentionStore {
             let record = self
                 .record(id)
                 .ok_or_else(|| StoreError::RecordNotFound(id.clone()))?;
-            if &record.recipient != recipient
-                || record.compatibility != artifact.compatibility
-                || record.delivery == super::types::DeliveryState::Invalidated
-            {
-                return Err(LearningError::IneligibleRecord(id.clone()));
-            }
-            let judgment = record
-                .judgment
-                .as_ref()
-                .ok_or_else(|| LearningError::IneligibleRecord(id.clone()))?;
-            let target = latest_recipient_label(&self.state.feedback, record);
+            let judgment = learnable(record, recipient, &artifact.compatibility)?;
+            let target = latest_recipient_feedback(&self.state.feedback, record)
+                .map(|feedback| feedback.label);
             let sampled_item = representative_sample
                 .as_ref()
                 .and_then(|batch| batch.items.iter().find(|item| &item.record_id == id));
@@ -884,25 +885,18 @@ impl AttentionStore {
     /// Selects a recipient-authorized candidate only with passing, current held-out membership.
     pub fn promote(
         &mut self,
-        actor: &RecipientId,
         recipient: &RecipientId,
         artifact_digest: &ArtifactDigest,
         evaluation_id: &EvaluationId,
         compatibility: &Compatibility,
         promoted_at_ms: u64,
     ) -> Result<PromotionResult, LearningError> {
-        require_recipient(actor, recipient)?;
         self.update(|state, limits| {
             let opened = state
                 .opened_evaluations
                 .get(evaluation_id)
                 .ok_or_else(|| LearningError::EvaluationNotFound(evaluation_id.to_owned()))?;
-            if &opened.recipient != recipient
-                || opened.invalidated_for_tuning
-                || opened.invalidated_source
-            {
-                return Err(LearningError::HoldoutTouched);
-            }
+            opened.usable_by(recipient)?;
             let receipt = state
                 .evaluations
                 .get(evaluation_id)
@@ -926,20 +920,11 @@ impl AttentionStore {
             if &artifact.recipient != recipient || &artifact.compatibility != compatibility {
                 return Err(LearningError::IncompatibleArtifact);
             }
-            if artifact.availability != ArtifactAvailability::Available
-                || (!artifact.ever_promoted && artifact.expires_at_ms <= promoted_at_ms)
-                || artifact_availability(
-                    &artifact.members,
-                    &state.validations,
-                    promoted_at_ms,
-                    limits.revalidation_interval_ms,
-                ) != ArtifactAvailability::Available
-                || artifact_availability(
-                    &artifact.promotion_sources,
-                    &state.validations,
-                    promoted_at_ms,
-                    limits.revalidation_interval_ms,
-                ) != ArtifactAvailability::Available
+            if !artifact.usable(
+                &state.validations,
+                promoted_at_ms,
+                limits.revalidation_interval_ms,
+            ) || artifact.candidate_expired(promoted_at_ms)
                 || artifact_availability(
                     &receipt.evaluation_sources,
                     &state.validations,
@@ -949,21 +934,13 @@ impl AttentionStore {
             {
                 return Err(LearningError::InvalidMembership);
             }
-            let previous_digest = state
-                .active
-                .insert(recipient.to_owned(), artifact_digest.to_owned());
-            if let Some(previous) = previous_digest.as_ref()
-                && previous != artifact_digest
-            {
-                let history = state.rollback.entry(recipient.to_owned()).or_default();
-                history.retain(|digest| digest != previous);
-                history.push(previous.clone());
-            }
+            let promotion_sources = receipt.evaluation_sources.clone();
+            let previous_digest = select_active(state, recipient, artifact_digest);
             let selected = state
                 .artifacts
                 .get_mut(artifact_digest)
                 .ok_or_else(|| LearningError::ArtifactNotFound(artifact_digest.to_owned()))?;
-            selected.promotion_sources = receipt.evaluation_sources.clone();
+            selected.promotion_sources = promotion_sources;
             selected.ever_promoted = true;
             Ok(PromotionResult {
                 active_digest: artifact_digest.to_owned(),
@@ -975,13 +952,11 @@ impl AttentionStore {
     /// Explicitly selects a previously promoted artifact after current compatibility and membership checks.
     pub fn rollback(
         &mut self,
-        actor: &RecipientId,
         recipient: &RecipientId,
         artifact_digest: &ArtifactDigest,
         compatibility: &Compatibility,
         rolled_back_at_ms: u64,
     ) -> Result<PromotionResult, LearningError> {
-        require_recipient(actor, recipient)?;
         self.update(|state, limits| {
             let artifact = state
                 .artifacts
@@ -993,32 +968,14 @@ impl AttentionStore {
             if !artifact.ever_promoted {
                 return Err(LearningError::NotRollbackArtifact);
             }
-            if artifact.availability != ArtifactAvailability::Available
-                || artifact_availability(
-                    &artifact.members,
-                    &state.validations,
-                    rolled_back_at_ms,
-                    limits.revalidation_interval_ms,
-                ) != ArtifactAvailability::Available
-                || artifact_availability(
-                    &artifact.promotion_sources,
-                    &state.validations,
-                    rolled_back_at_ms,
-                    limits.revalidation_interval_ms,
-                ) != ArtifactAvailability::Available
-            {
+            if !artifact.usable(
+                &state.validations,
+                rolled_back_at_ms,
+                limits.revalidation_interval_ms,
+            ) {
                 return Err(LearningError::InvalidMembership);
             }
-            let previous_digest = state
-                .active
-                .insert(recipient.to_owned(), artifact_digest.to_owned());
-            if let Some(previous) = previous_digest.as_ref()
-                && previous != artifact_digest
-            {
-                let history = state.rollback.entry(recipient.to_owned()).or_default();
-                history.retain(|digest| digest != previous);
-                history.push(previous.clone());
-            }
+            let previous_digest = select_active(state, recipient, artifact_digest);
             Ok(PromotionResult {
                 active_digest: artifact_digest.to_owned(),
                 previous_digest,
@@ -1027,12 +984,42 @@ impl AttentionStore {
     }
 }
 
-fn require_recipient(actor: &RecipientId, recipient: &RecipientId) -> Result<(), LearningError> {
-    if actor == recipient {
-        Ok(())
-    } else {
-        Err(LearningError::ActorMismatch)
+/// A record fit and evaluation may learn from: the recipient's own, under this compatibility,
+/// not invalidated, and judged.
+fn learnable<'a>(
+    record: &'a DecisionRecord,
+    recipient: &RecipientId,
+    compatibility: &Compatibility,
+) -> Result<&'a RawJudgment, LearningError> {
+    if &record.recipient != recipient
+        || &record.compatibility != compatibility
+        || record.delivery == super::types::DeliveryState::Invalidated
+    {
+        return Err(LearningError::IneligibleRecord(record.id.clone()));
     }
+    record
+        .judgment
+        .as_ref()
+        .ok_or_else(|| LearningError::IneligibleRecord(record.id.clone()))
+}
+
+/// Selects the recipient's active artifact and keeps a replaced one as the latest rollback.
+fn select_active(
+    state: &mut StoreState,
+    recipient: &RecipientId,
+    artifact_digest: &ArtifactDigest,
+) -> Option<ArtifactDigest> {
+    let previous_digest = state
+        .active
+        .insert(recipient.to_owned(), artifact_digest.to_owned());
+    if let Some(previous) = previous_digest.as_ref()
+        && previous != artifact_digest
+    {
+        let history = state.rollback.entry(recipient.to_owned()).or_default();
+        history.retain(|digest| digest != previous);
+        history.push(previous.clone());
+    }
+    previous_digest
 }
 
 fn validate_fit_options(options: &FitOptions, max_ttl_ms: u64) -> Result<(), LearningError> {
@@ -1050,10 +1037,8 @@ fn validate_fit_options(options: &FitOptions, max_ttl_ms: u64) -> Result<(), Lea
         || options.regularization < 0.0
         || !options.learning_rate.is_finite()
         || options.learning_rate <= 0.0
-        || !options.wanted_threshold.is_finite()
-        || !(0.0..=1.0).contains(&options.wanted_threshold)
-        || !options.timely_threshold.is_finite()
-        || !(0.0..=1.0).contains(&options.timely_threshold)
+        || Probability::try_from(options.wanted_threshold).is_err()
+        || Probability::try_from(options.timely_threshold).is_err()
     {
         return Err(LearningError::InvalidPolicy("invalid fitting options"));
     }
@@ -1180,16 +1165,6 @@ struct Observation {
     source_volume: usize,
     candidate: Admission,
     fixed: Admission,
-}
-
-fn latest_recipient_label(feedback: &[Feedback], record: &DecisionRecord) -> Option<FeedbackLabel> {
-    feedback
-        .iter()
-        .filter(|feedback| {
-            feedback.record_id == record.id && feedback.annotator == record.recipient
-        })
-        .max_by_key(|feedback| feedback.assessed_at_ms)
-        .map(|feedback| feedback.label)
 }
 
 fn evaluation_provider_metrics(
@@ -1492,8 +1467,8 @@ mod tests {
     use crate::attention::{
         store::{StoreLimits, ValidationFact, ValidationStatus},
         types::{
-            Compatibility, DeliveryState, Probability, ProviderTelemetry, RawJudgment, SourceKey,
-            content_hash,
+            Compatibility, DeliveryState, Feedback, Probability, ProviderTelemetry, RawJudgment,
+            SourceKey, content_hash,
         },
     };
     use serenity::model::id::{ChannelId, MessageId, UserId};
@@ -1566,16 +1541,13 @@ mod tests {
             .unwrap();
         let sources = record.sources.clone();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new(format!("r{id}")).unwrap(),
-                    annotator: "recipient".into(),
-                    label,
-                    assessed_at_ms: 500 + id,
-                    source_versions: sources,
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new(format!("r{id}")).unwrap(),
+                annotator: "recipient".into(),
+                label,
+                assessed_at_ms: 500 + id,
+                source_versions: sources,
+            })
             .unwrap();
     }
 
@@ -1690,21 +1662,17 @@ mod tests {
             .sources
             .clone();
         first
-            .label(
-                &"reviewer".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "reviewer".into(),
-                    label: FeedbackLabel::NotNeeded,
-                    assessed_at_ms: 999,
-                    source_versions: sources,
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "reviewer".into(),
+                label: FeedbackLabel::NotNeeded,
+                assessed_at_ms: 999,
+                source_versions: sources,
+            })
             .unwrap();
         let ids = ["r1", "r2", "r3", "r4"].map(|id| RecordId::new(id).unwrap());
         let a = first
             .fit(
-                &"recipient".into(),
                 &"recipient".into(),
                 &ids,
                 compatibility(),
@@ -1714,7 +1682,6 @@ mod tests {
             .unwrap();
         let b = second
             .fit(
-                &"recipient".into(),
                 &"recipient".into(),
                 &ids,
                 compatibility(),
@@ -1737,10 +1704,10 @@ mod tests {
                 .unwrap(),
             Admission::Ordinary
         );
+        let unknown = first.record(&RecordId::new("r6").unwrap()).unwrap();
+        let scores = &unknown.judgment.as_ref().unwrap().scores;
         assert_eq!(
-            first
-                .replay_artifact(&a.digest, &RecordId::new("r6").unwrap())
-                .unwrap(),
+            unknown_fallback(unknown, a.model.predict(scores)),
             Admission::Ordinary
         );
     }
@@ -1754,7 +1721,6 @@ mod tests {
         std::fs::create_dir(directory.path().join(".attention.json.tmp")).unwrap();
 
         let result = store.fit(
-            &"recipient".into(),
             &"recipient".into(),
             &[
                 RecordId::new("r1").unwrap(),
@@ -1784,21 +1750,17 @@ mod tests {
         let outsider_sources = outsider.sources.clone();
         store.insert_record(outsider).unwrap();
         store
-            .label(
-                &"other".into(),
-                Feedback {
-                    record_id: RecordId::new("r7").unwrap(),
-                    annotator: "other".into(),
-                    label: FeedbackLabel::WantedPromptly,
-                    assessed_at_ms: 507,
-                    source_versions: outsider_sources,
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r7").unwrap(),
+                annotator: "other".into(),
+                label: FeedbackLabel::WantedPromptly,
+                assessed_at_ms: 507,
+                source_versions: outsider_sources,
+            })
             .unwrap();
         let before = store.state.artifacts.len();
 
         let result = store.fit(
-            &"recipient".into(),
             &"recipient".into(),
             &[
                 RecordId::new("r1").unwrap(),
@@ -1826,7 +1788,6 @@ mod tests {
         let artifact = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &[
                     RecordId::new("r1").unwrap(),
                     RecordId::new("r2").unwrap(),
@@ -1840,7 +1801,6 @@ mod tests {
             .unwrap();
         store
             .open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "heldout".into(),
@@ -1858,7 +1818,6 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "same-heldout-again".into(),
@@ -1883,7 +1842,6 @@ mod tests {
         let receipt = store
             .evaluate(
                 &"recipient".into(),
-                &"recipient".into(),
                 &"heldout".into(),
                 &artifact.digest,
                 700,
@@ -1892,7 +1850,6 @@ mod tests {
         assert_eq!(store.evaluation(&"heldout".into()), Some(&receipt));
         assert!(matches!(
             store.evaluate(
-                &"recipient".into(),
                 &"recipient".into(),
                 &"heldout".into(),
                 &artifact.digest,
@@ -1904,7 +1861,6 @@ mod tests {
 
         let artifact_count = store.state.artifacts.len();
         let result = store.fit(
-            &"recipient".into(),
             &"recipient".into(),
             &[
                 RecordId::new("r1").unwrap(),
@@ -1948,7 +1904,6 @@ mod tests {
         let artifact = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &ids,
                 compatibility(),
                 fit_options(),
@@ -1957,7 +1912,6 @@ mod tests {
             .unwrap();
         store
             .open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "heldout".into(),
@@ -1975,7 +1929,6 @@ mod tests {
             .unwrap();
         let receipt = store
             .evaluate(
-                &"recipient".into(),
                 &"recipient".into(),
                 &"heldout".into(),
                 &artifact.digest,
@@ -2018,7 +1971,6 @@ mod tests {
         let artifact = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &[
                     RecordId::new("r1").unwrap(),
                     RecordId::new("r2").unwrap(),
@@ -2042,16 +1994,13 @@ mod tests {
         let selected_id = short_batch.items[0].record_id.clone();
         let selected_sources = store.record(&selected_id).unwrap().sources.clone();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: selected_id.clone(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::WantedPromptly,
-                    assessed_at_ms: 550,
-                    source_versions: selected_sources,
-                },
-            )
+            .label(Feedback {
+                record_id: selected_id.clone(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::WantedPromptly,
+                assessed_at_ms: 550,
+                source_versions: selected_sources,
+            })
             .unwrap();
         assert!(
             store
@@ -2063,7 +2012,6 @@ mod tests {
         );
         let opened = store
             .open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "exploratory".into(),
@@ -2082,7 +2030,6 @@ mod tests {
         assert!(!store.state.evaluation_samples.contains_key(&opened.id));
         let receipt = store
             .evaluate(
-                &"recipient".into(),
                 &"recipient".into(),
                 &"exploratory".into(),
                 &artifact.digest,
@@ -2104,7 +2051,6 @@ mod tests {
         assert_eq!(receipt.coverage.recipient_labeled, 1);
         assert!(matches!(
             store.promote(
-                &"recipient".into(),
                 &"recipient".into(),
                 &artifact.digest,
                 &"exploratory".into(),
@@ -2211,7 +2157,6 @@ mod tests {
         let artifact = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &[
                     RecordId::new("r1").unwrap(),
                     RecordId::new("r2").unwrap(),
@@ -2225,7 +2170,6 @@ mod tests {
             .unwrap();
         store
             .open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "heldout".into(),
@@ -2244,27 +2188,14 @@ mod tests {
         let receipt = store
             .evaluate(
                 &"recipient".into(),
-                &"recipient".into(),
                 &"heldout".into(),
                 &artifact.digest,
                 700,
             )
             .unwrap();
         assert!(receipt.passed, "failures: {:?}", receipt.failures);
-        assert!(matches!(
-            store.promote(
-                &"reviewer".into(),
-                &"recipient".into(),
-                &artifact.digest,
-                &"heldout".into(),
-                &compatibility(),
-                701,
-            ),
-            Err(LearningError::ActorMismatch)
-        ));
         store
             .promote(
-                &"recipient".into(),
                 &"recipient".into(),
                 &artifact.digest,
                 &"heldout".into(),
@@ -2313,7 +2244,6 @@ mod tests {
         let artifact = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &[
                     RecordId::new("r1").unwrap(),
                     RecordId::new("r2").unwrap(),
@@ -2331,7 +2261,6 @@ mod tests {
         store
             .open_evaluation(
                 &"recipient".into(),
-                &"recipient".into(),
                 EvaluationPlan {
                     id: "strict-heldout".into(),
                     record_ids: vec![RecordId::new("r5").unwrap(), RecordId::new("r6").unwrap()],
@@ -2348,7 +2277,6 @@ mod tests {
             .unwrap();
         let receipt = store
             .evaluate(
-                &"recipient".into(),
                 &"recipient".into(),
                 &"strict-heldout".into(),
                 &artifact.digest,
@@ -2369,7 +2297,6 @@ mod tests {
         assert!(matches!(
             store.promote(
                 &"recipient".into(),
-                &"recipient".into(),
                 &artifact.digest,
                 &"strict-heldout".into(),
                 &compatibility(),
@@ -2389,7 +2316,6 @@ mod tests {
         let artifact = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &[
                     RecordId::new("r1").unwrap(),
                     RecordId::new("r2").unwrap(),
@@ -2403,7 +2329,6 @@ mod tests {
             .unwrap();
         store
             .open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "heldout".into(),
@@ -2423,7 +2348,6 @@ mod tests {
             store
                 .evaluate(
                     &"recipient".into(),
-                    &"recipient".into(),
                     &"heldout".into(),
                     &artifact.digest,
                     700,
@@ -2433,7 +2357,6 @@ mod tests {
         );
         store
             .promote(
-                &"recipient".into(),
                 &"recipient".into(),
                 &artifact.digest,
                 &"heldout".into(),
@@ -2505,7 +2428,6 @@ mod tests {
         let artifact = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &[
                     RecordId::new("r1").unwrap(),
                     RecordId::new("r2").unwrap(),
@@ -2519,7 +2441,6 @@ mod tests {
             .unwrap();
         store
             .open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "heldout".into(),
@@ -2538,7 +2459,6 @@ mod tests {
         assert!(
             store
                 .evaluate(
-                    &"recipient".into(),
                     &"recipient".into(),
                     &"heldout".into(),
                     &artifact.digest,
@@ -2562,7 +2482,6 @@ mod tests {
         assert!(matches!(
             store.promote(
                 &"recipient".into(),
-                &"recipient".into(),
                 &artifact.digest,
                 &"heldout".into(),
                 &compatibility(),
@@ -2581,7 +2500,6 @@ mod tests {
         let first = store
             .fit(
                 &"recipient".into(),
-                &"recipient".into(),
                 &[
                     RecordId::new("r1").unwrap(),
                     RecordId::new("r2").unwrap(),
@@ -2595,7 +2513,6 @@ mod tests {
             .unwrap();
         store
             .open_evaluation(
-                &"recipient".into(),
                 &"recipient".into(),
                 EvaluationPlan {
                     id: "heldout".into(),
@@ -2613,19 +2530,12 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .evaluate(
-                    &"recipient".into(),
-                    &"recipient".into(),
-                    &"heldout".into(),
-                    &first.digest,
-                    700
-                )
+                .evaluate(&"recipient".into(), &"heldout".into(), &first.digest, 700)
                 .unwrap()
                 .passed
         );
         store
             .promote(
-                &"recipient".into(),
                 &"recipient".into(),
                 &first.digest,
                 &"heldout".into(),
@@ -2649,7 +2559,6 @@ mod tests {
         second_options.seed = 31;
         let second = store
             .fit(
-                &"recipient".into(),
                 &"recipient".into(),
                 &[
                     RecordId::new("r7").unwrap(),
@@ -2687,7 +2596,6 @@ mod tests {
         store
             .open_evaluation(
                 &"recipient".into(),
-                &"recipient".into(),
                 EvaluationPlan {
                     id: "heldout-second".into(),
                     record_ids: vec![RecordId::new("r11").unwrap(), RecordId::new("r12").unwrap()],
@@ -2706,7 +2614,6 @@ mod tests {
             store
                 .evaluate(
                     &"recipient".into(),
-                    &"recipient".into(),
                     &"heldout-second".into(),
                     &second.digest,
                     704,
@@ -2716,7 +2623,6 @@ mod tests {
         );
         store
             .promote(
-                &"recipient".into(),
                 &"recipient".into(),
                 &second.digest,
                 &"heldout-second".into(),
@@ -2728,13 +2634,7 @@ mod tests {
         let mut incompatible = compatibility();
         incompatible.features = "changed-features".into();
         assert!(matches!(
-            store.rollback(
-                &"recipient".into(),
-                &"recipient".into(),
-                &first.digest,
-                &incompatible,
-                705,
-            ),
+            store.rollback(&"recipient".into(), &first.digest, &incompatible, 705,),
             Err(LearningError::IncompatibleArtifact)
         ));
 
@@ -2746,13 +2646,7 @@ mod tests {
         assert!(store.artifact(&second.digest).is_none());
         assert!(store.artifact(&first.digest).is_some());
         store
-            .rollback(
-                &"recipient".into(),
-                &"recipient".into(),
-                &first.digest,
-                &compatibility(),
-                706,
-            )
+            .rollback(&"recipient".into(), &first.digest, &compatibility(), 706)
             .unwrap();
         assert_eq!(
             store.active_artifact(&"recipient".into()).unwrap().digest,

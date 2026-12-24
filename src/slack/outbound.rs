@@ -2,8 +2,10 @@
 //!
 //! The order matches Discord's reply path: the contradictionary's `auto`
 //! rewrites, then the pre-send hooks, then the contradictionary judge. A
-//! judged bounce holds the reply in the shared consent gate, so `no_rly` and
-//! `rephrase` release it to the same Slack thread.
+//! judged bounce holds the reply through the platform-independent
+//! [`Consent`] owner, so `no_rly` and `rephrase` release it to the same Slack
+//! thread, and every send settles its diary records by the same rule as
+//! Discord's.
 
 use super::{
     SlackReplyHandle, SlackSurface,
@@ -11,12 +13,16 @@ use super::{
 };
 use crate::{
     config::LoadedConfig,
-    contradictionary::{AutoRewrite, DiaryRecord, append_diary_record},
-    no_rly::{BounceTicket, ConsentGate, OutboundJudge, RejectReason, SlackReplyRequest, Verdict},
-    pre_send::{ChannelType, HookContext, HookDecision, HookName, PipelineError},
+    contradictionary::AutoRewrite,
+    no_rly::{
+        BounceTicket, ConsentGate, SlackReplyRequest, Verdict,
+        delivery::DeliveryCause,
+        outbound::{Consent, Landed, due},
+    },
+    pre_send::{self, ChannelType, Decided, HookContext, HookName, PipelineError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Applies consent and pre-send checks to Slack replies, then posts them.
@@ -114,113 +120,111 @@ impl SlackOutbound {
             .await?
             .unwrap_or(written);
 
+        let consent = Consent::new(&self.gate, &config, &self.state_dir);
+        let pending = consent.rewrite_records(&auto_rewrites, text, &content);
         if let Some(judge) = config.contradictionary.as_ref()
             && let Verdict::Bounce(reason) = judge.judge(&content)
         {
-            let ticket = self.hold(&config, handle, &content, reason).await;
+            let request = SlackReplyRequest {
+                pending_diary_records: pending,
+                ..SlackReplyRequest::new(handle.clone(), content)
+            };
+            let ticket = consent.hold(request, reason).await;
             return Ok(SlackReplyReport {
                 outcome: SlackReplyOutcome::Held(ticket),
                 auto_rewrites,
             });
         }
         let receipt = self.bridge.reply(handle, &content).await?;
-        let mut records: Vec<_> = auto_rewrites
-            .iter()
-            .map(|rewrite| DiaryRecord::auto_now(rewrite, text, &content))
-            .collect();
-        // A partial send writes only its `auto` records, as Discord's does.
-        if receipt.unsent.is_none()
-            && let Some(contradictionary) = config.contradictionary.as_ref()
-        {
-            records.extend(contradictionary.sent_records(&content));
-        }
-        self.append_diary(&records);
+        let landed = match receipt.unsent {
+            None => Landed::All,
+            Some(_) => Landed::PartAbandoned,
+        };
+        consent
+            .record(due(consent.owed(&pending, &content), landed))
+            .await;
         Ok(SlackReplyReport {
             outcome: SlackReplyOutcome::Sent(receipt),
             auto_rewrites,
         })
     }
+}
 
-    async fn hold(
-        &self,
-        config: &LoadedConfig,
-        handle: &SlackReplyHandle,
-        content: &str,
-        reason: RejectReason,
-    ) -> BounceTicket {
-        let ticket = self
-            .gate
-            .bounce(
-                SlackReplyRequest::new(handle.clone(), content.to_owned()),
-                reason,
-                config.no_rly_hold_ttl(),
-                config.no_rly_max_pending(),
-                Instant::now(),
-            )
-            .await;
-        tracing::info!(
-            handle = %ticket.handle,
-            reason = %ticket.reason,
-            "contradictionary held outbound Slack reply"
-        );
-        self.append_diary(&[DiaryRecord::held_now(&ticket.reason.to_string(), content)]);
-        ticket
+/// Sends Slack replies the consent gate held, for `no_rly` and `rephrase`.
+pub(crate) struct SlackHeld<'a> {
+    bridge: &'a SlackBridge,
+    consent: Consent<'a>,
+}
+
+impl<'a> SlackHeld<'a> {
+    pub(crate) fn new(bridge: &'a SlackBridge, consent: Consent<'a>) -> Self {
+        Self { bridge, consent }
     }
 
-    fn append_diary(&self, records: &[DiaryRecord]) {
-        for record in records {
-            if let Err(error) = append_diary_record(self.state_dir.as_std_path(), record) {
-                tracing::warn!(%error, action = ?record.action, "failed to append contradictionary record to diary");
+    /// Posts a held reply, or the chunks a partial send left unposted, and
+    /// records what the reply owes the diary once its last chunk lands.
+    pub(crate) async fn deliver(
+        &self,
+        request: &SlackReplyRequest,
+    ) -> Result<SlackReplyReceipt, DeliveryCause> {
+        let receipt = match &request.resume {
+            None => self.bridge.reply(&request.handle, &request.content).await,
+            Some(resume) => {
+                self.bridge
+                    .resume_reply(
+                        &request.handle,
+                        resume.posted.clone(),
+                        resume.chunks.clone(),
+                    )
+                    .await
             }
         }
+        .map_err(|error| DeliveryCause::Slack(Box::new(error)))?;
+        let landed = match receipt.unsent {
+            None => Landed::All,
+            Some(_) => Landed::PartHeld,
+        };
+        self.consent
+            .record(due(
+                self.consent
+                    .owed(&request.pending_diary_records, &request.content),
+                landed,
+            ))
+            .await;
+        Ok(receipt)
     }
 }
 
 /// Runs the installed pre-send pipeline when `[pre_send]` enables it. Returns
-/// the rewritten text, if a hook rewrote it.
+/// the hooked text, or `None` when no pipeline runs.
 async fn run_pre_send(
     config: &LoadedConfig,
     context: HookContext,
     no_rly_hooks: &[HookName],
 ) -> Result<Option<String>, SlackOutboundError> {
-    let Some(pipeline) = config
-        .pre_send
-        .enabled
-        .then(crate::pre_send::installed_pipeline)
-        .flatten()
+    let Some(pipeline) = pre_send::bypass(pre_send::pipeline_for(config), no_rly_hooks).map_err(
+        |error| match error {
+            PipelineError::HooksNotRegistered => SlackOutboundError::HooksNotRegistered,
+            error => SlackOutboundError::Pipeline(error),
+        },
+    )?
     else {
-        if !no_rly_hooks.is_empty() {
-            return Err(SlackOutboundError::HooksNotRegistered);
-        }
         return Ok(None);
     };
-    let no_rly = pipeline
-        .no_rly(no_rly_hooks)
-        .map_err(SlackOutboundError::Pipeline)?;
-    let outcome = tokio::task::spawn_blocking(move || pipeline.run(&context, &no_rly))
+    let decided = tokio::task::spawn_blocking(move || pipeline.decide(&context))
         .await
         .map_err(SlackOutboundError::PipelineTask)?
         .map_err(SlackOutboundError::Pipeline)?;
-    for failure in outcome.sink_failures() {
-        tracing::warn!(
-            sink = failure.sink().as_str(),
-            error = failure.detail(),
-            "pre-send assessment sink degraded"
-        );
-    }
-    match outcome.decision() {
-        HookDecision::Halt { reason } => Err(SlackOutboundError::HookHalted {
-            reason: reason.clone(),
-            feedback: outcome
-                .to_construct()
-                .as_slice()
-                .iter()
-                .map(|assessment| assessment.detail().to_owned())
-                .collect(),
-        }),
-        HookDecision::Redirect { .. } => Err(SlackOutboundError::RedirectUnsupported),
-        HookDecision::Continue | HookDecision::Rewrite { .. } => {
-            Ok(outcome.final_text().map(str::to_owned))
+    match decided {
+        Decided::Halted { reason, feedback } => {
+            Err(SlackOutboundError::HookHalted { reason, feedback })
         }
+        Decided::Send {
+            redirect: Some(_), ..
+        } => Err(SlackOutboundError::RedirectUnsupported),
+        Decided::Send {
+            text,
+            redirect: None,
+        } => Ok(Some(text)),
     }
 }

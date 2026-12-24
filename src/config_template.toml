@@ -21,6 +21,17 @@ free_response_channels = []
 allowed_users = []
 admins = []
 
+[periapsis]
+# Used when PERIAPSIS_BODY_TOKEN enables the voice endpoint, which listens on
+# PERIAPSIS_LISTEN_ADDR (default 127.0.0.1:3979). Put TLS in front of it.
+# body and construct are required then. Changes need a restart.
+# body = "my-body"
+# construct = "MyConstruct"
+# Seconds the seat has to answer one turn, 1 to 3600.
+turn_timeout_secs = 60
+# Spoken when a turn times out, at most 1024 bytes. Empty times out in silence.
+timeout_notice = ""
+
 # GAIE archive jobs are explicit one-shot commands and never run in the daemon.
 [archive]
 enabled = false

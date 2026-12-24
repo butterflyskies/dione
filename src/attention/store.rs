@@ -6,21 +6,22 @@
 //! replacement has been written and synced.
 
 use super::{
+    config::AttentionConfig,
     learning::{ArtifactAvailability, EvaluationReceipt, LearnedArtifact, OpenedEvaluation},
+    source::SourceFailure,
     types::{
         Admission, ArtifactDigest, DecisionRecord, DeliveryState, EvaluationId, Feedback,
-        FeedbackLabel, RecipientId, RecordId, SourceKey, SourceVersion,
+        FeedbackLabel, Probability, RecipientId, RecordId, SourceKey, SourceVersion,
     },
 };
+use crate::private_dir::{Legacy, OwnerLock, PrivateDir, StorageError, StorageErrorKind};
 use camino::{Utf8Path, Utf8PathBuf};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, DirBuilder, OpenOptions},
-    io::{Read, Write},
+    fs::{self, DirBuilder},
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
@@ -67,6 +68,18 @@ impl Default for StoreLimits {
     }
 }
 
+impl StoreLimits {
+    /// The seat's configured record count, retention and revalidation window over the defaults.
+    pub fn for_config(attention: &AttentionConfig) -> Self {
+        Self {
+            max_records: attention.max_records,
+            max_record_ttl_ms: attention.retention_ms,
+            revalidation_interval_ms: attention.revalidate_ms,
+            ..Self::default()
+        }
+    }
+}
+
 /// Current source evidence: unavailable lookup is unknown; confirmed denial or mismatch is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +87,16 @@ pub enum ValidationStatus {
     Known,
     Unknown,
     Invalid,
+}
+
+impl From<SourceFailure> for ValidationStatus {
+    /// Unavailable evidence stays unknown; a confirmed denial or change is invalid.
+    fn from(failure: SourceFailure) -> Self {
+        match failure {
+            SourceFailure::Unknown => Self::Unknown,
+            SourceFailure::Access | SourceFailure::Invalidated => Self::Invalid,
+        }
+    }
 }
 
 /// Resolver-observed validation of one exact source version at a recorded time.
@@ -176,8 +199,6 @@ pub enum StoreError {
     RecordExpired(RecordId),
     #[error("feedback source versions do not match attention record `{0}`")]
     FeedbackSourceMismatch(RecordId),
-    #[error("feedback annotator does not match authenticated actor")]
-    FeedbackActorMismatch,
     #[error("attention store capacity exceeded for {0}")]
     Capacity(&'static str),
     #[error("invalid attention metadata: {0}")]
@@ -232,7 +253,8 @@ impl Default for StoreState {
 /// replacement, and only then publish it in memory.
 pub struct AttentionStore {
     path: Utf8PathBuf,
-    _lock_file: fs::File,
+    directory: PrivateDir,
+    _lock_file: OwnerLock,
     pub(super) limits: StoreLimits,
     pub(super) state: StoreState,
 }
@@ -245,10 +267,10 @@ impl AttentionStore {
 
     /// Opens a single-owner store with explicit retention and capacity bounds.
     pub fn open_with_limits(path: Utf8PathBuf, limits: StoreLimits) -> Result<Self, StoreError> {
-        let path = canonical_store_path(&path)?;
-        let lock_file = lock_store(&path)?;
+        let (path, mut directory) = open_store_directory(&path)?;
+        let lock_file = lock_store(&directory, &path)?;
         validate_limits(limits)?;
-        let mut state = read_state(&path)?;
+        let mut state = read_state(&mut directory, &path)?;
         if state.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchema(state.schema_version));
         }
@@ -275,10 +297,12 @@ impl AttentionStore {
                     artifact.availability = ArtifactAvailability::AwaitingRevalidation;
                 }
             }
-            persist_state(&path, &state).map_err(PersistFailure::into_error)?;
+            persist_state(&mut directory, &path, &state)?
+                .map_err(|error| replace_error(&path, error))?;
         }
         Ok(Self {
             path,
+            directory,
             _lock_file: lock_file,
             limits,
             state,
@@ -476,13 +500,10 @@ impl AttentionStore {
         })
     }
 
-    /// Persist attributed feedback.  The actor is explicit so callers cannot smuggle a different
-    /// annotator into a trusted control request.
-    pub fn label(&mut self, actor: &RecipientId, feedback: Feedback) -> Result<(), StoreError> {
+    /// Persist attributed feedback.  The control surface derives the annotator from the seat's
+    /// own recipient, so no caller can name a different one.
+    pub fn label(&mut self, feedback: Feedback) -> Result<(), StoreError> {
         self.update(|state, limits| {
-            if actor != &feedback.annotator {
-                return Err(StoreError::FeedbackActorMismatch);
-            }
             if state.feedback.len() >= limits.max_feedback {
                 return Err(StoreError::Capacity("feedback"));
             }
@@ -767,7 +788,7 @@ impl AttentionStore {
             let expired_candidates: BTreeSet<ArtifactDigest> = state
                 .artifacts
                 .iter()
-                .filter(|(_, artifact)| !artifact.ever_promoted && artifact.expires_at_ms <= now_ms)
+                .filter(|(_, artifact)| artifact.candidate_expired(now_ms))
                 .map(|(digest, _)| digest.clone())
                 .collect();
             if !expired_candidates.is_empty() {
@@ -816,7 +837,7 @@ impl AttentionStore {
         let mut seen = BTreeSet::new();
         if facts
             .iter()
-            .any(|fact| !seen.insert((fact.source.key, fact.source.content_hash.clone())))
+            .any(|fact| !seen.insert(fact.source.version_key()))
         {
             return Err(StoreError::Invalid(
                 "revalidation batch contains duplicate sources",
@@ -881,31 +902,20 @@ impl AttentionStore {
     where
         E: From<StoreError>,
     {
-        self.update_with_persistence(mutation, persist_state)
-    }
-
-    fn update_with_persistence<R, E>(
-        &mut self,
-        mutation: impl FnOnce(&mut StoreState, StoreLimits) -> Result<R, E>,
-        persistence: impl FnOnce(&Utf8Path, &StoreState) -> Result<(), PersistFailure>,
-    ) -> Result<R, E>
-    where
-        E: From<StoreError>,
-    {
         let mut next = self.state.clone();
         let result = mutation(&mut next, self.limits)?;
-        match persistence(&self.path, &next) {
+        match persist_state(&mut self.directory, &self.path, &next)? {
             Ok(()) => {
                 self.state = next;
                 Ok(result)
             }
-            Err(failure) => {
-                if failure.replacement_committed {
+            Err(error) => {
+                if error.kind == StorageErrorKind::VisibleDurabilityUncertain {
                     // The rename already made this exact state authoritative. Keep memory
                     // coherent while surfacing the unresolved directory durability failure.
                     self.state = next;
                 }
-                Err(E::from(failure.error))
+                Err(E::from(replace_error(&self.path, error)))
             }
         }
     }
@@ -981,26 +991,15 @@ fn apply_revalidation(
         .count();
     for artifact in state.artifacts.values_mut() {
         if artifact
-            .members
-            .iter()
-            .chain(&artifact.promotion_sources)
+            .evidence()
             .any(|source| same_source(source, &fact.source))
         {
             affected_artifacts.push(artifact.digest.clone());
-            artifact.availability = artifact_availability(
-                &artifact.members,
+            artifact.availability = artifact.evidence_availability(
                 &state.validations,
                 evaluated_at_ms,
                 limits.revalidation_interval_ms,
             );
-            if artifact.availability == ArtifactAvailability::Available {
-                artifact.availability = artifact_availability(
-                    &artifact.promotion_sources,
-                    &state.validations,
-                    evaluated_at_ms,
-                    limits.revalidation_interval_ms,
-                );
-            }
         }
     }
     let active_available_after = state
@@ -1170,8 +1169,7 @@ fn review_batch_is_valid(batch: &ReviewBatch, state: &StoreState, limits: StoreL
         !ids.insert(&item.record_id)
             || source_versions.is_empty()
             || source_versions.len() > limits.max_members_per_artifact
-            || !item.wanted_score.is_finite()
-            || !(0.0..=1.0).contains(&item.wanted_score)
+            || Probability::try_from(item.wanted_score).is_err()
             || !item.inclusion_probability.is_finite()
             || !(0.0 < item.inclusion_probability && item.inclusion_probability <= 1.0)
             || !state.records.get(&item.record_id).is_some_and(|record| {
@@ -1198,33 +1196,9 @@ fn record_policy_is_coherent(record: &DecisionRecord) -> bool {
     }
 }
 
-#[derive(Debug)]
-struct PersistFailure {
-    error: StoreError,
-    replacement_committed: bool,
-}
-
-impl PersistFailure {
-    fn before_commit(error: StoreError) -> Self {
-        Self {
-            error,
-            replacement_committed: false,
-        }
-    }
-
-    fn after_commit(error: StoreError) -> Self {
-        Self {
-            error,
-            replacement_committed: true,
-        }
-    }
-
-    fn into_error(self) -> StoreError {
-        self.error
-    }
-}
-
-fn canonical_store_path(path: &Utf8Path) -> Result<Utf8PathBuf, StoreError> {
+/// Opens the store's own directory as an owned 0700 child of its parent, and
+/// returns the canonical store path with the pinned directory.
+fn open_store_directory(path: &Utf8Path) -> Result<(Utf8PathBuf, PrivateDir), StoreError> {
     let file_name = path
         .file_name()
         .ok_or(StoreError::Invalid("attention store path must name a file"))?;
@@ -1232,113 +1206,64 @@ fn canonical_store_path(path: &Utf8Path) -> Result<Utf8PathBuf, StoreError> {
         .parent()
         .filter(|parent| !parent.as_str().is_empty())
         .unwrap_or_else(|| Utf8Path::new("."));
-    create_private_directory(parent)?;
+    let absolute = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        let current = std::env::current_dir().map_err(|source| StoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        Utf8PathBuf::from_path_buf(current)
+            .map_err(|_| StoreError::Invalid("attention store path must resolve to UTF-8"))?
+            .join(parent)
+    };
+    let (Some(owner), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        return Err(StoreError::Invalid(
+            "attention store directory must have a parent",
+        ));
+    };
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(owner).map_err(|source| StoreError::Io {
+        path: owner.to_path_buf(),
+        source,
+    })?;
+    let directory = PrivateDir::open(owner.as_std_path())
+        .and_then(|owner| owner.owned_child(name))
+        .map_err(|error| store_error(parent, error))?;
     let canonical_parent =
         Utf8PathBuf::from_path_buf(fs::canonicalize(parent).map_err(|source| StoreError::Io {
             path: parent.to_path_buf(),
             source,
         })?)
         .map_err(|_| StoreError::Invalid("attention store path must resolve to UTF-8"))?;
-    let canonical = canonical_parent.join(file_name);
-    reject_symlink(&canonical)?;
-    Ok(canonical)
+    Ok((canonical_parent.join(file_name), directory))
 }
 
-fn create_private_directory(path: &Utf8Path) -> Result<(), StoreError> {
-    reject_symlink_ancestors(path)?;
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path).map_err(|source| StoreError::Io {
+fn store_error(path: &Utf8Path, error: StorageError) -> StoreError {
+    StoreError::Io {
         path: path.to_path_buf(),
-        source,
-    })?;
-    reject_symlink_ancestors(path)?;
-    let metadata = fs::metadata(path).map_err(|source| StoreError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !metadata.is_dir() {
-        return Err(StoreError::Invalid(
-            "attention store parent must be a directory",
-        ));
-    }
-    #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(StoreError::Invalid(
-            "attention store directory must be owner-private",
-        ));
-    }
-    Ok(())
-}
-
-fn reject_symlink_ancestors(path: &Utf8Path) -> Result<(), StoreError> {
-    for ancestor in path.ancestors() {
-        reject_symlink(ancestor)?;
-    }
-    Ok(())
-}
-
-fn reject_symlink(path: &Utf8Path) -> Result<(), StoreError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::other("symlink rejected"),
-        }),
-        Ok(_) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+        source: error.into_io(),
     }
 }
 
-fn harden_file(file: &fs::File, path: &Utf8Path) -> Result<(), StoreError> {
-    let metadata = file.metadata().map_err(|source| StoreError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(StoreError::Invalid(
-            "attention store artifact is not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|source| StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    Ok(())
+fn file_name(path: &Utf8Path) -> &str {
+    path.file_name().unwrap_or("attention.json")
 }
 
-fn read_state(path: &Utf8Path) -> Result<StoreState, StoreError> {
-    reject_symlink(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(StoreState::default());
-        }
-        Err(source) => {
-            return Err(StoreError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+fn read_state(directory: &mut PrivateDir, path: &Utf8Path) -> Result<StoreState, StoreError> {
+    let Some(bytes) = directory
+        .read(file_name(path), Legacy::Tighten, usize::MAX)
+        .map_err(|error| store_error(path, error))?
+    else {
+        return Ok(StoreState::default());
     };
-    harden_file(&file, path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|source| StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    directory.mark_sync_pending();
+    directory
+        .sync_pending()
+        .map_err(|error| store_error(path, error))?;
     let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
     let state = serde_path_to_error::deserialize(&mut deserializer).map_err(|source| {
         StoreError::Decode {
@@ -1353,126 +1278,51 @@ fn read_state(path: &Utf8Path) -> Result<StoreState, StoreError> {
     Ok(state)
 }
 
-fn lock_store(path: &Utf8Path) -> Result<fs::File, StoreError> {
-    let file_name = path
-        .file_name()
-        .ok_or(StoreError::Invalid("attention store path must name a file"))?;
-    let lock_path = path.with_file_name(format!(".{file_name}.lock"));
-    reject_symlink(&lock_path)?;
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let lock_file = options.open(&lock_path).map_err(|source| StoreError::Io {
-        path: lock_path.clone(),
-        source,
-    })?;
-    harden_file(&lock_file, &lock_path)?;
-    lock_file
-        .try_lock_exclusive()
-        .map_err(|_| StoreError::Locked { path: lock_path })?;
-    Ok(lock_file)
+fn lock_store(directory: &PrivateDir, path: &Utf8Path) -> Result<OwnerLock, StoreError> {
+    let lock_path = path.with_file_name(format!(".{}.lock", file_name(path)));
+    directory
+        .lock(lock_path.file_name().unwrap_or(".lock"), Legacy::Tighten)
+        .map_err(|error| match error.kind {
+            StorageErrorKind::Locked => StoreError::Locked { path: lock_path },
+            _ => store_error(&lock_path, error),
+        })
 }
 
-fn persist_state(path: &Utf8Path, state: &StoreState) -> Result<(), PersistFailure> {
-    persist_state_with_parent_sync(path, state, sync_directory)
-}
-
-fn persist_state_with_parent_sync(
+/// Replaces the store file through its pinned directory. A failed directory
+/// sync from an earlier replacement refuses this one until that sync succeeds.
+/// The outer error is a refusal before the replace began. The inner result is
+/// the shared replace's own, whose kind says whether the rename became visible.
+fn persist_state(
+    directory: &mut PrivateDir,
     path: &Utf8Path,
     state: &StoreState,
-    sync_parent: impl FnOnce(&Utf8Path) -> std::io::Result<()>,
-) -> Result<(), PersistFailure> {
-    let bytes = serde_json::to_vec_pretty(state).map_err(|source| {
-        PersistFailure::before_commit(StoreError::Corrupt {
-            path: path.to_path_buf(),
-            source,
-        })
+) -> Result<Result<(), StorageError>, StoreError> {
+    let bytes = serde_json::to_vec_pretty(state).map_err(|source| StoreError::Corrupt {
+        path: path.to_path_buf(),
+        source,
     })?;
-    reject_symlink(path).map_err(PersistFailure::before_commit)?;
-    let file_name = path.file_name().unwrap_or("attention.json");
-    let temporary = path.with_file_name(format!(".{file_name}.tmp"));
-    reject_symlink(&temporary).map_err(PersistFailure::before_commit)?;
-    match open_existing_private_file(&temporary) {
-        Ok(Some(file)) => {
-            drop(file);
-            fs::remove_file(&temporary).map_err(|source| {
-                PersistFailure::before_commit(StoreError::Io {
-                    path: temporary.clone(),
-                    source,
-                })
-            })?;
-        }
-        Ok(None) => {}
-        Err(error) => return Err(PersistFailure::before_commit(error)),
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut file = options.open(&temporary).map_err(|source| {
-        PersistFailure::before_commit(StoreError::Io {
-            path: temporary.clone(),
-            source,
-        })
-    })?;
-    harden_file(&file, &temporary).map_err(PersistFailure::before_commit)?;
-    if let Err(source) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&temporary);
-        return Err(PersistFailure::before_commit(StoreError::Io {
-            path: temporary,
-            source,
-        }));
-    }
-    drop(file);
-    reject_symlink(path).map_err(PersistFailure::before_commit)?;
-    if let Err(source) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(PersistFailure::before_commit(StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        }));
-    }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_str().is_empty())
-        .unwrap_or_else(|| Utf8Path::new("."));
-    sync_parent(parent).map_err(|source| {
-        PersistFailure::after_commit(StoreError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })
-    })
+    let temporary = path.with_file_name(format!(".{}.tmp", file_name(path)));
+    let temporary_name = temporary.file_name().unwrap_or(".tmp");
+    let before_commit = |error| store_error(&temporary, error);
+    directory.sync_pending().map_err(before_commit)?;
+    directory
+        .remove_stale(temporary_name, Legacy::Tighten)
+        .map_err(before_commit)?;
+    let file = directory
+        .create_new(temporary_name)
+        .map_err(before_commit)?;
+    Ok(directory.commit(file, temporary_name, file_name(path), &bytes))
 }
 
-fn open_existing_private_file(path: &Utf8Path) -> Result<Option<fs::File>, StoreError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    match options.open(path) {
-        Ok(file) => {
-            harden_file(&file, path)?;
-            Ok(Some(file))
+/// A visible rename reports the directory whose sync failed; an earlier
+/// failure reports the store file.
+fn replace_error(path: &Utf8Path, error: StorageError) -> StoreError {
+    match error.kind {
+        StorageErrorKind::VisibleDurabilityUncertain => {
+            store_error(path.parent().unwrap_or(path), error)
         }
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(StoreError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+        _ => store_error(path, error),
     }
-}
-
-fn sync_directory(path: &Utf8Path) -> std::io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-    let directory = options.open(path)?;
-    if !directory.metadata()?.is_dir() {
-        return Err(std::io::Error::other("store parent is not a directory"));
-    }
-    directory.sync_all()
 }
 
 fn upsert_validation(entries: &mut Vec<ValidationEntry>, fact: ValidationFact) {
@@ -1492,7 +1342,7 @@ fn upsert_validation(entries: &mut Vec<ValidationEntry>, fact: ValidationFact) {
 }
 
 pub(super) fn same_source(left: &SourceVersion, right: &SourceVersion) -> bool {
-    left.key == right.key && left.content_hash == right.content_hash
+    left.version_key() == right.version_key()
 }
 
 pub(super) fn artifact_availability(
@@ -1527,7 +1377,7 @@ pub(super) fn artifact_availability(
     }
 }
 
-fn latest_recipient_feedback<'a>(
+pub(super) fn latest_recipient_feedback<'a>(
     feedback: &'a [Feedback],
     record: &DecisionRecord,
 ) -> Option<&'a Feedback> {
@@ -1593,9 +1443,7 @@ fn remove_affected_artifacts(
     let affected: BTreeSet<ArtifactDigest> = state
         .artifacts
         .iter()
-        .filter(|(_, artifact)| {
-            artifact.members.iter().any(matches) || artifact.promotion_sources.iter().any(matches)
-        })
+        .filter(|(_, artifact)| artifact.evidence().any(matches))
         .map(|(digest, _)| digest.clone())
         .collect();
     for digest in &affected {
@@ -1623,12 +1471,15 @@ fn remove_artifact_references(state: &mut StoreState, affected: &BTreeSet<Artifa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention::types::{
-        Admission, Compatibility, Probability, RawJudgment, Scores, content_hash,
+    use crate::{
+        attention::types::{
+            Admission, Compatibility, Probability, RawJudgment, Scores, content_hash,
+        },
+        private_dir::PersistFailure,
     };
     use serenity::model::id::{ChannelId, MessageId, UserId};
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     fn store_path(directory: &tempfile::TempDir) -> Utf8PathBuf {
         #[cfg(unix)]
@@ -1759,6 +1610,8 @@ mod tests {
         fs::remove_file(&path).unwrap();
 
         let lock = private.join(".records.json.lock");
+        // The refused open above created the lock before reading the store file.
+        fs::remove_file(&lock).unwrap();
         symlink(&victim, &lock).unwrap();
         assert!(matches!(
             AttentionStore::open(path.clone()),
@@ -1785,38 +1638,63 @@ mod tests {
         let mut store = AttentionStore::open(path.clone()).unwrap();
         let first = record(1, 0.5);
         let first_for_mutation = first.clone();
-        let result: Result<(), StoreError> = store.update_with_persistence(
-            move |state, _| {
-                for source in &first_for_mutation.sources {
-                    upsert_validation(
-                        &mut state.validations,
-                        ValidationFact {
-                            source: source.clone(),
-                            status: ValidationStatus::Known,
-                            checked_at_ms: first_for_mutation.created_at_ms,
-                        },
-                    );
-                }
-                state
-                    .records
-                    .insert(first_for_mutation.id.clone(), first_for_mutation);
-                Ok(())
-            },
-            |path, state| {
-                persist_state_with_parent_sync(path, state, |_| {
-                    Err(std::io::Error::other("injected parent fsync failure"))
-                })
-            },
-        );
+        store.directory.failure = Some(PersistFailure::AfterRename);
+        let result: Result<(), StoreError> = store.update(move |state, _| {
+            for source in &first_for_mutation.sources {
+                upsert_validation(
+                    &mut state.validations,
+                    ValidationFact {
+                        source: source.clone(),
+                        status: ValidationStatus::Known,
+                        checked_at_ms: first_for_mutation.created_at_ms,
+                    },
+                );
+            }
+            state
+                .records
+                .insert(first_for_mutation.id.clone(), first_for_mutation);
+            Ok(())
+        });
         assert!(matches!(result, Err(StoreError::Io { .. })));
         assert_eq!(store.record(&first.id), Some(&first));
-        assert!(read_state(&path).unwrap().records.contains_key(&first.id));
+        let persisted: StoreState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(persisted.records.contains_key(&first.id));
 
+        // The failed directory sync blocks the next mutation until it succeeds.
+        assert!(matches!(
+            store.insert_record(record(2, 0.7)),
+            Err(StoreError::Io { .. })
+        ));
+        assert!(store.record(&RecordId::new("r2").unwrap()).is_none());
+        store.directory.failure = None;
         store.insert_record(record(2, 0.7)).unwrap();
         drop(store);
         let reopened = AttentionStore::open(path).unwrap();
         assert!(reopened.record(&RecordId::new("r1").unwrap()).is_some());
         assert!(reopened.record(&RecordId::new("r2").unwrap()).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_store_file_is_refused_without_touching_either_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_path(&directory);
+        let mut store = AttentionStore::open(path.clone()).unwrap();
+        store.insert_record(record(1, 0.5)).unwrap();
+        drop(store);
+        let alias = directory.path().join("alias.json");
+        fs::hard_link(&path, &alias).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        assert!(matches!(
+            AttentionStore::open(path.clone()),
+            Err(StoreError::Io { .. })
+        ));
+        assert_eq!(fs::read(&alias).unwrap(), before);
+        assert_eq!(
+            fs::metadata(&alias).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -1898,16 +1776,13 @@ mod tests {
         let sources = item.sources.clone();
         store.insert_record(item).unwrap();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::WantedLater,
-                    assessed_at_ms: 101,
-                    source_versions: sources,
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::WantedLater,
+                assessed_at_ms: 101,
+                source_versions: sources,
+            })
             .unwrap();
         drop(store);
 
@@ -1968,28 +1843,22 @@ mod tests {
             .sources
             .clone();
         store
-            .label(
-                &"other".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "other".into(),
-                    label: FeedbackLabel::NotNeeded,
-                    assessed_at_ms: 101,
-                    source_versions: x_sources.clone(),
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "other".into(),
+                label: FeedbackLabel::NotNeeded,
+                assessed_at_ms: 101,
+                source_versions: x_sources.clone(),
+            })
             .unwrap();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::WantedLater,
-                    assessed_at_ms: 102,
-                    source_versions: x_sources.clone(),
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::WantedLater,
+                assessed_at_ms: 102,
+                source_versions: x_sources.clone(),
+            })
             .unwrap();
         assert_eq!(
             store.recipient_target(&RecordId::new("r1").unwrap()),
@@ -2015,16 +1884,13 @@ mod tests {
             .sources
             .clone();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r3").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::Unsure,
-                    assessed_at_ms: 103,
-                    source_versions: z_sources,
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r3").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::Unsure,
+                assessed_at_ms: 103,
+                source_versions: z_sources,
+            })
             .unwrap();
         assert_eq!(store.feedback(&RecordId::new("r3").unwrap()).len(), 1);
         assert_eq!(store.recipient_target(&RecordId::new("r3").unwrap()), None);
@@ -2067,16 +1933,13 @@ mod tests {
         let source = record.sources[0].clone();
         store.insert_record(record).unwrap();
         store
-            .label(
-                &"recipient".into(),
-                Feedback {
-                    record_id: RecordId::new("r1").unwrap(),
-                    annotator: "recipient".into(),
-                    label: FeedbackLabel::WantedPromptly,
-                    assessed_at_ms: 101,
-                    source_versions: vec![source.clone()],
-                },
-            )
+            .label(Feedback {
+                record_id: RecordId::new("r1").unwrap(),
+                annotator: "recipient".into(),
+                label: FeedbackLabel::WantedPromptly,
+                assessed_at_ms: 101,
+                source_versions: vec![source.clone()],
+            })
             .unwrap();
 
         let report = store

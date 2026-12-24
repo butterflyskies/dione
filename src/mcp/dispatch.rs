@@ -1,10 +1,12 @@
 //! Tool dispatch: routes `tools/call` requests to the correct handler.
 use crate::{
-    config_store::{ConfigStore, DiscordId},
+    config_store::ConfigStore,
     discord::{
+        ids::Snowflake,
         messaging::{
-            LinkPreviews, edit_message_with_embed_control, react as discord_react, release_held,
-            rephrase_held, send_dm_with_evidence_and_hook_overrides, send_file_with_hook_overrides,
+            LinkPreviews, edit_message_with_embed_control, react as discord_react,
+            release_held_through, rephrase_held_through, send_dm_with_evidence_and_hook_overrides,
+            send_file_with_hook_overrides,
         },
         messaging_wire,
         tool_arguments::{
@@ -15,6 +17,7 @@ use crate::{
     mcp::{
         access_wire, presence_wire,
         server::DioneServer,
+        tool_registry::required_str,
         tools::{
             diagnostics::{get_version, set_stderr_level, set_trace_level},
             no_rly::{no_rly_condense, no_rly_stats, no_rly_vacuum},
@@ -38,6 +41,12 @@ fn parse_requester(args: &Value) -> Result<crate::queue::AccessRequester, String
     Ok(parse_id(args, "user_id")?.user().into())
 }
 
+/// Refuses text that is not a nonzero decimal Discord snowflake.
+fn parse_snowflake(text: &str) -> Result<Snowflake, String> {
+    text.parse::<Snowflake>()
+        .map_err(|error| format!("invalid Discord ID: {error}"))
+}
+
 fn check_admin_gate(config: &crate::config::LoadedConfig) -> Result<(), String> {
     if config.access.admin_only_mutations {
         Err("admin_only_mutations is enabled; config mutation tools are disabled".to_string())
@@ -46,16 +55,19 @@ fn check_admin_gate(config: &crate::config::LoadedConfig) -> Result<(), String> 
     }
 }
 
-fn mutation_receipt(outcome: crate::config::ConfigMutationOutcome) -> Value {
-    match outcome.durability {
+pub(super) fn mutation_receipt(
+    generation: u64,
+    durability: &crate::config::ConfigDurability,
+) -> Value {
+    match durability {
         crate::config::ConfigDurability::Durable => json!({
             "ok": true,
-            "generation": outcome.generation,
+            "generation": generation,
             "durability": "durable",
         }),
         crate::config::ConfigDurability::Unknown { warning } => json!({
             "ok": true,
-            "generation": outcome.generation,
+            "generation": generation,
             "durability": "unknown",
             "warning": warning,
         }),
@@ -67,7 +79,7 @@ fn mutation_receipt_with(
     key: &str,
     value: impl Into<Value>,
 ) -> Value {
-    let mut receipt = mutation_receipt(outcome);
+    let mut receipt = mutation_receipt(outcome.generation, &outcome.durability);
     receipt[key] = value.into();
     receipt
 }
@@ -92,26 +104,31 @@ pub(crate) async fn call_tool(
             // Messaging
             "no_rly" => {
                 let ctx = server.messaging_ctx(config.clone());
-                let handle = HoldHandle::new(parse_str(&args, "handle")?);
-                messaging_wire::release(&handle, release_held(&ctx, &handle).await)
+                let deliver = server.held_platforms(&ctx);
+                let handle = HoldHandle::new(required_str(&args, "handle")?);
+                messaging_wire::release(
+                    &handle,
+                    release_held_through(&ctx, &deliver, &handle).await,
+                )
             }
             "rephrase" => {
                 let ctx = server.messaging_ctx(config.clone());
-                let handle = HoldHandle::new(parse_str(&args, "handle")?);
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing content".to_string())?;
-                messaging_wire::rephrase(&handle, rephrase_held(&ctx, &handle, content).await)
+                let deliver = server.held_platforms(&ctx);
+                let handle = HoldHandle::new(required_str(&args, "handle")?);
+                let content = required_str(&args, "content")?;
+                messaging_wire::rephrase(
+                    &handle,
+                    rephrase_held_through(&ctx, &deliver, &handle, content).await,
+                )
             }
             "no_rly_stats" => {
                 let ctx = server.no_rly_ctx(config.clone());
                 // A present-but-wrong-type filter arg is a caller error, not a
                 // silent "no filter" — otherwise `since_days: "7"` returns all-time
                 // stats presented as if filtered.
-                let since_days = optional_u64(&args, "since_days")?;
-                let outcome = optional_str(&args, "outcome")?;
-                let pattern = optional_str(&args, "pattern")?;
+                let since_days = optional(&args, "since_days", Value::as_u64, "an integer")?;
+                let outcome = optional(&args, "outcome", Value::as_str, "a string")?;
+                let pattern = optional(&args, "pattern", Value::as_str, "a string")?;
                 no_rly_stats(&ctx, since_days, outcome, pattern).await
             }
             "no_rly_condense" => {
@@ -128,20 +145,14 @@ pub(crate) async fn call_tool(
                 let ctx = server.messaging_ctx(config.clone());
                 let channel_id = parse_id(&args, "channel_id")?.channel();
                 let message_id = parse_id(&args, "message_id")?.message();
-                let emoji = args
-                    .get("emoji")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing emoji".to_string())?;
+                let emoji = required_str(&args, "emoji")?;
                 messaging_wire::unit(discord_react(&ctx, channel_id, message_id, emoji).await)
             }
             "edit_message" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let channel_id = parse_id(&args, "channel_id")?.channel();
                 let message_id = parse_id(&args, "message_id")?.message();
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing content".to_string())?;
+                let content = required_str(&args, "content")?;
                 let no_rly_hooks = parse_hook_overrides(&args)?;
                 messaging_wire::message(
                     edit_message_with_embed_control(
@@ -158,10 +169,7 @@ pub(crate) async fn call_tool(
             "send_file" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let channel_id = parse_id(&args, "channel_id")?.channel();
-                let file_path = args
-                    .get("file_path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing file_path".to_string())?;
+                let file_path = required_str(&args, "file_path")?;
                 let caption = args.get("caption").and_then(Value::as_str);
                 let no_rly_hooks = parse_hook_overrides(&args)?;
                 messaging_wire::message(
@@ -179,16 +187,10 @@ pub(crate) async fn call_tool(
             "send_dm" => {
                 let ctx = server.messaging_ctx(config.clone());
                 let user_id = parse_id(&args, "user_id")?.user();
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing content".to_string())?;
+                let content = required_str(&args, "content")?;
                 let no_rly_hooks = parse_hook_overrides(&args)?;
-                let sentex_handles = parse_enabled_sentex_handles(
-                    &args,
-                    config.delivery.evidence_markers_enabled,
-                    config.delivery.evidence_marker_version,
-                )?;
+                let sentex_handles =
+                    parse_enabled_sentex_handles(&args, config.delivery.evidence_markers_enabled)?;
                 messaging_wire::dm(
                     send_dm_with_evidence_and_hook_overrides(
                         &ctx,
@@ -232,15 +234,8 @@ pub(crate) async fn call_tool(
                     let now = store.now();
                     let mutes: Vec<Value> = store
                         .list_muted()
-                        .into_iter()
-                        .map(|m| {
-                            json!({
-                                "guild_id": m.guild_id.to_string(),
-                                "muted_until": m.muted_until.to_rfc3339(),
-                                "remaining_seconds": m.remaining_seconds(now),
-                                "cutoff_event_id": m.cutoff_event_id,
-                            })
-                        })
+                        .iter()
+                        .map(|mute| mute_json(mute, now))
                         .collect();
                     if !mutes.is_empty() {
                         result["guild_mutes"] = json!(mutes);
@@ -264,13 +259,13 @@ pub(crate) async fn call_tool(
             // Config management — mutations (serialized through ConfigRuntime, admin-gated)
             "add_channel" => {
                 check_admin_gate(&config)?;
-                let id = parse_str(&args, "id")?.to_owned();
+                let id = required_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
-                DiscordId::parse(&id)?;
+                parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
                 let allow_from = parse_string_array(&args, "allow_from").unwrap_or_default();
                 for af in &allow_from {
-                    DiscordId::parse(af)?;
+                    parse_snowflake(af)?;
                 }
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| {
@@ -284,9 +279,9 @@ pub(crate) async fn call_tool(
             }
             "remove_channel" => {
                 check_admin_gate(&config)?;
-                let id = parse_str(&args, "id")?.to_owned();
+                let id = required_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
-                DiscordId::parse(&id)?;
+                parse_snowflake(&id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.remove_channel_entry(&id))
                     .await
@@ -297,9 +292,9 @@ pub(crate) async fn call_tool(
             }
             "update_channel" => {
                 check_admin_gate(&config)?;
-                let id = parse_str(&args, "id")?.to_owned();
+                let id = required_str(&args, "id")?.to_owned();
                 let response_id = id.clone();
-                DiscordId::parse(&id)?;
+                parse_snowflake(&id)?;
                 let require_mention = args.get("require_mention").and_then(Value::as_bool);
                 let allow_from = parse_string_array(&args, "allow_from");
                 if require_mention.is_none() && allow_from.is_none() {
@@ -307,7 +302,7 @@ pub(crate) async fn call_tool(
                 } else {
                     if let Some(ref af) = allow_from {
                         for entry in af {
-                            DiscordId::parse(entry)?;
+                            parse_snowflake(entry)?;
                         }
                     }
                     match crate::config::ConfigRuntime::new(server.state_dir().clone())
@@ -323,7 +318,7 @@ pub(crate) async fn call_tool(
             }
             "update_dm_policy" => {
                 check_admin_gate(&config)?;
-                let policy = parse_str(&args, "policy")?.to_owned();
+                let policy = required_str(&args, "policy")?.to_owned();
                 let response_policy = policy.clone();
                 if !matches!(policy.as_str(), "drop" | "queue" | "disabled") {
                     json!({ "error": format!("invalid dm_policy: {policy}; must be one of: drop, queue, disabled") })
@@ -342,9 +337,9 @@ pub(crate) async fn call_tool(
             }
             "add_allow_from" => {
                 check_admin_gate(&config)?;
-                let user_id = parse_str(&args, "user_id")?.to_owned();
+                let user_id = required_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
-                DiscordId::parse(&user_id)?;
+                parse_snowflake(&user_id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.add_to_allow_from(&user_id))
                     .await
@@ -355,9 +350,9 @@ pub(crate) async fn call_tool(
             }
             "remove_allow_from" => {
                 check_admin_gate(&config)?;
-                let user_id = parse_str(&args, "user_id")?.to_owned();
+                let user_id = required_str(&args, "user_id")?.to_owned();
                 let response_user_id = user_id.clone();
-                DiscordId::parse(&user_id)?;
+                parse_snowflake(&user_id)?;
                 match crate::config::ConfigRuntime::new(server.state_dir().clone())
                     .mutate(move |editor| editor.remove_from_allow_from(&user_id))
                     .await
@@ -397,24 +392,13 @@ pub(crate) async fn call_tool(
             // Guild mute management (admin-gated)
             "mute_server" => {
                 check_admin_gate(&config)?;
-                let guild_id_str = parse_str(&args, "guild_id")?;
-                DiscordId::parse(guild_id_str)?;
-                let guild_id: u64 = guild_id_str
-                    .parse()
-                    .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
+                let guild_id_str = required_str(&args, "guild_id")?;
+                let guild_id = parse_snowflake(guild_id_str)?.get();
                 let ttl_minutes = args
                     .get("ttl_minutes")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| "missing or invalid ttl_minutes".to_string())?;
-                if ttl_minutes == 0 {
-                    return Err("ttl_minutes must be at least 1".to_string());
-                }
-                if ttl_minutes > crate::mute_store::MAX_TTL_MINUTES {
-                    return Err(format!(
-                        "ttl_minutes ({ttl_minutes}) exceeds maximum ({})",
-                        crate::mute_store::MAX_TTL_MINUTES,
-                    ));
-                }
+                crate::mute_store::ttl_duration(ttl_minutes)?;
                 let reason = args.get("reason").and_then(Value::as_str).map(String::from);
                 let store = crate::mute_store::global()
                     .ok_or_else(|| "mute store not initialized".to_string())?;
@@ -422,23 +406,18 @@ pub(crate) async fn call_tool(
                     .mute_guild(guild_id, ttl_minutes, "admin".into(), reason)
                     .await
                 {
-                    Ok(mute) => json!({
-                        "ok": true,
-                        "guild_id": guild_id.to_string(),
-                        "muted_until": mute.muted_until.to_rfc3339(),
-                        "remaining_seconds": mute.remaining_seconds(store.now()),
-                        "cutoff_event_id": mute.cutoff_event_id,
-                    }),
+                    Ok(mute) => {
+                        let mut result = mute_json(&mute, store.now());
+                        result["ok"] = json!(true);
+                        result
+                    }
                     Err(e) => json!({ "error": e }),
                 }
             }
             "unmute_server" => {
                 check_admin_gate(&config)?;
-                let guild_id_str = parse_str(&args, "guild_id")?;
-                DiscordId::parse(guild_id_str)?;
-                let guild_id: u64 = guild_id_str
-                    .parse()
-                    .map_err(|_| format!("invalid guild_id: {guild_id_str}"))?;
+                let guild_id_str = required_str(&args, "guild_id")?;
+                let guild_id = parse_snowflake(guild_id_str)?.get();
                 let store = crate::mute_store::global()
                     .ok_or_else(|| "mute store not initialized".to_string())?;
                 match store.unmute_guild(guild_id).await {
@@ -457,35 +436,25 @@ pub(crate) async fn call_tool(
                 let now = store.now();
                 let mutes: Vec<Value> = store
                     .list_muted()
-                    .into_iter()
-                    .map(|m| {
-                        json!({
-                            "guild_id": m.guild_id.to_string(),
-                            "muted_until": m.muted_until.to_rfc3339(),
-                            "muted_at": m.muted_at.to_rfc3339(),
-                            "muted_by": m.muted_by,
-                            "reason": m.reason,
-                            "remaining_seconds": m.remaining_seconds(now),
-                            "cutoff_event_id": m.cutoff_event_id,
-                        })
+                    .iter()
+                    .map(|mute| {
+                        let mut result = mute_json(mute, now);
+                        result["muted_at"] = json!(mute.muted_at.to_rfc3339());
+                        result["muted_by"] = json!(mute.muted_by);
+                        result["reason"] = json!(mute.reason);
+                        result
                     })
                     .collect();
                 json!({ "muted_servers": mutes })
             }
             "set_trace_level" => {
                 let ctx = server.diagnostics_ctx();
-                let filter = args
-                    .get("filter")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing filter".to_string())?;
+                let filter = required_str(&args, "filter")?;
                 set_trace_level(&ctx, filter).await
             }
             "set_stderr_level" => {
                 let ctx = server.diagnostics_ctx();
-                let filter = args
-                    .get("filter")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing filter".to_string())?;
+                let filter = required_str(&args, "filter")?;
                 set_stderr_level(&ctx, filter).await
             }
 
@@ -493,47 +462,45 @@ pub(crate) async fn call_tool(
         }
     };
 
-    // Wrap result in MCP tool result format.
-    // If the result contains an "error" key, set isError: true per MCP spec.
-    let is_error = result.get("error").is_some();
+    Ok(tool_result(&result))
+}
+
+/// The MCP tool result: one text item, with `isError` when the result has an `error` key.
+pub(super) fn tool_result(result: &Value) -> Value {
     let mut response = json!({
         "content": [
             { "type": "text", "text": result.to_string() }
         ]
     });
-    if is_error {
+    if result.get("error").is_some() {
         response["isError"] = json!(true);
     }
-    Ok(response)
+    response
 }
 
-fn parse_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("missing {key}"))
+/// One guild mute as the mute tools and `list_config_channels` report it.
+fn mute_json(mute: &crate::mute_store::GuildMute, now: chrono::DateTime<chrono::Utc>) -> Value {
+    json!({
+        "guild_id": mute.guild_id.to_string(),
+        "muted_until": mute.muted_until.to_rfc3339(),
+        "remaining_seconds": mute.remaining_seconds(now),
+        "cutoff_event_id": mute.cutoff_event_id,
+    })
 }
 
-/// An optional integer argument: absent or null yields `None`, a present value
+/// An optional argument: absent or null yields `None`, a present value
 /// of the wrong type is an error (rather than silently dropped).
-fn optional_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
+fn optional<'a, T>(
+    args: &'a Value,
+    key: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+    expected: &str,
+) -> Result<Option<T>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
+        Some(value) => read(value)
             .map(Some)
-            .ok_or_else(|| format!("invalid {key}: expected an integer")),
-    }
-}
-
-/// An optional string argument: absent or null yields `None`, a present value
-/// of the wrong type is an error (rather than silently dropped).
-fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(Some)
-            .ok_or_else(|| format!("invalid {key}: expected a string")),
+            .ok_or_else(|| format!("invalid {key}: expected {expected}")),
     }
 }
 
@@ -960,7 +927,6 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
-        let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
         let server = DioneServer::new(
             crate::state::new_state(),
             std::sync::Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -968,7 +934,6 @@ mod tests {
             ))),
             http,
             state_dir.clone(),
-            notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             std::sync::Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
@@ -1158,45 +1123,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn presence_wire_queue_acceptance_and_closed_channel() {
-        let (_dir, server) = presence_test_server().await;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let server = server.with_presence(crate::discord::presence::PresenceCapability::Queued(tx));
-        assert_presence_tool_result(
-            call_tool(&server, "set_presence", json!({"activity_type": "custom"}))
-                .await
-                .unwrap(),
-            json!({"error": "activity_name is required when activity_type is set"}),
-            true,
-        );
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        ));
-        assert_presence_tool_result(
-            call_tool(&server, "set_presence", json!({})).await.unwrap(),
-            json!({"ok": true, "status": "accepted"}),
-            false,
-        );
-        assert_presence_tool_result(
-            call_tool(&server, "get_presence", json!({})).await.unwrap(),
-            json!({"error": "presence state is not wired on this transport"}),
-            true,
-        );
-        drop(rx);
-        assert_presence_tool_result(
-            call_tool(&server, "set_presence", json!({})).await.unwrap(),
-            json!({"error": "failed to send presence command: channel closed"}),
-            true,
-        );
-    }
-
-    #[tokio::test]
     async fn presence_round_trip_crosses_dispatch_and_composition() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let state_dir =
             camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf-8 path");
-        let (notification_tx, _notification_rx) = tokio::sync::mpsc::channel(1);
         let (gateway_handle, server_presence) = crate::discord::presence::wire_shared_presence();
         let crate::discord::presence::PresenceCapability::Direct(server_handle) = &server_presence
         else {
@@ -1210,7 +1140,6 @@ mod tests {
             ))),
             std::sync::Arc::new(serenity::http::Http::new("fake")),
             state_dir.clone(),
-            notification_tx,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             std::sync::Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),

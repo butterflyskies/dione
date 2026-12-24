@@ -20,13 +20,15 @@
 //! stdout and maps [`Outcome::exit_code`] to the process status.
 
 use crate::{
-    config::{ChunkMode, ConfigError, LoadedConfig, ReadOnlyConfigError},
-    discord::chunk_preserving_fences,
+    config::{ConfigError, LoadedConfig, ReadOnlyConfigError},
+    discord::{chunk_preserving_fences, messaging::effective_chunking},
     gate::OutboundGate,
-    no_rly::{OutboundJudge as _, Verdict},
+    no_rly::Verdict,
     pre_send::{
-        ChannelType, HookContext, HookDecision, NoRly, OutboundDestination, observe_pipeline,
+        self, ChannelType, Decided, HookContext, OutboundDestination, PipelineError,
+        observe_pipeline,
     },
+    state::SharedState,
 };
 use camino::Utf8Path;
 use serde::Serialize;
@@ -38,10 +40,7 @@ use serenity::{
         id::{ChannelId, UserId},
     },
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    fmt,
-};
+use std::fmt;
 
 /// Where the bot token is read from. Ambient `DISCORD_BOT_TOKEN` never
 /// wins by default: the environment is consulted only when named.
@@ -153,13 +152,6 @@ impl Reason {
             | Self::ContradictionaryBounce => 2,
             Self::SendFailed => 3,
         }
-    }
-
-    /// Whether a refusal with this reason may ever be retried. Only
-    /// `send_failed` can, and only for transient transport failures — the
-    /// caller decides that per failure via [`Refusal::send_failed`].
-    pub fn may_retry(self) -> bool {
-        matches!(self, Self::SendFailed)
     }
 }
 
@@ -426,7 +418,7 @@ pub async fn verify_identity(
             }
             Err(Refusal::send_failed(
                 format!("identity lookup GET /users/@me failed: {}", class.detail),
-                retryable_for(Stage::Identity, class.class, false),
+                retryable_for(Stage::Identity, class.class),
             ))
         }
     }
@@ -436,12 +428,7 @@ pub async fn verify_identity(
 /// allowed parents need gateway caches that a one-shot never populates, so
 /// they are refused here by construction, and the detail says so.
 pub fn check_target(config: &LoadedConfig, channel_id: u64) -> Result<(), Refusal> {
-    let permitted = OutboundGate::check_channel_with_threads(
-        config,
-        channel_id,
-        &HashSet::new(),
-        &BTreeMap::new(),
-    );
+    let permitted = OutboundGate::allows(config, &SharedState::new(), channel_id);
     if permitted {
         return Ok(());
     }
@@ -469,12 +456,7 @@ pub fn chunk_message(
             "message is empty; nothing to send",
         ));
     }
-    let limit = config.delivery.text_chunk_limit;
-    let (effective_limit, effective_mode) = if limit == 0 {
-        (2000, ChunkMode::Paragraph)
-    } else {
-        (limit, config.delivery.chunk_mode)
-    };
+    let (effective_limit, effective_mode) = effective_chunking(&config.delivery);
     if effective_limit > DISCORD_MESSAGE_LIMIT {
         return Err(Refusal::new(
             Reason::ConfigInvalid,
@@ -518,13 +500,19 @@ pub fn judge_message(
     text: &str,
 ) -> Result<String, Refusal> {
     let mut final_text = text.to_string();
-    if config.raw.pre_send.enabled {
-        let pipeline = observe_pipeline(Vec::new()).map_err(|e| {
+    let pipeline = config
+        .raw
+        .pre_send
+        .enabled
+        .then(|| observe_pipeline(Vec::new()))
+        .transpose()
+        .map_err(|e| {
             Refusal::new(
                 Reason::ConfigInvalid,
                 format!("pre-send pipeline could not be built: {e}"),
             )
         })?;
+    if let Some(pipeline) = pre_send::bypass(pipeline, &[]).map_err(pipeline_failed)? {
         let context = HookContext::new(
             text,
             OutboundDestination::Channel(ChannelId::new(channel_id)),
@@ -533,39 +521,7 @@ pub fn judge_message(
         )
         .with_author_id(Some(UserId::new(identity.bot_user_id)))
         .with_metadata("outbound_surface", "oneshot");
-        let outcome = pipeline.run(&context, &NoRly::default()).map_err(|e| {
-            Refusal::new(
-                Reason::ConfigInvalid,
-                format!("pre-send pipeline failed: {e}"),
-            )
-        })?;
-        for failure in outcome.sink_failures() {
-            tracing::warn!(
-                sink = failure.sink().as_str(),
-                error = failure.detail(),
-                "pre-send assessment sink degraded"
-            );
-        }
-        match outcome.decision() {
-            HookDecision::Halt { reason } => {
-                return Err(Refusal::new(
-                    Reason::ContradictionaryBounce,
-                    format!("pre-send pipeline halted the message: {reason}"),
-                ));
-            }
-            HookDecision::Redirect { channel_id: target } => {
-                return Err(Refusal::new(
-                    Reason::NotPermittedTarget,
-                    format!(
-                        "pre-send pipeline redirected to channel {target}; redirects are unavailable in one-shot mode"
-                    ),
-                ));
-            }
-            HookDecision::Continue | HookDecision::Rewrite { .. } => {}
-        }
-        if let Some(rewritten) = outcome.final_text() {
-            final_text = rewritten.to_string();
-        }
+        final_text = hooked_text(pipeline.decide(&context).map_err(pipeline_failed)?)?;
     }
     if let Some(judge) = config.contradictionary.as_ref()
         && let Verdict::Bounce(reason) = judge.judge(&final_text)
@@ -578,6 +534,38 @@ pub fn judge_message(
         ));
     }
     Ok(final_text)
+}
+
+/// The refusal for a pre-send pipeline that failed to run.
+fn pipeline_failed(e: PipelineError) -> Refusal {
+    Refusal::new(
+        Reason::ConfigInvalid,
+        format!("pre-send pipeline failed: {e}"),
+    )
+}
+
+/// The text to send after the hooks, or the refusal for a halt or a
+/// redirect, which one-shot mode cannot follow.
+fn hooked_text(decided: Decided) -> Result<String, Refusal> {
+    match decided {
+        Decided::Halted { reason, .. } => Err(Refusal::new(
+            Reason::ContradictionaryBounce,
+            format!("pre-send pipeline halted the message: {reason}"),
+        )),
+        Decided::Send {
+            redirect: Some(target),
+            ..
+        } => Err(Refusal::new(
+            Reason::NotPermittedTarget,
+            format!(
+                "pre-send pipeline redirected to channel {target}; redirects are unavailable in one-shot mode"
+            ),
+        )),
+        Decided::Send {
+            text,
+            redirect: None,
+        } => Ok(text),
+    }
 }
 
 /// Per-chunk nonces derived from the caller's key: the key itself for a
@@ -620,7 +608,12 @@ pub fn chunk_nonces(
 /// retries internally; the caller owns retry. The API base is always
 /// Discord's: no endpoint override exists in production bytes.
 pub fn build_http(token: &str) -> Http {
-    HttpBuilder::new(token).ratelimiter_disabled(true).build()
+    http_builder(token).build()
+}
+
+/// The one REST client builder, with serenity's ratelimiter off.
+fn http_builder(token: &str) -> HttpBuilder {
+    HttpBuilder::new(token).ratelimiter_disabled(true)
 }
 
 /// Test-seam variant of [`build_http`] whose `api_base` replaces the
@@ -628,10 +621,7 @@ pub fn build_http(token: &str) -> Http {
 /// `oneshot-test-seam` cargo feature.
 #[cfg(feature = "oneshot-test-seam")]
 pub fn build_http_with_api_base(token: &str, api_base: &str) -> Http {
-    HttpBuilder::new(token)
-        .ratelimiter_disabled(true)
-        .proxy(api_base)
-        .build()
+    http_builder(token).proxy(api_base).build()
 }
 
 // ── Driver ──────────────────────────────────────────────────────────────────
@@ -708,24 +698,14 @@ async fn run_inner(
             Ok(message) => message_ids.push(message.id.get()),
             Err(error) => {
                 let class = classify_rest_error(&error, &token);
-                if message_ids.is_empty() {
-                    let detail = format!(
+                let detail = if message_ids.is_empty() {
+                    format!(
                         "POST /channels/{}/messages failed on chunk 1 of {}: {}",
                         request.channel_id,
                         chunks.len(),
                         class.detail
-                    );
-                    if class.class.post_is_ambiguous() {
-                        return Err(Refusal::send_ambiguous(detail));
-                    }
-                    return Err(Refusal::send_failed(
-                        detail,
-                        retryable_for(Stage::Post, class.class, nonce.is_some()),
-                    ));
-                }
-                // A partial delivery must not be retried blindly — the
-                // caller would double-post the chunks that already landed.
-                let partial = Refusal::send_failed(
+                    )
+                } else {
                     format!(
                         "POST /channels/{}/messages failed on chunk {} of {} after {} delivered (message_ids {:?}): {}",
                         request.channel_id,
@@ -737,13 +717,17 @@ async fn run_inner(
                             .map(ToString::to_string)
                             .collect::<Vec<_>>(),
                         class.detail
-                    ),
-                    false,
-                );
+                    )
+                };
                 if class.class.post_is_ambiguous() {
-                    return Err(Refusal::send_ambiguous(partial.detail));
+                    return Err(Refusal::send_ambiguous(detail));
                 }
-                return Err(partial);
+                // A partial delivery must not be retried blindly — the
+                // caller would double-post the chunks that already landed.
+                return Err(Refusal::send_failed(
+                    detail,
+                    message_ids.is_empty() && retryable_for(Stage::Post, class.class),
+                ));
             }
         }
     }
@@ -778,7 +762,10 @@ pub enum FailureClass {
 impl FailureClass {
     /// True when, for a POST, this class cannot prove no message was created.
     pub fn post_is_ambiguous(self) -> bool {
-        matches!(self, Self::ServerError | Self::Timeout | Self::Transport)
+        match self {
+            Self::ServerError | Self::Timeout | Self::Transport => true,
+            Self::RateLimited | Self::ClientError | Self::ConnectFailed | Self::Other => false,
+        }
     }
 }
 
@@ -794,21 +781,18 @@ pub enum Stage {
 /// (5xx, timeout, lost response) are never retryable, **even with a
 /// nonce**: Discord's `enforce_nonce` deduplicates only within an
 /// undocumented few-minute window, and a caller that persists retryable
-/// work across later runs would double-post past it. The `has_nonce`
-/// dimension is kept so the table test proves it changes no row. Identity
-/// lookup is a GET, so its transport/5xx failures stay retryable. 4xx
-/// (other than 429) and non-HTTP client errors are never retryable.
-pub fn retryable_for(stage: Stage, class: FailureClass, _has_nonce: bool) -> bool {
-    match class {
-        FailureClass::RateLimited | FailureClass::ConnectFailed => true,
-        FailureClass::ClientError | FailureClass::Other => false,
-        FailureClass::ServerError | FailureClass::Timeout | FailureClass::Transport => {
-            match stage {
-                Stage::Identity => true,
-                Stage::Post => false,
-            }
-        }
+/// work across later runs would double-post past it, so the table takes no
+/// nonce. Identity lookup is a GET, so its transport/5xx failures stay
+/// retryable. 4xx (other than 429) and non-HTTP client errors are never
+/// retryable.
+pub fn retryable_for(stage: Stage, class: FailureClass) -> bool {
+    if class.post_is_ambiguous() {
+        return stage == Stage::Identity;
     }
+    matches!(
+        class,
+        FailureClass::RateLimited | FailureClass::ConnectFailed
+    )
 }
 
 /// A sanitized view of one serenity REST failure.
@@ -886,7 +870,7 @@ pub fn scrub_token(detail: &str, token: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        config::{ChannelConfig, Config},
+        config::{ChannelConfig, ChunkMode, Config},
         contradictionary::{Action, Entry, MatchMode},
     };
 
@@ -1030,7 +1014,12 @@ mod tests {
             judge_message(&config, 42, &identity(), "this is straightforward").unwrap_err();
         assert_eq!(refusal.reason, Reason::ContradictionaryBounce);
         assert!(!refusal.retryable);
-        assert!(refusal.detail.contains("straightforward"));
+        // Trundle parses this text: its bytes are the contract.
+        assert_eq!(
+            refusal.detail,
+            "contradictionary blocked the message: straightforward (nothing ever is) \
+             (no hold ticket is issued in one-shot mode; revise and resend)"
+        );
         assert_eq!(
             judge_message(&config, 42, &identity(), "this is subtle").unwrap(),
             "this is subtle"
@@ -1053,6 +1042,48 @@ mod tests {
         let refusal = judge_message(&config, 42, &identity(), "we utilize it").unwrap_err();
         assert_eq!(refusal.reason, Reason::ContradictionaryBounce);
         assert!(refusal.detail.contains("utilize"));
+    }
+
+    /// Trundle parses these refusals: each reason and text is the contract.
+    #[test]
+    fn pre_send_refusals_keep_their_reason_and_text() {
+        let halted = hooked_text(Decided::Halted {
+            reason: "status packet unlinked".into(),
+            feedback: vec!["add the link".into()],
+        })
+        .unwrap_err();
+        assert_eq!(halted.reason, Reason::ContradictionaryBounce);
+        assert_eq!(
+            halted.detail,
+            "pre-send pipeline halted the message: status packet unlinked"
+        );
+
+        let redirected = hooked_text(Decided::Send {
+            text: "hello".into(),
+            redirect: Some(ChannelId::new(7)),
+        })
+        .unwrap_err();
+        assert_eq!(redirected.reason, Reason::NotPermittedTarget);
+        assert_eq!(
+            redirected.detail,
+            "pre-send pipeline redirected to channel 7; redirects are unavailable in one-shot mode"
+        );
+
+        let failed = pipeline_failed(PipelineError::HookPanicked("status-packet-lint".into()));
+        assert_eq!(failed.reason, Reason::ConfigInvalid);
+        assert_eq!(
+            failed.detail,
+            "pre-send pipeline failed: pre-send hook `status-packet-lint` panicked"
+        );
+
+        assert_eq!(
+            hooked_text(Decided::Send {
+                text: "hello".into(),
+                redirect: None,
+            })
+            .unwrap(),
+            "hello"
+        );
     }
 
     #[test]
@@ -1078,7 +1109,6 @@ mod tests {
             assert_eq!(json["retryable"], serde_json::json!(false));
             assert_eq!(json["delivery_ambiguous"], serde_json::json!(false));
             assert_eq!(json["reason"], serde_json::json!(reason.slug()));
-            assert_eq!(reason.may_retry(), reason == Reason::SendFailed);
         }
         // Exit codes per contract.
         assert_eq!(Reason::ConfigInvalid.exit_code(), 1);
@@ -1111,44 +1141,31 @@ mod tests {
         assert_eq!(ok.to_json()["retryable"], serde_json::json!(false));
         assert_eq!(ok.to_json()["status"], serde_json::json!("preflight_ok"));
         assert_eq!(ok.to_json()["delivery_ambiguous"], serde_json::json!(false));
-        // send_failed: {nonce, no-nonce} x {class} x {stage}. Every row is
-        // explicit so nothing defaults into a retry loop or a double-post.
+        // send_failed: {class} x {stage}. Every row is explicit so nothing
+        // defaults into a retry loop or a double-post.
         use FailureClass::*;
-        let rows: &[(Stage, FailureClass, bool, bool)] = &[
-            // stage, class, has_nonce, retryable
-            (Stage::Post, RateLimited, false, true),
-            (Stage::Post, RateLimited, true, true),
-            (Stage::Post, ServerError, false, false),
-            (Stage::Post, ServerError, true, false),
-            (Stage::Post, ConnectFailed, false, true),
-            (Stage::Post, ConnectFailed, true, true),
-            (Stage::Post, Timeout, false, false),
-            (Stage::Post, Timeout, true, false),
-            (Stage::Post, Transport, false, false),
-            (Stage::Post, Transport, true, false),
-            (Stage::Post, ClientError, false, false),
-            (Stage::Post, ClientError, true, false),
-            (Stage::Post, Other, false, false),
-            (Stage::Post, Other, true, false),
-            (Stage::Identity, ServerError, false, true),
-            (Stage::Identity, ConnectFailed, false, true),
-            (Stage::Identity, Timeout, false, true),
-            (Stage::Identity, Transport, false, true),
-            (Stage::Identity, RateLimited, false, true),
-            (Stage::Identity, ClientError, false, false),
-            (Stage::Identity, Other, false, false),
+        let rows: &[(Stage, FailureClass, bool)] = &[
+            // stage, class, retryable
+            (Stage::Post, RateLimited, true),
+            (Stage::Post, ServerError, false),
+            (Stage::Post, ConnectFailed, true),
+            (Stage::Post, Timeout, false),
+            (Stage::Post, Transport, false),
+            (Stage::Post, ClientError, false),
+            (Stage::Post, Other, false),
+            (Stage::Identity, ServerError, true),
+            (Stage::Identity, ConnectFailed, true),
+            (Stage::Identity, Timeout, true),
+            (Stage::Identity, Transport, true),
+            (Stage::Identity, RateLimited, true),
+            (Stage::Identity, ClientError, false),
+            (Stage::Identity, Other, false),
         ];
-        for (stage, class, has_nonce, retryable) in rows {
+        for (stage, class, retryable) in rows {
             assert_eq!(
-                retryable_for(*stage, *class, *has_nonce),
+                retryable_for(*stage, *class),
                 *retryable,
-                "{stage:?} {class:?} nonce={has_nonce}"
-            );
-            // The nonce never changes a row.
-            assert_eq!(
-                retryable_for(*stage, *class, !*has_nonce),
-                *retryable,
-                "{stage:?} {class:?} nonce flipped"
+                "{stage:?} {class:?}"
             );
             let ambiguous = *stage == Stage::Post && class.post_is_ambiguous();
             let refusal = if ambiguous {

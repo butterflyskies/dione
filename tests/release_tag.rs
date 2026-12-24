@@ -204,7 +204,7 @@ mod unix {
         assert!(toolchain_step < checkout_step);
         assert!(checkout_step < tagger_step);
         assert_eq!(workflow.matches("persist-credentials: true").count(), 0);
-        assert_eq!(workflow.matches("persist-credentials: false").count(), 11);
+        assert_eq!(workflow.matches("persist-credentials: false").count(), 12);
         assert!(!workflow.contains("\n  release-artifact:"));
         assert!(!workflow.contains("upload-artifact"));
         assert!(!Path::new(".github/workflows/tag-release.yml").exists());
@@ -692,6 +692,55 @@ mod unix {
                 .unwrap()
                 .trim(),
             repair
+        );
+    }
+
+    #[test]
+    fn missing_release_tag_is_not_reconciled_onto_later_source() {
+        // #1035: feature merges keep the version, so a later push at the same
+        // version can carry unreleased source. Tagging it would put that
+        // source in the release.
+        let fixture = fixture_at("0.42.0");
+        fs::write(fixture.repo.join("README.md"), "install tagger\n")
+            .expect("fixture README must be written");
+        let tagger_landing = commit(&fixture.repo, "install release tagger");
+        assert_success(
+            git(&fixture.repo, &["push", "origin", "main"]),
+            "tagger landing push",
+        );
+        assert_success(
+            run_tagger(&fixture.repo, &tagger_landing, &fixture.initial),
+            "initial tagger landing",
+        );
+
+        write_release(&fixture.repo, "0.43.0", "## [0.43.0]");
+        let untagged_release = commit(&fixture.repo, "release whose tag run was skipped");
+        assert_success(
+            git(&fixture.repo, &["push", "origin", "main"]),
+            "untagged release push",
+        );
+        fs::write(fixture.repo.join("src/lib.rs"), "pub fn unreleased() {}\n")
+            .expect("feature source must be written");
+        let feature = commit(&fixture.repo, "feature merged after the release");
+        assert_success(
+            git(&fixture.repo, &["push", "origin", "main"]),
+            "feature push",
+        );
+
+        let output = run_tagger(&fixture.repo, &feature, &untagged_release);
+        assert!(
+            !output.status.success(),
+            "the tagger must refuse: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("refusing to tag later code as v0.43.0")
+        );
+        assert!(
+            !remote_ref(&fixture, "refs/tags/v0.43.0").status.success(),
+            "no v0.43.0 tag may reach the remote"
         );
     }
 

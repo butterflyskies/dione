@@ -1,6 +1,10 @@
 //! Typed publication failures and the private state required to resume a send.
 
-use crate::{contradictionary::DiaryRecord, discord::chunker::FenceChunkError};
+use crate::{
+    contradictionary::DiaryRecord,
+    discord::{FenceContext, chunker::FenceChunkError},
+};
+use serde::{Serialize, Serializer};
 use serenity::model::id::{ChannelId, MessageId};
 use thiserror::Error;
 
@@ -33,27 +37,47 @@ pub enum DeliveryCause {
     SlackPartial(crate::slack::SlackPartialFailure),
 }
 
-/// At least one message published by an attempt.
+/// At least one message published by an attempt, in delivery order:
+/// Discord message IDs by default, or Slack chunk timestamps.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PostedMessages {
-    first: MessageId,
-    rest: Vec<MessageId>,
+pub struct PostedMessages<Id = MessageId> {
+    first: Id,
+    rest: Vec<Id>,
 }
 
-impl PostedMessages {
+impl<Id: Clone> PostedMessages<Id> {
     /// Construct nonempty progress from its first message and remaining messages.
-    pub fn new(first: MessageId, rest: Vec<MessageId>) -> Self {
+    pub fn new(first: Id, rest: Vec<Id>) -> Self {
         Self { first, rest }
     }
 
     /// The first published message.
-    pub fn first(&self) -> MessageId {
-        self.first
+    pub fn first(&self) -> Id {
+        self.first.clone()
     }
 
     /// All published messages in delivery order.
-    pub fn iter(&self) -> impl Iterator<Item = MessageId> + '_ {
-        std::iter::once(self.first).chain(self.rest.iter().copied())
+    pub fn iter(&self) -> impl Iterator<Item = Id> + '_ {
+        std::iter::once(&self.first)
+            .chain(self.rest.iter())
+            .cloned()
+    }
+
+    /// The number of published messages, at least one.
+    pub(crate) fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    /// Records a message published after the others.
+    pub(crate) fn push(&mut self, id: Id) {
+        self.rest.push(id);
+    }
+}
+
+/// Serialized as the list of messages, in delivery order.
+impl<Id: Serialize> Serialize for PostedMessages<Id> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(std::iter::once(&self.first).chain(self.rest.iter()))
     }
 }
 
@@ -65,8 +89,8 @@ pub enum DeliveryProgress {
     /// One or more messages were published.
     Partial(PostedMessages),
     /// One or more Slack chunks were posted, by their `ts`, earlier
-    /// attempts included.
-    Slack(Vec<crate::slack::SlackTs>),
+    /// attempts included. Boxed to keep failures that carry it small.
+    Slack(Box<PostedMessages<crate::slack::SlackTs>>),
 }
 
 /// An attempt that published nothing.
@@ -87,6 +111,9 @@ pub struct PartialFailure {
     pub(crate) sent: PostedMessages,
     pub(crate) remainder: String,
     pub(crate) diary: Vec<DiaryRecord>,
+    /// Fence state active before `remainder`, so a retry renders it the same
+    /// way. Boxed to keep failures small.
+    pub(crate) fence: Option<Box<FenceContext>>,
 }
 
 /// A failed attempt with structurally valid retry state.
@@ -111,17 +138,19 @@ impl DeliverError {
     }
 
     /// Construct a partial failure with required nonempty progress and retry content.
-    pub fn partial(
+    pub(crate) fn partial(
         cause: DeliveryCause,
         sent: PostedMessages,
         remainder: String,
         diary: Vec<DiaryRecord>,
+        fence: Option<FenceContext>,
     ) -> Self {
         Self::Partial(PartialFailure {
             cause,
             sent,
             remainder,
             diary,
+            fence: fence.map(Box::new),
         })
     }
 

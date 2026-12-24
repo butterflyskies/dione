@@ -76,9 +76,6 @@ pub enum StartupErrorKind {
     /// The mute store's existing loader returned a failure.
     #[error("failed to load guild mute store")]
     Mute(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// Global mute state was unavailable after initialization.
-    #[error("mute store unavailable after initialization")]
-    MuteUnavailable,
     /// No Discord token was configured.
     #[error("no Discord bot token found; set DISCORD_BOT_TOKEN or token in config.toml")]
     DiscordToken,
@@ -90,9 +87,16 @@ pub enum StartupErrorKind {
         "teams.allowed_conversations must contain at least one native conversation ID when TEAMS_APP_ID is set"
     )]
     TeamsConversationsRequired,
-    /// Teams delivery to OMP needs the private saved-session control channel.
+    /// Teams or Slack delivery to OMP needs the private saved-session control
+    /// channel. Periapsis is refused under OMP before this is checked.
     #[error("--resident-control-socket is required for Teams or Slack in --mode oh-my-pi")]
     OmpControlRequired,
+    /// Periapsis was enabled under OMP, whose extension cannot consume voice
+    /// events yet.
+    #[error(
+        "PERIAPSIS_BODY_TOKEN is not supported in --mode oh-my-pi yet; use --mode claude-code or --mode codex"
+    )]
+    PeriapsisOmpUnsupported,
     /// The Teams tenant variable was unavailable.
     #[error("TEAMS_TENANT_ID is required when TEAMS_APP_ID is set")]
     TeamsTenant(#[source] VarError),
@@ -105,9 +109,6 @@ pub enum StartupErrorKind {
     /// The Teams listener address was invalid.
     #[error("TEAMS_LISTEN_ADDR is invalid")]
     TeamsListen(#[source] AddrParseError),
-    /// The restricted Teams HTTP client could not be built.
-    #[error("failed to build Teams HTTP client")]
-    TeamsHttp(#[source] reqwest::Error),
     /// Teams authentication or admission configuration was invalid.
     #[error(transparent)]
     TeamsEdge(TeamsEdgeError),
@@ -129,6 +130,24 @@ pub enum StartupErrorKind {
     /// The Slack installation could not be confirmed or its reply key loaded.
     #[error("failed to start Slack")]
     Slack(#[source] SlackRuntimeError),
+    /// The Periapsis body token was not Unicode.
+    #[error("PERIAPSIS_BODY_TOKEN is unreadable")]
+    PeriapsisToken(#[source] SecretEnvironmentError),
+    /// The Periapsis body token was empty.
+    #[error("PERIAPSIS_BODY_TOKEN is empty")]
+    PeriapsisTokenEmpty,
+    /// Periapsis was enabled without a body.
+    #[error("periapsis.body is required when PERIAPSIS_BODY_TOKEN is set")]
+    PeriapsisBodyRequired,
+    /// Periapsis was enabled without a construct name.
+    #[error("periapsis.construct is required when PERIAPSIS_BODY_TOKEN is set")]
+    PeriapsisConstructRequired,
+    /// The Periapsis listener address was invalid.
+    #[error("PERIAPSIS_LISTEN_ADDR is invalid")]
+    PeriapsisListen(#[source] AddrParseError),
+    /// The Periapsis listener task failed to join.
+    #[error("Periapsis listener task panicked during drain")]
+    PeriapsisDrain(#[source] JoinError),
     /// The Slack ingress task failed to join.
     #[error("Slack ingress task panicked during drain")]
     SlackDrain(#[source] JoinError),
@@ -147,6 +166,10 @@ pub enum StartupErrorKind {
     /// The MCP task failed to join.
     #[error("MCP server task panicked during drain")]
     McpDrain(#[source] JoinError),
+    /// A fail-stop path cancelled the process; the drain completed and the
+    /// cause is in the log. Returned so the process exits non-zero.
+    #[error("dione stopped after an internal failure")]
+    StoppedAfterFailure,
     /// The attention command file could not be opened.
     #[error("failed to open attention command")]
     AttentionOpen(#[source] io::Error),

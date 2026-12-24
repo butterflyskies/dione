@@ -1,8 +1,7 @@
 //! Authoritative context reads without a fabricated gateway occurrence.
 
-use super::observation::{
-    ActorKey, ContextFields, MessageKey, NativeSupplement, ObservationError, WorkspaceKey,
-};
+use super::observation::{ContextFields, NativeSupplement, ObservationError};
+use crate::core::{ActorRef, MessageRef, WorkspaceRef};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextObservation {
-    reference: MessageKey,
+    reference: MessageRef,
     context: ContextFields,
     native: Option<NativeSupplement>,
 }
@@ -21,7 +20,7 @@ pub struct ContextObservation {
 impl ContextObservation {
     pub(crate) fn capture(value: &crate::core::context::ContextObservation) -> Self {
         Self {
-            reference: value.reference().into(),
+            reference: value.reference().clone(),
             context: ContextFields::capture(value),
             native: None,
         }
@@ -41,17 +40,17 @@ impl ContextObservation {
     }
 
     /// Returns the exact source-qualified message reference.
-    pub fn reference(&self) -> &MessageKey {
+    pub fn reference(&self) -> &MessageRef {
         &self.reference
     }
 
     /// Returns the authoritative raw sender of the observed message.
-    pub fn sender(&self) -> &ActorKey {
+    pub fn sender(&self) -> &ActorRef {
         self.context.sender()
     }
 
     /// Returns the observed workspace when the provider supplies it.
-    pub fn workspace(&self) -> Option<&WorkspaceKey> {
+    pub fn workspace(&self) -> Option<&WorkspaceRef> {
         self.context.workspace()
     }
 
@@ -88,7 +87,7 @@ impl ContextObservation {
 #[derive(Deserialize)]
 #[serde(remote = "ContextObservation", deny_unknown_fields)]
 struct ContextObservationWire {
-    reference: MessageKey,
+    reference: MessageRef,
     context: ContextFields,
     native: Option<NativeSupplement>,
 }
@@ -164,10 +163,35 @@ mod tests {
         assert_eq!(restored, observation);
         assert_eq!(restored.content(), original.content());
         assert_eq!(restored.created_at(), *original.created_at());
-        assert_eq!(
-            restored.reference(),
-            &MessageKey::from(original.reference())
+        assert_eq!(restored.reference(), original.reference());
+    }
+
+    #[test]
+    fn context_observation_bytes_are_pinned() {
+        let observation = ContextObservation::capture(&context())
+            .with_native_supplement(
+                NativeSupplement::new("test.context".into(), 1, vec![7]).unwrap(),
+            )
+            .unwrap();
+        let golden = concat!(
+            r#"{"reference":{"conversation":{"source":{"provider":"provider","slot":"slot"},"#,
+            r#""local":{"kind":"opaque","value":"room"}},"local":{"kind":"opaque","value":"message"}},"#,
+            r#""context":{"sender":{"reference":{"source":{"provider":"provider","slot":"slot"},"#,
+            r#""local":{"kind":"opaque","value":"sender"}},"name":"Sender","#,
+            r#""bot":{"availability":"known","value":false},"#,
+            r#""represented_identity":{"availability":"unavailable","value":"not_resolved"}},"#,
+            r#""content":"current authoritative body","created_at":"2026-10-13T12:00:00.123456789Z","#,
+            r#""workspace":{"availability":"known","value":{"source":{"provider":"provider","slot":"slot"},"#,
+            r#""local":{"kind":"opaque","value":"workspace"}}},"#,
+            r#""edited_at":{"availability":"known","value":"2026-10-13T13:00:00.987654321Z"},"#,
+            r#""relation":{"availability":"unavailable","value":"not_reported"},"#,
+            r#""attachments":{"availability":"known","value":[]},"#,
+            r#""extent":{"origin":"history","local_truncation":"none","provider_completeness":"unknown"}},"#,
+            r#""native":{"codec":"test.context","version":1,"bytes":[7]}}"#,
         );
+        assert_eq!(serde_json::to_string(&observation).unwrap(), golden);
+        let restored: ContextObservation = serde_json::from_str(golden).unwrap();
+        assert_eq!(restored, observation);
     }
 
     #[test]

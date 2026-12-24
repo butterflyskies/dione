@@ -4,15 +4,39 @@ use crate::{
     delivery::{BoxError, InboxEvent, ProviderEventKey},
     durable::{
         CodecError, CodecErrorKind, ConsumerId, DeliveryToken, EndpointId, EntryVisibility,
-        EventId, QueueCodec, QueueSnapshot, state,
+        EventId, ParseError, QueueCodec, QueueOptions, QueueSnapshot, ReplayClass, parse_document,
+        state,
     },
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 use thiserror::Error;
 
 pub(crate) const VERSION: u32 = 2;
+
+/// How long a resident host holds one event before the queue offers it again.
+pub(crate) const RESIDENT_LEASE: Duration = Duration::from_secs(120);
+
+/// The store names a host picks, under the replay policy every resident host
+/// shares: each key is timed, at most 8192 are kept, for seven days.
+pub(crate) fn resident_options(
+    file_name: &'static str,
+    lock_name: &'static str,
+    consumer_prefix: &'static str,
+    resident_label: &'static str,
+) -> QueueOptions<ProviderEventKey> {
+    QueueOptions {
+        file_name,
+        lock_name,
+        consumer_prefix,
+        resident_label,
+        replay_class: |_| ReplayClass::Timed,
+        rolling_limit: 0,
+        timed_limit: 8192,
+        timed_retention: chrono::Duration::days(7),
+    }
+}
 
 /// Accepts one endpoint spelling. The host defines which spellings exist.
 pub(crate) type EndpointCheck = fn(&str) -> bool;
@@ -34,8 +58,6 @@ pub(crate) enum FormatError {
     Replay,
     #[error("invalid resident event payload")]
     Payload(#[source] BoxError),
-    #[error("event exceeds the resident notification contract")]
-    Shape,
     #[error("invalid resident endpoint")]
     Endpoint,
 }
@@ -96,13 +118,21 @@ pub(crate) struct Entry {
 
 /// Parses one complete JSON document and rejects trailing bytes.
 pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CodecError> {
-    let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut decoder)
-        .map_err(|error| invalid(FormatError::Decode(error)))?;
-    decoder
-        .end()
-        .map_err(|error| invalid(FormatError::Trailing(error)))?;
-    Ok(value)
+    parse_document(bytes).map_err(|error| {
+        invalid(match error {
+            ParseError::Decode(error) => FormatError::Decode(error),
+            ParseError::Trailing(error) => FormatError::Trailing(error),
+        })
+    })
+}
+
+/// A lease belongs to the consumer that owns its entry.
+fn check_owner(entry: &ConsumerId, lease: Option<&ConsumerId>) -> Result<(), CodecError> {
+    if lease == Some(entry) {
+        Ok(())
+    } else {
+        Err(invalid(FormatError::Ownership))
+    }
 }
 
 /// Reads only the version field, so a host can pick the reader.
@@ -137,12 +167,8 @@ impl InboxCodec {
         let mut entries = VecDeque::new();
         for raw in snapshot.entries {
             let raw = entry(raw)?;
-            if raw
-                .lease
-                .as_ref()
-                .is_some_and(|lease| lease.consumer_id != raw.consumer_id)
-            {
-                return Err(invalid(FormatError::Ownership));
+            if let Some(lease) = &raw.lease {
+                check_owner(&raw.consumer_id, Some(&lease.consumer_id))?;
             }
             entries.push_back(state::Entry {
                 id: raw.id,
@@ -263,9 +289,7 @@ impl QueueCodec for InboxCodec {
                     .lease
                     .as_ref()
                     .map(|lease| {
-                        if lease.consumer_id.as_ref() != Some(&consumer_id) {
-                            return Err(invalid(FormatError::Ownership));
-                        }
+                        check_owner(&consumer_id, lease.consumer_id.as_ref())?;
                         Ok(Lease {
                             token: lease.token.clone(),
                             consumer_id: consumer_id.clone(),

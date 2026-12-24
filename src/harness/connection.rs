@@ -1,10 +1,9 @@
-//! A complete harness connection with coupled delivery and protocol facets.
-use super::ProtocolOutput;
+//! A complete harness connection: one adapter and its shared MCP output.
+use super::{ProtocolOutput, output::ProtocolOutputError};
 use crate::{
     core::{MessageRef, delivery::Delivery},
     mcp::harness_wire::HarnessProtocol,
 };
-use futures_util::future::BoxFuture;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -20,25 +19,22 @@ pub enum AttentionPolicy {
 /// One harness adapter and its shared MCP output.
 #[derive(Clone)]
 pub struct HarnessConnection {
-    delivery: Arc<dyn HarnessDelivery>,
     protocol: Arc<dyn HarnessProtocol>,
     output: ProtocolOutput,
 }
 impl HarnessConnection {
-    pub(crate) fn from_adapter<A: HarnessDelivery + HarnessProtocol + 'static>(
-        adapter: A,
+    pub(crate) fn from_adapter(
+        adapter: impl HarnessProtocol + 'static,
         output: ProtocolOutput,
     ) -> Self {
-        let adapter = Arc::new(adapter);
         Self {
-            delivery: adapter.clone(),
-            protocol: adapter,
+            protocol: Arc::new(adapter),
             output,
         }
     }
     /// Returns the attention policy required by this connection.
     pub fn attention_policy(&self) -> AttentionPolicy {
-        self.delivery.attention_policy()
+        self.protocol.attention_policy()
     }
     pub(crate) fn protocol(&self) -> &dyn HarnessProtocol {
         self.protocol.as_ref()
@@ -47,19 +43,14 @@ impl HarnessConnection {
         &self.output
     }
     pub(crate) async fn deliver(&self, value: &Delivery) -> Result<(), HarnessError> {
-        self.delivery.deliver(value).await
+        self.protocol.deliver(value).await
     }
     pub(crate) async fn invalidate_attention(
         &self,
         source: MessageRef,
     ) -> Result<(), HarnessError> {
-        self.delivery.invalidate_attention(source).await
+        self.protocol.invalidate_attention(source).await
     }
-}
-pub(crate) trait HarnessDelivery: Send + Sync {
-    fn attention_policy(&self) -> AttentionPolicy;
-    fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>>;
-    fn invalidate_attention(&self, source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>>;
 }
 #[derive(Debug, Error)]
 #[error("{source}")]
@@ -94,6 +85,18 @@ impl HarnessError {
 
     pub(crate) fn completion_is_unknown(&self) -> bool {
         self.kind == HarnessErrorKind::CompletionUnknown
+    }
+}
+
+impl From<ProtocolOutputError> for HarnessError {
+    /// A frame whose write started may have reached the harness; one that
+    /// never started did not.
+    fn from(error: ProtocolOutputError) -> Self {
+        if error.completion_is_unknown() {
+            Self::completion_unknown(error)
+        } else {
+            Self::source(error)
+        }
     }
 }
 

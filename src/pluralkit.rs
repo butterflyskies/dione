@@ -17,10 +17,15 @@
 //! - **Data minimization**: cache only the authorization projection (IDs),
 //!   not names, pronouns, or avatars.
 
-use crate::discord::verified_action::{EventBinding as VerifiedEventBinding, EventContext};
-use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
+use crate::{
+    discord::verified_action::{EventBinding, EventContext},
+    http_bounds::{
+        CappedReadError, Retry429Fallback, bounded_client_builder, read_capped, send_retrying_429,
+    },
+    recent_map::RecentMap,
+};
+use serenity::model::id::{MessageId, UserId};
 use std::{
-    collections::{HashMap, VecDeque},
     num::NonZeroU64,
     sync::Arc,
     time::{Duration, Instant},
@@ -194,27 +199,15 @@ impl Default for PkResolverConfig {
     }
 }
 
-/// Typed identity facts returned to the verified-action boundary.
+/// The represented principal PluralKit attests for one message.
 ///
 /// These are provider facts only: they contain no transport proof, policy
 /// decision, or independently supplied event coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum VerifiedPkFacts {
-    /// The official application acted as itself and represented no principal.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the accepted boundary reserves AppOnly, but PK currently has no authoritative successful app-only response"
-        )
-    )]
-    AppOnly,
-    /// The official application represented a Discord principal.
-    Represented {
-        discord_user_id: UserId,
-        system_id: Option<Uuid>,
-        member_id: Option<Uuid>,
-    },
+pub(crate) struct VerifiedPkFacts {
+    pub(crate) discord_user_id: UserId,
+    pub(crate) system_id: Option<Uuid>,
+    pub(crate) member_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -222,116 +215,13 @@ struct VerifiedLookupKey {
     message_id: MessageId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VerifiedBindingContext {
-    Guild(GuildId),
-    DirectMessage,
-}
-
-trait VerifiedBindingView {
-    fn message_id(&self) -> MessageId;
-    fn channel_id(&self) -> ChannelId;
-    fn context(&self) -> VerifiedBindingContext;
-}
-
-impl VerifiedBindingView for VerifiedEventBinding {
-    fn message_id(&self) -> MessageId {
-        self.message_id()
-    }
-
-    fn channel_id(&self) -> ChannelId {
-        self.channel_id()
-    }
-
-    fn context(&self) -> VerifiedBindingContext {
-        match self.context() {
-            EventContext::Guild(guild_id) => VerifiedBindingContext::Guild(*guild_id),
-            EventContext::DirectMessage => VerifiedBindingContext::DirectMessage,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum VerifiedResponseContext {
-    Guild(GuildId),
-    DirectMessage,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VerifiedResponseBinding {
-    channel_id: ChannelId,
-    context: VerifiedResponseContext,
-}
-
+/// Validated facts with the raw channel and guild PluralKit reported, so a
+/// cache hit runs the same binding check as a fresh response.
 #[derive(Debug, Clone)]
 struct VerifiedCachedFacts {
     facts: VerifiedPkFacts,
-    response_binding: VerifiedResponseBinding,
-    cached_at: Instant,
-}
-
-/// PluralKit-specific fact cache. Provider identity is implicit in the cache
-/// owner, while the typed message ID is the exact provider lookup key.
-struct VerifiedFactsCache {
-    entries: HashMap<VerifiedLookupKey, VerifiedCachedFacts>,
-    order: VecDeque<VerifiedLookupKey>,
-    capacity: usize,
-}
-
-impl VerifiedFactsCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            capacity,
-        }
-    }
-
-    fn get(
-        &mut self,
-        key: VerifiedLookupKey,
-        binding: &impl VerifiedBindingView,
-        ttl: Duration,
-        now: Instant,
-    ) -> Result<Option<VerifiedPkFacts>, PkResolveError> {
-        self.remove_expired(ttl, now);
-        let Some(cached) = self.entries.get(&key) else {
-            return Ok(None);
-        };
-        verify_response_binding(binding, &cached.response_binding)?;
-        Ok(Some(cached.facts.clone()))
-    }
-
-    fn insert(
-        &mut self,
-        key: VerifiedLookupKey,
-        facts: VerifiedPkFacts,
-        response_binding: VerifiedResponseBinding,
-        now: Instant,
-    ) {
-        self.order.retain(|queued| *queued != key);
-        self.order.push_back(key);
-        self.entries.insert(
-            key,
-            VerifiedCachedFacts {
-                facts,
-                response_binding,
-                cached_at: now,
-            },
-        );
-        while self.entries.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
-    }
-
-    fn remove_expired(&mut self, ttl: Duration, now: Instant) {
-        self.entries
-            .retain(|_, entry| now.saturating_duration_since(entry.cached_at) < ttl);
-        self.order.retain(|key| self.entries.contains_key(key));
-    }
+    channel: u64,
+    guild: u64,
 }
 
 /// PluralKit identity resolver with caching and concurrency limiting.
@@ -344,7 +234,7 @@ pub struct PkResolver {
     /// Forgejo issue #330.
     semaphore: Arc<Semaphore>,
     /// Facts-only cache used exclusively by the verified-action boundary.
-    verified_facts_cache: RwLock<VerifiedFactsCache>,
+    verified_facts_cache: RwLock<RecentMap<VerifiedLookupKey, VerifiedCachedFacts>>,
     #[cfg(test)]
     verified_fact_resolution_attempts: std::sync::atomic::AtomicUsize,
 }
@@ -359,10 +249,7 @@ impl Default for PkResolver {
 const CACHE_CAP: usize = 500;
 
 const OFFICIAL_PK_ORIGIN: &str = "https://api.pluralkit.me";
-const MAX_VERIFIED_RESPONSE_BYTES: usize = 64 * 1024;
-
-/// Maximum Retry-After delay we'll honour from PK (seconds).
-const MAX_RETRY_AFTER_SECS: f64 = 30.0;
+const MAX_VERIFIED_RESPONSE_BYTES: u64 = 64 * 1024;
 
 fn map_reqwest_error(error: reqwest::Error) -> PkResolveError {
     if error.is_timeout() {
@@ -372,62 +259,42 @@ fn map_reqwest_error(error: reqwest::Error) -> PkResolveError {
     }
 }
 
-fn retry_delay(response: &reqwest::Response, attempt: u32) -> Duration {
-    response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map(|value| Duration::from_secs_f64(value.min(MAX_RETRY_AFTER_SECS)))
-        .unwrap_or_else(|| {
-            let exponent = 2u64.checked_pow(attempt).unwrap_or(u64::MAX);
-            Duration::from_millis(100u64.saturating_mul(exponent).min(30_000))
+/// Checks PluralKit's reported coordinates against the asking binding. A
+/// direct message reports guild 0.
+fn check_binding(
+    binding: &EventBinding,
+    id: u64,
+    channel: u64,
+    guild: u64,
+) -> Result<(), PkResolveError> {
+    let mismatch = |dimension, expected, actual| {
+        Err(PkResolveError::BindingMismatch {
+            dimension,
+            expected,
+            actual,
         })
+    };
+    if id != binding.message_id().get() {
+        return mismatch("message_id", binding.message_id().get(), id);
+    }
+    if channel != binding.channel_id().get() {
+        return mismatch("channel_id", binding.channel_id().get(), channel);
+    }
+    let expected_guild = match binding.context() {
+        EventContext::Guild(guild_id) => guild_id.get(),
+        EventContext::DirectMessage => 0,
+    };
+    if guild != expected_guild {
+        return mismatch("guild_id", expected_guild, guild);
+    }
+    Ok(())
 }
 
 fn verified_facts_from_response(
-    binding: &impl VerifiedBindingView,
-    response: PkMessageResponse,
-) -> Result<(VerifiedPkFacts, VerifiedResponseBinding), PkResolveError> {
-    if response.id != binding.message_id().get() {
-        return Err(PkResolveError::BindingMismatch {
-            dimension: "message_id",
-            expected: binding.message_id().get(),
-            actual: response.id,
-        });
-    }
-    if response.channel != binding.channel_id().get() {
-        return Err(PkResolveError::BindingMismatch {
-            dimension: "channel_id",
-            expected: binding.channel_id().get(),
-            actual: response.channel,
-        });
-    }
-
-    let response_context = match binding.context() {
-        VerifiedBindingContext::Guild(guild_id) if response.guild == guild_id.get() => {
-            VerifiedResponseContext::Guild(guild_id)
-        }
-        VerifiedBindingContext::DirectMessage if response.guild == 0 => {
-            VerifiedResponseContext::DirectMessage
-        }
-        VerifiedBindingContext::Guild(guild_id) => {
-            return Err(PkResolveError::BindingMismatch {
-                dimension: "guild_id",
-                expected: guild_id.get(),
-                actual: response.guild,
-            });
-        }
-        VerifiedBindingContext::DirectMessage => {
-            return Err(PkResolveError::BindingMismatch {
-                dimension: "guild_id",
-                expected: 0,
-                actual: response.guild,
-            });
-        }
-    };
-
+    binding: &EventBinding,
+    response: &PkMessageResponse,
+) -> Result<VerifiedPkFacts, PkResolveError> {
+    check_binding(binding, response.id, response.channel, response.guild)?;
     let discord_user_id = NonZeroU64::new(response.sender)
         .map(UserId::from)
         .ok_or_else(|| {
@@ -435,68 +302,21 @@ fn verified_facts_from_response(
         })?;
     let system_id = response
         .system
+        .as_ref()
         .map(|system| Uuid::parse_str(&system.uuid))
         .transpose()
         .map_err(|error| PkResolveError::InvalidResponse(format!("system UUID: {error}")))?;
     let member_id = response
         .member
+        .as_ref()
         .map(|member| Uuid::parse_str(&member.uuid))
         .transpose()
         .map_err(|error| PkResolveError::InvalidResponse(format!("member UUID: {error}")))?;
-
-    Ok((
-        VerifiedPkFacts::Represented {
-            discord_user_id,
-            system_id,
-            member_id,
-        },
-        VerifiedResponseBinding {
-            channel_id: binding.channel_id(),
-            context: response_context,
-        },
-    ))
-}
-
-fn verify_response_binding(
-    binding: &impl VerifiedBindingView,
-    response_binding: &VerifiedResponseBinding,
-) -> Result<(), PkResolveError> {
-    if response_binding.channel_id != binding.channel_id() {
-        return Err(PkResolveError::BindingMismatch {
-            dimension: "channel_id",
-            expected: binding.channel_id().get(),
-            actual: response_binding.channel_id.get(),
-        });
-    }
-    match (binding.context(), &response_binding.context) {
-        (VerifiedBindingContext::Guild(expected), VerifiedResponseContext::Guild(actual))
-            if expected == *actual =>
-        {
-            Ok(())
-        }
-        (VerifiedBindingContext::DirectMessage, VerifiedResponseContext::DirectMessage) => Ok(()),
-        (VerifiedBindingContext::Guild(expected), VerifiedResponseContext::Guild(actual)) => {
-            Err(PkResolveError::BindingMismatch {
-                dimension: "guild_id",
-                expected: expected.get(),
-                actual: actual.get(),
-            })
-        }
-        (VerifiedBindingContext::Guild(expected), VerifiedResponseContext::DirectMessage) => {
-            Err(PkResolveError::BindingMismatch {
-                dimension: "guild_id",
-                expected: expected.get(),
-                actual: 0,
-            })
-        }
-        (VerifiedBindingContext::DirectMessage, VerifiedResponseContext::Guild(actual)) => {
-            Err(PkResolveError::BindingMismatch {
-                dimension: "guild_id",
-                expected: 0,
-                actual: actual.get(),
-            })
-        }
-    }
+    Ok(VerifiedPkFacts {
+        discord_user_id,
+        system_id,
+        member_id,
+    })
 }
 
 impl PkResolver {
@@ -518,10 +338,7 @@ impl PkResolver {
             return Err("cache_ttl must be <= 1 hour".into());
         }
 
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .timeout(config.request_timeout)
-            .redirect(reqwest::redirect::Policy::none())
+        let client = bounded_client_builder(config.request_timeout)
             .user_agent(
                 "dione/0.33 (Discord MCP gateway; +https://github.com/butterflyskies/dione)",
             )
@@ -529,12 +346,13 @@ impl PkResolver {
             .expect("reqwest client build should not fail");
 
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent));
+        let verified_facts_cache = RecentMap::new(Some(CACHE_CAP), Some(config.cache_ttl));
 
         Ok(Self {
             client,
             config,
             semaphore,
-            verified_facts_cache: RwLock::new(VerifiedFactsCache::new(CACHE_CAP)),
+            verified_facts_cache: RwLock::new(verified_facts_cache),
             #[cfg(test)]
             verified_fact_resolution_attempts: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -553,7 +371,7 @@ impl PkResolver {
     /// resolver semaphore; only complete validated facts are published.
     pub(crate) async fn resolve_verified_facts(
         &self,
-        binding: &VerifiedEventBinding,
+        binding: &EventBinding,
     ) -> Result<VerifiedPkFacts, PkResolveError> {
         #[cfg(test)]
         self.verified_fact_resolution_attempts
@@ -569,7 +387,7 @@ impl PkResolver {
 
     async fn resolve_verified_facts_for(
         &self,
-        binding: &impl VerifiedBindingView,
+        binding: &EventBinding,
     ) -> Result<VerifiedPkFacts, PkResolveError> {
         tokio::time::timeout(
             self.config.request_timeout,
@@ -581,17 +399,12 @@ impl PkResolver {
 
     async fn resolve_verified_facts_inner(
         &self,
-        binding: &impl VerifiedBindingView,
+        binding: &EventBinding,
     ) -> Result<VerifiedPkFacts, PkResolveError> {
         let key = VerifiedLookupKey {
             message_id: binding.message_id(),
         };
-        if let Some(facts) = self.verified_facts_cache.write().await.get(
-            key,
-            binding,
-            self.config.cache_ttl,
-            Instant::now(),
-        )? {
+        if let Some(facts) = self.cached_verified_facts(key, binding).await? {
             return Ok(facts);
         }
 
@@ -604,25 +417,38 @@ impl PkResolver {
         // A caller ahead of us may have published complete facts while this
         // action waited for a permit. Rechecking here bounds duplicate calls to
         // the requests that actually acquired permits before publication.
-        if let Some(facts) = self.verified_facts_cache.write().await.get(
-            key,
-            binding,
-            self.config.cache_ttl,
-            Instant::now(),
-        )? {
+        if let Some(facts) = self.cached_verified_facts(key, binding).await? {
             return Ok(facts);
         }
 
         let response = self.query_verified_pk_api(key.message_id).await?;
-        let (facts, response_binding) = verified_facts_from_response(binding, response)?;
+        let facts = verified_facts_from_response(binding, &response)?;
 
-        self.verified_facts_cache.write().await.insert(
+        let mut cache = self.verified_facts_cache.write().await;
+        cache.insert(
             key,
-            facts.clone(),
-            response_binding,
+            VerifiedCachedFacts {
+                facts: facts.clone(),
+                channel: response.channel,
+                guild: response.guild,
+            },
             Instant::now(),
         );
         Ok(facts)
+    }
+
+    /// Cached facts for `key`, re-checked against the asking binding.
+    async fn cached_verified_facts(
+        &self,
+        key: VerifiedLookupKey,
+        binding: &EventBinding,
+    ) -> Result<Option<VerifiedPkFacts>, PkResolveError> {
+        let mut cache = self.verified_facts_cache.write().await;
+        let Some(cached) = cache.get(&key, Instant::now()) else {
+            return Ok(None);
+        };
+        check_binding(binding, key.message_id.get(), cached.channel, cached.guild)?;
+        Ok(Some(cached.facts.clone()))
     }
 
     async fn query_verified_pk_api(
@@ -635,43 +461,33 @@ impl PkResolver {
             message_id.get()
         );
 
-        for attempt in 0..=self.config.max_retries {
-            let response = self
-                .client
-                .get(&url)
-                .send()
+        let response = send_retrying_429(
+            || self.client.get(&url),
+            self.config.max_retries.saturating_add(1),
+            Retry429Fallback::Doubling,
+        )
+        .await
+        .map_err(map_reqwest_error)?;
+        let status = response.status();
+        if status.is_success() {
+            let body = read_capped(response, MAX_VERIFIED_RESPONSE_BYTES)
                 .await
-                .map_err(map_reqwest_error)?;
-            let status = response.status();
-            if status.is_success() {
-                let mut response = response;
-                let mut body = Vec::new();
-                while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
-                    if body.len().saturating_add(chunk.len()) > MAX_VERIFIED_RESPONSE_BYTES {
-                        return Err(PkResolveError::InvalidResponse(
-                            "response body exceeds 64 KiB".to_string(),
-                        ));
+                .map_err(|error| match error {
+                    CappedReadError::TooLarge { .. } => {
+                        PkResolveError::InvalidResponse("response body exceeds 64 KiB".to_string())
                     }
-                    body.extend_from_slice(&chunk);
-                }
-                return serde_json::from_slice(&body)
-                    .map_err(|error| PkResolveError::InvalidResponse(error.to_string()));
-            }
-            if status.as_u16() == 404 {
-                return Err(PkResolveError::NotFound);
-            }
-            if status.as_u16() != 429 {
-                return Err(PkResolveError::HttpError(format!(
-                    "unexpected status {status}"
-                )));
-            }
-            if attempt == self.config.max_retries {
-                return Err(PkResolveError::RateLimited);
-            }
-            tokio::time::sleep(retry_delay(&response, attempt)).await;
+                    CappedReadError::Transport(error) => map_reqwest_error(error),
+                })?;
+            return serde_json::from_slice(&body)
+                .map_err(|error| PkResolveError::InvalidResponse(error.to_string()));
         }
-
-        Err(PkResolveError::RateLimited)
+        match status.as_u16() {
+            404 => Err(PkResolveError::NotFound),
+            429 => Err(PkResolveError::RateLimited),
+            _ => Err(PkResolveError::HttpError(format!(
+                "unexpected status {status}"
+            ))),
+        }
     }
 
     fn verified_origin(&self) -> &str {
@@ -695,10 +511,8 @@ impl PkResolver {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use std::{
-        collections::HashSet,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use serenity::model::id::{ChannelId, GuildId, WebhookId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // ── PkResolverConfig defaults ───────────────────────────────────────────
 
@@ -729,50 +543,24 @@ mod tests {
         .expect("verified test config is valid")
     }
 
-    #[derive(Debug, Clone, Copy)]
-    struct TestVerifiedBinding {
-        message_id: MessageId,
-        channel_id: ChannelId,
-        context: VerifiedBindingContext,
+    fn binding_at(message_id: u64, channel_id: u64, context: EventContext) -> EventBinding {
+        EventBinding::for_test(
+            MessageId::new(message_id),
+            ChannelId::new(channel_id),
+            context,
+            WebhookId::new(900),
+        )
     }
 
-    impl VerifiedBindingView for TestVerifiedBinding {
-        fn message_id(&self) -> MessageId {
-            self.message_id
-        }
-
-        fn channel_id(&self) -> ChannelId {
-            self.channel_id
-        }
-
-        fn context(&self) -> VerifiedBindingContext {
-            self.context
-        }
-    }
-
-    fn guild_binding(message_id: u64) -> TestVerifiedBinding {
-        TestVerifiedBinding {
-            message_id: MessageId::new(message_id),
-            channel_id: ChannelId::new(500),
-            context: VerifiedBindingContext::Guild(GuildId::new(1)),
-        }
+    fn guild_binding(message_id: u64) -> EventBinding {
+        binding_at(message_id, 500, EventContext::Guild(GuildId::new(1)))
     }
 
     fn represented_facts(sender: u64) -> VerifiedPkFacts {
-        VerifiedPkFacts::Represented {
+        VerifiedPkFacts {
             discord_user_id: UserId::new(sender),
             system_id: Some(Uuid::from_u128(1)),
             member_id: Some(Uuid::from_u128(2)),
-        }
-    }
-
-    fn response_binding(binding: TestVerifiedBinding) -> VerifiedResponseBinding {
-        VerifiedResponseBinding {
-            channel_id: binding.channel_id,
-            context: match binding.context {
-                VerifiedBindingContext::Guild(guild_id) => VerifiedResponseContext::Guild(guild_id),
-                VerifiedBindingContext::DirectMessage => VerifiedResponseContext::DirectMessage,
-            },
         }
     }
 
@@ -828,17 +616,14 @@ mod tests {
             .expect("represented facts");
         assert!(matches!(
             facts,
-            VerifiedPkFacts::Represented {
+            VerifiedPkFacts {
                 discord_user_id,
                 system_id: Some(_),
                 member_id: Some(_),
             } if discord_user_id == UserId::new(42)
         ));
 
-        let changed_channel = TestVerifiedBinding {
-            channel_id: ChannelId::new(501),
-            ..binding
-        };
+        let changed_channel = binding_at(5100, 501, EventContext::Guild(GuildId::new(1)));
         assert!(matches!(
             resolver.resolve_verified_facts_for(&changed_channel).await,
             Err(PkResolveError::BindingMismatch {
@@ -905,7 +690,7 @@ mod tests {
                 member: None,
             };
             assert!(matches!(
-                verified_facts_from_response(&binding, response),
+                verified_facts_from_response(&binding, &response),
                 Err(PkResolveError::BindingMismatch { dimension, .. })
                     if dimension == expected_dimension
             ));
@@ -914,11 +699,7 @@ mod tests {
 
     #[test]
     fn verified_response_enforces_nonzero_sender_and_dm_context() {
-        let direct_message = TestVerifiedBinding {
-            message_id: MessageId::new(5102),
-            channel_id: ChannelId::new(500),
-            context: VerifiedBindingContext::DirectMessage,
-        };
+        let direct_message = binding_at(5102, 500, EventContext::DirectMessage);
         let response = PkMessageResponse {
             id: 5102,
             sender: 42,
@@ -928,14 +709,8 @@ mod tests {
             member: None,
         };
         assert!(matches!(
-            verified_facts_from_response(&direct_message, response),
-            Ok((
-                VerifiedPkFacts::Represented { .. },
-                VerifiedResponseBinding {
-                    context: VerifiedResponseContext::DirectMessage,
-                    ..
-                }
-            ))
+            verified_facts_from_response(&direct_message, &response),
+            Ok(VerifiedPkFacts { .. })
         ));
 
         let zero_sender = PkMessageResponse {
@@ -947,7 +722,7 @@ mod tests {
             member: None,
         };
         assert!(matches!(
-            verified_facts_from_response(&direct_message, zero_sender),
+            verified_facts_from_response(&direct_message, &zero_sender),
             Err(PkResolveError::InvalidResponse(_))
         ));
 
@@ -960,7 +735,7 @@ mod tests {
             member: None,
         };
         assert!(matches!(
-            verified_facts_from_response(&direct_message, guild_response_for_dm),
+            verified_facts_from_response(&direct_message, &guild_response_for_dm),
             Err(PkResolveError::BindingMismatch {
                 dimension: "guild_id",
                 expected: 0,
@@ -1046,47 +821,42 @@ mod tests {
     #[test]
     fn verified_cache_expiry_is_physical_and_does_not_erase_lifecycle_admission() {
         use crate::{
-            discord::verified_action::{
-                LifecycleContext, LifecycleProvenance, test_lifecycle_facts,
-            },
+            discord::verified_action::{EventContext, LifecycleProvenance, test_lifecycle_facts},
             ingress_ledger::{IngressLedger, TransitionResult},
         };
-        use serenity::model::{Timestamp, id::WebhookId};
+        use serenity::model::Timestamp;
 
-        let mut cache = VerifiedFactsCache::new(2);
+        let mut cache = RecentMap::new(Some(2), Some(Duration::from_secs(1)));
         let now = Instant::now();
-        let first = guild_binding(5200);
-        let second = guild_binding(5201);
-        let third = guild_binding(5202);
-        for (binding, sender) in [(first, 40), (second, 41), (first, 42), (third, 43)] {
-            let facts = if binding.message_id == second.message_id {
-                VerifiedPkFacts::AppOnly
-            } else {
-                represented_facts(sender)
-            };
+        let first = MessageId::new(5200);
+        let second = MessageId::new(5201);
+        let third = MessageId::new(5202);
+        let channel = ChannelId::new(500);
+        for (message_id, sender) in [(first, 40), (second, 41), (first, 42), (third, 43)] {
             cache.insert(
-                VerifiedLookupKey {
-                    message_id: binding.message_id,
+                VerifiedLookupKey { message_id },
+                VerifiedCachedFacts {
+                    facts: represented_facts(sender),
+                    channel: channel.get(),
+                    guild: 1,
                 },
-                facts,
-                response_binding(binding),
                 now,
             );
         }
 
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.order.len(), 2);
-        assert!(cache.entries.contains_key(&VerifiedLookupKey {
-            message_id: first.message_id,
-        }));
-        assert!(!cache.entries.contains_key(&VerifiedLookupKey {
-            message_id: second.message_id,
-        }));
+        let first_key = VerifiedLookupKey { message_id: first };
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&first_key, now).is_some());
+        assert!(
+            cache
+                .get(&VerifiedLookupKey { message_id: second }, now,)
+                .is_none()
+        );
 
         let ledger = IngressLedger::new();
         let lifecycle_facts = test_lifecycle_facts(
-            first.message_id,
-            first.channel_id,
+            first,
+            channel,
             GuildId::new(1),
             WebhookId::new(900),
             LifecycleProvenance::Represented {
@@ -1098,9 +868,9 @@ mod tests {
         assert!(matches!(
             ledger.admit_verified_create(
                 lifecycle_facts,
-                first.message_id,
-                first.channel_id,
-                LifecycleContext::Guild(GuildId::new(1)),
+                first,
+                channel,
+                EventContext::Guild(GuildId::new(1)),
                 WebhookId::new(900),
                 UserId::new(901),
                 None,
@@ -1110,28 +880,18 @@ mod tests {
             TransitionResult::Admitted(_)
         ));
 
-        cache.remove_expired(Duration::from_secs(1), now + Duration::from_secs(2));
-        assert!(cache.entries.is_empty());
-        assert!(cache.order.is_empty());
         assert!(
             cache
-                .get(
-                    VerifiedLookupKey {
-                        message_id: first.message_id,
-                    },
-                    &first,
-                    Duration::from_secs(1),
-                    now + Duration::from_secs(2),
-                )
-                .expect("cache lookup")
+                .get(&first_key, now + Duration::from_secs(2))
                 .is_none()
         );
+        assert_eq!(cache.len(), 0);
 
         assert!(matches!(
             ledger.transition_passive_edit(
-                first.message_id,
-                first.channel_id,
-                LifecycleContext::Guild(GuildId::new(1)),
+                first,
+                channel,
+                EventContext::Guild(GuildId::new(1)),
                 UserId::new(901),
                 "edited after identity cache expiry",
                 Timestamp::from_unix_timestamp(2).unwrap(),
@@ -1168,8 +928,7 @@ mod tests {
         assert_eq!(first.expect("first facts"), second.expect("second facts"));
         assert_eq!(server.request_count(), 2);
         let cache = resolver.verified_facts_cache.read().await;
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.len(), 1);
     }
 
     #[tokio::test]
@@ -1194,10 +953,10 @@ mod tests {
             Duration::from_secs(1),
             1,
         ));
-        let binding = guild_binding(5301);
         let mut tasks = Vec::new();
         for _ in 0..8 {
             let resolver = resolver.clone();
+            let binding = guild_binding(5301);
             tasks.push(tokio::spawn(async move {
                 resolver.resolve_verified_facts_for(&binding).await
             }));
@@ -1208,8 +967,7 @@ mod tests {
 
         assert_eq!(server.request_count(), 1);
         let cache = resolver.verified_facts_cache.read().await;
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.len(), 1);
     }
 
     proptest! {
@@ -1273,7 +1031,7 @@ mod tests {
                     resolver.resolve_verified_facts_for(&first_binding),
                     resolver.resolve_verified_facts_for(&second_binding),
                 );
-                let crossed_cache_len = resolver.verified_facts_cache.read().await.entries.len();
+                let crossed_cache_len = resolver.verified_facts_cache.read().await.len();
 
                 server
                     .enqueue_for(
@@ -1309,7 +1067,6 @@ mod tests {
                 );
                 let cache = resolver.verified_facts_cache.read().await;
                 let cached = cache
-                    .entries
                     .iter()
                     .map(|(key, value)| (key.message_id.get(), value.facts.clone()))
                     .collect::<Vec<_>>();
@@ -1323,7 +1080,7 @@ mod tests {
                 )
             });
 
-            let expected_facts = |sender| VerifiedPkFacts::Represented {
+            let expected_facts = |sender| VerifiedPkFacts {
                 discord_user_id: UserId::new(sender),
                 system_id: Some(
                     Uuid::parse_str("a0000001-0000-0000-0000-000000000001")
@@ -1352,32 +1109,6 @@ mod tests {
                 } else {
                     prop_assert!(false, "unexpected cache key {message_id}");
                 }
-            }
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn verified_cache_fifo_and_map_remain_bijective_under_refreshes(
-            message_ids in proptest::collection::vec(1u64..50, 1..120),
-            capacity in 1usize..8,
-        ) {
-            let mut cache = VerifiedFactsCache::new(capacity);
-            let now = Instant::now();
-            for (index, message_id) in message_ids.into_iter().enumerate() {
-                let binding = guild_binding(message_id);
-                cache.insert(
-                    VerifiedLookupKey { message_id: binding.message_id },
-                    represented_facts((index as u64 % 100) + 1),
-                    response_binding(binding),
-                    now,
-                );
-
-                let queued: HashSet<_> = cache.order.iter().copied().collect();
-                prop_assert_eq!(queued.len(), cache.order.len());
-                prop_assert_eq!(queued.len(), cache.entries.len());
-                prop_assert!(queued.iter().all(|key| cache.entries.contains_key(key)));
-                prop_assert!(cache.entries.len() <= capacity);
             }
         }
     }

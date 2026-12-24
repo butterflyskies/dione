@@ -1,23 +1,24 @@
 //! MCP projections of typed access requests and decisions.
 
+use super::dispatch::mutation_receipt;
 use crate::{
+    access::{AccessApproval, AccessDenial, AccessError, AccessErrorKind},
     config::ConfigDurability,
-    discord::access::{
-        AccessApproval, AccessDenial, AccessError, AccessErrorKind, PendingAccessRequest,
-    },
+    queue::AccessRequest,
+    timestamp::Timestamp,
 };
 use serde_json::{Value, json};
 
-pub(super) fn requests(requests: Vec<PendingAccessRequest>) -> Value {
+pub(super) fn requests(requests: Vec<(AccessRequest, Timestamp)>) -> Value {
     let requests: Vec<Value> = requests
         .iter()
-        .map(|request| {
+        .map(|(request, timestamp)| {
             json!({
-                "platform": request.user_id().platform(),
-                "user_id": request.user_id().to_string(),
-                "username": request.username(),
-                "message_preview": request.message_preview(),
-                "timestamp": request.timestamp(),
+                "platform": request.user_id.platform(),
+                "user_id": request.user_id.to_string(),
+                "username": request.username,
+                "message_preview": request.message_preview,
+                "timestamp": timestamp,
             })
         })
         .collect();
@@ -26,25 +27,15 @@ pub(super) fn requests(requests: Vec<PendingAccessRequest>) -> Value {
 
 pub(super) fn approval(result: Result<AccessApproval, AccessError>) -> Value {
     match result {
-        Ok(receipt) => match receipt.durability() {
-            ConfigDurability::Durable => json!({
-                "ok": true,
-                "username": receipt.username(),
-                "user_id": receipt.user_id().to_string(),
-                "generation": receipt.generation(),
-                "durability": "durable",
-                "request_retained": false,
-            }),
-            ConfigDurability::Unknown { warning } => json!({
-                "ok": true,
-                "username": receipt.username(),
-                "user_id": receipt.user_id().to_string(),
-                "generation": receipt.generation(),
-                "durability": "unknown",
-                "warning": warning,
-                "request_retained": true,
-            }),
-        },
+        Ok(receipt) => {
+            let mut wire = mutation_receipt(receipt.generation(), receipt.durability());
+            wire["username"] = receipt.username().into();
+            wire["user_id"] = receipt.user_id().to_string().into();
+            // The pending request stays exactly when durability is unknown.
+            wire["request_retained"] =
+                matches!(receipt.durability(), ConfigDurability::Unknown { .. }).into();
+            wire
+        }
         Err(error) => access_error(error),
     }
 }
@@ -78,8 +69,8 @@ fn access_error(error: AccessError) -> Value {
 mod tests {
     use super::*;
     use crate::{
+        access::AccessCtx,
         config::{Config, LoadedConfig},
-        discord::access::AccessCtx,
         queue::{AccessQueue, AccessRequest},
     };
     use camino::Utf8PathBuf;
@@ -322,13 +313,13 @@ allowed_channels = ['C1']
         let (_dir, ctx) = access_fixture("");
         assert!(ctx.queue.lock().await.enqueue(pending(42), 50));
         let failure =
-            crate::config::fail_mutation_dir_fsync_for_test(ctx.state_dir.join("config.toml"));
+            crate::config::fail_config_dir_fsync_for_test(ctx.state_dir.join("config.toml"));
         let mut receipt = approval(ctx.access.approve(UserId::new(42)).await);
         let first_generation = normalize_generation(&mut receipt);
         assert_eq!(
             receipt["warning"],
             format!(
-                "config applied at generation {first_generation}, but parent-directory fsync failed: injected mutation parent-directory fsync failure"
+                "config applied at generation {first_generation}, but parent-directory fsync failed: injected parent-directory fsync failure"
             )
         );
         receipt["warning"] = json!("<warning with verified generation>");

@@ -62,12 +62,21 @@ fn emit(outcome: &Outcome) -> i32 {
     outcome.exit_code()
 }
 
-/// Usage and stdin failures still honor "exactly one JSON object": the
-/// sanitized message goes to both stderr (human) and the `usage` detail.
+/// A refusal before the run still honors "exactly one JSON object":
+/// `stderr_text` goes to stderr (human), then the receipt to stdout.
+fn refuse(stderr_text: &str, refusal: Refusal) -> i32 {
+    eprintln!("{stderr_text}");
+    emit(&Outcome::Refused(refusal))
+}
+
+/// Usage and stdin failures: the sanitized message goes to both stderr and
+/// the `usage` detail.
 fn usage_error(message: &str) -> i32 {
     let message = message.trim();
-    eprintln!("dione-send: {message}");
-    emit(&Outcome::Refused(Refusal::new(Reason::Usage, message)))
+    refuse(
+        &format!("dione-send: {message}"),
+        Refusal::new(Reason::Usage, message),
+    )
 }
 
 #[tokio::main]
@@ -119,7 +128,6 @@ async fn real_main() -> i32 {
             }
             // Never on argv: the token. Clap's text may echo other argv.
             let rendered = error.render().to_string();
-            eprintln!("{rendered}");
             // The message block before clap's "Usage:" line, one line.
             let detail = rendered
                 .lines()
@@ -128,10 +136,10 @@ async fn real_main() -> i32 {
                 .filter(|line| !line.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            return emit(&Outcome::Refused(Refusal::new(
-                Reason::Usage,
-                detail.trim_start_matches("error: ").trim(),
-            )));
+            return refuse(
+                &rendered,
+                Refusal::new(Reason::Usage, detail.trim_start_matches("error: ").trim()),
+            );
         }
     };
 
@@ -159,10 +167,7 @@ async fn real_main() -> i32 {
     // kind/path/line:col ever leaves the process.
     let config = match dione::oneshot::load_config_for_send(&config_path) {
         Ok(config) => config,
-        Err(refusal) => {
-            eprintln!("dione-send: {}", refusal.detail);
-            return emit(&Outcome::Refused(refusal));
-        }
+        Err(refusal) => return refuse(&format!("dione-send: {}", refusal.detail), refusal),
     };
 
     let request = SendRequest {

@@ -26,30 +26,49 @@ const MAX_HANDLE_BYTES: usize = 2048;
 /// A syntactically valid reply handle; it proves nothing until opened.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct SlackReplyHandle(String);
+pub struct SlackReplyHandle {
+    spelling: String,
+    /// The tag signs the claims text, `spelling[PREFIX.len()..claims_end]`.
+    claims_end: usize,
+    claims: Vec<u8>,
+    tag: Vec<u8>,
+}
 
 impl SlackReplyHandle {
     /// Checks the handle's shape without verifying its seal.
     pub fn parse(value: impl Into<String>) -> Result<Self, SlackReplyHandleError> {
-        let value = value.into();
-        let valid = value.len() <= MAX_HANDLE_BYTES
-            && value
-                .strip_prefix(PREFIX)
-                .and_then(|rest| rest.split_once('.'))
-                .is_some_and(|(claims, tag)| {
-                    URL_SAFE_NO_PAD.decode(claims).is_ok() && URL_SAFE_NO_PAD.decode(tag).is_ok()
-                });
-        if !valid {
+        let spelling = value.into();
+        let parts = spelling
+            .strip_prefix(PREFIX)
+            .filter(|_| spelling.len() <= MAX_HANDLE_BYTES)
+            .and_then(|rest| rest.split_once('.'))
+            .and_then(|(claims_text, tag)| {
+                Some((
+                    PREFIX.len() + claims_text.len(),
+                    URL_SAFE_NO_PAD.decode(claims_text).ok()?,
+                    URL_SAFE_NO_PAD.decode(tag).ok()?,
+                ))
+            });
+        let Some((claims_end, claims, tag)) = parts else {
             return Err(SlackReplyHandleError {
                 kind: SlackReplyHandleErrorKind::Malformed,
             });
-        }
-        Ok(Self(value))
+        };
+        Ok(Self {
+            spelling,
+            claims_end,
+            claims,
+            tag,
+        })
     }
 
     /// Returns the handle spelling for a transport boundary.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.spelling
+    }
+
+    fn claims_text(&self) -> &[u8] {
+        &self.spelling.as_bytes()[PREFIX.len()..self.claims_end]
     }
 }
 
@@ -66,7 +85,7 @@ impl TryFrom<String> for SlackReplyHandle {
 }
 impl From<SlackReplyHandle> for String {
     fn from(handle: SlackReplyHandle) -> Self {
-        handle.0
+        handle.spelling
     }
 }
 
@@ -166,20 +185,9 @@ impl SlackReplyKey {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<SlackDestination, SlackReplyHandleError> {
         let error = |kind| SlackReplyHandleError { kind };
-        let (claims, tag) = handle
-            .0
-            .strip_prefix(PREFIX)
-            .and_then(|rest| rest.split_once('.'))
-            .ok_or(error(SlackReplyHandleErrorKind::Malformed))?;
-        let tag = URL_SAFE_NO_PAD
-            .decode(tag)
-            .map_err(|_| error(SlackReplyHandleErrorKind::Malformed))?;
-        hmac::verify(&self.0, claims.as_bytes(), &tag)
+        hmac::verify(&self.0, handle.claims_text(), &handle.tag)
             .map_err(|_| error(SlackReplyHandleErrorKind::Forged))?;
-        let claims = URL_SAFE_NO_PAD
-            .decode(claims)
-            .map_err(|_| error(SlackReplyHandleErrorKind::Malformed))?;
-        let claims: Claims = serde_json::from_slice(&claims)
+        let claims: Claims = serde_json::from_slice(&handle.claims)
             .map_err(|_| error(SlackReplyHandleErrorKind::Malformed))?;
         if now.timestamp() >= claims.expires_at {
             return Err(error(SlackReplyHandleErrorKind::Expired));
@@ -200,7 +208,7 @@ pub struct SlackReplyHandleError {
 /// Reply handle failures.
 #[derive(Debug, Error)]
 pub enum SlackReplyHandleErrorKind {
-    /// The handle does not have the `slack-<claims>.<tag>` shape.
+    /// The handle is not `slack-<claims>.<tag>`, or its sealed claims do not decode.
     #[error("malformed handle")]
     Malformed,
     /// The seal does not match this installation's key.

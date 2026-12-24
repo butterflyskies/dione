@@ -193,6 +193,27 @@ Mode. `[slack]` in the config file lists the allowed channels, users, and
 admins; empty lists deny everyone. Dione can run Slack without a Discord
 token. [Slack](docs/slack.md) has the app manifest, policy, and tools.
 
+### Periapsis voice
+
+Setting `PERIAPSIS_BODY_TOKEN` enables a WebSocket endpoint that speaks for one
+voice body over the Periapsis voice endpoint contract. Dione then also
+requires:
+
+- `body` and `construct` in `[periapsis]` in the config file (changes need a
+  restart);
+- `--mode claude-code` or `--mode codex`. Dione refuses Periapsis in
+  `--mode oh-my-pi` for now: the extension cannot consume voice events yet.
+
+The listener binds `PERIAPSIS_LISTEN_ADDR`, default `127.0.0.1:3979`, and
+speaks plain WebSocket: put TLS in front of it. The bridge sends the token as
+`Authorization: Bearer`. Each `heard` reaches the seat with a single-use reply
+handle for `periapsis_say`, which expires after `turn_timeout_secs` (default
+60). At the deadline Dione speaks `timeout_notice`, if set, and ends the turn.
+Voice events are marked `private`, which is advisory: it asks the seat not
+to repost them, and Dione enforces nothing with it. What was heard and played
+is written to the resident inbox on disk and stays there until the seat
+acknowledges it. Dione can run Periapsis without a Discord token.
+
 ## Configuration
 
 Dione keeps its state in `DIONE_STATE_DIR`, default `~/.claude/channels/dione`,
@@ -211,6 +232,7 @@ The main sections:
 | `[delivery]` | Reply chunking and threading, coalescing delay, event preamble |
 | `[access_requests]` | Expiry, queue size and notification cooldown for unknown senders |
 | `[teams]` | Teams conversation allowlist |
+| `[periapsis]` | Voice body name, construct name, turn timeout and timeout notice |
 | `[attention]` | Optional ambient-message scoring; see the [attention guide](docs/attention.md) |
 
 A channel entry:
@@ -341,9 +363,11 @@ your local work. Do not discard or force-refresh files in the old checkout.
 
 Read [CODING_STANDARDS.md](CODING_STANDARDS.md) before changing code. Before
 opening a pull request, follow [the PR readiness checks](docs/pr-ready.md),
-which run `sh scripts/pr-ready.sh origin/main` on a committed head. A change
-under `src/` needs a version bump in `Cargo.toml` and a matching
-[CHANGELOG.md](CHANGELOG.md) entry.
+which run `sh scripts/pr-ready.sh origin/develop` on a committed head. Open
+work PRs against `develop`. A change under `src/` needs an entry under
+`## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), not a version bump. The
+release PR from `develop` into `main` sets the version, as described in
+[Branches, versions, and releases](CODING_STANDARDS.md#branches-versions-and-releases).
 
 ## License
 

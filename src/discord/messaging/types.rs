@@ -186,7 +186,9 @@ pub enum MessagingErrorKind {
     #[error("claim-once unavailable and fail-closed: {0}")]
     CoordinationUnavailable(String),
     /// Another construct owns the answer claim.
-    #[error("claim-once: {winner_display} is already answering this message")]
+    #[error(
+        "claim-once: {winner_display} is already answering this message. Don't repeat that answer; add anything new by replying to their reply. If the message invites the room, send your own voice without reply_to"
+    )]
     CoordinationBusy {
         /// Constructs ahead of this requester.
         ahead: Vec<String>,
@@ -315,9 +317,9 @@ pub enum TargetError {
         /// The requested message.
         message: MessageId,
         /// The channel recorded by ingress.
-        admitted: crate::ingress_ledger::ChannelRef,
+        admitted: crate::rate_limiter::ChannelRef,
         /// The channel claimed by the caller.
-        claimed: crate::ingress_ledger::ChannelRef,
+        claimed: crate::rate_limiter::ChannelRef,
         /// The blocked mutation.
         operation: TargetOperation,
     },
