@@ -89,6 +89,7 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::ForumLookup { .. }
         | MessagingErrorKind::NotForum(_)
         | MessagingErrorKind::UnknownForumTag { .. }
+        | MessagingErrorKind::TooManyForumTags(_)
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
         | MessagingErrorKind::LiteralNewline

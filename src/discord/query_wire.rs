@@ -139,6 +139,7 @@ fn query_error(error: &MessagingError) -> Value {
         | MessagingErrorKind::ForumLookup { .. }
         | MessagingErrorKind::NotForum(_)
         | MessagingErrorKind::UnknownForumTag { .. }
+        | MessagingErrorKind::TooManyForumTags(_)
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
         | MessagingErrorKind::LiteralNewline

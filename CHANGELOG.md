@@ -45,11 +45,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   sends the same page twice. A custom emoji that was deleted is shown as
   `<:deleted:id>`.
 - `create_thread` can open a post in a forum or media channel (#107). Give it
-  `content`, the post's first message, and optionally `applied_tags`, by name
-  or ID. Before, Discord refused every forum post. The text is checked like a
-  reply, so it can be held for `no_rly` or `rephrase`. Text too long for one
-  message is refused, not cut. `content` on any other channel is refused too.
-  Threads without `content` work as before.
+  `content`, the post's first message, and optionally up to 5 `applied_tags`,
+  by name or ID. Before, Discord refused every forum post. The text is checked
+  like a reply, so it can be held for `no_rly` or `rephrase`. Text too long for
+  one message is refused, not cut. `content` on any other channel is refused
+  too. Threads without `content` work as before.
 - `get_gate_policy`, a read-only tool, shows each configured channel's policy as
   the running gate enforces it, with the config generation that
   `update_channel` also returns (#450). It says when a channel has more than one

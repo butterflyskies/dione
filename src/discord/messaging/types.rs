@@ -191,6 +191,9 @@ pub enum MessagingErrorKind {
         /// The forum's tag names, or "none".
         available: String,
     },
+    /// Discord takes at most five tags on a post.
+    #[error("a forum post takes at most 5 tags, and this one has {0}, so nothing was posted")]
+    TooManyForumTags(usize),
     /// Hook overrides require a caption.
     #[error("no_rly_hooks cannot be used when no caption is sent")]
     CaptionlessHookOverrides,

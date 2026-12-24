@@ -167,6 +167,7 @@ impl DiscordPublicationProvider {
                 | MessagingErrorKind::ForumLookup { .. }
                 | MessagingErrorKind::NotForum(_)
                 | MessagingErrorKind::UnknownForumTag { .. }
+                | MessagingErrorKind::TooManyForumTags(_)
                 | MessagingErrorKind::CaptionlessHookOverrides
                 | MessagingErrorKind::RawSentexLocators
                 | MessagingErrorKind::LiteralNewline

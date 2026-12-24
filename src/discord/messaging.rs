@@ -1115,8 +1115,10 @@ struct AvailableTag {
     name: String,
 }
 
-/// Resolves `tags` against the forum's own. Refuses any other channel: Discord
-/// would drop the text there and create an empty private thread.
+/// Resolves `tags` against the forum's own, each once. Refuses any other
+/// channel: Discord would drop the text there and create an empty private
+/// thread. Refuses more tags than Discord takes, before the judge can hold a
+/// post that could never go out.
 async fn forum_tags(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
@@ -1124,6 +1126,8 @@ async fn forum_tags(
 ) -> Result<Vec<ForumTagId>, MessagingError> {
     const FORUM: u8 = 15;
     const MEDIA: u8 = 16;
+    /// Discord's limit for one post.
+    const MAX_FORUM_TAGS: usize = 5;
     let channel: ForumChannel = ctx
         .http
         .fire(Request::new(
@@ -1139,7 +1143,8 @@ async fn forum_tags(
         return Err(MessagingErrorKind::NotForum(channel_id).into());
     }
     let available = channel.available_tags;
-    tags.iter()
+    let ids = tags
+        .iter()
         .map(|tag| {
             let wanted = tag.trim().to_lowercase();
             available
@@ -1159,7 +1164,17 @@ async fn forum_tags(
                     .into()
                 })
         })
-        .collect()
+        .collect::<Result<Vec<ForumTagId>, MessagingError>>()?;
+    let mut applied = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !applied.contains(&id) {
+            applied.push(id);
+        }
+    }
+    if applied.len() > MAX_FORUM_TAGS {
+        return Err(MessagingErrorKind::TooManyForumTags(applied.len()).into());
+    }
+    Ok(applied)
 }
 
 /// The coordinator (and its config-block name) for a channel, if one is
@@ -3589,7 +3604,11 @@ pub(crate) mod tests {
                         "200 OK",
                         json!({"id": "43", "type": 16, "name": "forum", "available_tags": [
                             {"id": "501", "name": "Bug", "moderated": false},
-                            {"id": "502", "name": "Idea", "moderated": false}
+                            {"id": "502", "name": "Idea", "moderated": false},
+                            {"id": "503", "name": "Docs", "moderated": false},
+                            {"id": "504", "name": "Help", "moderated": false},
+                            {"id": "505", "name": "News", "moderated": false},
+                            {"id": "506", "name": "Old", "moderated": false}
                         ]})
                         .to_string(),
                     )
@@ -4314,7 +4333,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_forum_post_sends_its_title_text_and_tags_in_one_request() {
         let (ctx, requests, server, _dir) = forum_ctx().await;
-        let response = open_post(&ctx, 43, "we utilize it", &["bug", "502"]).await;
+        let response = open_post(&ctx, 43, "we utilize it", &["bug", "502", "501", "Idea"]).await;
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(response["thread_id"], "8001");
         assert_eq!(response["message_ids"], json!(["8001"]));
@@ -4338,6 +4357,13 @@ pub(crate) mod tests {
         for (channel, content, tags, expected) in [
             (42, "text", no_tags, "is not a forum"),
             (43, "text", &["nope"][..], "its tags: Bug, Idea"),
+            // Too many tags come before the hold too.
+            (
+                43,
+                "straightforward",
+                &["bug", "idea", "docs", "help", "news", "old"][..],
+                "takes at most 5 tags",
+            ),
             // Too long comes before the hold: no_rly could never send it.
             (43, long.as_str(), no_tags, "one Discord message"),
             (43, r"first\nsecond", no_tags, "backticks"),
