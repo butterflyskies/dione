@@ -418,6 +418,7 @@ async fn logged(run: impl Future<Output = ()>) -> String {
 
     let log = Log::default();
     let writer = log.clone();
+    test_support::ask_every_subscriber();
     let subscriber = tracing_subscriber::fmt()
         .without_time()
         .with_ansi(false)

@@ -1353,6 +1353,7 @@ mod tests {
         )
         .await;
         let (warnings_tx, mut warnings_rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::registry().with(AttachmentWarningCapture(warnings_tx));
         let result = download_attachment(&ctx, ChannelId::new(42), MessageId::new(1))
             .with_subscriber(subscriber)

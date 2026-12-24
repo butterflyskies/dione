@@ -523,6 +523,7 @@ mod tests {
     async fn get_boundary_debug_logs_closed_operation_outcome_elapsed_without_sensitive_values() {
         let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = logs.clone();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .without_time()

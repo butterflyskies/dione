@@ -9,7 +9,18 @@ use crate::{
     discord::{delivery, events::NotificationEvent},
 };
 use serde_json::Value;
+use std::sync::LazyLock;
 
+/// Call before setting a subscriber that captures log lines. While tracing knows
+/// of only one, it asks the thread that logs a line first whether anyone wants
+/// it, and keeps the answer for all. A test beside this one, with no subscriber,
+/// would say no. A second one, alive until the process ends, makes tracing ask
+/// them all.
+pub(crate) fn ask_every_subscriber() {
+    static SECOND: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    LazyLock::force(&SECOND);
+}
 pub(crate) fn module() -> ModuleInstanceId {
     ModuleInstanceId::new(
         ProviderId::new("discord").unwrap(),

@@ -6471,6 +6471,7 @@ action = "celebrate"
                 .expect("valid config");
         let log = Log::default();
         let writer = log.clone();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)

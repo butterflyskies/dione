@@ -1221,6 +1221,7 @@ mod audit_sink_tests {
     /// subscriber and returns the events it emitted.
     fn emitted(text: &str) -> Vec<BTreeMap<String, String>> {
         let captured = Captured::default();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::registry().with(captured.clone());
         tracing::subscriber::with_default(subscriber, || {
             let pipeline = production_pipeline().expect("pipeline builds");

@@ -1124,6 +1124,7 @@ mod tests {
             let config = config_with("42", |raw| raw.pre_send.enabled = enabled);
             let log = Log::default();
             let writer = log.clone();
+            crate::harness::test_support::ask_every_subscriber();
             let subscriber = tracing_subscriber::fmt()
                 .without_time()
                 .with_ansi(false)

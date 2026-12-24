@@ -2074,6 +2074,7 @@ mod tests {
     async fn an_invalidated_event_is_no_longer_unanswered() {
         let logs = Arc::new(StdMutex::new(Vec::new()));
         let writer_logs = logs.clone();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
             .with_ansi(false)

@@ -135,6 +135,7 @@ mod tests {
         let config: Config = toml::from_str(config).unwrap();
         let log = Log::default();
         let writer = log.clone();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)

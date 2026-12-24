@@ -500,6 +500,7 @@ mod tests {
         let state = crate::state::new_state();
         let log = Log::default();
         let writer = log.clone();
+        crate::harness::test_support::ask_every_subscriber();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
