@@ -121,6 +121,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - `send_file` refuses files that hold Dione's own secrets (#1155).
 - `react` refuses text that isn't an emoji, and a custom emoji whose name
   Discord doesn't allow (#1156).
+- `set_trace_level` and `set_stderr_level` show only Dione's own log lines
+  (#1157). A level alone means all of Dione. `RUST_LOG` and `--log-level` work
+  as before.
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window
