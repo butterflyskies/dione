@@ -51,6 +51,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- The `bells` text on a channel message is shorter (#320). Distances have at
+  most three decimals, and each provider's `rid` is printed on its first hit
+  only; a later hit from the same `@alias` has that `rid`.
 - When Dione drops a message because `access.allow_from` doesn't list the bot
   that wrote it, the log now says so and names the list to change (#638). It is
   a warning the first time for each bot and channel, then debug, with IDs and
