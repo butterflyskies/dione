@@ -1544,6 +1544,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn providers_that_differ_only_in_alias_connect_at_the_same_time() {
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel();
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let mut config = fixture_config(url);
+        config.deadline_ms = 10_000;
+        let mut other = config.providers[0].clone();
+        other.alias = Some("other".to_owned());
+        config.providers.push(other);
+
+        let evaluator = BellEvaluator::default();
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        // Neither handshake is answered until both have started.
+        let answer_both = async {
+            let first: oneshot::Sender<()> = handshakes.recv().await.unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
+                .await
+                .expect("the second provider doesn't wait for the first")
+                .unwrap();
+            first.send(()).unwrap();
+            second.send(()).unwrap();
+        };
+        let ((_, bells, status), ()) =
+            tokio::join!(evaluator.evaluate(event, &config), answer_both);
+
+        assert_eq!(status, Some(BellStatus::Ok));
+        let mut aliases: Vec<_> = bells
+            .iter()
+            .map(|bell| bell.provider_alias.as_str())
+            .collect();
+        aliases.sort_unstable();
+        assert_eq!(aliases, ["other", "scope-a"]);
+    }
+
+    #[tokio::test]
     async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
         // One provider connects (mock), one refuses → PartialError, not PartialTimeout.
         let registry = BellEvaluator::default();
