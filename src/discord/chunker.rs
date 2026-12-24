@@ -166,11 +166,23 @@ fn render_chunk(
     rendered
 }
 
+/// Leaves out chunks that hold only whitespace. Discord refuses such a message,
+/// and a refused chunk stops the ones after it. Text that is blank throughout
+/// keeps its chunks, so the send reports it instead of posting nothing.
+fn without_blank_chunks(chunks: Vec<FenceChunk>) -> Vec<FenceChunk> {
+    let blank = |chunk: &FenceChunk| chunk.rendered.trim().is_empty();
+    if chunks.iter().all(blank) {
+        return chunks;
+    }
+    chunks.into_iter().filter(|chunk| !blank(chunk)).collect()
+}
+
 /// Chunk text while keeping structural fence delimiters atomic.
 ///
 /// Presentation-only close/reopen markers keep every published chunk valid,
 /// while [`FenceChunk::source`] retains the untouched logical remainder for a
-/// partial-delivery retry. If the configured limit cannot represent the
+/// partial-delivery retry. Source that would make a blank chunk belongs to none
+/// of them. If the configured limit cannot represent the
 /// fenced text safely, returns a deterministic attachment-fallback signal.
 pub fn chunk_preserving_fences(
     text: &str,
@@ -193,7 +205,7 @@ pub(crate) fn chunk_preserving_fences_with_context(
     let has_structural_fence = text.split_inclusive('\n').any(is_fence_delimiter);
     if initial_context.is_none() && !has_structural_fence {
         let base = text.as_ptr() as usize;
-        return Ok(chunk(text, limit, mode)
+        let parts = chunk(text, limit, mode)
             .into_iter()
             .map(|part| {
                 let start = part.as_ptr() as usize - base;
@@ -203,7 +215,8 @@ pub(crate) fn chunk_preserving_fences_with_context(
                     incoming: None,
                 }
             })
-            .collect());
+            .collect();
+        return Ok(without_blank_chunks(parts));
     }
 
     let mut chunks = Vec::new();
@@ -277,7 +290,7 @@ pub(crate) fn chunk_preserving_fences_with_context(
     }
 
     debug_assert!(chunks.iter().all(|chunk| chunk.rendered.len() <= limit));
-    Ok(chunks)
+    Ok(without_blank_chunks(chunks))
 }
 
 #[cfg(test)]
@@ -479,6 +492,42 @@ mod tests {
                 chunk_preserving_fences(&text, 2_000, mode),
                 Err(FenceChunkError::InlineImpossible { limit: 2_000 })
             );
+        }
+    }
+
+    #[test]
+    fn a_blank_chunk_is_left_out() {
+        let rendered = |text, limit, mode| -> Vec<String> {
+            fenced(text, limit, mode)
+                .into_iter()
+                .map(|chunk| chunk.rendered)
+                .collect()
+        };
+        assert_eq!(
+            rendered("aaaa        bbbb", 4, ChunkMode::Length),
+            ["aaaa", "bbbb"]
+        );
+        assert_eq!(
+            rendered("first\n\n    \n\nsecond", 8, ChunkMode::Paragraph),
+            ["first\n\n", "second"]
+        );
+        // The line break after the fence doesn't fit beside it.
+        assert_eq!(
+            rendered("```\ncode\n```\n\n", 13, ChunkMode::Paragraph),
+            ["```\ncode\n```\n"]
+        );
+        // Whitespace inside a fence is content.
+        assert!(
+            rendered("```\n            \n```", 14, ChunkMode::Length)
+                .iter()
+                .all(|chunk| chunk.contains("```"))
+        );
+    }
+
+    #[test]
+    fn text_that_is_blank_throughout_still_has_a_chunk() {
+        for text in ["  ", "      "] {
+            assert!(!fenced(text, 4, ChunkMode::Length).is_empty());
         }
     }
 

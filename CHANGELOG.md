@@ -163,6 +163,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `my-seat` (#332). The message lost all of that provider's bells and showed
   `partial_error` or `error`. A memory from any other scope still rejects the
   answer.
+- Splitting a long message no longer makes a part that is only spaces or line
+  breaks. Discord refused that part, and the parts after it were never posted
+  (#1134).
 - A long line inside a code block no longer makes Dione refuse the message
   because the line starts with backticks. If it doesn't close the block, it
   is split like any other line. A split also no longer cuts off a run of
