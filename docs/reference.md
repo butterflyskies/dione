@@ -152,6 +152,14 @@ a restart.
 
 Attention settings are described in the [attention guide](attention.md).
 
+## One process per bot token
+
+Discord splits messages and button clicks between processes that connect with
+the same bot token. Give each seat its own token. A process that starts while
+another one on the machine has its token logs a warning and tells its seat at
+`initialize`; it stops neither. The check uses empty lock files in
+`~/.dione-instances`, so it sees only processes that share that home directory.
+
 ## Codex event consumers
 
 In `--mode codex`, live delivery through the app-server is the normal path.

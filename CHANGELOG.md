@@ -11,6 +11,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Added
 
+- Dione now warns when another process on the machine already runs with its bot
+  token, which splits messages and clicks between the two (#46). The newer
+  process logs it and tells its seat; neither is stopped.
 - A plugin can be turned off and keep its settings, or be left out of the build
   (#1080). With `[plugins] off = ["periapsis"]`, Dione starts no Periapsis
   listener or `periapsis_say`, and a mistake in `[periapsis]` no longer stops

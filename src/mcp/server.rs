@@ -105,6 +105,7 @@ pub struct DioneServer {
     discord_tools: Vec<RegisteredTool>,
     discord: Arc<crate::discord::reply_tool::ReplyServices>,
     slack: Option<Arc<crate::slack::SlackBridge>>,
+    shared_token: bool,
 }
 
 impl DioneServer {
@@ -193,12 +194,19 @@ impl DioneServer {
             discord_tools,
             discord,
             slack: None,
+            shared_token: false,
         })
     }
 
     /// Lets `no_rly` and `rephrase` send Slack replies the consent gate held.
     pub fn with_slack(mut self, slack: Option<Arc<crate::slack::SlackBridge>>) -> Self {
         self.slack = slack;
+        self
+    }
+
+    /// Tells the seat at `initialize` that another process has its bot token.
+    pub(crate) fn with_shared_token(mut self, shared_token: bool) -> Self {
+        self.shared_token = shared_token;
         self
     }
 
@@ -984,10 +992,16 @@ async fn dispatch(
     origin: RequestOrigin,
 ) -> Result<Value, String> {
     match method {
-        "initialize" => Ok(initialize_response(
-            &server.harness,
-            params.get("protocolVersion").and_then(Value::as_str),
-        )),
+        "initialize" => {
+            let mut response = initialize_response(
+                &server.harness,
+                params.get("protocolVersion").and_then(Value::as_str),
+            );
+            if server.shared_token {
+                response["instructions"] = json!(crate::second_process::WARNING);
+            }
+            Ok(response)
+        }
         "notifications/initialized" => {
             if origin == RequestOrigin::Stdio {
                 server
