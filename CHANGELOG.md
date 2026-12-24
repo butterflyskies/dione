@@ -282,10 +282,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message your session already took; before, it refused new messages. A message
   that still waits is never dropped. A list that is already full recovers by
   itself.
-- Allow is refused on a permission request that was edited after Dione posted it
-  (#1147). Deny still works. Until you upgrade, don't click Allow on a request
-  that Discord marks as edited: answer in the session's terminal.
-- A permission request always shows its whole text, in code blocks (#1147).
 - A permission request shows characters that change the direction of text as
   their code, such as `<U+202E>`. Before, they could make a command look
   different from the one that runs.
