@@ -271,6 +271,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#1147). Deny still works. Until you upgrade, don't click Allow on a request
   that Discord marks as edited: answer in the session's terminal.
 - A permission request always shows its whole text, in code blocks (#1147).
+- A permission request shows characters that change the direction of text as
+  their code, such as `<U+202E>`. Before, they could make a command look
+  different from the one that runs.
 - `send_file` refuses files that hold Dione's own secrets (#1155). It checks the
   file that it opened, and knows the config file and its copies under any name
   (#1168). Only regular files are sent.

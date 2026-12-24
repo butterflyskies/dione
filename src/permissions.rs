@@ -110,6 +110,28 @@ fn excerpt(text: &str, max: usize) -> Cow<'_, str> {
     ))
 }
 
+/// `text` with each character that can change the direction of the text around
+/// it written as its code, such as `<U+202E>`. A screen that follows one shows a
+/// command in another order than it runs, in a code block too.
+fn in_written_order(text: &str) -> Cow<'_, str> {
+    let turns = |c: char| {
+        matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}'
+            | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    if !text.contains(turns) {
+        return Cow::Borrowed(text);
+    }
+    let mut written = String::with_capacity(text.len());
+    for c in text.chars() {
+        if turns(c) {
+            written.push_str(&format!("<U+{:04X}>", u32::from(c)));
+        } else {
+            written.push(c);
+        }
+    }
+    Cow::Owned(written)
+}
+
 /// Request text made safe to put in a code block, where Discord reads nothing
 /// as formatting. Runs of backticks are broken up so that it can't close the
 /// block. Blank text gets a word, because Discord doesn't treat an empty pair
@@ -135,7 +157,7 @@ fn cut_before_dione(description: &str, input_preview: &str) -> bool {
 
 /// The message for one request. A request too long for Discord is shown in
 /// part, says so before any of its own text, and comes with a file holding
-/// everything Dione received (#164).
+/// everything Dione received (#164). In both, [`in_written_order`] applies.
 fn permission_prompt(
     request_id: &str,
     tool_name: &str,
@@ -147,8 +169,11 @@ fn permission_prompt(
     } else {
         ""
     };
-    let shown_description = block_text(description);
-    let shown_preview = block_text(input_preview);
+    let tool_name = in_written_order(tool_name);
+    let description = in_written_order(description);
+    let input_preview = in_written_order(input_preview);
+    let shown_description = block_text(&description);
+    let shown_preview = block_text(&input_preview);
     let whole = format!(
         "**Permission request** — tool `{tool_name}`\n\
          {cut}Description:\n```\n{shown_description}\n```\n\
@@ -166,7 +191,7 @@ fn permission_prompt(
          {cut}Description:\n```\n{}\n```\n\
          Input preview:\n```\n{}\n```\n\
          Request ID: `{}`",
-        head(tool_name, 100),
+        head(&tool_name, 100),
         excerpt(&shown_description, 250),
         excerpt(&shown_preview, 900),
         head(request_id, 100),
@@ -377,6 +402,31 @@ mod tests {
             let (content, _) = permission_prompt("abcde", "Bash", "Lists files", preview);
             assert_eq!(content.contains(CUT_BEFORE_DIONE), cut, "{preview}");
         }
+    }
+
+    /// A screen that follows U+202E shows `evil # safe` as `evil efas #`.
+    #[test]
+    fn a_request_cannot_be_shown_in_another_order_than_it_runs() {
+        for turn in [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+        ] {
+            let shown = format!("rm x <U+{:04X}># safe", u32::from(turn));
+            let text = format!("rm x {turn}# safe");
+            let (content, file) = permission_prompt("abcde", &text, &text, &text);
+            assert!(!content.contains(turn), "{turn:?}");
+            assert_eq!(content.matches(&shown).count(), 3, "{content}");
+            assert!(file.is_none());
+
+            let long = format!("{text}{}", "a".repeat(3000));
+            let (content, file) = permission_prompt("abcde", &text, &text, &long);
+            assert!(!content.contains(turn), "{turn:?}");
+            let file = String::from_utf8(file.expect("a file").data).expect("text");
+            assert!(!file.contains(turn), "{turn:?}");
+            assert_eq!(file.matches(&shown).count(), 3, "{file}");
+        }
+        let text = "echo שלום 👩\u{200d}💻";
+        let (content, _) = permission_prompt("abcde", "Bash", text, text);
+        assert_eq!(content.matches(text).count(), 2, "other text is unchanged");
     }
 
     /// Discord formats only what is outside a code block. A `||` there could
