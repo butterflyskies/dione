@@ -272,13 +272,14 @@ not imply that all writes have the same durability guarantee.
 | Access requests | [AccessQueue](src/queue.rs) keeps requests in memory and writes `queue.json` through a temporary file and rename. Persistence errors are logged after memory changes. |
 | Claude Code delivery | [ClaudeInbox](src/harness/claude_inbox.rs) stores Slack and Teams events in `claude-inbox.json` on the shared [durable owner](src/durable/queue.rs) and holds `claude-inbox.lock` for its lifetime. |
 | OMP delivery | The [OMP session owner](src/harness/omp_session.rs) stores Slack and Teams events in `omp-inbox.json` (version 2; version 1 still loads) and holds `omp-inbox.lock` for its lifetime. |
+| Discord DM channels | [restored_state](src/state.rs) loads `dm-channels.json`, each DM channel with the person it is with, and new ones are added through a temporary file and rename. After a restart the outbound gate allows such a channel only while the current config would deliver that person's DMs. |
 | Slack | [SlackReplyKey](src/slack/reply_handle.rs) keeps the reply-handle key in `slack-reply.key` (mode 0600, linked into place after a synchronized write). [SlackThreads](src/slack/threads.rs) keeps the threads Dione posted in, `slack-threads.json`, through a temporary file and rename. Slack access requests share `queue.json`. |
 | Codex delivery | [CodexEventQueue](src/codex/queue.rs) adapts the shared [durable owner](src/durable/queue.rs); its [legacy codec](src/codex/queue_codec.rs) preserves pending events, leases, consumers, and bindings in `codex-inbox.json`. The [store](src/durable/store.rs) holds `codex-inbox.lock` for its lifetime to exclude a second owner. |
 | Guild mutes | [MuteStore](src/mute_store.rs) rebuilds state from `guild_mute_receipts.jsonl`. Receipt append precedes snapshot publication. |
 | Attention | [AttentionRuntime](src/attention/runtime.rs) uses `attention/records.json` through the [attention store](src/attention/store.rs), plus `attention-status.json` for health reporting. |
 | Consent outcomes | [JournalHandle](src/no_rly/journal.rs) serializes writes to `no_rly_journal.jsonl`. Pending consent handles are owned by [HoldQueue](src/no_rly/queue.rs). |
 | Attachments | [Discord queries](src/discord/messaging/queries.rs) download Discord attachments into the state directory's `inbox/`. |
-| Transient Discord state | [SharedState](src/state.rs) holds entity caches, DM indexes, sent-message identities, and permission requests. The [ingress ledger](src/ingress_ledger.rs), delivery buffer, and rate limiter are also process-local. |
+| Transient Discord state | [SharedState](src/state.rs) holds entity caches, the DM channels seen since startup, sent-message identities, and permission requests. The [ingress ledger](src/ingress_ledger.rs), delivery buffer, and rate limiter are also process-local. |
 | Archive data | The separate [GAIE archive](src/gaie/archive.rs) owns corpus NDJSON, checkpoints, attachment data, origin evidence, and archive locks. See the [archive guide](docs/gaie-archive.md). |
 
 The [config watcher](src/config_watcher.rs) reloads changed files through

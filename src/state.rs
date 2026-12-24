@@ -1,11 +1,13 @@
-use crate::recent_map::RecentMap;
+use crate::{discord::ids::Snowflake, recent_map::RecentMap, remembered::Remembered};
+use camino::Utf8Path;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serenity::{
     http::Http,
-    model::id::{ChannelId, MessageId, WebhookId},
+    model::id::{ChannelId, MessageId, UserId, WebhookId},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,12 +22,28 @@ pub struct PendingPermission {
     pub created_at: DateTime<Utc>,
 }
 
+/// A DM channel and the person it is with, as `dm-channels.json` keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DmChannel {
+    channel_id: ChannelId,
+    user_id: UserId,
+}
+
 /// Shared runtime state accessed by both MCP and Discord tasks.
 pub struct SharedState {
     /// Recently sent Discord message IDs used for reply-to-bot detection.
     pub recent_sent_ids: BTreeSet<u64>,
-    /// Known DM channel IDs, for O(1) outbound gate checks.
+    /// DM channel IDs seen since this process started, for O(1) outbound gate
+    /// checks.
     pub dm_channel_ids: HashSet<u64>,
+    /// DM channels kept across restarts, each with the person it is with. The
+    /// access rules may have changed since one was recorded, so an entry alone
+    /// is not permission: the outbound gate also checks that person against
+    /// the current config.
+    pub(crate) remembered_dms: HashMap<ChannelId, UserId>,
+    /// The file behind `remembered_dms`. `None` keeps nothing across restarts.
+    dm_record: Option<Arc<Remembered<DmChannel>>>,
     /// Pending permission relay requests keyed by Discord message ID.
     pub pending_permissions: BTreeMap<u64, PendingPermission>,
     /// Message IDs confirmed not authored by the bot (negative cache for reaction lookups).
@@ -51,6 +69,10 @@ pub type State = Arc<RwLock<SharedState>>;
 /// Maximum recent-sent-ID entries kept in memory.
 const SENT_IDS_CAP: usize = 200;
 
+const DM_RECORD_FILE: &str = "dm-channels.json";
+/// The most DM channels kept across restarts.
+const DM_RECORD_CAP: usize = 4096;
+
 const THREAD_CACHE_CAP: usize = 200;
 const WEBHOOK_CACHE_CAP: usize = 200;
 const WEBHOOK_CREATOR_TTL: Duration = Duration::from_secs(300);
@@ -63,6 +85,8 @@ impl SharedState {
         Self {
             recent_sent_ids: BTreeSet::new(),
             dm_channel_ids: HashSet::new(),
+            remembered_dms: HashMap::new(),
+            dm_record: None,
             pending_permissions: BTreeMap::new(),
             non_bot_message_ids: BTreeSet::new(),
             user_names: BTreeMap::new(),
@@ -74,6 +98,19 @@ impl SharedState {
     /// Records a known DM channel for the outbound gate.
     pub fn record_dm_channel(&mut self, channel_id: u64) {
         self.dm_channel_ids.insert(channel_id);
+    }
+
+    /// Whether `channel_id` is a DM channel, from this process or an earlier
+    /// one. This is not permission to use it: see `OutboundGate::allows`.
+    pub(crate) fn is_dm_channel(&self, channel_id: ChannelId) -> bool {
+        self.dm_channel_ids.contains(&channel_id.get())
+            || self.remembered_dms.contains_key(&channel_id)
+    }
+
+    /// The person a remembered DM channel is with.
+    pub(crate) fn remembered_dm_person(&self, channel_id: u64) -> Option<UserId> {
+        let channel_id = Snowflake::new(channel_id)?.channel();
+        self.remembered_dms.get(&channel_id).copied()
     }
 
     /// Records a sent message ID and auto-prunes if the set exceeds `cap`.
@@ -253,11 +290,86 @@ pub fn new_state() -> State {
     Arc::new(RwLock::new(SharedState::new()))
 }
 
+/// Creates the state for a starting process, with the DM channels that earlier
+/// processes recorded in `state_dir`. A record that can't be read is logged,
+/// and the next new DM channel replaces it.
+pub(crate) async fn restored_state(state_dir: &Utf8Path) -> State {
+    let path = state_dir.join(DM_RECORD_FILE);
+    let record = match Remembered::<DmChannel>::load_file(path.clone(), DM_RECORD_CAP).await {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(%path, %error, "failed to load known DM channels, starting empty");
+            Remembered::empty(path, DM_RECORD_CAP)
+        }
+    };
+    let mut state = SharedState::new();
+    state.remembered_dms = record
+        .entries()
+        .into_iter()
+        .map(|dm| (dm.channel_id, dm.user_id))
+        .collect();
+    state.dm_record = Some(Arc::new(record));
+    Arc::new(RwLock::new(state))
+}
+
+/// Records the DM channel with `user_id` for the outbound gate, and keeps it
+/// across restarts. A failed write is logged, and the channel stays usable
+/// until this process ends.
+pub(crate) async fn remember_dm_channel(state: &State, channel_id: ChannelId, user_id: UserId) {
+    let record = {
+        let mut state = state.write().await;
+        state.record_dm_channel(channel_id.get());
+        if state.remembered_dms.get(&channel_id) == Some(&user_id) {
+            return;
+        }
+        state.dm_record.clone()
+    };
+    let Some(record) = record else {
+        return;
+    };
+    let dm = DmChannel {
+        channel_id,
+        user_id,
+    };
+    if let Err(error) = record.record(dm).await {
+        tracing::warn!(%channel_id, %error, "failed to keep a DM channel across restarts");
+        return;
+    }
+    state
+        .write()
+        .await
+        .remembered_dms
+        .insert(channel_id, user_id);
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged record, or one with an impossible id, doesn't stop Dione. It
+    /// starts with no remembered DMs, and the next DM writes a good record.
+    #[tokio::test]
+    async fn an_unreadable_dm_record_starts_empty_and_is_replaced() {
+        for stored in [
+            r#"[{"channel_id":"900","user"#,
+            r#"[{"channel_id":"0","user_id":"11"}]"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = Utf8Path::from_path(dir.path()).unwrap();
+            std::fs::write(state_dir.join(DM_RECORD_FILE), stored).unwrap();
+
+            let state = restored_state(state_dir).await;
+            assert!(state.read().await.remembered_dms.is_empty(), "{stored}");
+            remember_dm_channel(&state, ChannelId::new(901), UserId::new(12)).await;
+
+            let restarted = restored_state(state_dir).await;
+            let restarted = restarted.read().await;
+            assert_eq!(restarted.remembered_dm_person(901), Some(UserId::new(12)));
+            assert_eq!(restarted.remembered_dm_person(900), None);
+        }
+    }
 
     #[test]
     fn test_prune_sent_ids() {

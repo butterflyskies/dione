@@ -38,6 +38,7 @@ pub mod pronouns;
 pub mod queue;
 pub mod rate_limiter;
 pub(crate) mod recent_map;
+pub(crate) mod remembered;
 pub mod rook;
 pub mod slack;
 pub mod state;

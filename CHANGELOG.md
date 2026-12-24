@@ -132,6 +132,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Dione remembers its Discord DM channels across a restart, in
+  `dm-channels.json` in the state directory. Before, replying to or reading a
+  known DM by its channel id was refused until the person wrote again or
+  `send_dm` opened the channel. After a restart, a remembered channel works
+  only while the person is in `access.allow_from`, isn't in
+  `access.ignore_from`, and `dm_policy` isn't `disabled` (#47).
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A

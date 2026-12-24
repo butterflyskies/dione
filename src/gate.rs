@@ -274,11 +274,18 @@ impl InboundGate {
 pub struct OutboundGate;
 
 impl OutboundGate {
-    /// Returns `true` if the bot may send to `channel_id`: a recorded DM
-    /// channel, an opted-in channel, or a cached thread of an opted-in parent.
+    /// Returns `true` if the bot may send to `channel_id`: a DM channel recorded
+    /// since startup, a remembered one with a person whose DMs the current
+    /// config still delivers, an opted-in channel, or a cached thread of an
+    /// opted-in parent.
     pub fn allows(config: &LoadedConfig, state: &SharedState, channel_id: u64) -> bool {
         let parent = state.thread_parents.get(&channel_id).copied().flatten();
         state.dm_channel_ids.contains(&channel_id)
+            || state
+                .remembered_dm_person(channel_id)
+                .is_some_and(|person| {
+                    InboundGate::check_dm(config, person.get()) == GateDecision::Deliver
+                })
             || config
                 .channel_policy(gate_channel(config, channel_id, parent))
                 .is_some()
@@ -512,6 +519,7 @@ pub(crate) fn bot_author_dropped(config: &LoadedConfig, is_bot: bool, user_id: u
 mod tests {
     use super::*;
     use crate::config::{AccessConfig, ChannelConfig, Config, DmPolicy, MentionConfig};
+    use serenity::model::id::{ChannelId, UserId};
 
     fn base_config() -> Config {
         Config {
@@ -873,6 +881,40 @@ mod tests {
             &config,
             &outbound_state(&[], &[]),
             9999
+        ));
+    }
+
+    /// A DM channel from before a restart follows today's access rules, not the
+    /// ones it was recorded under (#47).
+    #[test]
+    fn a_remembered_dm_is_allowed_only_while_its_person_is() {
+        let mut state = SharedState::new();
+        state
+            .remembered_dms
+            .insert(ChannelId::new(600), UserId::new(42));
+        let allows = |change: fn(&mut Config), channel| {
+            let mut raw = base_config();
+            raw.access.dm_policy = DmPolicy::Queue;
+            raw.access.allow_from = vec!["42".to_owned()];
+            raw.access.ignore_from = Vec::new();
+            change(&mut raw);
+            OutboundGate::allows(&loaded(raw), &state, channel)
+        };
+
+        assert!(allows(|_| {}, 600));
+        assert!(allows(|raw| raw.access.dm_policy = DmPolicy::Drop, 600));
+        assert!(!allows(|_| {}, 601));
+        assert!(!allows(
+            |raw| raw.access.allow_from = vec!["43".to_owned()],
+            600
+        ));
+        assert!(!allows(
+            |raw| raw.access.ignore_from = vec!["42".to_owned()],
+            600
+        ));
+        assert!(!allows(
+            |raw| raw.access.dm_policy = DmPolicy::Disabled,
+            600
         ));
     }
 

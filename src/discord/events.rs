@@ -20,6 +20,7 @@ use crate::{
     ingress_ledger::LifecycleSnapshot,
     mute_store::guild_muted,
     queue::AccessRequest,
+    state::remember_dm_channel,
     timestamp::Timestamp,
 };
 use serenity::{
@@ -368,13 +369,9 @@ impl EventHandler for Handler {
                         );
                         return;
                     }
-                    let channel_id = msg.channel_id.get();
 
                     // Record the DM channel for the outbound gate.
-                    {
-                        let mut state = self.state.write().await;
-                        state.record_dm_channel(channel_id);
-                    }
+                    remember_dm_channel(&self.state, msg.channel_id, msg.author.id).await;
 
                     let user = self.sender_name(&msg.author, &display_name(&msg)).await;
                     let Some(admission) = admit_direct_message(&self.ingress_ledger, &msg, None)
