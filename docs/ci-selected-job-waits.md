@@ -129,6 +129,18 @@ Configured CI uses the same prepared resident host boundary as other platforms.
 In `--mode oh-my-pi`, CI also requires `--resident-control-socket <path>` for
 the private saved-session control channel. CI-only startup refuses to proceed
 without it, independently of whether Teams or Slack are enabled.
+
+That option alone delivers nothing: the Oh My Pi host has to connect to the
+socket too. Load the bundled extension and set both variables in the **Oh My Pi
+host environment**:
+
+- `DIONE_RESIDENT_CONTROL_SOCKET`: the same absolute path as the option.
+- `DIONE_RESIDENT_SESSION_STORAGE=file`: only if Oh My Pi really stores its
+  sessions as local files. The main session must already be saved.
+
+[Saved-session delivery](../extensions/oh-my-pi/README.md#saved-session-teams-delivery)
+describes both. CI needs no Teams credentials or Teams listener.
+
 Any non-loopback listener activation requires explicit reviewed exposure and
 normal service/network controls. TOML does not accept CI credential fields.
 
