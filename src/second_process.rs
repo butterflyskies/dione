@@ -12,8 +12,8 @@ use std::{fs::File, io, path::Path, time::Duration};
 
 /// What the seat and the log are told.
 pub(crate) const WARNING: &str = "Another Dione process on this machine was already running with this \
-     bot token when this one started. Discord messages and button clicks are split between the two, so \
-     some will not reach this session. Tell the user: end the session that runs the other one, or give \
+     bot token when this one started. While both run, Discord messages and button clicks are split between \
+     them, so some will not reach this session. Tell the user: end the session that runs the other one, or give \
      each seat its own token. Dione has not stopped anything.";
 
 const DIRECTORY: &str = ".dione-instances";
@@ -50,7 +50,9 @@ pub(crate) fn join(home: Option<&Path>, token: &str) -> TokenLock {
 }
 
 fn try_join(home: &Path, token: &str) -> Result<TokenLock, StorageError> {
-    let directory = PrivateDir::open(home)?.owned_child(DIRECTORY)?;
+    // `PrivateDir` refuses a path that goes through a symlink.
+    let home = std::fs::canonicalize(home)?;
+    let directory = PrivateDir::open(&home)?.owned_child(DIRECTORY)?;
     let name = format!(
         "{:x}.lock",
         Sha256::new()
@@ -108,6 +110,17 @@ mod tests {
             assert_eq!(entry.metadata().unwrap().len(), 0);
             assert!(!entry.file_name().to_string_lossy().contains("token"));
         }
+    }
+
+    #[test]
+    fn a_home_reached_through_a_symlink_is_still_checked() {
+        let home = tempfile::TempDir::new().unwrap();
+        let links = tempfile::TempDir::new().unwrap();
+        let link = links.path().join("home");
+        std::os::unix::fs::symlink(home.path(), &link).unwrap();
+        let first = join(Some(home.path()), "token-a");
+        assert!(!first.shared_with_another);
+        assert!(join(Some(&link), "token-a").shared_with_another);
     }
 
     #[test]
