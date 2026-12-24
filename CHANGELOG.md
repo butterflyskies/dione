@@ -312,13 +312,14 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   access rule is unchanged. Rust callers of the library: `MessagingErrorKind` and
   `DeliveryCause` have a new `OutboundLookup` variant, and `TypingError` has
   `Lookup`.
-- `search_messages` no longer shows that a word was used in a channel the seat
-  can't read (#477). Such hits were left out, but `has_more` still counted them.
-  Dione now lists the server's channels first and asks Discord to search only
-  the configured ones and their threads. If you name channels, those it can't
-  read are left out, and if none is left, the search is refused instead of
-  finding nothing. So is a search over more than 500 channels: name fewer. A
-  thread Dione hasn't seen since it started is searched if you name it.
+- **Breaking:** `search_messages` no longer shows that a word was used in a
+  channel the seat can't read (#477). Such hits were left out, but `has_more`
+  still counted them. Dione now lists the server's channels first and asks
+  Discord to search only the configured ones and their threads. If you name
+  channels, those it can't read are left out, and if none is left, the search is
+  refused instead of finding nothing. So is a search over more than 500
+  channels: name fewer. A thread Dione hasn't seen since it started is searched
+  if you name it.
 - A forwarded message now arrives with its text and attachments, marked as
   forwarded (#337). Before, it arrived empty, because Dione never read the copy
   Discord sends with a forward. Live delivery, message reads, pins, search and
@@ -497,13 +498,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   command, and the ID of its message, but without the quoted text. Replies to
   your bot's own messages, and to bots on `access.allow_from`, keep the quote
   (#1007).
-- A reply to a webhook or PluralKit message that Dione refused no longer carries
-  that message's words when `access.ignore_from` is empty. With a list, it
-  already didn't. Dione doesn't record such a refusal, so it leaves out the
-  words of every webhook or PluralKit message it has no record of delivering:
-  also one from before a restart, one more than 7 days old, or one that didn't
-  mention the bot where that is required. The reply itself still arrives, with
-  the ID of the message it answers (#1133).
+- **Breaking:** a reply to a webhook or PluralKit message that Dione refused no
+  longer carries that message's words when `access.ignore_from` is empty. With a
+  list, it already didn't. Dione doesn't record such a refusal, so it leaves out
+  the words of every webhook or PluralKit message it has no record of
+  delivering: also one from before a restart, one more than 7 days old, or one
+  that didn't mention the bot where that is required. The reply itself still
+  arrives, with the ID of the message it answers (#1133).
 - Dione exits non-zero when an internal failure stopped it: a dead MCP output, a
   failed notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin
