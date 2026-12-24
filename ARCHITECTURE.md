@@ -287,7 +287,7 @@ ConfigRuntime. Loading a snapshot does not re-read TOML on every message.
 Snapshots, generation notifications, and writer authority are process-global;
 separate ConfigRuntime values do not create independent configuration instances.
 At this implementation, startup captures pronoun and nameplate service
-settings, the access-request pruning expiry, and Codex preamble settings.
+settings and the access-request pruning expiry.
 Publishing a new snapshot does not reconstruct those captured values.
 [startup.rs](src/startup.rs) is the authority for those construction-time choices.
 

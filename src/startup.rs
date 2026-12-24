@@ -338,7 +338,11 @@ pub async fn run() -> Result<(), StartupError> {
     .with_shared_token(shared_token);
 
     let running_session = session
-        .start(&config.delivery, server.attention.clone(), cancel.clone())
+        .start(
+            crate::config::subscribe_config(),
+            server.attention.clone(),
+            cancel.clone(),
+        )
         .await?;
     let teams_reply = teams.as_ref().map(|prepared| {
         let authority: Arc<dyn TeamsReplyAuthority> = prepared.bridge.clone();

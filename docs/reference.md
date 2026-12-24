@@ -18,8 +18,8 @@ contradictionary.
 Dione watches the file and publishes a new configuration when it changes. The
 admin-only `reload_config` tool forces a reload. Some values are read once at
 startup and need a restart: `[plugins]`, Teams `allowed_conversations`, pronoun
-and nameplate services, the access-request expiry used for pruning, and the
-Codex preamble settings. See the state section of
+and nameplate services, and the access-request expiry used for pruning. See the
+state section of
 [ARCHITECTURE.md](../ARCHITECTURE.md#state-and-ownership).
 
 The core access and delivery settings:
