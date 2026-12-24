@@ -14,6 +14,7 @@ mod message_tests;
 pub mod messaging;
 pub(crate) mod observation;
 pub(crate) mod outbound;
+pub(crate) mod permission_click;
 pub mod presence;
 pub mod rook_context;
 pub(crate) mod rook_observation;

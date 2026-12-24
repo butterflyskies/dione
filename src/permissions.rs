@@ -1,10 +1,13 @@
 use crate::{
-    discord::{ids::Snowflake, messaging::create_dm_channel},
-    state::{PendingPermission, State},
+    discord::{ids::Snowflake, messaging::create_dm_channel, permission_click::PermissionButton},
+    state::State,
 };
 use serenity::{
     builder::{CreateActionRow, CreateButton, CreateMessage},
-    model::channel::{Message, ReactionType},
+    model::{
+        channel::{Message, ReactionType},
+        id::{ChannelId, MessageId},
+    },
 };
 use thiserror::Error;
 
@@ -14,6 +17,8 @@ use thiserror::Error;
 pub enum PermissionError {
     #[error("no admins configured")]
     NoAdmins,
+    #[error("no admin could be sent the permission request")]
+    NotDelivered,
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -49,9 +54,8 @@ pub(crate) async fn dm_admin(
 
 /// Sends a permission request DM to all configured admins.
 ///
-/// Creates Allow/Deny buttons on the message. The button `custom_id` values are
-/// `perm:allow:{request_id}` and `perm:deny:{request_id}` so the interaction
-/// handler in `events.rs` can parse them.
+/// Creates Allow/Deny buttons on the message. `PermissionButton` defines their
+/// `custom_id`, which names this process as well as the request.
 pub async fn send_permission_request(
     http: &serenity::http::Http,
     config: &crate::config::LoadedConfig,
@@ -72,12 +76,19 @@ pub async fn send_permission_request(
          Request ID: `{request_id}`"
     );
 
-    let allow_button = CreateButton::new(format!("perm:allow:{request_id}"))
+    let relay_id = {
+        let mut locked = state.write().await;
+        locked.begin_permission(request_id);
+        locked.permission_relay_id().to_owned()
+    };
+    let button_id = |granted| PermissionButton::new(granted, &relay_id, request_id).custom_id();
+
+    let allow_button = CreateButton::new(button_id(true))
         .label("Allow")
         .style(serenity::model::application::ButtonStyle::Success)
         .emoji(ReactionType::Unicode("✅".to_string()));
 
-    let deny_button = CreateButton::new(format!("perm:deny:{request_id}"))
+    let deny_button = CreateButton::new(button_id(false))
         .label("Deny")
         .style(serenity::model::application::ButtonStyle::Danger)
         .emoji(ReactionType::Unicode("❌".to_string()));
@@ -85,26 +96,52 @@ pub async fn send_permission_request(
     let row = CreateActionRow::Buttons(vec![allow_button, deny_button]);
 
     for &admin_id in &config.admin_ids {
+        if !state
+            .read()
+            .await
+            .pending_permissions
+            .contains_key(request_id)
+        {
+            return Ok(());
+        }
         let msg = CreateMessage::new()
             .content(&content)
             .components(vec![row.clone()]);
         let Some(sent_msg) = dm_admin(http, admin_id, msg, "permission request").await else {
             continue;
         };
-        let mut locked = state.write().await;
-        locked.pending_permissions.insert(
-            sent_msg.id.get(),
-            PendingPermission {
-                request_id: request_id.to_string(),
-                channel_id: sent_msg.channel_id,
-                created_at: chrono::Utc::now(),
-            },
-        );
-        // Record the prompt as a bot-sent message so its eventual
-        // cleanup deletion is suppressed by the message_delete handler
-        // instead of being delivered as a useless notification.
-        locked.note_sent(sent_msg.id.get());
+        let still_pending =
+            state
+                .write()
+                .await
+                .add_permission_prompt(request_id, sent_msg.channel_id, sent_msg.id);
+        if !still_pending {
+            delete_prompt(http, sent_msg.channel_id, sent_msg.id).await;
+            return Ok(());
+        }
     }
 
+    // The request stays answerable even then: a send that failed here may still
+    // have reached Discord.
+    let undelivered = state
+        .read()
+        .await
+        .pending_permissions
+        .get(request_id)
+        .is_some_and(|pending| pending.prompts.is_empty());
+    if undelivered {
+        return Err(PermissionError::NotDelivered);
+    }
     Ok(())
+}
+
+/// Deletes an answered prompt, logging a failure.
+pub(crate) async fn delete_prompt(
+    http: &serenity::http::Http,
+    channel_id: ChannelId,
+    message_id: MessageId,
+) {
+    if let Err(error) = http.delete_message(channel_id, message_id, None).await {
+        tracing::warn!(%message_id, %error, "failed to delete permission DM");
+    }
 }

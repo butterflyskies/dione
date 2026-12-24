@@ -12,13 +12,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 /// A pending permission relay request waiting for admin response.
 pub struct PendingPermission {
-    pub request_id: String,
-    pub channel_id: ChannelId,
+    /// The prompts posted so far, one per admin.
+    pub prompts: Vec<(ChannelId, MessageId)>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -44,8 +45,11 @@ pub struct SharedState {
     pub(crate) remembered_dms: HashMap<ChannelId, UserId>,
     /// The file behind `remembered_dms`. `None` keeps nothing across restarts.
     dm_record: Option<Arc<Remembered<DmChannel>>>,
-    /// Pending permission relay requests keyed by Discord message ID.
-    pub pending_permissions: BTreeMap<u64, PendingPermission>,
+    /// Pending permission relay requests keyed by request ID.
+    pub pending_permissions: BTreeMap<String, PendingPermission>,
+    /// Marks this process's permission buttons. Processes that share a bot
+    /// token also share its clicks, and only one of them holds the request.
+    permission_relay_id: String,
     /// Message IDs confirmed not authored by the bot (negative cache for reaction lookups).
     pub non_bot_message_ids: BTreeSet<u64>,
     /// Cache of user ID → username, populated from message events.
@@ -88,6 +92,7 @@ impl SharedState {
             remembered_dms: HashMap::new(),
             dm_record: None,
             pending_permissions: BTreeMap::new(),
+            permission_relay_id: Uuid::new_v4().simple().to_string(),
             non_bot_message_ids: BTreeSet::new(),
             user_names: BTreeMap::new(),
             thread_parents: BTreeMap::new(),
@@ -209,32 +214,56 @@ impl SharedState {
         self.webhook_creators.get(&webhook_id, now).copied()
     }
 
-    /// Removes all pending permission entries matching a `request_id` and
-    /// returns the `(ChannelId, MessageId)` pairs of removed siblings so
-    /// callers can clean up the corresponding Discord messages.
+    /// The value that marks permission buttons posted by this process.
+    pub(crate) fn permission_relay_id(&self) -> &str {
+        &self.permission_relay_id
+    }
+
+    /// Makes a permission request answerable. Called before its first prompt
+    /// is posted, because a click can arrive before the post returns.
+    pub(crate) fn begin_permission(&mut self, request_id: &str) {
+        self.pending_permissions
+            .entry(request_id.to_owned())
+            .or_insert_with(|| PendingPermission {
+                prompts: Vec::new(),
+                created_at: Utc::now(),
+            });
+    }
+
+    /// Records a posted prompt. Returns `false` if the request was answered
+    /// while the prompt was being posted, so the caller must delete it.
     ///
-    /// The removed message IDs are also re-recorded as bot-sent: callers
-    /// delete these messages immediately after removal, and marking them here
-    /// guarantees the resulting gateway `message_delete` events are suppressed
-    /// even if the original send-time entry was evicted from the capped
-    /// `recent_sent_ids` set in the meantime.
-    pub fn remove_permissions_by_request_id(
+    /// The prompt is also recorded as bot-sent, so its later deletion is
+    /// suppressed by the message_delete handler.
+    pub(crate) fn add_permission_prompt(
         &mut self,
         request_id: &str,
-    ) -> Vec<(ChannelId, MessageId)> {
-        let mut removed = Vec::new();
-        self.pending_permissions.retain(|&msg_id, p| {
-            if p.request_id == request_id {
-                removed.push((p.channel_id, MessageId::new(msg_id)));
-                false
-            } else {
-                true
-            }
-        });
-        for &(_, msg_id) in &removed {
-            self.note_sent(msg_id.get());
+        channel_id: ChannelId,
+        message_id: MessageId,
+    ) -> bool {
+        self.note_sent(message_id.get());
+        let Some(pending) = self.pending_permissions.get_mut(request_id) else {
+            return false;
+        };
+        pending.prompts.push((channel_id, message_id));
+        true
+    }
+
+    /// Takes a pending request so that it can be answered only once, and
+    /// returns its prompts for the caller to delete. `None` means it isn't
+    /// pending.
+    ///
+    /// The prompts are re-recorded as bot-sent: the send-time entries may have
+    /// been evicted from the capped `recent_sent_ids` set in the meantime.
+    pub(crate) fn take_permission(
+        &mut self,
+        request_id: &str,
+    ) -> Option<Vec<(ChannelId, MessageId)>> {
+        let pending = self.pending_permissions.remove(request_id)?;
+        for (_, message_id) in &pending.prompts {
+            self.note_sent(message_id.get());
         }
-        removed
+        Some(pending.prompts)
     }
 }
 
@@ -487,93 +516,26 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_permissions_by_request_id() {
+    fn a_permission_is_taken_once_with_all_its_prompts() {
         let mut state = SharedState::new();
-
-        let now = Utc::now();
-        // Two messages for the same request_id (multi-admin scenario).
-        state.pending_permissions.insert(
-            5001,
-            PendingPermission {
-                request_id: "shared-req".to_string(),
-                channel_id: ChannelId::new(9001),
-                created_at: now,
-            },
-        );
-        state.pending_permissions.insert(
-            5002,
-            PendingPermission {
-                request_id: "shared-req".to_string(),
-                channel_id: ChannelId::new(9002),
-                created_at: now,
-            },
-        );
-        // Unrelated request should survive.
-        state.pending_permissions.insert(
-            5003,
-            PendingPermission {
-                request_id: "other-req".to_string(),
-                channel_id: ChannelId::new(9003),
-                created_at: now,
-            },
-        );
-
-        let removed = state.remove_permissions_by_request_id("shared-req");
-
-        assert_eq!(
-            removed.len(),
-            2,
-            "both entries for shared-req should be removed"
-        );
-        assert_eq!(
-            state.pending_permissions.len(),
-            1,
-            "unrelated entry should survive"
-        );
-        assert!(state.pending_permissions.contains_key(&5003));
-    }
-
-    /// Removing pending permissions marks the removed message IDs as
-    /// bot-sent, so the cleanup deletions that follow are suppressed by the
-    /// message_delete handler instead of being delivered via MCP.
-    #[test]
-    fn test_remove_permissions_marks_removed_ids_as_sent() {
-        let mut state = SharedState::new();
-
-        let now = Utc::now();
-        for (msg_id, chan_id) in [(5001u64, 9001u64), (5002, 9002)] {
-            state.pending_permissions.insert(
-                msg_id,
-                PendingPermission {
-                    request_id: "shared-req".to_string(),
-                    channel_id: ChannelId::new(chan_id),
-                    created_at: now,
-                },
-            );
+        let prompt = |n: u64| (ChannelId::new(9000 + n), MessageId::new(5000 + n));
+        state.begin_permission("shared-req");
+        state.begin_permission("other-req");
+        for (request, n) in [("shared-req", 1), ("shared-req", 2), ("other-req", 3)] {
+            let (channel, message) = prompt(n);
+            assert!(state.add_permission_prompt(request, channel, message));
         }
-        state.pending_permissions.insert(
-            5003,
-            PendingPermission {
-                request_id: "other-req".to_string(),
-                channel_id: ChannelId::new(9003),
-                created_at: now,
-            },
-        );
+        state.prune_sent_ids(0);
 
-        state.remove_permissions_by_request_id("shared-req");
-
-        assert!(
-            state.recent_sent_ids.contains(&5001),
-            "removed prompt 5001 should be marked sent for delete suppression"
+        assert_eq!(
+            state.take_permission("shared-req"),
+            Some(vec![prompt(1), prompt(2)])
         );
-        assert!(
-            state.recent_sent_ids.contains(&5002),
-            "removed sibling 5002 should be marked sent for delete suppression"
-        );
-        assert!(
-            !state.recent_sent_ids.contains(&5003),
-            "unrelated pending entry must not be marked sent"
-        );
+        assert_eq!(state.take_permission("shared-req"), None);
+        assert!(state.pending_permissions.contains_key("other-req"));
+        // The caller deletes the taken prompts, and the message_delete handler
+        // must recognise those deletions as our own.
+        assert_eq!(state.recent_sent_ids, BTreeSet::from([5001, 5002]));
     }
 
     #[test]
