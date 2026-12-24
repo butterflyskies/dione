@@ -157,6 +157,9 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
     .unwrap();
     let (_, error) = crate::config::reload_config(&state_dir).await;
     assert!(error.is_none(), "{error:?}");
+    // Refusing the revoked channel must not need a lookup of its own.
+    let state = crate::state::new_state();
+    state.write().await.record_thread_parent(42, None);
     let services = Arc::new(ReplyServices::new(
         Arc::new(
             serenity::http::HttpBuilder::new("fake")
@@ -164,7 +167,7 @@ async fn registered_queries_parse_execute_project_and_reload_policy() {
                 .ratelimiter_disabled(true)
                 .build(),
         ),
-        crate::state::new_state(),
+        state,
         state_dir.clone(),
         Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
         Arc::new(crate::ingress_ledger::IngressLedger::new()),

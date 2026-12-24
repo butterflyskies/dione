@@ -186,6 +186,9 @@ async fn make_server_with_connection(
     harness: HarnessConnection,
 ) -> DioneServer {
     let state = new_state();
+    // The tests' refused channel is known not to be a thread, so refusing it
+    // asks Discord nothing.
+    state.write().await.record_thread_parent(999_999, None);
     let queue = Arc::new(Mutex::new(AccessQueue::load(state_dir)));
     DioneServer::new(
         state,

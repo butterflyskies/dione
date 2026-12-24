@@ -121,9 +121,9 @@ fn query_error(error: &MessagingError) -> Value {
         MessagingErrorKind::OutboundDenied(_) => ContextError::LocalAccessDenied,
         MessagingErrorKind::Observation(_) => ContextError::InvalidObservation,
         MessagingErrorKind::ConflictingPagination => ContextError::InvalidQuery,
-        MessagingErrorKind::Discord(error) | MessagingErrorKind::FetchMessage(error) => {
-            provider_error(error)
-        }
+        MessagingErrorKind::Discord(error)
+        | MessagingErrorKind::FetchMessage(error)
+        | MessagingErrorKind::OutboundLookup { source: error, .. } => provider_error(error),
         MessagingErrorKind::Target(_)
         | MessagingErrorKind::Pipeline(_)
         | MessagingErrorKind::PipelineTask(_)

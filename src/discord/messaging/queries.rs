@@ -1919,6 +1919,45 @@ mod tests {
         );
     }
 
+    /// After a restart Dione remembers no threads. A read in an old one asks
+    /// Discord for its parent once, then goes ahead.
+    #[tokio::test]
+    async fn a_read_in_an_unseen_thread_of_an_allowed_channel_looks_it_up_once() {
+        let mut message = wire_message(
+            9,
+            "from before the restart",
+            "2026-06-09T12:00:00.000000+00:00",
+            json!([]),
+        );
+        message["channel_id"] = json!("700");
+        let (discord, server) = crate::discord::introspection_wire::tests::fixture(vec![
+            ("200 OK", json!({"id":"700","guild_id":"7","name":"old","type":11,"parent_id":"42","position":0,"permission_overwrites":[]})),
+            ("200 OK", message.clone()),
+            ("200 OK", message),
+        ])
+        .await;
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        let ctx = messaging_ctx_with_http(LoadedConfig::from_raw(raw), discord.http);
+        for _ in 0..2 {
+            let read = get_message(&ctx, ChannelId::new(700), MessageId::new(9))
+                .await
+                .unwrap();
+            assert_eq!(read.into_message().content(), "from before the restart");
+        }
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "GET /api/v10/channels/700 HTTP/1.1",
+                "GET /api/v10/channels/700/messages/9 HTTP/1.1",
+                "GET /api/v10/channels/700/messages/9 HTTP/1.1",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn query_contract_fetch_authorizes_before_rejecting_conflicting_cursors() {
         let mut raw = Config::default();
@@ -1927,6 +1966,7 @@ mod tests {
             ..Default::default()
         });
         let ctx = messaging_ctx(LoadedConfig::from_raw(raw));
+        ctx.state.write().await.record_thread_parent(99, None);
         let before = Some(MessageId::new(10));
         let after = Some(MessageId::new(11));
         assert_eq!(

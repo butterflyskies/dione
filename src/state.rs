@@ -131,13 +131,18 @@ impl SharedState {
     /// cache a channel that is not a thread (avoids repeated HTTP lookups).
     pub fn record_thread_parent(&mut self, thread_id: u64, parent_id: Option<u64>) {
         self.thread_parents.insert(thread_id, parent_id);
-        // Prune if over cap — BTreeMap with snowflake keys evicts oldest first.
+        // Prune if over cap — BTreeMap with snowflake keys evicts oldest first,
+        // but never the thread just recorded: the caller is about to use it.
         while self.thread_parents.len() > THREAD_CACHE_CAP {
-            if let Some(&oldest) = self.thread_parents.keys().next() {
-                self.thread_parents.remove(&oldest);
-            } else {
+            let oldest = self
+                .thread_parents
+                .keys()
+                .copied()
+                .find(|&id| id != thread_id);
+            let Some(oldest) = oldest else {
                 break;
-            }
+            };
+            self.thread_parents.remove(&oldest);
         }
     }
 
@@ -331,6 +336,18 @@ mod tests {
             state.thread_parents.contains_key(&209),
             "newest entry (209) should be retained"
         );
+    }
+
+    #[test]
+    fn an_old_thread_recorded_in_a_full_cache_is_kept() {
+        let mut state = SharedState::new();
+        for id in 1_000..1_000 + THREAD_CACHE_CAP as u64 {
+            state.record_thread_parent(id, Some(1));
+        }
+        state.record_thread_parent(7, Some(42));
+        assert_eq!(state.thread_parents.get(&7), Some(&Some(42)));
+        assert_eq!(state.thread_parents.len(), THREAD_CACHE_CAP);
+        assert!(!state.thread_parents.contains_key(&1_000));
     }
 
     #[test]

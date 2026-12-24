@@ -16,6 +16,15 @@ pub enum DeliveryCause {
     /// Current policy denied the destination.
     #[error("channel {0} is not a permitted outbound target")]
     OutboundDenied(ChannelId),
+    /// Discord could not say whether the destination is a permitted thread.
+    #[error("could not look up channel {channel} at Discord, so it stays refused: {source}")]
+    OutboundLookup {
+        /// The channel looked up.
+        channel: ChannelId,
+        /// Original Discord error.
+        #[source]
+        source: Box<serenity::Error>,
+    },
     /// Fence-preserving chunking could not fit the message.
     #[error(transparent)]
     Chunking(#[from] FenceChunkError),
@@ -57,6 +66,7 @@ impl DeliveryCause {
                     || classify_rest_error(source, "").class.post_is_ambiguous()
             }
             Self::OutboundDenied(_)
+            | Self::OutboundLookup { .. }
             | Self::Chunking(_)
             | Self::SlackUnavailable
             | Self::Slack(_)

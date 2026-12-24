@@ -276,6 +276,9 @@ pub struct OutboundGate;
 impl OutboundGate {
     /// Returns `true` if the bot may send to `channel_id`: a recorded DM
     /// channel, an opted-in channel, or a cached thread of an opted-in parent.
+    ///
+    /// Asks nothing of Discord, so a thread that isn't cached is `false`.
+    /// Tool calls go through `discord::outbound::authorize`, which looks it up.
     pub fn allows(config: &LoadedConfig, state: &SharedState, channel_id: u64) -> bool {
         let parent = state.thread_parents.get(&channel_id).copied().flatten();
         state.dm_channel_ids.contains(&channel_id)

@@ -156,7 +156,8 @@ impl DiscordPublicationProvider {
             .await
             .map_err(|error| match error.kind {
                 MessagingErrorKind::OutboundDenied(_) => PublicationRejection::AccessDenied,
-                MessagingErrorKind::Observation(_)
+                MessagingErrorKind::OutboundLookup { .. }
+                | MessagingErrorKind::Observation(_)
                 | MessagingErrorKind::Target(_)
                 | MessagingErrorKind::Pipeline(_)
                 | MessagingErrorKind::PipelineTask(_)
@@ -915,6 +916,8 @@ mod tests {
                 );
                 fixture.provider.context =
                     Arc::new(move || original().with_pre_send_pipeline(pipeline.clone()));
+                // The redirect target is known not to be a thread.
+                fixture.state.write().await.record_thread_parent(11, None);
                 assert!(
                     fixture
                         .provider

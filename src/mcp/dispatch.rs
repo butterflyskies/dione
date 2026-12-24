@@ -951,6 +951,8 @@ mod tests {
     #[tokio::test]
     async fn management_contract_dispatch_parse_order_and_error_envelopes() {
         let (_dir, server) = presence_test_server().await;
+        // Known not to be a thread, so its refusal needs no lookup.
+        server.state().write().await.record_thread_parent(42, None);
         for tool in [
             "pin_message",
             "unpin_message",

@@ -134,6 +134,15 @@ pub enum MessagingErrorKind {
     /// Current outbound policy denies the channel.
     #[error("channel {0} is not a permitted outbound target")]
     OutboundDenied(ChannelId),
+    /// Discord could not say whether the channel is a permitted thread.
+    #[error("could not look up channel {channel} at Discord, so it stays refused: {source}")]
+    OutboundLookup {
+        /// The channel looked up.
+        channel: ChannelId,
+        /// Original Discord error.
+        #[source]
+        source: Box<serenity::Error>,
+    },
     /// Message identity could not be verified.
     #[error(transparent)]
     Target(#[from] TargetError),
