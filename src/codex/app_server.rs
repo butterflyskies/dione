@@ -164,6 +164,8 @@ pub enum CodexDeliveryErrorKind {
         code: Option<i64>,
         /// JSON-RPC error message, when the server sent one.
         rpc_message: Option<String>,
+        /// Codex's `data.input_error_code`, sent when the input is at fault.
+        input_error_code: Option<String>,
     },
     /// The peer returned malformed JSON, retaining the decoding cause.
     #[error("Codex app-server rejected `{method}`: invalid JSON response: {source}")]
@@ -207,8 +209,48 @@ fn rejected(method: &'static str, error: &Value) -> CodexDeliveryError {
             .get("message")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        input_error_code: error
+            .pointer("/data/input_error_code")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
     .into()
+}
+
+/// What a failed delivery says about the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureClass {
+    /// Codex will refuse this message however often it is sent.
+    AlwaysRefused,
+    /// Refused, or never sent: sending it again is safe.
+    ForNow,
+    /// Sent without an answer: Codex may have it.
+    Unknown,
+}
+
+/// Codex uses -32600 for nearly every refusal, so only a refusal known to be
+/// about the input itself counts as permanent.
+fn failure_class(error: &CodexDeliveryError) -> FailureClass {
+    let sends_input = |method| matches!(method, "turn/start" | "turn/steer");
+    match &error.kind {
+        CodexDeliveryErrorKind::Rejected {
+            method,
+            code: Some(-32602),
+            input_error_code: Some(input_error),
+            ..
+        } if sends_input(*method) && input_error == "input_too_large" => {
+            FailureClass::AlwaysRefused
+        }
+        CodexDeliveryErrorKind::Timeout { method }
+        | CodexDeliveryErrorKind::Disconnected { method }
+        | CodexDeliveryErrorKind::Decode { method, .. }
+        | CodexDeliveryErrorKind::Protocol { method, .. }
+            if sends_input(*method) =>
+        {
+            FailureClass::Unknown
+        }
+        _ => FailureClass::ForNow,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -963,7 +1005,8 @@ async fn run_resident_delivery_worker_with_lease(
                     tracing::debug!(event_id = %event.event_id, "Codex turn ended before the steer; delivering again");
                 }
                 Err(error) => {
-                    tracing::warn!(event_id = %event.event_id, error = %error, "failed to deliver live Codex event; retrying before later events");
+                    let class = failure_class(&error);
+                    tracing::warn!(event_id = %event.event_id, ?class, error = %error, "failed to deliver live Codex event; retrying before later events");
                     session.client = None;
                     match wait_to_retry_or_rebind(
                         &cancel,
@@ -2530,6 +2573,39 @@ mod tests {
     }
 
     #[test]
+    fn only_an_input_refusal_is_permanent_and_only_a_lost_send_is_unknown() {
+        let too_large = |method, code| {
+            rejected(
+                method,
+                &json!({
+                    "code": code,
+                    "message": "Input exceeds the maximum length",
+                    "data": { "input_error_code": "input_too_large" }
+                }),
+            )
+        };
+        let lost = |method| CodexDeliveryError::from(CodexDeliveryErrorKind::Timeout { method });
+        for (error, class) in [
+            (too_large("turn/start", -32602), FailureClass::AlwaysRefused),
+            (too_large("turn/steer", -32602), FailureClass::AlwaysRefused),
+            (too_large("turn/start", -32600), FailureClass::ForNow),
+            (
+                rejected_error("turn/start", -32602, "bad params"),
+                FailureClass::ForNow,
+            ),
+            (
+                rejected_error("turn/start", -32600, "thread not found"),
+                FailureClass::ForNow,
+            ),
+            (lost("turn/start"), FailureClass::Unknown),
+            (lost("turn/steer"), FailureClass::Unknown),
+            (lost("thread/read"), FailureClass::ForNow),
+        ] {
+            assert_eq!(failure_class(&error), class, "{error}");
+        }
+    }
+
+    #[test]
     fn finds_in_progress_turn() {
         let turns = json!({
             "data": [{ "id": "live", "status": "inProgress" }]
@@ -2614,6 +2690,7 @@ mod tests {
                 message: "not JSON".to_owned(),
                 code: None,
                 rpc_message: None,
+                input_error_code: None,
             }),
         ];
         for error in near_misses {
