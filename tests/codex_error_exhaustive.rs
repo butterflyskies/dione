@@ -50,6 +50,7 @@ fn codex_delivery_error_can_be_matched_exhaustively() {
         | CodexDeliveryErrorKind::Rejected { .. }
         | CodexDeliveryErrorKind::Decode { .. }
         | CodexDeliveryErrorKind::Protocol { .. }
+        | CodexDeliveryErrorKind::ArrivalUnknown
         | CodexDeliveryErrorKind::UnsupportedThreadStatus { .. }
         | CodexDeliveryErrorKind::Queue(_) => "delivery failed",
     };
