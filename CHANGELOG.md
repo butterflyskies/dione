@@ -504,10 +504,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - A reply to a blocked bot's Discord message no longer carries the bot's words.
   A blocked bot is one that `access.allow_from` doesn't list. Its own messages
   are still dropped. A reply to one is still delivered under the channel's
-  rules, with the bot's name, its ID unless the message answered a slash
-  command, and the ID of its message, but without the quoted text. Replies to
-  your bot's own messages, and to bots on `access.allow_from`, keep the quote
-  (#1007).
+  rules, with the bot's name, its ID and the ID of its message, but without the
+  quoted text. Replies to your bot's own messages, and to bots on
+  `access.allow_from`, keep the quote (#1007).
 - **Breaking:** a reply to a webhook or PluralKit message that Dione refused no
   longer carries that message's words when `access.ignore_from` is empty. With a
   list, it already didn't. Dione doesn't record such a refusal, so it leaves out
