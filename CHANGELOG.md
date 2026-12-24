@@ -165,6 +165,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- When messages arrive together, a reply now says whose message it answers, as
+  `|to=alice` after `|>message_id` (#1091). Before, the seat had to look the
+  message up. A `|` in anyone's name is now shown as `¦` on these lines, so a
+  name can't pass for another field.
 - The reference, the requirements and the config template now say that
   `allow_pk_systems` and `allow_pk_members` take only full PluralKit UUIDs
   (#984). They promised that 5-character short IDs work too, which Dione has

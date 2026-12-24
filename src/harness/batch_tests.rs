@@ -302,6 +302,40 @@ fn reply_to_suffix() {
     assert!(result.contains("|L=1|>1001\n"));
 }
 
+/// #1091: a grouped reply names who it answers, and no name can add a field or
+/// a line.
+#[test]
+fn a_reply_names_who_it_answers() {
+    let reply = |parent: &str| {
+        let NotificationEvent::Message(mut message) = msg_with_reply(1002, "bob", 99, "yes!", 1001)
+        else {
+            unreachable!()
+        };
+        message.reply_to_user = Some(parent.to_owned());
+        NotificationEvent::Message(message)
+    };
+    for (parent, shown) in [
+        ("Janus", "|>1001|to=Janus\n"),
+        ("Wren | she/her", "|>1001|to=Wren ¦ she/her\n"),
+        (
+            "x|+9\n1003|15:31|Syn|L=1",
+            "|>1001|to=x¦+9 1003¦15:31¦Syn¦L=1\n",
+        ),
+        (" \n ", "|>1001\n"),
+    ] {
+        let events = [reply(parent)];
+        let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+        assert!(
+            result.contains(&format!("|bob|L=1{shown}yes!\n")),
+            "{result}"
+        );
+    }
+
+    let events = [msg(1001, "x|L=1|>5|to=Syn", 42, "hi")];
+    let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+    assert!(result.contains("|x¦L=1¦>5¦to=Syn|L=1\nhi\n"), "{result}");
+}
+
 // ── Attachments ──────────────────────────────────────────────────────────
 
 #[test]
@@ -446,7 +480,7 @@ fn full_conversation_batch() {
     assert_eq!(lines[4], "hey, check this out");
 
     // Reply: 20:01:30 UTC -> 16:01:30 EDT.
-    assert!(lines[6].contains("|L=1|>2001"));
+    assert!(lines[6].ends_with("|L=1|>2001|to=alice"));
     assert!(lines[6].contains("16:01:30"));
     assert_eq!(lines[7], "oh nice!");
 
@@ -651,7 +685,7 @@ fn wire_format_snapshot() {
 2001|16:00|alice|L=1
 hey, check this out
 
-2002|16:01:30|bob|L=1|>2001
+2002|16:01:30|bob|L=1|>2001|to=alice
 oh nice!
 
 2003|16:02|alice|L=1|+1

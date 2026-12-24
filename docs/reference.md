@@ -150,6 +150,18 @@ nameplates:
 Set `enabled = false` to turn nameplates off and keep the address. Changes need
 a restart.
 
+Messages that arrive together come as one text, with a line above each message:
+
+```text
+2002|16:01:30|bob|L=1|>2001|to=alice|+1
+```
+
+The first four fields are always there: message ID, time, sender and the number
+of lines that follow. The others appear only when they apply: `>` the message it
+replies to, `to=` who wrote that message if Dione knows the name, `+` the number
+of files, `fwd` and `unverified`. A `|` in someone's name is shown as `¦`, so a
+name can't add a field.
+
 Attention settings are described in the [attention guide](attention.md).
 
 ## One process per bot token

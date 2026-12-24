@@ -363,6 +363,18 @@ fn batch(
     }
     result
 }
+/// A name for a grouped line, whose fields are split by `|`. People choose their
+/// names, so one must not be able to add a field or a line.
+fn line_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '|' => '¦',
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
 fn group(
     conversation: &ConversationRef,
     first: &OrdinaryEvent,
@@ -435,7 +447,7 @@ fn group(
                     "{}|{}|{}|L={}",
                     message.source().local(),
                     format_compact(message.occurred_at(), context.timezone()),
-                    message.author().name(),
+                    line_name(message.author().name()),
                     text.lines().count()
                         + forwarded
                             .as_deref()
@@ -443,6 +455,11 @@ fn group(
                 ));
                 if let Some(reply) = message.reply().target() {
                     content.push_str(&format!("|>{}", reply.local()));
+                    if let Some(name) = message.reply().name().map(line_name)
+                        && !name.trim().is_empty()
+                    {
+                        content.push_str(&format!("|to={}", name.trim()));
+                    }
                 }
                 if !message.attachments().is_empty() {
                     content.push_str(&format!("|+{}", message.attachments().len()));
@@ -469,7 +486,7 @@ fn group(
                     "!edit|{}|{}|{}|L={}{}\n",
                     edit.source().local(),
                     format_compact(edit.occurred_at(), context.timezone()),
-                    edit.author_name(),
+                    line_name(edit.author_name()),
                     text.lines().count(),
                     if edit.sender_verified() {
                         ""
@@ -491,8 +508,9 @@ fn group(
                 emoji,
                 ..
             } => content.push_str(&format!(
-                "!react|{}|{author_name}|{emoji}\n",
-                source.local()
+                "!react|{}|{}|{emoji}\n",
+                source.local(),
+                line_name(author_name)
             )),
         }
     }

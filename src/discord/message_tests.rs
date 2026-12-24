@@ -385,7 +385,7 @@ fn a_reply_to_a_blocked_bot_arrives_without_the_bots_words(
             let content = batch["params"]["content"].as_str().unwrap();
             assert_eq!(batch["params"]["meta"]["format"], format);
             assert!(
-                content.contains(&format!("|juno|L=1|>1\n{words}\n")),
+                content.contains(&format!("|juno|L=1|>1|to=ticker\n{words}\n")),
                 "{content}"
             );
             assert!(!batch.to_string().contains("build 41"), "{batch}");
