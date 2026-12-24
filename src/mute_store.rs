@@ -207,6 +207,19 @@ fn take_back(file: &mut std::fs::File, end: u64, line: &[u8]) -> io::Result<()> 
     file.sync_data()
 }
 
+/// Reads the log while no Dione is writing to it: a line whose save fails is
+/// taken back before the writer lets go of its lock. Where files can't be locked,
+/// it reads without: a start shouldn't fail over this.
+fn read_settled(path: &Utf8Path) -> io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    if let Err(error) = file.lock_shared() {
+        tracing::warn!(%path, %error, "reading the guild mute receipt log without a lock");
+    }
+    let mut log = Vec::new();
+    file.read_to_end(&mut log)?;
+    Ok(log)
+}
+
 /// Replay every receipt line in the log to rebuild the projection.
 fn replay_receipt_log(
     contents: &str,
@@ -291,7 +304,9 @@ impl MuteStore {
     async fn replay_log(
         receipt_path: &camino::Utf8Path,
     ) -> Result<MuteState, Box<dyn std::error::Error + Send + Sync>> {
-        let mut log = match tokio::fs::read(receipt_path).await {
+        let path = receipt_path.to_owned();
+        let read = tokio::task::spawn_blocking(move || read_settled(&path)).await?;
+        let mut log = match read {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!("no receipt log found, starting with empty mute state");
@@ -1258,6 +1273,30 @@ mod tests {
 
         let restarted = MuteStore::load(path).await.expect("load should succeed");
         assert!(restarted.is_guild_muted(3));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_does_not_take_in_a_line_that_is_being_taken_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let log = path.join("guild_mute_receipts.jsonl");
+        std::fs::write(&log, [&mute_line(1)[..], b"\n"].concat()).unwrap();
+        let writer = std::fs::File::open(&log).unwrap();
+        writer.lock().unwrap();
+
+        let mut starting = None;
+        append_with_a_failed_sync(&log, || {
+            starting = Some(tokio::spawn(async move {
+                MuteStore::load(&path).await.expect("load should succeed")
+            }));
+            // Time enough to read the line, if nothing holds the read back.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        writer.unlock().unwrap();
+
+        let started = starting.unwrap().await.unwrap();
+        assert!(started.is_guild_muted(1));
+        assert!(!started.is_guild_muted(2));
     }
 
     #[tokio::test(flavor = "multi_thread")]
