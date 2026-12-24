@@ -1,0 +1,56 @@
+{
+  "next_id": 2,
+  "next_lease_generation": 1,
+  "next_consumer_generation": 1,
+  "primary_consumer": "codex-consumer-0",
+  "live_thread_id": "offline-upgrade-thread",
+  "consumers": [
+    {
+      "id": "codex-consumer-0",
+      "label": "dione-live-app-server",
+      "expires_at": "2026-10-06T23:21:56.916957055Z",
+      "ttl_seconds": 86400
+    }
+  ],
+  "processed_message_ids": [],
+  "entries": [
+    {
+      "id": 0,
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "notifications/claude/channel",
+        "params": {
+          "content": "synthetic offline released-writer upgrade probe",
+          "meta": {
+            "message_id": "900000001"
+          }
+        }
+      },
+      "discord_message_id": "900000001",
+      "consumer_id": "codex-consumer-0",
+      "live_thread_id": "offline-upgrade-thread",
+      "lease": {
+        "token": "dione-0-0",
+        "consumer_id": "codex-consumer-0",
+        "expires_at": "2026-10-06T00:21:56.916957055Z"
+      }
+    },
+    {
+      "id": 1,
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "notifications/claude/channel",
+        "params": {
+          "content": "synthetic offline released-writer upgrade probe",
+          "meta": {
+            "message_id": "900000002"
+          }
+        }
+      },
+      "discord_message_id": "900000002",
+      "consumer_id": "codex-consumer-0",
+      "live_thread_id": "offline-upgrade-thread",
+      "lease": null
+    }
+  ]
+}
