@@ -11,6 +11,7 @@ use crate::{
         TurnTimeout, TurnTimeoutError,
     },
     pre_send::ConstructId,
+    rate_limiter::MAX_SCOPE_SECS,
     slack::{SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
@@ -1332,14 +1333,41 @@ pub struct VoiceConfig {
 #[serde(default)]
 pub struct RateLimitTomlConfig {
     pub enabled: bool,
-    /// Default tokens per window.
+    /// Default tokens per window. At least 1.
+    #[serde(deserialize_with = "deserialize_max_tokens")]
     pub max_tokens: Option<u32>,
-    /// Default window duration in seconds.
+    /// Default window duration in seconds. At most `MAX_SCOPE_SECS`.
+    #[serde(deserialize_with = "deserialize_scope_secs")]
     pub window_secs: Option<u64>,
-    /// Default cooldown duration in seconds.
+    /// Default cooldown duration in seconds. At most `MAX_SCOPE_SECS`.
+    #[serde(deserialize_with = "deserialize_scope_secs")]
     pub cooldown_secs: Option<u64>,
     /// Default overflow policy: "drop" or "buffer".
     pub overflow: Option<String>,
+}
+
+fn deserialize_max_tokens<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u32>::deserialize(deserializer)?;
+    if value == Some(0) {
+        return Err(D::Error::custom("rate_limit.max_tokens must be at least 1"));
+    }
+    Ok(value)
+}
+
+fn deserialize_scope_secs<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<u64>::deserialize(deserializer)?;
+    if value.is_some_and(|secs| secs > MAX_SCOPE_SECS) {
+        return Err(D::Error::custom(format!(
+            "rate_limit.window_secs and rate_limit.cooldown_secs must be at most {MAX_SCOPE_SECS}"
+        )));
+    }
+    Ok(value)
 }
 
 impl RateLimitTomlConfig {
@@ -2951,7 +2979,8 @@ pub(crate) fn config_cache_guard() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::rate_limiter::{ChannelRef, ParticipantId, RateLimitDecision, RateLimiter};
+    use std::{fs, time::Instant};
     use tempfile::TempDir;
 
     #[test]
@@ -5680,6 +5709,81 @@ overflow = "buffer"
         assert!(matches!(
             rt.default.overflow,
             OverflowPolicy::Drop { notify: true }
+        ));
+    }
+
+    #[test]
+    fn rate_limit_the_limiter_cannot_run_fails_startup() {
+        let _cache = config_cache_guard();
+        for setting in [
+            "max_tokens = 0",
+            "window_secs = 4611686018427387904",
+            "cooldown_secs = 9223372036854775807",
+        ] {
+            let (_dir, state_dir) = temp_state_dir();
+            fs::write(
+                state_dir.join("config.toml"),
+                format!("[rate_limit]\nenabled = true\n{setting}\n"),
+            )
+            .unwrap();
+
+            let runtime = ConfigRuntime::new(state_dir);
+            let error = startup_load_now(&runtime, NoLkgPolicy::FailStartup).expect_err(setting);
+
+            let StartupConfigError::InvalidConfigNoLkg { parse_error, .. } = error;
+            // The position, not the message: config errors may omit rule text.
+            assert!(
+                parse_error.contains("TOML parse error at line 3, column "),
+                "{setting}: {parse_error}"
+            );
+        }
+    }
+
+    #[test]
+    fn reload_with_zero_max_tokens_keeps_the_last_known_good_rate_limit() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        fs::write(&path, "[rate_limit]\nenabled = true\nmax_tokens = 10\n").unwrap();
+        let (_, error) = reload_config(&state_dir);
+        assert!(error.is_none(), "{error:?}");
+
+        fs::write(&path, "[rate_limit]\nenabled = true\nmax_tokens = 0\n").unwrap();
+        let (recovered, error) = reload_config(&state_dir);
+
+        let error = error.expect("max_tokens = 0 must be reported");
+        assert!(
+            error.contains("TOML parse error at line 3, column "),
+            "{error}"
+        );
+        assert_eq!(recovered.rate_limit_runtime().default.max_tokens, 10);
+    }
+
+    #[test]
+    fn rate_limit_at_the_edge_of_its_range_loads_and_limits() {
+        let raw: Config = toml::from_str(
+            r#"
+[rate_limit]
+enabled = true
+max_tokens = 1
+window_secs = 4611686018427387903
+cooldown_secs = 4611686018427387903
+"#,
+        )
+        .unwrap();
+        let loaded = LoadedConfig::from_raw(raw);
+        let mut limiter = RateLimiter::new(loaded.rate_limit_runtime().clone());
+        let sender = ParticipantId::new("1");
+        let channel = ChannelRef::new("2");
+        let now = Instant::now();
+
+        assert!(matches!(
+            limiter.check_message(&sender, &channel, &[], now),
+            RateLimitDecision::Allowed { remaining: 0, .. }
+        ));
+        assert!(matches!(
+            limiter.check_message(&sender, &channel, &[], now),
+            RateLimitDecision::Denied { .. }
         ));
     }
 
