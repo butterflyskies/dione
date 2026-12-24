@@ -237,6 +237,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   again at the next blocked call. Set `repeat_window_seconds` under
   `[phantom_canary]` for a longer or shorter time, or to 0 for every alert.
   Rust callers of the library: `PhantomCanaryConfig` has a new field.
+- A click on Allow is refused if the permission request was edited after Dione
+  posted it. A session could rewrite a waiting request with `edit_message`, its
+  own or that of another session with the same bot token, and an admin would
+  allow a command they couldn't see. Putting the text back doesn't help. Deny
+  still works, and so do the other admins' unedited copies.
 - An answered permission request keeps its DM, with the tool, description and
   input preview, and gains a line saying who answered (#8). It was replaced and
   then deleted. The other admins' copies are still deleted. A request close to
