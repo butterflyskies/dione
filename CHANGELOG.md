@@ -344,6 +344,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   command, and the ID of its message, but without the quoted text. Replies to
   your bot's own messages, and to bots on `access.allow_from`, keep the quote
   (#1007).
+- A reply to a webhook or PluralKit message that Dione refused no longer carries
+  that message's words when `access.ignore_from` is empty. With a list, it
+  already didn't. Dione doesn't record such a refusal, so it leaves out the
+  words of every webhook or PluralKit message it has no record of delivering:
+  also one from before a restart, one more than 7 days old, or one that didn't
+  mention the bot where that is required. The reply itself still arrives, with
+  the ID of the message it answers (#1133).
 - Dione exits non-zero when an internal failure stopped it: a failed owned
   worker or notification loop, the last live platform ingress, a resident
   control server that can't run, or a stdin read error in a mode where stdin

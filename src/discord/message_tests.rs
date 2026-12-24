@@ -393,6 +393,29 @@ fn a_reply_to_a_blocked_bot_arrives_without_the_bots_words(
     });
 }
 
+/// A webhook or PluralKit message Dione has no record of admitting may have been
+/// refused. Juno's reply to one arrives without its words (#1133).
+#[test_case::test_case(""; "nobody ignored")]
+#[test_case::test_case("[access]\nignore_from = [\"13\"]"; "someone else ignored")]
+fn a_reply_to_an_unadmitted_webhook_arrives_without_its_words(access: &str) {
+    scenario(|| async move {
+        let settings = format!("require_mention = false\nallow_from = [\"12\"]\n{access}");
+        let mut room = Room::open(&settings).await;
+        let mut parent = room.post(1, &bot(800, "wren"), "I moved the bookshelf");
+        parent["webhook_id"] = json!("800");
+        let reply = room.reply(2, &person(12, "juno"), "where to?", &parent);
+
+        let events = room.events(&[&reply]).await;
+        let [reply] = events.as_slice() else {
+            panic!("the reply arrives: {events:?}");
+        };
+        let alone = frame(reply, Vec::new());
+        assert_eq!(alone["params"]["content"], "where to?");
+        assert_eq!(alone["params"]["meta"]["reply_to_message_id"], "1");
+        assert!(!alone.to_string().contains("bookshelf"), "{alone}");
+    });
+}
+
 /// Replies to the construct's own messages and to an allowed bot's keep the
 /// quoted text. The construct's bot is not on `access.allow_from`.
 #[test_case::test_case(bot(CONSTRUCT, "construct"), true; "the construct")]

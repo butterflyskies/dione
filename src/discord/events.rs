@@ -1079,6 +1079,10 @@ const IGNORE_PARENT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// construct's own bot is rarely on `access.allow_from`, so it is excepted by
 /// `bot_user_id` and its messages stay quoted.
 ///
+/// A webhook or PluralKit parent that Dione has no record of admitting is
+/// [`ReplyParentResolution::Unresolvable`] with or without an ignore list. It
+/// may have been refused, and such a refusal is not recorded (#1133).
+///
 /// The ignore DECISION is always read from the live config snapshot
 /// (`is_ignored`), so an un-ignore takes effect on the very next message. The
 /// ledger is consulted ONLY to learn WHO authored the parent — an immutable
@@ -1102,9 +1106,14 @@ async fn resolve_reply_parent_ignore(
     }) {
         return classify_reply_parent_ignore_default(ReplyParentResolution::ParentBlockedBot);
     }
-    // Short-circuit: the feature is unused → no ledger lookup, no live fetch.
+    // Short-circuit: with no ignore list, nobody has to be named → no live fetch.
     if config.ignored_ids.is_empty() {
-        return classify_reply_parent_ignore_default(ReplyParentResolution::Clear);
+        let resolution = if quotes_unadmitted_webhook(ingress_ledger, msg) {
+            ReplyParentResolution::Unresolvable
+        } else {
+            ReplyParentResolution::Clear
+        };
+        return classify_reply_parent_ignore_default(resolution);
     }
     if is_forward(msg) {
         let action =
@@ -1118,6 +1127,21 @@ async fn resolve_reply_parent_ignore(
     }
     let resolution = resolve_reply_parent_resolution(config, ingress_ledger, http, msg).await;
     classify_reply_parent_ignore_default(resolution)
+}
+
+/// Whether a reply embeds a webhook's message that the ledger has no record of
+/// admitting. A bot's slash command answer is judged as the bot's own message.
+fn quotes_unadmitted_webhook(
+    ingress_ledger: &crate::ingress_ledger::IngressLedger,
+    msg: &Message,
+) -> bool {
+    msg.referenced_message.as_deref().is_some_and(|parent| {
+        parent.webhook_id.is_some()
+            && parent.interaction_metadata.is_none()
+            && ingress_ledger
+                .active_snapshot(parent.id, parent.channel_id, EventContext::of(msg.guild_id))
+                .is_none()
+    })
 }
 
 /// The impure half of [`resolve_reply_parent_ignore`]: run the 3-tier ladder
@@ -3876,10 +3900,19 @@ mod tests {
             ReplyParentResolution::Clear,
             "principal 77 resolves and, not being ignored, the parent is Clear (not Unresolvable)"
         );
-        assert_eq!(
-            resolve_reply_parent_ignore(&other_cfg, 999, &ledger, &http, &reply).await,
-            ReplyParentAction::Admit
-        );
+        // With no list at all, an admitted parent keeps its quote and one that
+        // was never admitted loses it (#1133).
+        let never_admitted = crate::ingress_ledger::IngressLedger::new();
+        for config in [other_cfg, ignore_channel_config(20, &[], &[], false)] {
+            assert_eq!(
+                resolve_reply_parent_ignore(&config, 999, &ledger, &http, &reply).await,
+                ReplyParentAction::Admit
+            );
+            assert_eq!(
+                resolve_reply_parent_ignore(&config, 999, &never_admitted, &http, &reply).await,
+                ReplyParentAction::AdmitRedactPreview
+            );
+        }
     }
 
     /// ignore_from empty → the resolver returns Admit with NO redaction, even
