@@ -66,6 +66,9 @@ pub enum ObservationErrorKind {
     /// A page contains a message from another channel.
     #[error("expected page channel {0}")]
     PageChannel(ChannelId),
+    /// A page of people who reacted brought nobody after the last one.
+    #[error("the list of people who reacted doesn't continue after user {0}")]
+    ReactionPage(UserId),
     /// The provider timestamp cannot be represented as RFC 3339.
     #[error("timestamp cannot be formatted as RFC 3339")]
     TimestampFormat,
@@ -473,7 +476,20 @@ pub async fn get_reactions(
             if page.len() < REACTION_PAGE {
                 break;
             }
-            after = page.iter().map(|user| user.id).max();
+            let last = page.iter().map(|user| user.id).max();
+            if let Some(after) = after
+                && last <= Some(after)
+            {
+                // Asking again would go on forever, and stopping here would
+                // hide that somebody may be missing.
+                return Err(ObservationError {
+                    channel_id,
+                    message_id,
+                    kind: ObservationErrorKind::ReactionPage(after),
+                }
+                .into());
+            }
+            after = last;
         }
     }
     Ok(users.into_iter().collect())
@@ -1043,7 +1059,7 @@ mod tests {
     };
     use crate::{
         config::{ChannelConfig, Config},
-        discord::query_wire,
+        discord::{introspection_wire::tests::fixture, query_wire},
         gate::OutboundGate,
         no_rly::consent::ConsentGate,
     };
@@ -1483,6 +1499,44 @@ mod tests {
         assert_eq!(ids, (1..=101).chain([500]).collect::<Vec<_>>());
         assert_eq!(requests.lock().unwrap().len(), 3);
         server.abort();
+    }
+
+    /// Asks a Discord that gives `responses` in turn who reacted.
+    async fn reactions_from(
+        responses: Vec<(&'static str, Value)>,
+    ) -> Result<Vec<UserId>, MessagingError> {
+        let (discord, server) = fixture(responses).await;
+        let ctx = forward_read_ctx(discord.http, None);
+        let users = get_reactions(&ctx, ChannelId::new(42), MessageId::new(1), "✅").await;
+        server.await.unwrap();
+        users
+    }
+
+    fn full_reaction_page() -> (&'static str, Value) {
+        let users: Vec<Value> = (1..=100)
+            .map(|id: u64| {
+                json!({"id": id.to_string(), "username": "reactor",
+                    "discriminator": "0", "avatar": null})
+            })
+            .collect();
+        ("200 OK", json!(users))
+    }
+
+    #[tokio::test]
+    async fn a_repeated_page_of_reactions_is_an_error_not_an_endless_loop() {
+        let error = reactions_from(vec![full_reaction_page(), full_reaction_page()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error.kind,
+                MessagingErrorKind::Observation(ObservationError {
+                    kind: ObservationErrorKind::ReactionPage(after),
+                    ..
+                }) if after.get() == 100
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
