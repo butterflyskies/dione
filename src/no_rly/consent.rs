@@ -263,7 +263,7 @@ impl HeldFailure {
 
 /// Every part of a held reply known to have posted, when the failed one may
 /// have posted too: such a handle must not send again. `None` leaves it live,
-/// with nothing posted or nothing in doubt.
+/// with nothing known to have posted or nothing in doubt.
 fn posted_before_doubt(earlier: &[MessageId], failure: &DeliverError) -> Option<PostedMessages> {
     if !failure.cause().may_have_posted() {
         return None;
@@ -1673,7 +1673,7 @@ mod tests {
                         index: 1,
                         source: serenity::Error::Other("refused").into(),
                     },
-                    vec![MessageId::new(100)],
+                    PostedMessages::new(MessageId::new(100), Vec::new()),
                     "the second half".to_owned(),
                     Vec::new(),
                     None,
