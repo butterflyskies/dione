@@ -166,6 +166,7 @@ impl DiscordPublicationProvider {
                 | MessagingErrorKind::RedirectUnsupported(_)
                 | MessagingErrorKind::CaptionlessHookOverrides
                 | MessagingErrorKind::RawSentexLocators
+                | MessagingErrorKind::LiteralNewline
                 | MessagingErrorKind::SentexInsideQuoteOrFence
                 | MessagingErrorKind::SentexRequiresSingleMessage
                 | MessagingErrorKind::SentexCannotBeHeld
