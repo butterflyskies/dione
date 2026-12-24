@@ -9,8 +9,9 @@
 //! [`OwnedLane`], so an operation that has started finishes even if its
 //! caller is dropped. The receipt is appended to the log *first* — this
 //! is the commit point. Only after a successful append is the in-memory
-//! projection updated. If the receipt write fails, the operation fails and
-//! no state changes.
+//! projection updated. If the receipt write fails, the operation fails, no
+//! state changes, and what was written is cut off again so that a restart
+//! doesn't replay it.
 //!
 //! A crash during an append can leave a torn last line. No caller was told
 //! that operation succeeded, so replay ignores the line and the next append
@@ -36,7 +37,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Seek as _, SeekFrom, Write as _},
     sync::Arc,
     time::Duration,
 };
@@ -168,6 +169,42 @@ fn torn_tail_start(log: &[u8]) -> Option<usize> {
     let tail = &log[start..];
     let torn = !tail.is_empty() && serde_json::from_slice::<serde_json::Value>(tail).is_err();
     torn.then_some(start)
+}
+
+/// Appends `line` at `end`, the log's length, and syncs it. If either fails,
+/// cuts it off again: the caller reports a failure, so a restart must not
+/// replay the line (#1136).
+fn append_or_take_back(
+    file: &mut std::fs::File,
+    end: u64,
+    line: &[u8],
+    sync: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let written = file
+        .write_all(line)
+        .and_then(|()| file.flush())
+        .and_then(|()| sync(file));
+    let Err(error) = written else {
+        return Ok(());
+    };
+    match take_back(file, end, line) {
+        Ok(()) => Err(error),
+        Err(kept) => Err(io::Error::other(format!(
+            "{error}; the change may still take effect when Dione restarts, because its line could not be removed from the log: {kept}"
+        ))),
+    }
+}
+
+/// Cuts the log back to `end`, unless it holds anything after that but `line`.
+fn take_back(file: &mut std::fs::File, end: u64, line: &[u8]) -> io::Result<()> {
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(end))?;
+    file.read_to_end(&mut tail)?;
+    if !line.starts_with(&tail) {
+        return Err(io::Error::other("something else was written after it"));
+    }
+    file.set_len(end)?;
+    file.sync_data()
 }
 
 /// Replay every receipt line in the log to rebuild the projection.
@@ -698,14 +735,16 @@ impl MuteCore {
         file.lock()?;
         let mut log = Vec::new();
         file.read_to_end(&mut log)?;
+        let mut end = log.len();
         if let Some(start) = torn_tail_start(&log) {
             file.set_len(start as u64)?;
+            end = start;
         } else if !log.is_empty() && !log.ends_with(b"\n") {
             line.insert(0, '\n');
         }
-        file.write_all(line.as_bytes())?;
-        file.flush()?;
-        file.sync_data()?;
+        append_or_take_back(&mut file, end as u64, line.as_bytes(), |file| {
+            file.sync_data()
+        })?;
 
         Ok(())
     }
@@ -1164,6 +1203,61 @@ mod tests {
             assert!(!reloaded.is_guild_muted(2), "cut at {cut}");
             assert!(reloaded.is_guild_muted(3), "cut at {cut}");
         }
+    }
+
+    /// Appends guild 2's mute to `log` with a sync that fails after `also` ran.
+    fn append_with_a_failed_sync(log: &camino::Utf8Path, also: impl FnOnce()) -> io::Error {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        let end = file.metadata().unwrap().len();
+        let line = [&mute_line(2)[..], b"\n"].concat();
+        append_or_take_back(&mut file, end, &line, |_| {
+            also();
+            Err(io::Error::other("disk said no"))
+        })
+        .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_mute_whose_sync_failed_does_not_take_effect_after_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let log = path.join("guild_mute_receipts.jsonl");
+        let before = [&mute_line(1)[..], b"\n"].concat();
+        std::fs::write(&log, &before).unwrap();
+
+        let error = append_with_a_failed_sync(&log, || {});
+        assert_eq!(error.to_string(), "disk said no");
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+
+        let restarted = MuteStore::load(path).await.expect("load should succeed");
+        assert!(restarted.is_guild_muted(1));
+        assert!(!restarted.is_guild_muted(2));
+    }
+
+    #[tokio::test]
+    async fn a_failed_append_leaves_what_another_writer_added_since() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let log = path.join("guild_mute_receipts.jsonl");
+        std::fs::write(&log, b"").unwrap();
+
+        let error = append_with_a_failed_sync(&log, || {
+            let mut other = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            other
+                .write_all(&[&mute_line(3)[..], b"\n"].concat())
+                .unwrap();
+        });
+        assert!(
+            error.to_string().contains("may still take effect"),
+            "{error}"
+        );
+
+        let restarted = MuteStore::load(path).await.expect("load should succeed");
+        assert!(restarted.is_guild_muted(3));
     }
 
     #[tokio::test(flavor = "multi_thread")]
