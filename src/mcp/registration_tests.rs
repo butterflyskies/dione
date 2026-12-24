@@ -1190,7 +1190,7 @@ fn a_plugin_tool_that_never_returns_leaves_the_next_reply_working() {
         assert!(message.contains("outcome unknown"), "{message}");
         assert_eq!(
             result_value(&responses[1])["message_ids"],
-            json!([9001]),
+            json!(["9001"]),
             "{}",
             responses[1]
         );

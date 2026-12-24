@@ -4149,7 +4149,7 @@ pub(crate) mod tests {
         let response = open_post(&ctx, 43, "we utilize it", &["bug", "502"]).await;
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(response["thread_id"], "8001");
-        assert_eq!(response["message_ids"], json!([8001]));
+        assert_eq!(response["message_ids"], json!(["8001"]));
         assert!(response["auto_rewrites"].is_array(), "{response}");
         let posts = opened_posts(&requests);
         assert_eq!(posts.len(), 1);
@@ -5278,7 +5278,7 @@ pub(crate) mod tests {
                 json!({
                     "ok": true,
                     "channel_id": "4242",
-                    "message_ids": [9001],
+                    "message_ids": ["9001"],
                     "claim_locators": [claim],
                     "citation_locators": [citation],
                 })
@@ -5677,7 +5677,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(
             crate::discord::messaging_wire::dm(result),
-            json!({"ok":true,"message_ids":[9001],"claim_locators":["v3:claim:Ig"],"citation_locators":["v3:citation:DA"]})
+            json!({"ok":true,"message_ids":["9001"],"claim_locators":["v3:claim:Ig"],"citation_locators":["v3:citation:DA"]})
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(
@@ -7218,7 +7218,7 @@ pub(crate) mod tests {
         assert_eq!(delivery.message_ids(), [MessageId::new(9001)]);
         assert_eq!(
             crate::discord::messaging_wire::reply(result),
-            json!({"ok": true, "message_ids": [9001]})
+            json!({"ok": true, "message_ids": ["9001"]})
         );
         assert_eq!(posted_contents(&requests), [""]);
         server.abort();
@@ -7332,7 +7332,7 @@ pub(crate) mod tests {
         let accepted: Value =
             serde_json::from_str(accepted["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(accepted["message_ids"], json!([9001]));
+        assert_eq!(accepted["message_ids"], json!(["9001"]));
         assert_eq!(accepted["ok"], true);
         assert_eq!(accepted["claim_locators"].as_array().unwrap().len(), 1);
         let sent: Vec<Value> = requests
@@ -7379,7 +7379,7 @@ pub(crate) mod tests {
                 .unwrap();
         assert_eq!(released["ok"], true);
         assert_eq!(released["released"], handle);
-        assert_eq!(released["message_ids"], json!([9002]));
+        assert_eq!(released["message_ids"], json!(["9002"]));
         let release_count = requests.lock().unwrap().len();
         let duplicate = crate::mcp::server::test_helpers::dispatch_request(&server, release)
             .await

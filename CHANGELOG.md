@@ -206,6 +206,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - Embed text never affects mention targeting, bell recall queries or evidence
   locators. A message with a shown embed is not sent to the attention provider,
   as for attachments.
+- **Breaking:** `reply`, `send_dm`, `create_thread`, `no_rly` and `rephrase`
+  return `message_ids` as strings, also when only part of a message was sent.
+  They were JSON numbers, which JavaScript clients round to another ID. A caller
+  that reads them as numbers has to read strings now (#1077).
 
 ### Removed
 
