@@ -1501,6 +1501,11 @@ mod tests {
 
         let log = Log::default();
         let writer = log.clone();
+        // While only one subscriber exists, tracing asks the thread that logs a
+        // line first whether anyone wants it, and keeps the answer for all. A
+        // test beside this one, with no subscriber, would say no. With a second
+        // one alive, tracing asks them all.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
         let subscriber = tracing_subscriber::fmt()
             .without_time()
             .with_ansi(false)
