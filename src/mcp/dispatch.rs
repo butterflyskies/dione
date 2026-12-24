@@ -646,7 +646,7 @@ mod tests {
         let (ctx, requests) = crate::discord::introspection_wire::tests::fixture(vec![
             ("200 OK", json!([])),
             ("200 OK", json!([])),
-            ("200 OK", json!({"id":"91","type":0,"name":"returned-channel"})),
+            ("200 OK", json!({"id":"91","guild_id":"7","type":0,"name":"returned-channel"})),
             ("200 OK", json!({"id":"92","username":"returned-user","discriminator":"7","bot":true})),
             ("200 OK", json!({"user":{"id":"93","username":"returned-member"},"nick":null,"roles":["9","2"],"joined_at":null,"deaf":false,"mute":false,"flags":0})),
             ("200 OK", json!([])),
@@ -724,7 +724,7 @@ mod tests {
             (
                 "get_channel",
                 json!({"channel_id":"42"}),
-                json!({"content":[{"type":"text","text":"{\"id\":\"91\",\"kind\":\"guild\",\"name\":\"returned-channel\",\"permission_overwrites\":[]}"}]}),
+                json!({"content":[{"type":"text","text":"{\"guild_id\":\"7\",\"id\":\"91\",\"kind\":\"guild\",\"name\":\"returned-channel\",\"permission_overwrites\":[]}"}]}),
             ),
             (
                 "get_user",

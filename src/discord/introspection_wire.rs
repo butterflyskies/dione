@@ -50,11 +50,12 @@ pub(crate) fn channel(result: Result<ChannelObservation, IntrospectionError>) ->
         Ok(channel) => match channel {
             ChannelObservation::Guild {
                 id,
+                guild_id,
                 name,
                 permission_overwrites,
                 thread_parent,
             } => {
-                let mut value = json!({"id":id.to_string(),"name":name,"kind":"guild",
+                let mut value = json!({"id":id.to_string(),"guild_id":guild_id.to_string(),"name":name,"kind":"guild",
                         "permission_overwrites":permission_overwrites.iter().map(overwrite_json).collect::<Vec<_>>()});
                 if let Some(parent) = thread_parent {
                     value["parent_id"] = json!(parent.to_string());
@@ -374,13 +375,13 @@ pub(crate) mod tests {
     async fn introspection_contract_channel_categories_and_sdk_private_names() {
         let (ctx, server) = fixture(vec![
             ("200 OK", json!({"id":"91","guild_id":"7","name":"text","type":0,"position":0,"permission_overwrites":[]})),
-            ("200 OK", json!({"id":"92","guild_id":"7","name":"voice","type":2,"position":1,"permission_overwrites":[]})),
+            ("200 OK", json!({"id":"92","guild_id":"8","name":"voice","type":2,"position":1,"permission_overwrites":[]})),
             ("200 OK", json!({"id":"93","type":1,"recipients":[{"id":"80","username":"legacy","discriminator":"7","avatar":null}]})),
             ("200 OK", json!({"id":"94","type":1,"recipients":[{"id":"81","username":"modern","global_name":"Display name","avatar":null}]})),
         ]).await;
         for expected in [
-            json!({"id":"91","name":"text","kind":"guild","permission_overwrites":[]}),
-            json!({"id":"92","name":"voice","kind":"guild","permission_overwrites":[]}),
+            json!({"id":"91","guild_id":"7","name":"text","kind":"guild","permission_overwrites":[]}),
+            json!({"id":"92","guild_id":"8","name":"voice","kind":"guild","permission_overwrites":[]}),
             json!({"id":"93","name":"DM with legacy#0007","kind":"private"}),
             json!({"id":"94","name":"DM with modern","kind":"private"}),
         ] {
