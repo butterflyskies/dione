@@ -1,13 +1,15 @@
 //! Prepared and running ownership of a harness session.
 use super::{
     HarnessConnection,
+    claude_inbox::{ClaudeInbox, RunningClaudeInbox},
     codex_session::{CodexSession, CodexSessionOptions, RunningCodexSession},
-    omp_session::{OmpAdmission, OmpSession, RunningOmpSession},
+    omp_session::{OmpSession, RunningOmpSession},
 };
 use crate::{
     attention::delivery::AttentionDeliveryGuard,
     codex::{CodexDeliveryError, CodexQueueError},
     config::DeliveryConfig,
+    delivery::Inbox,
 };
 use camino::Utf8Path;
 use std::{error::Error, sync::Arc};
@@ -23,7 +25,8 @@ pub struct HarnessSession {
 }
 
 enum PreparedLifecycle {
-    Claude,
+    /// The inbox exists only when Slack or Teams is enabled.
+    Claude(Option<Box<ClaudeInbox>>),
     OhMyPi,
     OmpResident(Box<OmpSession>),
     Codex(Box<CodexSession>),
@@ -37,15 +40,10 @@ pub struct RunningHarnessSession {
 }
 
 enum RunningLifecycle {
-    Claude,
+    Claude(Option<RunningClaudeInbox>),
     OhMyPi,
     OmpResident(RunningOmpSession),
     Codex(RunningCodexSession),
-}
-
-pub(crate) enum ResidentAdmission {
-    Codex(crate::codex::CodexEventQueue),
-    Omp(OmpAdmission),
 }
 
 impl HarnessSession {
@@ -53,8 +51,21 @@ impl HarnessSession {
     pub fn claude() -> Self {
         Self {
             connection: HarnessConnection::claude(),
-            lifecycle: PreparedLifecycle::Claude,
+            lifecycle: PreparedLifecycle::Claude(None),
         }
+    }
+
+    /// Opens Claude's durable inbox, so Slack and Teams can hand it events.
+    pub(crate) async fn claude_resident(state_dir: &Utf8Path) -> Result<Self, HarnessSessionError> {
+        let inbox = ClaudeInbox::open(state_dir)
+            .await
+            .map_err(|source| HarnessSessionError {
+                kind: HarnessSessionErrorKind::Claude(Box::new(source)),
+            })?;
+        Ok(Self {
+            connection: HarnessConnection::claude_with_inbox(inbox.link()),
+            lifecycle: PreparedLifecycle::Claude(Some(Box::new(inbox))),
+        })
     }
 
     /// Prepares Oh My Pi events on the shared MCP writer.
@@ -80,17 +91,17 @@ impl HarnessSession {
         })
     }
 
-    pub(crate) fn resident_admission(&self) -> Result<ResidentAdmission, HarnessSessionError> {
+    /// Returns the durable inbox that resident platforms hand their events to.
+    pub(crate) fn resident_inbox(&self) -> Result<Inbox, HarnessSessionError> {
         match &self.lifecycle {
-            PreparedLifecycle::Codex(session) => {
-                Ok(ResidentAdmission::Codex(session.codex_admission()))
+            PreparedLifecycle::Codex(session) => Ok(Inbox::new(session.codex_admission())),
+            PreparedLifecycle::OmpResident(session) => Ok(Inbox::new(session.admission())),
+            PreparedLifecycle::Claude(Some(inbox)) => Ok(Inbox::new(inbox.admission())),
+            PreparedLifecycle::Claude(None) | PreparedLifecycle::OhMyPi => {
+                Err(HarnessSessionError {
+                    kind: HarnessSessionErrorKind::ResidentUnavailable,
+                })
             }
-            PreparedLifecycle::OmpResident(session) => {
-                Ok(ResidentAdmission::Omp(session.admission()))
-            }
-            PreparedLifecycle::Claude | PreparedLifecycle::OhMyPi => Err(HarnessSessionError {
-                kind: HarnessSessionErrorKind::TeamsUnavailable,
-            }),
         }
     }
 
@@ -111,18 +122,6 @@ impl HarnessSession {
         self.connection.clone()
     }
 
-    /// Returns the prepared Codex admission queue for explicit provider composition.
-    pub fn codex_admission(&self) -> Result<crate::codex::CodexEventQueue, HarnessSessionError> {
-        match &self.lifecycle {
-            PreparedLifecycle::Claude
-            | PreparedLifecycle::OhMyPi
-            | PreparedLifecycle::OmpResident(_) => Err(HarnessSessionError {
-                kind: HarnessSessionErrorKind::TeamsUnavailable,
-            }),
-            PreparedLifecycle::Codex(session) => Ok(session.codex_admission()),
-        }
-    }
-
     /// Starts delivery after the shared attention authority has been created.
     pub async fn start(
         self,
@@ -131,7 +130,9 @@ impl HarnessSession {
         process_shutdown: CancellationToken,
     ) -> Result<RunningHarnessSession, HarnessSessionError> {
         let lifecycle = match self.lifecycle {
-            PreparedLifecycle::Claude => RunningLifecycle::Claude,
+            PreparedLifecycle::Claude(inbox) => RunningLifecycle::Claude(
+                inbox.map(|inbox| inbox.start(self.connection.output().clone(), process_shutdown)),
+            ),
             PreparedLifecycle::OhMyPi => RunningLifecycle::OhMyPi,
             PreparedLifecycle::OmpResident(session) => RunningLifecycle::OmpResident(
                 session.start(self.connection.output().clone(), process_shutdown),
@@ -151,7 +152,15 @@ impl RunningHarnessSession {
     /// Stops delivery after accepted ingress and replies have drained.
     pub async fn shutdown(self) -> Result<(), HarnessSessionError> {
         let result = match self.lifecycle {
-            RunningLifecycle::Claude | RunningLifecycle::OhMyPi => Ok(()),
+            RunningLifecycle::Claude(None) | RunningLifecycle::OhMyPi => Ok(()),
+            RunningLifecycle::Claude(Some(inbox)) => {
+                inbox
+                    .shutdown()
+                    .await
+                    .map_err(|source| HarnessSessionError {
+                        kind: HarnessSessionErrorKind::Claude(Box::new(source)),
+                    })
+            }
             RunningLifecycle::OmpResident(session) => {
                 session
                     .shutdown()
@@ -178,6 +187,9 @@ pub struct HarnessSessionError {
 /// Failures of the concrete session lifecycle.
 #[derive(Debug, Error)]
 pub enum HarnessSessionErrorKind {
+    /// Claude's resident inbox could not open, or its delivery failed.
+    #[error("Claude resident inbox failed")]
+    Claude(#[source] Box<dyn Error + Send + Sync>),
     /// The child-owned OMP inbox or worker failed.
     #[error("OMP resident session failed")]
     Omp(#[source] Box<dyn Error + Send + Sync>),
@@ -193,9 +205,9 @@ pub enum HarnessSessionErrorKind {
     /// The initial thread binding could not be durably committed.
     #[error("failed to persist initial Codex thread binding")]
     InitialBinding(#[source] CodexQueueError),
-    /// This session does not support resident Teams ingress.
-    #[error("resident Teams ingress requires a prepared Codex or OMP session")]
-    TeamsUnavailable,
+    /// This session has no durable inbox for resident platforms.
+    #[error("resident Teams or Slack ingress requires a prepared Codex or OMP session")]
+    ResidentUnavailable,
     /// The owned worker could not be joined during shutdown.
     #[error("Codex delivery worker panicked during drain")]
     Join(#[source] JoinError),

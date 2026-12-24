@@ -2,8 +2,8 @@
 use crate::discord::{
     ids::Snowflake,
     messaging::search::{
-        SearchError, SearchErrorKind, SearchHas, SearchLimit, SearchOffset, SearchPage,
-        SearchPreparationError, SearchRequest, SearchTimestamp, SortBy, SortOrder,
+        SearchArguments, SearchError, SearchErrorKind, SearchPage, SearchPreparationError,
+        SearchRequest, SearchTimestamp, retry_after_text,
     },
     query_wire,
 };
@@ -57,6 +57,17 @@ impl<'de> Deserialize<'de> for InputTimestamp {
     }
 }
 
+/// Deserializes an optional search bound, keeping `null` as no bound.
+pub(crate) fn deserialize_timestamp<'de, D>(
+    deserializer: D,
+) -> Result<Option<SearchTimestamp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<InputTimestamp>::deserialize(deserializer)
+        .map(|timestamp| timestamp.map(|InputTimestamp(timestamp)| timestamp))
+}
+
 fn deserialize_id_vec<'de, D>(deserializer: D) -> Result<Vec<Snowflake>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -108,91 +119,18 @@ where
     deserializer.deserialize_any(IdVecVisitor)
 }
 
-fn deserialize_user_ids<'de, D>(deserializer: D) -> Result<Vec<UserId>, D::Error>
+pub(crate) fn deserialize_user_ids<'de, D>(deserializer: D) -> Result<Vec<UserId>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     deserialize_id_vec(deserializer).map(|v| v.into_iter().map(Snowflake::user).collect())
 }
 
-fn deserialize_channel_ids<'de, D>(deserializer: D) -> Result<Vec<ChannelId>, D::Error>
+pub(crate) fn deserialize_channel_ids<'de, D>(deserializer: D) -> Result<Vec<ChannelId>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     deserialize_id_vec(deserializer).map(|v| v.into_iter().map(Snowflake::channel).collect())
-}
-
-#[derive(Debug, Deserialize)]
-struct SearchArguments {
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(
-        default,
-        rename = "author_id",
-        deserialize_with = "deserialize_user_ids"
-    )]
-    author_ids: Vec<UserId>,
-    #[serde(default, deserialize_with = "deserialize_user_ids")]
-    mentions: Vec<UserId>,
-    #[serde(default)]
-    has: Vec<SearchHas>,
-    /// Snowflake ID or ISO 8601 date (YYYY-MM-DD). Converted to `max_id`.
-    #[serde(default)]
-    before: Option<InputTimestamp>,
-    /// Snowflake ID or ISO 8601 date (YYYY-MM-DD). Converted to `min_id`.
-    #[serde(default)]
-    after: Option<InputTimestamp>,
-    #[serde(
-        default,
-        rename = "channel_id",
-        deserialize_with = "deserialize_channel_ids"
-    )]
-    channel_ids: Vec<ChannelId>,
-    #[serde(default)]
-    pinned: Option<bool>,
-    #[serde(default)]
-    sort_by: Option<SortBy>,
-    #[serde(default)]
-    sort_order: Option<SortOrder>,
-    #[serde(default)]
-    limit: Option<SearchLimit>,
-    #[serde(default)]
-    offset: Option<SearchOffset>,
-}
-
-impl SearchArguments {
-    fn into_request(self, guild: GuildId) -> Result<SearchRequest, SearchPreparationError> {
-        let mut builder = SearchRequest::builder(guild)
-            .author_ids(self.author_ids)
-            .mentions(self.mentions)
-            .has(self.has)
-            .channel_ids(self.channel_ids);
-        if let Some(value) = self.content {
-            builder = builder.content(value);
-        }
-        if let Some(value) = self.before {
-            builder = builder.before(value.0);
-        }
-        if let Some(value) = self.after {
-            builder = builder.after(value.0);
-        }
-        if let Some(value) = self.pinned {
-            builder = builder.pinned(value);
-        }
-        if let Some(value) = self.sort_by {
-            builder = builder.sort_by(value);
-        }
-        if let Some(value) = self.sort_order {
-            builder = builder.sort_order(value);
-        }
-        if let Some(value) = self.limit {
-            builder = builder.limit(value);
-        }
-        if let Some(value) = self.offset {
-            builder = builder.offset(value);
-        }
-        builder.build()
-    }
 }
 
 /// Search input failure retaining its deserialization path or preparation cause.
@@ -220,11 +158,9 @@ pub(crate) fn parse_request(
         serde_path_to_error::deserialize(args).map_err(|source| SearchInputError {
             kind: SearchInputErrorKind::Deserialize(source),
         })?;
-    arguments
-        .into_request(guild)
-        .map_err(|source| SearchInputError {
-            kind: SearchInputErrorKind::Preparation(source),
-        })
+    SearchRequest::new(guild, arguments).map_err(|source| SearchInputError {
+        kind: SearchInputErrorKind::Preparation(source),
+    })
 }
 
 /// Projects a known preparation rejection as the existing tool error shape.
@@ -247,30 +183,20 @@ pub(crate) fn result(result: Result<SearchPage, SearchError>) -> Value {
                 .collect();
             json!({"messages":messages,"count":page.messages().len(),"offset":page.offset().get(),"has_more":page.has_more()})
         }
-        Err(error) => match error.kind() {
-            SearchErrorKind::Observation(source) => json!({"error": source.to_string()}),
-            SearchErrorKind::Request(source) => {
-                json!({"error":format!("HTTP request failed: {source}")})
+        Err(error) => {
+            let kind = error.kind();
+            let mut projected = json!({"error": kind.to_string()});
+            if let SearchErrorKind::RateLimited { retry_after } = kind {
+                projected["retry_after"] = json!(retry_after_text(retry_after));
             }
-            SearchErrorKind::RateLimited { retry_after } => {
-                let retry_after = retry_after.as_deref().unwrap_or("unknown");
-                json!({"error":format!("rate limited by Discord, retry after {retry_after}s"),"retry_after":retry_after})
-            }
-            SearchErrorKind::Api { status, body } => {
-                json!({"error":format!("Discord API error {status}: {body}")})
-            }
-            SearchErrorKind::Read(source) => {
-                json!({"error":format!("failed to read response: {source}")})
-            }
-            SearchErrorKind::Parse(source) => {
-                json!({"error":format!("failed to parse response: {source}")})
-            }
-        },
+            projected
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discord::messaging::search::{SearchHas, SortBy, SortOrder};
     #[test]
     fn search_contract_parser_rejects_invalid_values_with_existing_text() {
         for (arguments, expected) in [
@@ -300,7 +226,7 @@ mod tests {
         }
         let params: SearchArguments =
             serde_json::from_value(json!({"before":1,"author_id":["2",3],"has":[]})).unwrap();
-        assert_eq!(params.before.unwrap().0.to_query_param().unwrap(), "1");
+        assert_eq!(params.before.unwrap().to_query_param().unwrap(), "1");
         assert_eq!(params.author_ids, vec![UserId::new(2), UserId::new(3)]);
     }
 
@@ -361,14 +287,8 @@ mod tests {
         assert_eq!(params.author_ids, vec![UserId::new(123)]);
         assert_eq!(params.mentions, vec![UserId::new(456)]);
         assert_eq!(params.has, vec![SearchHas::Image, SearchHas::File]);
-        assert!(matches!(
-            params.before,
-            Some(InputTimestamp(SearchTimestamp::Date(_)))
-        ));
-        assert!(matches!(
-            params.after,
-            Some(InputTimestamp(SearchTimestamp::Date(_)))
-        ));
+        assert!(matches!(params.before, Some(SearchTimestamp::Date(_))));
+        assert!(matches!(params.after, Some(SearchTimestamp::Date(_))));
         assert_eq!(params.channel_ids, vec![ChannelId::new(789)]);
         assert_eq!(params.sort_by, Some(SortBy::Timestamp));
         assert_eq!(params.sort_order, Some(SortOrder::Desc));
@@ -445,7 +365,7 @@ mod tests {
     fn search_params_has_any_filter_empty() {
         let empty: SearchArguments = serde_json::from_value(json!({})).unwrap();
         assert!(
-            empty.into_request(GuildId::new(7)).is_err(),
+            SearchRequest::new(GuildId::new(7), empty).is_err(),
             "params with no filters must return false"
         );
     }
@@ -453,56 +373,56 @@ mod tests {
     #[test]
     fn search_params_has_any_filter_content() {
         let p: SearchArguments = serde_json::from_value(json!({"content": "x"})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_has() {
         let p: SearchArguments = serde_json::from_value(json!({"has": ["image"]})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_before() {
         let p: SearchArguments = serde_json::from_value(json!({"before": "2024-01-01"})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_channel() {
         let p: SearchArguments = serde_json::from_value(json!({"channel_id": "123"})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_author_id() {
         let p: SearchArguments = serde_json::from_value(json!({"author_id": "123"})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_mentions() {
         let p: SearchArguments = serde_json::from_value(json!({"mentions": "456"})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_after() {
         let p: SearchArguments = serde_json::from_value(json!({"after": "2024-06-01"})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_pinned() {
         let p: SearchArguments = serde_json::from_value(json!({"pinned": true})).unwrap();
-        assert!(p.into_request(GuildId::new(7)).is_ok());
+        assert!(SearchRequest::new(GuildId::new(7), p).is_ok());
     }
 
     #[test]
     fn search_params_has_any_filter_sort_by_alone_is_not_filter() {
         let p: SearchArguments = serde_json::from_value(json!({"sort_by": "timestamp"})).unwrap();
         assert!(
-            p.into_request(GuildId::new(7)).is_err(),
+            SearchRequest::new(GuildId::new(7), p).is_err(),
             "sort_by alone is not a search filter"
         );
     }
@@ -511,7 +431,7 @@ mod tests {
     fn search_params_has_any_filter_sort_order_alone_is_not_filter() {
         let p: SearchArguments = serde_json::from_value(json!({"sort_order": "desc"})).unwrap();
         assert!(
-            p.into_request(GuildId::new(7)).is_err(),
+            SearchRequest::new(GuildId::new(7), p).is_err(),
             "sort_order alone is not a search filter"
         );
     }

@@ -125,8 +125,10 @@ fn historical_v048_inbox_loads_and_preserves_entries() {
     let snapshot = state.path().join("codex-inbox.json");
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+        use std::{
+            io::Write as _,
+            os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+        };
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)

@@ -13,11 +13,7 @@ impl CorpusId {
     /// Parses a non-empty `[A-Za-z0-9_-]+` corpus identifier.
     pub fn parse(value: impl Into<String>) -> Result<Self, CorpusIdError> {
         let value = value.into();
-        if !value.is_empty()
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
+        if crate::core::ascii_id(&value, None) {
             Ok(Self(value))
         } else {
             Err(CorpusIdError)

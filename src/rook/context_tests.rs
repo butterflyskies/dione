@@ -2,7 +2,7 @@ use super::*;
 use crate::rook::{
     ContextCapabilities, ContextDirection, ContextError, ContextErrorKind,
     ContextObservation as ReadObservation, ContextPage, ContextProvider, ContextQuery,
-    ContextRequest, ContextResponse, ContextService, ContextTools, MessageKey, PageLimit,
+    ContextRequest, ContextResponse, ContextService, ContextTools, PageLimit,
 };
 
 fn assert_owner_denied(error: ContextError) {
@@ -141,7 +141,7 @@ async fn context_wrong_room_or_module_never_calls_provider() {
         let target = message("original", room, slot);
         let request = ContextRequest {
             event: event.key().clone(),
-            query: ContextQuery::Exact(MessageKey::from(target.reference())),
+            query: ContextQuery::Exact(target.reference().clone()),
         };
         assert!(service.read(fixture.recipient(), request).await.is_err());
     }
@@ -363,7 +363,7 @@ async fn context_history_cross_room_anchor_is_rejected_before_provider() {
         "original", "room", "primary",
     ))));
     let service = ContextService::new(owner.handle.clone(), provider.clone());
-    let foreign = MessageKey::from(message("anchor", "excluded", "primary").reference());
+    let foreign = message("anchor", "excluded", "primary").reference().clone();
     for direction in [
         ContextDirection::Before(foreign.clone()),
         ContextDirection::After(foreign),
@@ -618,7 +618,8 @@ async fn context_policy_revision_change_with_retained_eligibility_fences_old_rea
         .unwrap()
         .authorization_revision;
     original_subscription.rooms.insert(
-        MessageKey::from(message("other", "extra-room", "primary").reference())
+        message("other", "extra-room", "primary")
+            .reference()
             .conversation()
             .clone(),
     );

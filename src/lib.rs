@@ -1,6 +1,8 @@
-mod atomic_snapshot;
+pub(crate) mod access;
 pub mod attention;
+pub(crate) mod audit;
 pub mod bell_rings;
+pub(crate) mod clock;
 pub mod codex;
 pub mod config;
 pub(crate) mod config_candidate;
@@ -10,12 +12,13 @@ pub mod contradictionary;
 pub mod coordination;
 pub mod core;
 pub(crate) mod delivery;
-pub mod delivery_buffer;
+pub(crate) mod delivery_buffer;
 pub mod discord;
 pub mod drop_ledger;
 pub(crate) mod evidence;
 pub mod gaie;
 pub mod gate;
+pub(crate) mod http_bounds;
 pub mod ingress_ledger;
 pub(crate) mod markdown;
 pub mod mcp;
@@ -23,14 +26,18 @@ pub mod mute_store;
 pub mod nameplates;
 pub mod no_rly;
 pub mod oneshot;
+pub(crate) mod owned_lane;
+pub mod periapsis;
 pub mod permissions;
 pub mod pluralkit;
 pub mod pre_send;
-pub mod principal_policy;
+pub(crate) mod private_dir;
 pub mod pronouns;
 pub mod queue;
 pub mod rate_limiter;
+pub(crate) mod recent_map;
 pub mod rook;
+pub mod slack;
 pub mod state;
 pub(crate) mod status_lint;
 pub mod teams;
@@ -45,7 +52,5 @@ pub mod harness;
 /// Process composition and offline operator commands.
 pub mod startup;
 
-/// Explicit application composition adapters.
-pub mod composition;
 /// Generic durable queue ownership and adapter-selected storage.
 pub(crate) mod durable;

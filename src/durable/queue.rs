@@ -8,6 +8,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{QueueSnapshot, store::PersistFailure};
+use crate::{delivery::Admission as PlatformAdmission, owned_lane::OwnedLane};
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -16,7 +17,7 @@ use std::{hash::Hash, sync::Arc, time::Duration};
 #[cfg(test)]
 use tokio::sync::oneshot;
 use tokio::{
-    sync::{Mutex, Notify, watch},
+    sync::{Notify, watch},
     task::{JoinError, spawn_blocking},
     time::{Instant, timeout},
 };
@@ -30,18 +31,9 @@ pub struct Admission<P, K> {
     pub replay_key: Option<K>,
     /// Whether the owner permits deferring this payload.
     pub deferrable: bool,
-}
-/// Resident admission distinguishes visibility from durability and response delivery.
-#[derive(Debug)]
-pub enum AdmissionOutcome {
-    /// Snapshot and parent directory are synchronized.
-    Committed,
-    /// Snapshot is visible, but this commit's parent-directory sync failed.
-    CommittedDurabilityUncertain(QueueError),
-    /// The exact identity was already retained; no new event was inserted.
-    Duplicate,
-    /// An accepted operation lost its completion response.
-    CompletionUnknown(JoinError),
+    /// The earliest time a consumer may lease the payload, for a delay the
+    /// owner applies after admission. `None` makes it available at once.
+    pub deliver_after: Option<DateTime<Utc>>,
 }
 #[cfg(test)]
 struct CompletionGate {
@@ -56,7 +48,7 @@ struct BindingGate {
 }
 /// One generic queue owner serializes durable transitions and accepted operations.
 pub struct DurableQueue<P, K> {
-    store: Arc<Mutex<DurableStore<P, K>>>,
+    store: OwnedLane<DurableStore<P, K>>,
     changed: Arc<Notify>,
     #[cfg(test)]
     completion_gate: Arc<StdMutex<Option<CompletionGate>>>,
@@ -68,7 +60,7 @@ pub struct DurableQueue<P, K> {
 impl<P, K> Clone for DurableQueue<P, K> {
     fn clone(&self) -> Self {
         Self {
-            store: Arc::clone(&self.store),
+            store: self.store.clone(),
             changed: Arc::clone(&self.changed),
             #[cfg(test)]
             completion_gate: Arc::clone(&self.completion_gate),
@@ -119,6 +111,18 @@ fn wakes_commit<T>(result: &Result<T, QueueError>) -> bool {
             })
         )
 }
+/// An enqueue wakes consumers when it made an event visible: a new insert, or
+/// one whose directory sync failed. A duplicate inserts nothing.
+fn enqueue_wakes(result: &Result<bool, QueueError>) -> bool {
+    matches!(
+        result,
+        Ok(true)
+            | Err(QueueError {
+                kind: QueueErrorKind::DurabilityUncertain(_),
+                ..
+            })
+    )
+}
 impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQueue<P, K> {
     /// Opens synchronously for compatibility callers outside an async executor.
     pub fn load(
@@ -128,7 +132,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     ) -> Result<Self, QueueError> {
         let store = DurableStore::load(directory, codec, options)?;
         Ok(Self {
-            store: Arc::new(Mutex::new(store)),
+            store: OwnedLane::new(store),
             changed: Arc::new(Notify::new()),
             #[cfg(test)]
             completion_gate: Arc::new(StdMutex::new(None)),
@@ -153,31 +157,32 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
         operation: impl FnOnce(&mut DurableStore<P, K>) -> R + Send + 'static,
         wakes: impl FnOnce(&R) -> bool + Send + 'static,
     ) -> Result<R, JoinError> {
-        let mut store = Arc::clone(&self.store).lock_owned().await;
         let changed = Arc::clone(&self.changed);
         #[cfg(test)]
-        let gate = self
-            .completion_gate
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take();
-        spawn_blocking(move || {
-            let result = operation(&mut store);
-            if wakes(&result) {
-                changed.notify_waiters();
-            }
-            #[cfg(test)]
-            if let Some(gate) = gate {
-                let _ = gate.reached.send(());
-                let _ = gate.release.blocking_recv();
-                assert!(
-                    !gate.lose_response,
-                    "injected owned-operation response loss"
-                );
-            }
-            result
-        })
-        .await
+        let completion_gate = Arc::clone(&self.completion_gate);
+        self.store
+            .run(move |store| {
+                #[cfg(test)]
+                let gate = completion_gate
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take();
+                let result = operation(store);
+                if wakes(&result) {
+                    changed.notify_waiters();
+                }
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    let _ = gate.reached.send(());
+                    let _ = gate.release.blocking_recv();
+                    assert!(
+                        !gate.lose_response,
+                        "injected owned-operation response loss"
+                    );
+                }
+                result
+            })
+            .await
     }
     fn now(&self) -> DateTime<Utc> {
         #[cfg(test)]
@@ -192,127 +197,103 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     }
     /// Waits until previously accepted operations release ownership.
     pub async fn drain_owned(&self) {
-        drop(self.store.lock().await);
+        self.store.drain().await;
     }
     #[cfg(test)]
     /// Inserts a prevalidated test payload through the production preparation path.
     pub async fn enqueue(&self, admission: Admission<P, K>) -> Result<bool, QueueError> {
-        self.enqueue_with(move || Ok(admission)).await
-    }
-    /// Validates an adapter payload under ownership after the prior durability barrier.
-    pub(crate) async fn enqueue_with<E: From<QueueError> + Send + 'static>(
-        &self,
-        prepare: impl FnOnce() -> Result<Admission<P, K>, E> + Send + 'static,
-    ) -> Result<bool, E> {
-        let queue = self.clone();
-        let (result, _) = self
-            .run_owned(
-                move |store| {
-                    let mut wake = false;
-                    let result = (|| {
-                        store.sync_prior().map_err(E::from)?;
-                        let admission = prepare()?;
-                        let now = queue.now();
-                        if admission.replay_key.as_ref().is_some_and(|key| {
-                            engine::duplicate(&store.state, &store.options, key, now)
-                        }) {
-                            return Ok(false);
-                        }
-                        let result = store.transaction(move |state, options| {
-                            engine::enqueue(state, options, admission, AdmissionRoute::Public, now)
-                        });
-                        wake = matches!(
-                            &result,
-                            Ok(true)
-                                | Err(QueueError {
-                                    kind: QueueErrorKind::DurabilityUncertain(_),
-                                    ..
-                                })
-                        );
-                        result.map_err(E::from)
-                    })();
-                    (result, wake)
-                },
-                |(_, wake)| *wake,
-            )
-            .await
-            .map_err(|source| E::from(completion_error(source)))?;
-        result
-    }
-    #[cfg(test)]
-    /// Admits a prevalidated test payload through the production resident path.
-    pub async fn enqueue_resident(
-        &self,
-        admission: Admission<P, K>,
-    ) -> Result<AdmissionOutcome, QueueError> {
-        self.enqueue_resident_with(admission.replay_key, move || {
+        self.enqueue_with(admission.replay_key, admission.deliver_after, move || {
             Ok((admission.payload, admission.deferrable))
         })
         .await
     }
-    /// Suppresses a known replay before adapter validation, retaining legacy ordering.
+    /// Admits public work; false is a known duplicate, while an error may retain a commit.
+    pub(crate) async fn enqueue_with<E: From<QueueError> + Send + 'static>(
+        &self,
+        replay_key: Option<K>,
+        deliver_after: Option<DateTime<Utc>>,
+        prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
+    ) -> Result<bool, E> {
+        self.admit(AdmissionRoute::Public, replay_key, deliver_after, prepare)
+            .await?
+            .map_err(E::from)
+    }
+    #[cfg(test)]
+    /// Admits a prevalidated test payload through the production resident path.
+    pub(crate) async fn enqueue_resident(
+        &self,
+        admission: Admission<P, K>,
+    ) -> Result<PlatformAdmission, QueueError> {
+        self.enqueue_resident_with(admission.replay_key, admission.deliver_after, move || {
+            Ok((admission.payload, admission.deferrable))
+        })
+        .await
+    }
+    /// Admits work only a bound resident may lease, reporting each outcome as a fact.
     pub(crate) async fn enqueue_resident_with<E: From<QueueError> + Send + 'static>(
         &self,
         replay_key: Option<K>,
+        deliver_after: Option<DateTime<Utc>>,
         prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
-    ) -> Result<AdmissionOutcome, E> {
+    ) -> Result<PlatformAdmission, E> {
+        Ok(
+            match self
+                .admit(AdmissionRoute::Resident, replay_key, deliver_after, prepare)
+                .await?
+            {
+                Ok(true) => PlatformAdmission::Committed,
+                Ok(false) => PlatformAdmission::Duplicate,
+                Err(QueueError {
+                    kind: QueueErrorKind::CompletionUnknown(lost),
+                    ..
+                }) => PlatformAdmission::CompletionUnknown(Box::new(lost)),
+                Err(uncertain) => {
+                    PlatformAdmission::CommittedDurabilityUncertain(Box::new(uncertain))
+                }
+            },
+        )
+    }
+    /// Runs the prior durability barrier, then suppresses a known replay before
+    /// adapter validation. The stored payload is not leased before `deliver_after`.
+    /// `Ok(Err)` holds a commit that may be visible: an uncertain sync or a lost answer.
+    async fn admit<E: From<QueueError> + Send + 'static>(
+        &self,
+        route: AdmissionRoute,
+        replay_key: Option<K>,
+        deliver_after: Option<DateTime<Utc>>,
+        prepare: impl FnOnce() -> Result<(P, bool), E> + Send + 'static,
+    ) -> Result<Result<bool, QueueError>, E> {
         let queue = self.clone();
-        let result = self
-            .run_owned(
-                move |store| {
-                    let mut wake = false;
-                    let result = (|| {
-                        store.sync_prior().map_err(E::from)?;
-                        let now = queue.now();
-                        if replay_key.as_ref().is_some_and(|key| {
-                            engine::duplicate(&store.state, &store.options, key, now)
-                        }) {
-                            return Ok(AdmissionOutcome::Duplicate);
-                        }
-                        let (payload, deferrable) = prepare()?;
-                        let admission = Admission {
-                            payload,
-                            replay_key,
-                            deferrable,
-                        };
-                        let result = store.transaction(move |state, options| {
-                            engine::enqueue(
-                                state,
-                                options,
-                                admission,
-                                AdmissionRoute::Resident,
-                                now,
-                            )
-                        });
-                        wake = matches!(
-                            &result,
-                            Ok(true)
-                                | Err(QueueError {
-                                    kind: QueueErrorKind::DurabilityUncertain(_),
-                                    ..
-                                })
-                        );
-                        match result {
-                            Ok(true) => Ok(AdmissionOutcome::Committed),
-                            Ok(false) => Ok(AdmissionOutcome::Duplicate),
-                            Err(
-                                cause @ QueueError {
-                                    kind: QueueErrorKind::DurabilityUncertain(_),
-                                    ..
-                                },
-                            ) => Ok(AdmissionOutcome::CommittedDurabilityUncertain(cause)),
-                            Err(cause) => Err(E::from(cause)),
-                        }
-                    })();
-                    (result, wake)
-                },
-                |(_, wake)| *wake,
-            )
-            .await;
-        match result {
-            Ok((result, _)) => result,
-            Err(cause) => Ok(AdmissionOutcome::CompletionUnknown(cause)),
-        }
+        self.run_owned(
+            move |store| {
+                store.sync_prior().map_err(E::from)?;
+                let now = queue.now();
+                if replay_key
+                    .as_ref()
+                    .is_some_and(|key| engine::duplicate(&store.state, &store.options, key, now))
+                {
+                    return Ok(Ok(false));
+                }
+                let (payload, deferrable) = prepare()?;
+                let admission = Admission {
+                    payload,
+                    replay_key,
+                    deferrable,
+                    deliver_after,
+                };
+                match store.transaction(move |state, options| {
+                    engine::enqueue(state, options, admission, route, now)
+                }) {
+                    Err(cause) if !matches!(cause.kind, QueueErrorKind::DurabilityUncertain(_)) => {
+                        Err(E::from(cause))
+                    }
+                    outcome => Ok(outcome),
+                }
+            },
+            |result| matches!(result, Ok(outcome) if enqueue_wakes(outcome)),
+        )
+        .await
+        .unwrap_or_else(|lost| Ok(Err(completion_error(lost))))
     }
     /// Leases one public event for an active pull consumer.
     pub async fn next_event(
@@ -567,11 +548,11 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> DurableQu
     }
     #[cfg(test)]
     pub(crate) async fn test_set_persist_failure(&self, failure: Option<PersistFailure>) {
-        self.store.lock().await.persist_failure = failure;
+        self.store.lock().await.directory.failure = failure;
     }
     #[cfg(test)]
     pub(crate) async fn test_directory_sync_attempts(&self) -> usize {
-        self.store.lock().await.directory_sync_attempts
+        self.store.lock().await.directory.sync_attempts
     }
     #[cfg(test)]
     pub(crate) async fn test_snapshot(&self) -> QueueSnapshot<P, K> {

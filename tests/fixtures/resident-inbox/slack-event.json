@@ -1,0 +1,26 @@
+{
+  "key": {
+    "provider": "slack",
+    "id": {
+      "team_id": "T1",
+      "channel_id": "C1",
+      "message_ts": "1700000000.000100",
+      "revision": { "kind": "edited", "edited_ts": "1700000005.000000" }
+    }
+  },
+  "content": "<@UBOT> status?",
+  "meta": {
+    "channel_id": "C1",
+    "edited_ts": "1700000005.000000",
+    "is_admin": false,
+    "message_ts": "1700000000.000100",
+    "provider": "slack",
+    "reply_handle": "slack-e30.AA",
+    "revision": "edited",
+    "surface": "mention",
+    "team_id": "T1",
+    "thread_ts": "1700000000.000100",
+    "timestamp": "2026-01-01T00:00:00+00:00",
+    "user_id": "U1"
+  }
+}

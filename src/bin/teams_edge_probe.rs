@@ -1,28 +1,19 @@
 use axum::{
-    Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::post,
 };
 use dione::teams::{
-    AdmissionPolicy, ChannelPolicy,
-    edge::{ClientSecretTokenProvider, TeamsEdge, TeamsEdgeError},
+    AdmissionPolicy,
+    edge::{TeamsEdge, TeamsEdgeError},
+    runtime::{messages_router, read_request, reject},
 };
-use reqwest::Client;
 use secrecy::SecretString;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    env,
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, env, net::SocketAddr, sync::Arc};
 
 #[derive(Clone)]
 struct AppState {
-    edge: Arc<TeamsEdge<ClientSecretTokenProvider>>,
+    edge: Arc<TeamsEdge>,
     reply_text: Arc<str>,
 }
 
@@ -47,57 +38,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reply_text = env::var("TEAMS_REPLY_TEXT")
         .unwrap_or_else(|_| "Dione Teams edge canary received this message.".to_owned());
 
-    let client = Client::builder()
-        .use_rustls_tls()
-        .https_only(true)
-        .timeout(Duration::from_secs(15))
-        .build()?;
-    let provider =
-        ClientSecretTokenProvider::new(client.clone(), &tenant_id, app_id.clone(), client_secret)?;
-    let policy = AdmissionPolicy {
+    let policy = AdmissionPolicy::msteams(
         app_id,
         tenant_id,
-        allowed_conversations: BTreeSet::from([allowed_conversation]),
-        allowed_service_hosts: BTreeSet::from([allowed_host]),
-        channels: BTreeMap::from([(
-            "msteams".to_owned(),
-            ChannelPolicy {
-                requires_key_endorsement: true,
-            },
-        )]),
-    };
+        allowed_host,
+        BTreeSet::from([allowed_conversation]),
+    );
     let state = AppState {
-        edge: Arc::new(TeamsEdge::new(client, provider, policy)?),
+        edge: Arc::new(TeamsEdge::new(client_secret, policy)?),
         reply_text: reply_text.into(),
     };
-    let app = Router::new()
-        .route("/api/messages", post(messages))
-        .layer(DefaultBodyLimit::max(256 * 1024))
-        .with_state(state);
+    let app = messages_router(messages).with_state(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(listen = %listener.local_addr()?, "Teams edge probe listener bound");
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn messages(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> impl IntoResponse {
-    let Some(authorization) = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return StatusCode::UNAUTHORIZED;
-    };
-    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        tracing::error!("system clock is before the Unix epoch");
-        return StatusCode::INTERNAL_SERVER_ERROR;
+async fn messages(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    let (authorization, now) = match read_request(&headers) {
+        Ok(request) => request,
+        Err(status) => return status,
     };
     match state
         .edge
-        .authenticate_and_reply(authorization, &body, now.as_secs(), &state.reply_text)
+        .authenticate_and_reply(authorization, &body, now, &state.reply_text)
         .await
     {
         Ok(receipt) => {
@@ -110,8 +75,8 @@ async fn messages(
             StatusCode::ACCEPTED
         }
         Err(TeamsEdgeError {
-            kind: dione::teams::TeamsEdgeErrorKind::Probe(_),
-        }) => StatusCode::UNAUTHORIZED,
+            kind: dione::teams::TeamsEdgeErrorKind::Probe(error),
+        }) => reject(&headers, &error),
         Err(error) => {
             tracing::error!(%error, "Teams edge canary failed");
             StatusCode::BAD_GATEWAY

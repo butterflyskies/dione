@@ -1,12 +1,7 @@
 use super::*;
 use crate::{
     attention::delivery::{AttentionDeliveryReceipt, AttentionGuardFailure},
-    delivery::ProviderEventKey,
-    teams::{
-        ReplyHandle,
-        delivery::{TeamsAdmissionOutcome, TeamsResidentEvent},
-    },
-    timestamp::Timestamp,
+    delivery::{Admission, InboxEvent, InboxMeta, MetaValue, ProviderEventKey},
 };
 use camino::Utf8PathBuf;
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
@@ -112,7 +107,7 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
     .await
     .unwrap();
     let connection = session.connection();
-    let teams = crate::composition::teams_admission::from_codex(session.codex_admission().unwrap());
+    let teams = session.resident_inbox().unwrap();
     connection.deliver(&event("before start")).await.unwrap();
     assert!(
         timeout(Duration::from_millis(50), listener.accept())
@@ -167,26 +162,29 @@ async fn harness_session_delivery_survives_process_cancellation_and_rebinds() {
         .unwrap();
     assert_eq!(bound, json!({"bound":true,"thread_id":"second-thread"}));
     let receipt = teams
-        .deliver(TeamsResidentEvent {
-            provider_key: ProviderEventKey::teams(
-                "tenant".parse().unwrap(),
-                "bot".parse().unwrap(),
-                "conversation".parse().unwrap(),
-                "activity".parse().unwrap(),
-            ),
-            content: "Teams after rebind".into(),
-            message_id: "activity".parse().unwrap(),
-            conversation_id: "conversation".parse().unwrap(),
-            channel_id: "channel".into(),
-            user_id: "user".parse().unwrap(),
-            bot_id: "bot".parse().unwrap(),
-            tenant_id: "tenant".parse().unwrap(),
-            reply_handle: ReplyHandle::parse("teams-00000000-0000-4000-8000-000000000001").unwrap(),
-            timestamp: Timestamp::now(),
-        })
+        .admit(
+            InboxEvent::new(
+                ProviderEventKey::teams(
+                    "tenant".parse().unwrap(),
+                    "bot".parse().unwrap(),
+                    "conversation".parse().unwrap(),
+                    "activity".parse().unwrap(),
+                ),
+                "Teams after rebind".into(),
+                InboxMeta::new([
+                    ("provider", MetaValue::from("teams")),
+                    (
+                        "reply_handle",
+                        "teams-00000000-0000-4000-8000-000000000001".into(),
+                    ),
+                ])
+                .unwrap(),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
-    assert!(matches!(receipt, TeamsAdmissionOutcome::Committed));
+    assert!(matches!(receipt, Admission::Committed));
     assert_eq!(receive(&mut received).await["method"], "initialize");
     barrier.notify_one();
     let third = receive(&mut received).await;
@@ -228,7 +226,6 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
     let dir = TempDir::new().unwrap();
     let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
     let state = root.join("state");
-    let moved = root.join("moved");
     let session = HarnessSession::codex(
         &state,
         CodexSessionOptions::new(
@@ -242,31 +239,40 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
     )
     .await
     .unwrap();
+    let PreparedLifecycle::Codex(codex) = &session.lifecycle else {
+        panic!("prepared a Codex session");
+    };
+    let queue = codex.codex_admission();
     let process = CancellationToken::new();
     let running = session
         .start(&DeliveryConfig::default(), Arc::new(Guard), process.clone())
         .await
         .unwrap();
-    std::fs::rename(&state, &moved).unwrap();
-    std::fs::write(&state, b"prevent queue persistence").unwrap();
+    // The inbox is written through its pinned directory, so a renamed state
+    // path no longer stops persistence; inject the failure instead.
+    queue
+        .test_set_persist_failure(Some(crate::durable::PersistFailure::BeforeWrite))
+        .await;
+    // The session's own handles alone must keep the lock.
+    drop(queue);
     timeout(Duration::from_secs(5), process.cancelled())
         .await
         .expect("worker failure requests process shutdown");
     assert!(
         crate::codex::CodexEventQueue::load(
-            &moved,
+            &state,
             crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap()
             ))
         )
         .is_err(),
-        "running session retains moved inbox lock after worker exit"
+        "running session retains the inbox lock after worker exit"
     );
     running.shutdown().await.unwrap();
     assert!(
         crate::codex::CodexEventQueue::load(
-            &moved,
+            &state,
             crate::codex::LegacyDiscordScope::new(crate::core::ModuleInstanceId::new(
                 crate::core::ProviderId::new("discord").unwrap(),
                 crate::core::ModuleSlotId::new("primary").unwrap()
@@ -279,17 +285,17 @@ async fn harness_session_keeps_lock_after_worker_failure_until_shutdown() {
 #[tokio::test]
 async fn harness_session_errors_preserve_sources_and_teams_capability() {
     let session = HarnessSession::claude();
-    let error = match session.codex_admission() {
+    let error = match session.resident_inbox() {
         Ok(_) => panic!("Claude has no resident Teams delivery"),
         Err(error) => error,
     };
     assert_eq!(
         error.to_string(),
-        "resident Teams ingress requires a prepared Codex or OMP session"
+        "resident Teams or Slack ingress requires a prepared Codex or OMP session"
     );
     assert!(matches!(
         error.kind,
-        HarnessSessionErrorKind::TeamsUnavailable
+        HarnessSessionErrorKind::ResidentUnavailable
     ));
     assert!(
         error.source().is_none(),
@@ -399,14 +405,14 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
         session.connection().attention_policy(),
         crate::harness::AttentionPolicy::Direct
     );
-    let error = session.codex_admission().err().unwrap();
+    let error = session.resident_inbox().err().unwrap();
     assert!(matches!(
         error.kind,
-        HarnessSessionErrorKind::TeamsUnavailable
+        HarnessSessionErrorKind::ResidentUnavailable
     ));
     assert_eq!(
         error.to_string(),
-        "resident Teams ingress requires a prepared Codex or OMP session"
+        "resident Teams or Slack ingress requires a prepared Codex or OMP session"
     );
     let process = CancellationToken::new();
     let running = session
@@ -429,6 +435,6 @@ async fn oh_my_pi_session_is_direct_without_inbox_or_worker() {
     )
     .await
     .unwrap();
-    assert!(codex.codex_admission().is_ok());
+    assert!(codex.resident_inbox().is_ok());
     assert!(state.exists());
 }

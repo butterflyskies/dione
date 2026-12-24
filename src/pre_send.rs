@@ -1,5 +1,6 @@
 //! Generic pre-send hook plumbing for outbound messages.
 
+use crate::config::LoadedConfig;
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use std::{
     collections::{HashMap, HashSet},
@@ -19,7 +20,7 @@ pub enum PipelineMode {
     Enforce,
 }
 
-/// The Discord destination kind for an outbound message.
+/// The destination kind for an outbound message.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelType {
@@ -89,7 +90,8 @@ impl Default for ConstructId {
 pub struct HookContext {
     text: String,
     author_id: Option<UserId>,
-    destination: OutboundDestination,
+    /// `None` for a send outside Discord; `metadata("platform")` names it.
+    destination: Option<OutboundDestination>,
     channel_type: ChannelType,
     guild_id: Option<GuildId>,
     reply_to_message_id: Option<MessageId>,
@@ -107,7 +109,7 @@ impl HookContext {
         Self {
             text: text.into(),
             author_id: None,
-            destination,
+            destination: Some(destination),
             channel_type,
             guild_id: None,
             reply_to_message_id: None,
@@ -116,25 +118,46 @@ impl HookContext {
         }
     }
 
+    /// Context for a send to a platform other than Discord, such as `slack`.
+    /// It carries no Discord IDs, and `metadata("platform")` names the platform.
+    pub fn external(
+        text: impl Into<String>,
+        platform: &str,
+        channel_type: ChannelType,
+        construct_id: ConstructId,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            author_id: None,
+            destination: None,
+            channel_type,
+            guild_id: None,
+            reply_to_message_id: None,
+            construct_id,
+            metadata: HashMap::from([("platform".to_owned(), platform.to_owned())]),
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    pub fn destination(&self) -> OutboundDestination {
+    /// The Discord destination, or `None` for a send outside Discord.
+    pub fn destination(&self) -> Option<OutboundDestination> {
         self.destination
     }
 
     pub fn channel_id(&self) -> Option<ChannelId> {
         match self.destination {
-            OutboundDestination::Channel(channel_id) => Some(channel_id),
-            OutboundDestination::DmRecipient(_) => None,
+            Some(OutboundDestination::Channel(channel_id)) => Some(channel_id),
+            _ => None,
         }
     }
 
     pub fn dm_recipient_id(&self) -> Option<UserId> {
         match self.destination {
-            OutboundDestination::DmRecipient(user_id) => Some(user_id),
-            OutboundDestination::Channel(_) => None,
+            Some(OutboundDestination::DmRecipient(user_id)) => Some(user_id),
+            _ => None,
         }
     }
 
@@ -328,83 +351,15 @@ pub trait PreSendHook: Send + Sync {
     fn execute(&self, context: &HookContext) -> HookOutput;
 }
 
-/// A failure writing one assessment stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SinkError(String);
-
-impl SinkError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
-}
-
-impl fmt::Display for SinkError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Receives accumulated construct-facing feedback once per pipeline run.
-pub trait FeedbackSink: Send + Sync {
-    fn record(&self, feedback: &ConstructFeedback, context: &HookContext) -> Result<(), SinkError>;
-}
-
-/// Receives accumulated audit assessments once per pipeline run.
-pub trait AuditSink: Send + Sync {
-    fn record(&self, trail: &AuditTrail, context: &HookContext) -> Result<(), SinkError>;
-}
-
-/// What to do when either routing sink fails or panics.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SinkFailurePolicy {
-    /// Preserve the send and report degraded routing in the outcome.
-    #[default]
-    Degrade,
-    /// Stop the send when assessment delivery cannot be guaranteed.
-    FailClosed,
-}
-
-/// A sink failure captured without losing the other routing stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SinkFailure {
-    sink: SinkKind,
-    detail: String,
-}
-
-impl SinkFailure {
-    pub fn sink(&self) -> SinkKind {
-        self.sink
-    }
-
-    pub fn detail(&self) -> &str {
-        &self.detail
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SinkKind {
-    Feedback,
-    Audit,
-}
-
-impl SinkKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Feedback => "feedback",
-            Self::Audit => "audit",
-        }
-    }
-}
-
-/// Pipeline construction or fail-closed execution error.
+/// Pipeline construction, bypass or fail-closed execution error.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineError {
     InvalidHookName(String),
     DuplicateHookName(String),
     UnknownHookName(HookName),
-    SinkFailures(Vec<SinkFailure>),
+    /// A send named hooks to bypass, but no pipeline runs.
+    HooksNotRegistered,
     HookPanicked(String),
 }
 
@@ -416,11 +371,8 @@ impl fmt::Display for PipelineError {
                 write!(formatter, "duplicate pre-send hook name `{name}`")
             }
             Self::UnknownHookName(name) => write!(formatter, "unknown pre-send hook name `{name}`"),
-            Self::SinkFailures(failures) => write!(
-                formatter,
-                "pre-send assessment routing failed for {} sink(s)",
-                failures.len()
-            ),
+            Self::HooksNotRegistered => formatter
+                .write_str("no_rly_hooks named hooks, but no pre-send hooks are registered"),
             Self::HookPanicked(name) => write!(formatter, "pre-send hook `{name}` panicked"),
         }
     }
@@ -428,21 +380,82 @@ impl fmt::Display for PipelineError {
 
 impl std::error::Error for PipelineError {}
 
-/// Names individual hooks bypassed for one send.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NoRly {
-    hook_names: HashSet<HookName>,
+/// A pipeline bundled with the names of the hooks one send bypasses, each
+/// checked against that pipeline by [`bypass`].
+pub struct BypassedPipeline {
+    pipeline: Arc<PreSendPipeline>,
+    bypassed: HashSet<HookName>,
 }
 
-impl NoRly {
-    fn new(hook_names: impl IntoIterator<Item = HookName>) -> Self {
-        Self {
-            hook_names: hook_names.into_iter().collect(),
-        }
+/// What a send does after its hooks ran.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Decided {
+    /// Send `text`, to `redirect` when a hook redirected it.
+    Send {
+        text: String,
+        redirect: Option<ChannelId>,
+    },
+    /// A hook halted the send; `feedback` is its construct feedback.
+    Halted {
+        reason: String,
+        feedback: Vec<String>,
+    },
+}
+
+/// Checks a send's bypass names against `pipeline`. `None` means no
+/// pipeline runs for this send; naming hooks then is an error.
+pub fn bypass(
+    pipeline: Option<Arc<PreSendPipeline>>,
+    names: &[HookName],
+) -> Result<Option<BypassedPipeline>, PipelineError> {
+    let Some(pipeline) = pipeline else {
+        return if names.is_empty() {
+            Ok(None)
+        } else {
+            Err(PipelineError::HooksNotRegistered)
+        };
+    };
+    if let Some(unknown) = names
+        .iter()
+        .find(|name| !pipeline.hooks.iter().any(|hook| hook.name() == **name))
+    {
+        return Err(PipelineError::UnknownHookName(unknown.clone()));
+    }
+    Ok(Some(BypassedPipeline {
+        pipeline,
+        bypassed: names.iter().cloned().collect(),
+    }))
+}
+
+impl BypassedPipeline {
+    /// Runs the hooks over `context` with this send's bypass set.
+    pub fn run(&self, context: &HookContext) -> Result<PipelineOutcome, PipelineError> {
+        self.pipeline.run_with(context, &self.bypassed)
     }
 
-    fn bypasses(&self, hook_name: &HookName) -> bool {
-        self.hook_names.contains(hook_name)
+    /// Runs the hooks and reduces the outcome to what the send does next.
+    /// Each caller keeps its own redirect policy and error vocabulary.
+    pub fn decide(&self, context: &HookContext) -> Result<Decided, PipelineError> {
+        let outcome = self.run(context)?;
+        Ok(match outcome.decision {
+            HookDecision::Halt { reason } => Decided::Halted {
+                reason,
+                feedback: outcome
+                    .to_construct
+                    .as_slice()
+                    .iter()
+                    .map(|assessment| assessment.detail().to_owned())
+                    .collect(),
+            },
+            decision => Decided::Send {
+                // Every outcome but a halt carries its final text.
+                text: outcome.final_text.unwrap_or_else(|| context.text.clone()),
+                redirect: match decision {
+                    HookDecision::Redirect { channel_id } => Some(channel_id),
+                    _ => None,
+                },
+            },
+        })
     }
 }
 
@@ -454,7 +467,6 @@ pub struct PipelineOutcome {
     to_construct: ConstructFeedback,
     to_audit: AuditTrail,
     final_text: Option<String>,
-    sink_failures: Vec<SinkFailure>,
 }
 
 impl PipelineOutcome {
@@ -470,72 +482,37 @@ impl PipelineOutcome {
     pub fn final_text(&self) -> Option<&str> {
         self.final_text.as_deref()
     }
-    pub fn sink_failures(&self) -> &[SinkFailure] {
-        &self.sink_failures
-    }
 }
 
-struct NullFeedbackSink;
-
-impl FeedbackSink for NullFeedbackSink {
-    fn record(
-        &self,
-        _feedback: &ConstructFeedback,
-        _context: &HookContext,
-    ) -> Result<(), SinkError> {
-        Ok(())
+/// Emits one run's construct feedback, then its audit trail, as trace events.
+fn trace_assessments(feedback: &ConstructFeedback, trail: &AuditTrail, context: &HookContext) {
+    for assessment in feedback.as_slice() {
+        tracing::info!(
+            hook = assessment
+                .hook_name()
+                .map(HookName::as_str)
+                .unwrap_or("unattributed"),
+            category = assessment.category(),
+            confidence = assessment.confidence(),
+            construct = context.construct_id(),
+            detail = assessment.detail(),
+            "pre-send construct feedback"
+        );
     }
-}
-
-struct NullAuditSink;
-
-impl AuditSink for NullAuditSink {
-    fn record(&self, _trail: &AuditTrail, _context: &HookContext) -> Result<(), SinkError> {
-        Ok(())
-    }
-}
-
-struct TracingFeedbackSink;
-
-impl FeedbackSink for TracingFeedbackSink {
-    fn record(&self, feedback: &ConstructFeedback, context: &HookContext) -> Result<(), SinkError> {
-        for assessment in feedback.as_slice() {
-            tracing::info!(
-                hook = assessment
-                    .hook_name()
-                    .map(HookName::as_str)
-                    .unwrap_or("unattributed"),
-                category = assessment.category(),
-                confidence = assessment.confidence(),
-                construct = context.construct_id(),
-                detail = assessment.detail(),
-                "pre-send construct feedback"
-            );
-        }
-        Ok(())
-    }
-}
-
-struct TracingAuditSink;
-
-impl AuditSink for TracingAuditSink {
-    fn record(&self, trail: &AuditTrail, context: &HookContext) -> Result<(), SinkError> {
-        for assessment in trail.as_slice() {
-            tracing::info!(
-                hook = assessment
-                    .hook_name()
-                    .map(HookName::as_str)
-                    .unwrap_or("unattributed"),
-                category = assessment.category(),
-                confidence = assessment.confidence(),
-                construct = context.construct_id(),
-                channel = context.channel_id().map(ChannelId::get),
-                dm_recipient = context.dm_recipient_id().map(UserId::get),
-                detail = assessment.detail(),
-                "pre-send audit assessment"
-            );
-        }
-        Ok(())
+    for assessment in trail.as_slice() {
+        tracing::info!(
+            hook = assessment
+                .hook_name()
+                .map(HookName::as_str)
+                .unwrap_or("unattributed"),
+            category = assessment.category(),
+            confidence = assessment.confidence(),
+            construct = context.construct_id(),
+            channel = context.channel_id().map(ChannelId::get),
+            dm_recipient = context.dm_recipient_id().map(UserId::get),
+            detail = assessment.detail(),
+            "pre-send audit assessment"
+        );
     }
 }
 
@@ -564,13 +541,7 @@ pub fn production_pipeline() -> Result<Arc<PreSendPipeline>, PipelineError> {
 pub fn observe_pipeline(
     hooks: Vec<Box<dyn PreSendHook>>,
 ) -> Result<Arc<PreSendPipeline>, PipelineError> {
-    PreSendPipeline::new(hooks).map(|pipeline| {
-        Arc::new(pipeline.with_sinks(
-            Box::new(TracingFeedbackSink),
-            Box::new(TracingAuditSink),
-            SinkFailurePolicy::Degrade,
-        ))
-    })
+    PreSendPipeline::new(hooks).map(Arc::new)
 }
 
 /// Applies lifecycle configuration while preserving Observe as the only
@@ -594,7 +565,7 @@ pub fn install_pipeline(pipeline: Option<Arc<PreSendPipeline>>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = pipeline;
 }
 
-pub(crate) fn installed_pipeline() -> Option<Arc<PreSendPipeline>> {
+fn installed_pipeline() -> Option<Arc<PreSendPipeline>> {
     INSTALLED_PIPELINE
         .get_or_init(|| RwLock::new(None))
         .read()
@@ -602,13 +573,16 @@ pub(crate) fn installed_pipeline() -> Option<Arc<PreSendPipeline>> {
         .clone()
 }
 
-/// Sequential pre-send hook runner with separate feedback and audit sinks.
+/// The installed pipeline when `[pre_send]` enables it.
+pub(crate) fn pipeline_for(config: &LoadedConfig) -> Option<Arc<PreSendPipeline>> {
+    config.pre_send.enabled.then(installed_pipeline).flatten()
+}
+
+/// Sequential pre-send hook runner. Each run traces its construct feedback
+/// and audit trail.
 pub struct PreSendPipeline {
     mode: PipelineMode,
     hooks: Vec<Box<dyn PreSendHook>>,
-    feedback_sink: Box<dyn FeedbackSink>,
-    audit_sink: Box<dyn AuditSink>,
-    sink_failure_policy: SinkFailurePolicy,
 }
 
 impl PreSendPipeline {
@@ -618,26 +592,11 @@ impl PreSendPipeline {
         Ok(Self {
             mode: PipelineMode::Observe,
             hooks,
-            feedback_sink: Box::new(NullFeedbackSink),
-            audit_sink: Box::new(NullAuditSink),
-            sink_failure_policy: SinkFailurePolicy::Degrade,
         })
     }
 
     pub fn with_mode(mut self, mode: PipelineMode) -> Self {
         self.mode = mode;
-        self
-    }
-
-    pub fn with_sinks(
-        mut self,
-        feedback_sink: Box<dyn FeedbackSink>,
-        audit_sink: Box<dyn AuditSink>,
-        failure_policy: SinkFailurePolicy,
-    ) -> Self {
-        self.feedback_sink = feedback_sink;
-        self.audit_sink = audit_sink;
-        self.sink_failure_policy = failure_policy;
         self
     }
 
@@ -655,25 +614,16 @@ impl PreSendPipeline {
         Ok(())
     }
 
-    pub fn no_rly(&self, names: &[HookName]) -> Result<NoRly, PipelineError> {
-        for name in names {
-            if !self.hooks.iter().any(|hook| hook.name() == *name) {
-                return Err(PipelineError::UnknownHookName(name.clone()));
-            }
-        }
-        Ok(NoRly::new(names.iter().cloned()))
+    /// Runs every hook over `context`, bypassing none.
+    pub fn run(&self, context: &HookContext) -> Result<PipelineOutcome, PipelineError> {
+        self.run_with(context, &HashSet::new())
     }
 
-    pub fn run(
+    fn run_with(
         &self,
         context: &HookContext,
-        no_rly: &NoRly,
+        bypassed: &HashSet<HookName>,
     ) -> Result<PipelineOutcome, PipelineError> {
-        for hook_name in &no_rly.hook_names {
-            if !self.hooks.iter().any(|hook| hook.name() == *hook_name) {
-                return Err(PipelineError::UnknownHookName(hook_name.clone()));
-            }
-        }
         let original_text = context.text.clone();
         let mut working_context = context.clone();
         let mut to_construct = ConstructFeedback::default();
@@ -682,7 +632,7 @@ impl PreSendPipeline {
 
         for hook in &self.hooks {
             let hook_name = hook.name();
-            if no_rly.bypasses(&hook_name) {
+            if bypassed.contains(&hook_name) {
                 to_audit.push_attributed(
                     &hook_name,
                     Assessment::new(
@@ -743,38 +693,14 @@ impl PreSendPipeline {
         } else {
             Some(working_context.text.clone())
         };
-        let sink_context = HookContext {
-            text: final_text.clone().unwrap_or(working_context.text),
-            ..context.clone()
-        };
-        let sink_failures = self.route_to_sinks(&to_construct, &to_audit, &sink_context);
-        if self.sink_failure_policy == SinkFailurePolicy::FailClosed && !sink_failures.is_empty() {
-            return Err(PipelineError::SinkFailures(sink_failures));
-        }
+        trace_assessments(&to_construct, &to_audit, context);
 
         Ok(PipelineOutcome {
             decision,
             to_construct,
             to_audit,
             final_text,
-            sink_failures,
         })
-    }
-
-    fn route_to_sinks(
-        &self,
-        feedback: &ConstructFeedback,
-        audit: &AuditTrail,
-        context: &HookContext,
-    ) -> Vec<SinkFailure> {
-        let mut failures = Vec::new();
-        capture_sink_failure(SinkKind::Feedback, &mut failures, || {
-            self.feedback_sink.record(feedback, context)
-        });
-        capture_sink_failure(SinkKind::Audit, &mut failures, || {
-            self.audit_sink.record(audit, context)
-        });
-        failures
     }
 }
 
@@ -787,48 +713,10 @@ fn valid_identifier(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-fn capture_sink_failure(
-    sink: SinkKind,
-    failures: &mut Vec<SinkFailure>,
-    record: impl FnOnce() -> Result<(), SinkError>,
-) {
-    match catch_unwind(AssertUnwindSafe(record)) {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => failures.push(SinkFailure {
-            sink,
-            detail: error.to_string(),
-        }),
-        Err(_) => failures.push(SinkFailure {
-            sink,
-            detail: "sink panicked".to_owned(),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-
-    struct FailingSink;
-
-    impl FeedbackSink for FailingSink {
-        fn record(
-            &self,
-            _feedback: &ConstructFeedback,
-            _context: &HookContext,
-        ) -> Result<(), SinkError> {
-            Err(SinkError::new("feedback unavailable"))
-        }
-    }
-
-    struct PanickingAudit;
-
-    impl AuditSink for PanickingAudit {
-        fn record(&self, _trail: &AuditTrail, _context: &HookContext) -> Result<(), SinkError> {
-            panic!("audit panic")
-        }
-    }
 
     struct TestHook {
         name: HookName,
@@ -943,7 +831,7 @@ mod tests {
         })])
         .expect("valid pipeline");
 
-        let outcome = pipeline.run(&context(), &NoRly::default()).expect("run");
+        let outcome = pipeline.run(&context()).expect("run");
 
         assert_eq!(outcome.final_text.as_deref(), Some("original"));
         assert!(matches!(outcome.decision, HookDecision::Continue));
@@ -954,15 +842,13 @@ mod tests {
     #[test]
     fn hook_panic_observes_with_audit_but_enforcement_fails_closed() {
         let observe = pipeline(vec![Box::new(PanickingHook)], PipelineMode::Observe);
-        let observed = observe
-            .run(&context(), &NoRly::default())
-            .expect("observe run");
+        let observed = observe.run(&context()).expect("observe run");
         assert_eq!(observed.final_text.as_deref(), Some("original"));
         assert_eq!(observed.to_audit.as_slice()[0].category(), "internal-error");
 
         let enforce = pipeline(vec![Box::new(PanickingHook)], PipelineMode::Enforce);
         assert!(matches!(
-            enforce.run(&context(), &NoRly::default()),
+            enforce.run(&context()),
             Err(PipelineError::HookPanicked(name)) if name == "panicking-hook"
         ));
     }
@@ -983,7 +869,7 @@ mod tests {
             PipelineMode::Enforce,
         );
 
-        let outcome = pipeline.run(&context(), &NoRly::default()).expect("run");
+        let outcome = pipeline.run(&context()).expect("run");
 
         assert_eq!(outcome.final_text.as_deref(), Some("rewritten"));
         assert_eq!(*observed.lock().expect("lock"), vec!["rewritten"]);
@@ -1004,7 +890,7 @@ mod tests {
             PipelineMode::Enforce,
         );
 
-        let outcome = pipeline.run(&context(), &NoRly::default()).expect("run");
+        let outcome = pipeline.run(&context()).expect("run");
 
         assert_eq!(outcome.final_text.as_deref(), Some("two"));
         assert!(matches!(outcome.decision, HookDecision::Rewrite { ref text } if text == "two"));
@@ -1041,12 +927,14 @@ mod tests {
             PipelineMode::Enforce,
         );
 
-        let outcome = pipeline
-            .run(
-                &context(),
-                &NoRly::new([HookName::parse("bypassed").unwrap()]),
-            )
-            .expect("run");
+        let outcome = bypass(
+            Some(Arc::new(pipeline)),
+            &[HookName::parse("bypassed").unwrap()],
+        )
+        .expect("known hook")
+        .expect("a pipeline runs")
+        .run(&context())
+        .expect("run");
 
         assert_eq!(*observed.lock().expect("lock"), vec!["original"]);
         assert_eq!(
@@ -1071,7 +959,7 @@ mod tests {
             PipelineMode::Observe,
         );
 
-        let outcome = pipeline.run(&context(), &NoRly::default()).expect("run");
+        let outcome = pipeline.run(&context()).expect("run");
 
         assert_eq!(
             outcome.to_audit.as_slice()[0].hook_name().unwrap().as_str(),
@@ -1095,7 +983,7 @@ mod tests {
             PipelineMode::Enforce,
         );
 
-        let outcome = pipeline.run(&context(), &NoRly::default()).unwrap();
+        let outcome = pipeline.run(&context()).unwrap();
 
         assert!(
             matches!(outcome.decision(), HookDecision::Rewrite { text } if text == "rewritten")
@@ -1167,21 +1055,61 @@ mod tests {
         .unwrap();
         let unknown = HookName::parse("unknown").unwrap();
 
-        assert_eq!(
-            pipeline.no_rly(std::slice::from_ref(&unknown)),
-            Err(PipelineError::UnknownHookName(unknown))
-        );
+        assert!(matches!(
+            bypass(Some(Arc::new(pipeline)), std::slice::from_ref(&unknown)),
+            Err(PipelineError::UnknownHookName(name)) if name == unknown
+        ));
     }
 
     #[test]
-    fn run_revalidates_bypass_set_against_registry() {
-        let pipeline = PreSendPipeline::new(Vec::new()).unwrap();
-        let unknown = HookName::parse("unknown").unwrap();
-        let bypass = NoRly::new([unknown.clone()]);
+    fn bypass_names_without_a_pipeline_are_rejected() {
+        let named = HookName::parse("known").unwrap();
+        assert!(matches!(
+            bypass(None, std::slice::from_ref(&named)),
+            Err(PipelineError::HooksNotRegistered)
+        ));
+        assert!(matches!(bypass(None, &[]), Ok(None)));
+    }
 
+    #[test]
+    fn decide_reduces_halt_and_redirect() {
+        let decide = |decision: HookDecision, to_construct: ConstructFeedback| {
+            let pipeline = pipeline(
+                vec![Box::new(TestHook {
+                    name: HookName::parse("decider").unwrap(),
+                    result: assessed(decision, to_construct, AuditTrail::default()),
+                })],
+                PipelineMode::Enforce,
+            );
+            bypass(Some(Arc::new(pipeline)), &[])
+                .unwrap()
+                .unwrap()
+                .decide(&context())
+                .unwrap()
+        };
         assert_eq!(
-            pipeline.run(&context(), &bypass),
-            Err(PipelineError::UnknownHookName(unknown))
+            decide(
+                HookDecision::Halt {
+                    reason: "stop".to_owned()
+                },
+                ConstructFeedback::new(vec![assessment("rephrase")]),
+            ),
+            Decided::Halted {
+                reason: "stop".to_owned(),
+                feedback: vec!["rephrase".to_owned()],
+            }
+        );
+        assert_eq!(
+            decide(
+                HookDecision::Redirect {
+                    channel_id: ChannelId::new(9)
+                },
+                ConstructFeedback::default(),
+            ),
+            Decided::Send {
+                text: "original".to_owned(),
+                redirect: Some(ChannelId::new(9)),
+            }
         );
     }
 
@@ -1197,61 +1125,20 @@ mod tests {
     fn outcome_accessors_preserve_consistent_observe_invariants() {
         let outcome = PreSendPipeline::new(Vec::new())
             .unwrap()
-            .run(&context(), &NoRly::default())
+            .run(&context())
             .unwrap();
 
         assert!(matches!(outcome.decision(), HookDecision::Continue));
         assert_eq!(outcome.final_text(), Some("original"));
         assert!(outcome.to_construct().as_slice().is_empty());
         assert!(outcome.to_audit().as_slice().is_empty());
-        assert!(outcome.sink_failures().is_empty());
-    }
-
-    #[test]
-    fn sink_kind_strings_are_canonical() {
-        assert_eq!(SinkKind::Feedback.as_str(), "feedback");
-        assert_eq!(SinkKind::Audit.as_str(), "audit");
-    }
-
-    #[test]
-    fn sink_errors_and_panics_degrade_explicitly() {
-        let pipeline = PreSendPipeline::new(Vec::new())
-            .expect("empty pipeline")
-            .with_sinks(
-                Box::new(FailingSink),
-                Box::new(PanickingAudit),
-                SinkFailurePolicy::Degrade,
-            );
-
-        let outcome = pipeline.run(&context(), &NoRly::default()).expect("run");
-
-        assert_eq!(outcome.sink_failures.len(), 2);
-        assert_eq!(outcome.sink_failures[0].sink(), SinkKind::Feedback);
-        assert!(outcome.sink_failures[0].detail().contains("unavailable"));
-        assert_eq!(outcome.sink_failures[1].detail(), "sink panicked");
-    }
-
-    #[test]
-    fn fail_closed_sink_policy_returns_error() {
-        let pipeline = PreSendPipeline::new(Vec::new())
-            .expect("empty pipeline")
-            .with_sinks(
-                Box::new(FailingSink),
-                Box::new(NullAuditSink),
-                SinkFailurePolicy::FailClosed,
-            );
-
-        assert!(matches!(
-            pipeline.run(&context(), &NoRly::default()),
-            Err(PipelineError::SinkFailures(failures)) if failures.len() == 1
-        ));
     }
 
     #[test]
     fn empty_pipeline_sends_original_text() {
         let pipeline = PreSendPipeline::new(Vec::new()).expect("empty pipeline");
 
-        let outcome = pipeline.run(&context(), &NoRly::default()).expect("run");
+        let outcome = pipeline.run(&context()).expect("run");
 
         assert_eq!(outcome.final_text.as_deref(), Some("original"));
         assert!(outcome.to_audit.as_slice().is_empty());
@@ -1262,7 +1149,7 @@ mod tests {
         let enabled = configured_pipeline(true, Vec::new())
             .expect("configured pipeline")
             .expect("enabled pipeline");
-        let outcome = enabled.run(&context(), &NoRly::default()).expect("run");
+        let outcome = enabled.run(&context()).expect("run");
         assert!(matches!(outcome.decision, HookDecision::Continue));
 
         assert!(
@@ -1276,9 +1163,9 @@ mod tests {
 /// Tests for the one production effect Observe mode actually has.
 ///
 /// `PipelineOutcome::to_audit()` is a return value, not an effect. In Observe
-/// the pipeline's only visible output is `TracingAuditSink::record`, so a test
-/// that inspects the outcome passes unchanged if that sink's body is replaced
-/// with `Ok(())` — the assessments would be computed and emitted nowhere.
+/// the pipeline's only visible output is the trace events `run` emits, so a
+/// test that inspects the outcome passes unchanged if `trace_assessments`
+/// emits nothing — the assessments would be computed and emitted nowhere.
 ///
 /// These drive `production_pipeline()` and read the emitted tracing event.
 #[cfg(test)]
@@ -1332,9 +1219,7 @@ mod audit_sink_tests {
                 ChannelType::Public,
                 ConstructId::default(),
             );
-            pipeline
-                .run(&context, &NoRly::default())
-                .expect("pipeline runs");
+            pipeline.run(&context).expect("pipeline runs");
         });
         captured.0.lock().expect("capture mutex").clone()
     }

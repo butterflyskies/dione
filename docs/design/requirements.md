@@ -323,9 +323,6 @@ patterns = ["^hey dione\\b", "\\bdione\\b"]
 # --- Delivery --------------------------------------------------------------
 
 [delivery]
-# Emoji to react with on receipt. Empty string disables.
-ack_reaction = "👀"
-
 # Threading on chunked replies: "first" | "all" | "off"
 reply_to_mode = "first"
 

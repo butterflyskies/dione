@@ -4,13 +4,16 @@ use crate::{
     attention::control::AttentionCommand,
     discord::events::{Handler, NotificationEvent},
     harness::{
-        AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
+        AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession,
+        HarnessSessionError, supervise,
     },
-    mcp::server::DioneServer,
+    mcp::server::{DioneServer, StdioEnd},
+    periapsis::{PeriapsisSettings, PeriapsisVoice},
+    slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
     teams::{
-        AdmissionPolicy, ChannelPolicy,
-        edge::{ClientSecretTokenProvider, TeamsEdge},
+        AdmissionPolicy,
+        edge::TeamsEdge,
         runtime::{TeamsReplyAuthority, TeamsResidentBridge},
     },
     tracing_channel::{TraceLevelController, TracingChannelLayer},
@@ -18,18 +21,22 @@ use crate::{
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
 pub use error::{SecretEnvironmentError, StartupError, StartupErrorKind};
+use secrecy::SecretString;
 use std::{
-    collections::{BTreeMap, BTreeSet},
     env,
+    fmt::Display,
     future::Future,
-    net::SocketAddr,
-    sync::{Arc, atomic::AtomicU64},
+    net::{AddrParseError, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     sync::{RwLock, mpsc},
-    task::JoinHandle,
+    task::{JoinError, JoinHandle},
     time::interval,
 };
 use tokio_util::sync::CancellationToken;
@@ -73,8 +80,13 @@ struct Cli {
     attention_command: Option<Utf8PathBuf>,
 }
 
+struct PreparedPeriapsis {
+    voice: Arc<PeriapsisVoice>,
+    listen: SocketAddr,
+}
+
 struct PreparedTeams {
-    bridge: Arc<TeamsResidentBridge<ClientSecretTokenProvider>>,
+    bridge: Arc<TeamsResidentBridge>,
     listen: SocketAddr,
 }
 
@@ -87,6 +99,8 @@ pub async fn run() -> Result<(), StartupError> {
     if let Some(config_path) = cli.config {
         crate::config::set_config_path(config_path);
     }
+
+    let (event_tx, event_rx) = mpsc::channel::<NotificationEvent>(256);
 
     let stderr_filter = log_filter(&cli.log_level)?;
     let (stderr_filter_layer, stderr_reload_handle) = reload::Layer::new(stderr_filter);
@@ -115,7 +129,7 @@ pub async fn run() -> Result<(), StartupError> {
         None
     };
 
-    let (channel_layer, channel_event_rx) = TracingChannelLayer::new();
+    let channel_layer = TracingChannelLayer::new(event_tx.clone());
     let channel_filter = EnvFilter::try_new("off").map_err(StartupErrorKind::ChannelFilter)?;
     let (channel_filter_layer, channel_reload_handle) = reload::Layer::new(channel_filter);
 
@@ -138,18 +152,29 @@ pub async fn run() -> Result<(), StartupError> {
         crate::pre_send::production_pipeline().map_err(StartupErrorKind::Observe)?;
     crate::pre_send::install_pipeline(Some(pre_send_pipeline));
 
-    let mute_store = crate::mute_store::MuteStore::load(&state_dir)
-        .await
-        .map_err(StartupErrorKind::Mute)?;
-    crate::mute_store::init_global(mute_store);
+    let mute_store = crate::mute_store::init_global(
+        crate::mute_store::MuteStore::load(&state_dir)
+            .await
+            .map_err(StartupErrorKind::Mute)?,
+    );
+
+    let authority_module = crate::core::ModuleInstanceId::new(
+        crate::core::ProviderId::new("discord").map_err(StartupErrorKind::ModuleIdentity)?,
+        crate::core::ModuleSlotId::new("primary").map_err(StartupErrorKind::ModuleIdentity)?,
+    );
 
     if let Some(path) = &cli.attention_command {
-        return run_attention_command(path, &state_dir, &config, cli.mode.attention_policy()).await;
+        return run_attention_command(
+            path,
+            &state_dir,
+            &config,
+            cli.mode.attention_policy(),
+            authority_module,
+        )
+        .await;
     }
 
-    let expiry_handle = crate::mute_store::global()
-        .ok_or(StartupErrorKind::MuteUnavailable)?
-        .spawn_expiry_task();
+    let expiry_handle = mute_store.spawn_expiry_task();
 
     tracing::info!(
         ?state_dir,
@@ -157,7 +182,15 @@ pub async fn run() -> Result<(), StartupError> {
         "dione starting"
     );
 
-    let token = crate::config::resolve_token(&config).ok_or(StartupErrorKind::DiscordToken)?;
+    let platforms = EnabledPlatforms::read(|key| env::var(key));
+    let teams_or_slack_enabled =
+        platforms.teams_app_id.is_some() || platforms.slack_app_token.is_some();
+    let periapsis_enabled = platforms.periapsis_token.is_some();
+    let resident_enabled = teams_or_slack_enabled || periapsis_enabled;
+    let token = crate::config::resolve_token(&config);
+    if token.is_none() && !resident_enabled {
+        return Err(StartupErrorKind::DiscordToken.into());
+    }
 
     let cancel = CancellationToken::new();
     let state = Arc::new(RwLock::new(SharedState::new()));
@@ -165,20 +198,12 @@ pub async fn run() -> Result<(), StartupError> {
         &state_dir,
     )));
 
-    let (event_tx, event_rx) = mpsc::channel::<NotificationEvent>(256);
-
     crate::config_watcher::spawn(state_dir.clone(), event_tx.clone(), cancel.clone());
 
-    let (notif_tx, _notif_rx) = mpsc::channel::<serde_json::Value>(64);
-
-    let authority_module = crate::core::ModuleInstanceId::new(
-        crate::core::ProviderId::new("discord").map_err(StartupErrorKind::ModuleIdentity)?,
-        crate::core::ModuleSlotId::new("primary").map_err(StartupErrorKind::ModuleIdentity)?,
-    );
-    let teams_enabled = env::var("TEAMS_APP_ID").is_ok();
     validate_teams_control(
         cli.mode,
-        teams_enabled,
+        teams_or_slack_enabled,
+        periapsis_enabled,
         cli.resident_control_socket.as_deref(),
     )?;
     let session = cli
@@ -190,10 +215,32 @@ pub async fn run() -> Result<(), StartupError> {
                 cli.codex_thread_id,
                 crate::codex::LegacyDiscordScope::new(authority_module.clone()),
             ),
-            teams_enabled,
+            resident_enabled,
         )
         .await?;
-    let teams = prepare_teams(&session, &state_dir, &config.raw.teams, |key| env::var(key)).await?;
+    let teams = prepare_teams(
+        &session,
+        &state_dir,
+        &config.raw.teams,
+        platforms.teams_app_id,
+        |key| env::var(key),
+    )
+    .await?;
+    let slack = prepare_slack(
+        &session,
+        &state_dir,
+        &config,
+        queue.clone(),
+        platforms.slack_app_token,
+        |key| env::var(key),
+    )
+    .await?;
+    let periapsis = prepare_periapsis(
+        &session,
+        &config.raw.periapsis,
+        platforms.periapsis_token,
+        |key| env::var(key),
+    )?;
 
     let pronoun_service = if config.raw.pronouns.enabled {
         Some(std::sync::Arc::new(crate::pronouns::PronounService::new(
@@ -220,9 +267,7 @@ pub async fn run() -> Result<(), StartupError> {
 
     let ingress_ledger = std::sync::Arc::new(crate::ingress_ledger::IngressLedger::new());
 
-    let pk_resolver = Some(std::sync::Arc::new(
-        crate::pluralkit::PkResolver::with_defaults(),
-    ));
+    let pk_resolver = std::sync::Arc::new(crate::pluralkit::PkResolver::with_defaults());
 
     let (shared_presence, server_presence) = crate::discord::presence::wire_shared_presence();
     let handler = Handler {
@@ -231,7 +276,6 @@ pub async fn run() -> Result<(), StartupError> {
         tx: event_tx.clone(),
         state_dir: state_dir.clone(),
         bot_user_id: AtomicU64::new(0),
-        discord_cmd_rx: tokio::sync::Mutex::new(None),
         presence: shared_presence,
         pronoun_service,
         nameplate_service,
@@ -242,11 +286,22 @@ pub async fn run() -> Result<(), StartupError> {
         ),
     };
 
-    let mut discord_client = crate::discord::client::build_client(&token, handler)
-        .await
-        .map_err(|source| StartupErrorKind::Discord(Box::new(source)))?;
-
-    let http = discord_client.http.clone();
+    let mut discord_client = match &token {
+        Some(token) => Some(
+            crate::discord::client::build_client(token, handler)
+                .await
+                .map_err(|source| StartupErrorKind::Discord(Box::new(source)))?,
+        ),
+        None => {
+            tracing::info!("no Discord token configured; running without Discord");
+            None
+        }
+    };
+    // Without Discord this handle never sends: the Discord tools are removed below.
+    let http = discord_client.as_ref().map_or_else(
+        || Arc::new(serenity::http::Http::new("")),
+        |client| client.http.clone(),
+    );
 
     let trace_controller = TraceLevelController::new(stderr_reload_handle, channel_reload_handle);
     let server = DioneServer::new(
@@ -254,7 +309,6 @@ pub async fn run() -> Result<(), StartupError> {
         queue.clone(),
         http,
         state_dir.clone(),
-        notif_tx,
         trace_controller,
         session.connection(),
         Arc::new(crate::no_rly::consent::ConsentGate::new(&state_dir)),
@@ -264,7 +318,8 @@ pub async fn run() -> Result<(), StartupError> {
     )
     .await
     .map_err(StartupErrorKind::McpServer)?
-    .with_presence(server_presence);
+    .with_presence(server_presence)
+    .with_slack(slack.clone());
 
     let running_session = session
         .start(&config.delivery, server.attention.clone(), cancel.clone())
@@ -273,62 +328,83 @@ pub async fn run() -> Result<(), StartupError> {
         let authority: Arc<dyn TeamsReplyAuthority> = prepared.bridge.clone();
         authority
     });
-    let tools =
+    let mut tools =
         crate::teams::mcp_tools(teams_reply).map_err(StartupErrorKind::ModuleToolDefinition)?;
+    tools.extend(
+        crate::slack::mcp_tools(slack.clone(), server.no_rly().clone(), &state_dir)
+            .map_err(StartupErrorKind::ModuleToolDefinition)?,
+    );
+    tools.extend(
+        crate::periapsis::mcp_tools(periapsis.as_ref().map(|prepared| prepared.voice.clone()))
+            .map_err(StartupErrorKind::ModuleToolDefinition)?,
+    );
+    let server = if discord_client.is_some() {
+        server
+    } else {
+        server.without_discord_tools()
+    };
     let server = Arc::new(
         server
             .with_module_tools(tools)
             .map_err(StartupErrorKind::ModuleToolRegistration)?,
     );
 
-    let teams_handle = if let Some(prepared) = &teams {
-        let bridge = prepared.bridge.clone();
-        let listen = prepared.listen;
-        let ingress_cancel = cancel.clone();
-        let shutdown_on_failure = cancel.clone();
-        Some(tokio::spawn(async move {
-            if let Err(error) =
-                crate::teams::runtime::run_listener(bridge, listen, ingress_cancel).await
-            {
-                tracing::error!(%error, "Teams resident listener failed");
-                shutdown_on_failure.cancel();
-            }
-        }))
-    } else {
-        None
-    };
+    let ingresses = PlatformIngresses::new(
+        [
+            teams.is_some(),
+            slack.is_some(),
+            periapsis.is_some(),
+            discord_client.is_some(),
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count(),
+        cancel.clone(),
+    );
+    let teams_handle = teams.as_ref().map(|prepared| {
+        ingresses.spawn(
+            "Teams",
+            crate::teams::runtime::run_listener(
+                prepared.bridge.clone(),
+                prepared.listen,
+                cancel.clone(),
+            ),
+        )
+    });
+    let slack_handle = slack.clone().map(|bridge| {
+        ingresses.spawn(
+            "Slack",
+            crate::slack::runtime::run_socket_mode(bridge, cancel.clone()),
+        )
+    });
+    let periapsis_handle = periapsis.map(|prepared| {
+        ingresses.spawn(
+            "Periapsis",
+            crate::periapsis::runtime::run_listener(
+                prepared.voice,
+                prepared.listen,
+                cancel.clone(),
+            ),
+        )
+    });
 
-    let resident_control_handle = if let Some(socket_path) = cli.resident_control_socket {
-        let control_server = server.clone();
-        let control_cancel = cancel.clone();
-        Some(tokio::spawn(async move {
-            if let Err(error) = crate::mcp::server::run_resident_control(
-                control_server,
-                socket_path,
-                control_cancel.clone(),
-            )
-            .await
+    // Resident control is an owned worker, not a platform ingress: its failure
+    // or panic stops the process.
+    let resident_control_handle = cli.resident_control_socket.map(|socket_path| {
+        let control =
+            crate::mcp::server::run_resident_control(server.clone(), socket_path, cancel.clone());
+        let process_shutdown = cancel.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                supervise(process_shutdown.child_token(), process_shutdown, control).await
             {
                 tracing::error!(%error, "resident control server failed");
-                control_cancel.cancel();
             }
-        }))
-    } else {
-        None
-    };
+        })
+    });
     let stdio_exit_policy = cli
         .mode
         .stdio_exit_policy(resident_control_handle.is_some());
-
-    let trace_event_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let mut rx = channel_event_rx;
-        while let Some(trace_event) = rx.recv().await {
-            if trace_event_tx.send(trace_event).await.is_err() {
-                break;
-            }
-        }
-    });
 
     let mut coordination_rx = crate::coordination::subscribe_shared();
     let coordination_tx = event_tx.clone();
@@ -368,82 +444,139 @@ pub async fn run() -> Result<(), StartupError> {
         }
     });
 
-    let cancel_discord = cancel.clone();
-    let discord_handle = tokio::spawn(async move {
-        if let Err(e) = discord_client.start().await {
-            tracing::error!(error = ?e, "discord client exited with error");
-            cancel_discord.cancel();
-        }
-    });
+    let discord_handle = discord_client
+        .take()
+        .map(|mut client| ingresses.spawn("Discord", async move { client.start().await }));
 
-    let cancel_mcp = cancel.clone();
-    let mcp_handle = tokio::spawn(async move {
-        if let Err(e) =
-            crate::mcp::server::run(server, event_rx, cancel_mcp, stdio_exit_policy).await
-        {
-            tracing::error!(error = ?e, "MCP server exited with error");
-        }
-    });
+    let mcp_handle = tokio::spawn(crate::mcp::server::run(
+        server,
+        event_rx,
+        cancel.clone(),
+        stdio_exit_policy,
+    ));
 
-    // Wait for a shutdown signal. SIGTERM (service managers, container stop)
-    // must trigger the same graceful path as SIGINT so the no_rly sweeper
-    // drains pending handles into the journal before exit.
+    // SIGTERM (service managers, container stop) must take the same graceful
+    // path as SIGINT so the no_rly sweeper drains pending handles into the
+    // journal before exit.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(StartupErrorKind::Signal)?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("SIGINT received, shutting down");
-        }
-        _ = sigterm.recv() => {
-            tracing::info!("SIGTERM received, shutting down");
-        }
-        _ = cancel.cancelled() => {
-            tracing::info!("shutdown requested by internal cancellation");
-        }
-    }
-
-    cancel.cancel();
+    let trigger = await_stop(
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = sigterm.recv() => "SIGTERM",
+            }
+        },
+        &cancel,
+    )
+    .await;
 
     expiry_handle.abort();
-    discord_handle.abort();
-    drain_shutdown(
+    if let Some(handle) = discord_handle {
+        handle.abort();
+    }
+    let stdio = drain_shutdown(
         teams_handle,
+        slack_handle,
+        periapsis_handle,
         resident_control_handle,
         mcp_handle,
         async {
             if let Some(prepared) = teams {
                 prepared.bridge.drain_replies().await;
             }
+            if let Some(bridge) = slack {
+                bridge.drain_replies().await;
+            }
         },
         running_session.shutdown(),
     )
     .await?;
 
+    stop_outcome(trigger, stdio)?;
     tracing::info!("dione stopped");
     Ok(())
 }
 
+/// The first stop request recorded. This is not which event the OS saw first:
+/// a signal can be pending before its handler runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopTrigger {
+    /// SIGINT or SIGTERM, handled while the shutdown token was still clear.
+    Signal,
+    /// A task cancelled the shared process shutdown token.
+    Cancellation,
+}
+
+/// Waits for the first stop request and stops the process. A signal counts
+/// only if the handler sees the shutdown token still clear. The check
+/// and the result are in this task, so nothing can read a decision before it
+/// is made. When both are ready the cancellation wins, so an ambiguous order
+/// exits non-zero.
+async fn await_stop(
+    signal: impl Future<Output = &'static str>,
+    process_shutdown: &CancellationToken,
+) -> StopTrigger {
+    let trigger = tokio::select! {
+        biased;
+        () = process_shutdown.cancelled() => StopTrigger::Cancellation,
+        name = signal => if process_shutdown.is_cancelled() {
+            tracing::info!(signal = name, "signal received while already stopping");
+            StopTrigger::Cancellation
+        } else {
+            tracing::info!(signal = name, "signal received, shutting down");
+            StopTrigger::Signal
+        },
+    };
+    if trigger == StopTrigger::Cancellation {
+        tracing::info!("shutdown requested by internal cancellation");
+    }
+    process_shutdown.cancel();
+    trigger
+}
+
+/// Whether the process stopped by request. A signal, or the MCP client closing
+/// stdin, is a request. Every other cancellation comes from a fail-stop path
+/// (a failed worker, the last live ingress, the notification loop), so `run`
+/// reports it and the process exits non-zero for a restarting supervisor.
+fn stop_outcome(trigger: StopTrigger, stdio: StdioEnd) -> Result<(), StartupErrorKind> {
+    match (trigger, stdio) {
+        (StopTrigger::Signal, _) | (StopTrigger::Cancellation, StdioEnd::ClientClosed) => Ok(()),
+        (StopTrigger::Cancellation, StdioEnd::Stopped) => {
+            Err(StartupErrorKind::StoppedAfterFailure)
+        }
+    }
+}
+
 async fn drain_shutdown(
     teams: Option<JoinHandle<()>>,
+    slack: Option<JoinHandle<()>>,
+    periapsis: Option<JoinHandle<()>>,
     resident_control: Option<JoinHandle<()>>,
-    mcp: JoinHandle<()>,
+    mcp: JoinHandle<StdioEnd>,
     replies: impl Future<Output = ()>,
     session: impl Future<Output = Result<(), HarnessSessionError>>,
-) -> Result<(), StartupError> {
-    let teams_result = match teams {
-        Some(handle) => handle.await.map_err(StartupErrorKind::TeamsDrain),
-        None => Ok(()),
+) -> Result<StdioEnd, StartupError> {
+    let teams_result = join_owned(teams, StartupErrorKind::TeamsDrain).await;
+    let slack_result = join_owned(slack, StartupErrorKind::SlackDrain).await;
+    let periapsis_result = join_owned(periapsis, StartupErrorKind::PeriapsisDrain).await;
+    let resident_result = join_owned(resident_control, StartupErrorKind::ResidentDrain).await;
+    let (stdio, mcp_result) = match mcp.await {
+        Ok(end) => (end, Ok(())),
+        Err(error) => (StdioEnd::Stopped, Err(StartupErrorKind::McpDrain(error))),
     };
-    let resident_result = match resident_control {
-        Some(handle) => handle.await.map_err(StartupErrorKind::ResidentDrain),
-        None => Ok(()),
-    };
-    let mcp_result = mcp.await.map_err(StartupErrorKind::McpDrain);
     replies.await;
     let session_result = session.await.map_err(StartupErrorKind::Harness);
 
     let mut outcome = Ok(());
-    for result in [teams_result, resident_result, mcp_result, session_result] {
+    for result in [
+        teams_result,
+        slack_result,
+        periapsis_result,
+        resident_result,
+        mcp_result,
+        session_result,
+    ] {
         if let Err(error) = result {
             if outcome.is_ok() {
                 outcome = Err(error.into());
@@ -452,7 +585,108 @@ async fn drain_shutdown(
             }
         }
     }
-    outcome
+    outcome.map(|()| stdio)
+}
+
+async fn join_owned(
+    handle: Option<JoinHandle<()>>,
+    label: fn(JoinError) -> StartupErrorKind,
+) -> Result<(), StartupErrorKind> {
+    match handle {
+        Some(handle) => handle.await.map_err(label),
+        None => Ok(()),
+    }
+}
+
+/// The platform ingresses still running. A failure stays local while another
+/// platform is live; the failure of the last live one stops the process, so
+/// the supervisor restarts it.
+#[derive(Clone)]
+struct PlatformIngresses {
+    live: Arc<AtomicUsize>,
+    process_shutdown: CancellationToken,
+}
+
+impl PlatformIngresses {
+    /// `count` is every ingress this process will spawn, fixed before the
+    /// first one starts so an early failure cannot see a later one as absent.
+    fn new(count: usize, process_shutdown: CancellationToken) -> Self {
+        Self {
+            live: Arc::new(AtomicUsize::new(count)),
+            process_shutdown,
+        }
+    }
+
+    fn spawn<E: Display + 'static>(
+        &self,
+        platform: &'static str,
+        work: impl Future<Output = Result<(), E>> + Send + 'static,
+    ) -> JoinHandle<()> {
+        let exit = IngressExit(self.clone());
+        tokio::spawn(async move {
+            let result = work.await;
+            let others_live = exit.leave();
+            if let Err(error) = result {
+                if others_live {
+                    tracing::error!(%error, platform, "platform ingress failed; other platforms keep running");
+                } else {
+                    tracing::error!(%error, platform, "last platform ingress failed; stopping");
+                    exit.0.process_shutdown.cancel();
+                }
+            }
+        })
+    }
+}
+
+/// Counts an ingress out exactly once, even when its task panics.
+struct IngressExit(PlatformIngresses);
+
+impl IngressExit {
+    /// Counts this ingress out and reports whether another is still live.
+    fn leave(&self) -> bool {
+        self.0.live.fetch_sub(1, Ordering::AcqRel) > 1
+    }
+}
+
+impl Drop for IngressExit {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.leave();
+        }
+    }
+}
+
+/// The platforms the environment enables, read once. Teams and Slack treat
+/// an unreadable value as absent; an unreadable Periapsis token stops startup.
+struct EnabledPlatforms {
+    teams_app_id: Option<String>,
+    slack_app_token: Option<SecretString>,
+    periapsis_token: Option<Result<SecretString, SecretEnvironmentError>>,
+}
+impl EnabledPlatforms {
+    fn read(environment: impl Fn(&str) -> Result<String, env::VarError>) -> Self {
+        Self {
+            teams_app_id: environment("TEAMS_APP_ID").ok(),
+            slack_app_token: environment("SLACK_APP_TOKEN").ok().map(SecretString::from),
+            periapsis_token: match environment("PERIAPSIS_BODY_TOKEN") {
+                Err(env::VarError::NotPresent) => None,
+                token => Some(token.map(SecretString::from).map_err(Into::into)),
+            },
+        }
+    }
+}
+
+/// Reads a listen address, using `default` when `var` is unset or unreadable.
+fn listen_addr(
+    environment: impl Fn(&str) -> Result<String, env::VarError>,
+    var: &str,
+    default: &str,
+    invalid: fn(AddrParseError) -> StartupErrorKind,
+) -> Result<SocketAddr, StartupError> {
+    environment(var)
+        .unwrap_or_else(|_| default.to_owned())
+        .parse()
+        .map_err(|source| invalid(source).into())
 }
 
 async fn run_attention_command(
@@ -460,23 +694,23 @@ async fn run_attention_command(
     state_dir: &Utf8PathBuf,
     config: &crate::config::LoadedConfig,
     policy: AttentionPolicy,
+    authority_module: crate::core::ModuleInstanceId,
 ) -> Result<(), StartupError> {
-    let mut bytes = Vec::new();
-    if path.as_str() == "-" {
-        tokio::io::stdin()
-            .take(1_048_577)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(StartupErrorKind::AttentionRead)?;
+    let input: Box<dyn AsyncRead + Unpin> = if path.as_str() == "-" {
+        Box::new(tokio::io::stdin())
     } else {
-        tokio::fs::File::open(path)
-            .await
-            .map_err(StartupErrorKind::AttentionOpen)?
-            .take(1_048_577)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(StartupErrorKind::AttentionRead)?;
-    }
+        Box::new(
+            tokio::fs::File::open(path)
+                .await
+                .map_err(StartupErrorKind::AttentionOpen)?,
+        )
+    };
+    let mut bytes = Vec::new();
+    input
+        .take(1_048_577)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(StartupErrorKind::AttentionRead)?;
     if bytes.len() > 1_048_576 {
         return Err(StartupErrorKind::AttentionTooLarge.into());
     }
@@ -499,12 +733,7 @@ async fn run_attention_command(
                 ledger: Arc::new(crate::ingress_ledger::IngressLedger::new()),
             },
             policy == AttentionPolicy::SafeTurn,
-            crate::core::ModuleInstanceId::new(
-                crate::core::ProviderId::new("discord")
-                    .map_err(StartupErrorKind::ModuleIdentity)?,
-                crate::core::ModuleSlotId::new("primary")
-                    .map_err(StartupErrorKind::ModuleIdentity)?,
-            ),
+            authority_module,
         )
         .await,
     );
@@ -529,12 +758,21 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
         .map_err(|source| StartupErrorKind::LogFilter(source).into())
 }
 
+/// Refuses resident modules the selected harness cannot carry.
+///
+/// Periapsis is refused under Oh My Pi whatever the socket: the extension
+/// cannot consume voice events yet (lacuna/dione#929), so every one would be
+/// redelivered. Teams and Slack under Oh My Pi need the control socket.
 fn validate_teams_control(
     mode: HarnessSelection,
-    teams_enabled: bool,
+    teams_or_slack_enabled: bool,
+    periapsis_enabled: bool,
     socket: Option<&Utf8Path>,
 ) -> Result<(), StartupError> {
-    if matches!(mode, HarnessSelection::OhMyPi) && teams_enabled && socket.is_none() {
+    if matches!(mode, HarnessSelection::OhMyPi) && periapsis_enabled {
+        return Err(StartupErrorKind::PeriapsisOmpUnsupported.into());
+    }
+    if matches!(mode, HarnessSelection::OhMyPi) && teams_or_slack_enabled && socket.is_none() {
         return Err(StartupErrorKind::OmpControlRequired.into());
     }
     Ok(())
@@ -544,9 +782,10 @@ async fn prepare_teams(
     session: &HarnessSession,
     state_dir: &Utf8Path,
     teams_config: &crate::config::TeamsConfig,
+    app_id: Option<String>,
     environment: impl Fn(&str) -> Result<String, env::VarError>,
 ) -> Result<Option<PreparedTeams>, StartupError> {
-    let Ok(app_id) = environment("TEAMS_APP_ID") else {
+    let Some(app_id) = app_id else {
         return Ok(None);
     };
     let app_id =
@@ -554,14 +793,7 @@ async fn prepare_teams(
     if teams_config.allowed_conversations.is_empty() {
         return Err(StartupErrorKind::TeamsConversationsRequired.into());
     }
-    let delivery = match session.resident_admission()? {
-        crate::harness::ResidentAdmission::Codex(queue) => {
-            crate::composition::teams_admission::from_codex(queue)
-        }
-        crate::harness::ResidentAdmission::Omp(admission) => {
-            crate::composition::teams_admission::from_omp(admission)
-        }
-    };
+    let inbox = session.resident_inbox()?;
     let tenant_id = environment("TEAMS_TENANT_ID").map_err(StartupErrorKind::TeamsTenant)?;
     let tenant_id =
         crate::teams::TenantId::parse(tenant_id).map_err(StartupErrorKind::TeamsIdentity)?;
@@ -571,43 +803,109 @@ async fn prepare_teams(
     );
     let allowed_host =
         environment("TEAMS_ALLOWED_SERVICE_HOST").map_err(StartupErrorKind::TeamsHost)?;
-    let listen: SocketAddr = environment("TEAMS_LISTEN_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:3978".to_owned())
-        .parse()
-        .map_err(StartupErrorKind::TeamsListen)?;
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(StartupErrorKind::TeamsHttp)?;
-    let provider =
-        ClientSecretTokenProvider::new(client.clone(), &tenant_id, app_id.clone(), client_secret)
-            .map_err(StartupErrorKind::TeamsEdge)?;
+    let listen = listen_addr(
+        &environment,
+        "TEAMS_LISTEN_ADDR",
+        "127.0.0.1:3978",
+        StartupErrorKind::TeamsListen,
+    )?;
     let edge = TeamsEdge::new(
-        client,
-        provider,
-        AdmissionPolicy {
+        client_secret,
+        AdmissionPolicy::msteams(
             app_id,
             tenant_id,
-            allowed_conversations: teams_config.allowed_conversations.clone(),
-            allowed_service_hosts: BTreeSet::from([allowed_host]),
-            channels: BTreeMap::from([(
-                "msteams".to_owned(),
-                ChannelPolicy {
-                    requires_key_endorsement: true,
-                },
-            )]),
-        },
+            allowed_host,
+            teams_config.allowed_conversations.clone(),
+        ),
     )
     .map_err(StartupErrorKind::TeamsEdge)?;
     let bridge = Arc::new(
-        TeamsResidentBridge::new_durable(edge, delivery, state_dir)
+        TeamsResidentBridge::new_durable(edge, inbox, state_dir)
             .await
             .map_err(StartupErrorKind::TeamsRestore)?,
     );
     Ok(Some(PreparedTeams { bridge, listen }))
+}
+
+/// Builds the voice endpoint when `PERIAPSIS_BODY_TOKEN` enables Periapsis.
+fn prepare_periapsis(
+    session: &HarnessSession,
+    periapsis_config: &crate::config::PeriapsisConfig,
+    token: Option<Result<SecretString, SecretEnvironmentError>>,
+    environment: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<PreparedPeriapsis>, StartupError> {
+    let token = match token {
+        None => return Ok(None),
+        Some(token) => token.map_err(StartupErrorKind::PeriapsisToken)?,
+    };
+    if secrecy::ExposeSecret::expose_secret(&token).is_empty() {
+        return Err(StartupErrorKind::PeriapsisTokenEmpty.into());
+    }
+    let body = periapsis_config
+        .body
+        .clone()
+        .ok_or(StartupErrorKind::PeriapsisBodyRequired)?;
+    let construct = periapsis_config
+        .construct
+        .clone()
+        .ok_or(StartupErrorKind::PeriapsisConstructRequired)?;
+    let inbox = session.resident_inbox()?;
+    let listen = listen_addr(
+        environment,
+        "PERIAPSIS_LISTEN_ADDR",
+        "127.0.0.1:3979",
+        StartupErrorKind::PeriapsisListen,
+    )?;
+    let settings = PeriapsisSettings {
+        body,
+        construct,
+        turn_timeout: periapsis_config.turn_timeout,
+        timeout_notice: periapsis_config.timeout_notice.clone(),
+    };
+    Ok(Some(PreparedPeriapsis {
+        voice: Arc::new(PeriapsisVoice::new(settings, &token, inbox)),
+        listen,
+    }))
+}
+
+/// Builds the Slack bridge when `SLACK_APP_TOKEN` enables Slack.
+async fn prepare_slack(
+    session: &HarnessSession,
+    state_dir: &Utf8Path,
+    config: &crate::config::LoadedConfig,
+    access: Arc<tokio::sync::Mutex<crate::queue::AccessQueue>>,
+    app_token: Option<SecretString>,
+    environment: impl Fn(&str) -> Result<String, env::VarError>,
+) -> Result<Option<Arc<SlackBridge>>, StartupError> {
+    let Some(app_token) = app_token else {
+        return Ok(None);
+    };
+    let bot_token = environment("SLACK_BOT_TOKEN").map_err(StartupErrorKind::SlackBotToken)?;
+    let policy = config
+        .slack_policy()
+        .map_err(StartupErrorKind::SlackSharedDirectMessages)?;
+    let answers_nothing =
+        policy.allowed_channels.is_empty() && policy.direct_message_user.is_none();
+    let reload_dir = state_dir.to_owned();
+    let policy = SlackPolicySource::live(config, policy, move || {
+        crate::config::load_config(&reload_dir)
+    });
+    let inbox = session.resident_inbox()?;
+    if answers_nothing {
+        tracing::warn!(
+            "slack.allowed_channels is empty and no Slack DM user is configured; Dione answers no Slack messages"
+        );
+    }
+    let api = SlackApi::new(
+        SlackEndpoints::production().map_err(StartupErrorKind::SlackEndpoint)?,
+        app_token,
+        SecretString::from(bot_token),
+    )
+    .map_err(StartupErrorKind::SlackApi)?;
+    let bridge = SlackBridge::connect(api, policy, state_dir, inbox, access)
+        .await
+        .map_err(StartupErrorKind::Slack)?;
+    Ok(Some(Arc::new(bridge)))
 }
 
 #[cfg(test)]

@@ -1,13 +1,13 @@
 //! Oh My Pi event projection over the shared MCP writer.
 use super::{
-    AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
-    codex::{ToolArgumentError, recognizes},
+    AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput,
+    codex::ToolArgumentError,
     omp_session::{BindingId, OmpControl, SavedSessionId},
 };
 use crate::{
     core::{MessageRef, delivery::Delivery},
     durable::DeliveryToken,
-    mcp::harness_wire::HarnessProtocol,
+    mcp::{harness_wire::HarnessProtocol, tool_registry::ToolDefinition},
 };
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -65,9 +65,10 @@ enum ProjectionErrorKind {
 }
 fn notification(delivery: &Delivery) -> Result<Value, ProjectionError> {
     match super::presentation::project(delivery) {
-        super::presentation::Presentation::Channel(channel) => Ok(
-            json!({"jsonrpc":"2.0","method":"notifications/dione/event","params":{"version":1,"content":channel.content,"meta":channel.meta}}),
-        ),
+        super::presentation::Presentation::Channel(channel) => {
+            let (content, meta) = channel.into_parts();
+            Ok(super::frame::omp_event(&content, meta))
+        }
         super::presentation::Presentation::Permission { .. } => Err(ProjectionError {
             kind: ProjectionErrorKind::Permission,
         }),
@@ -109,7 +110,7 @@ impl HarnessConnection {
     }
 }
 
-impl HarnessDelivery for OhMyPiAdapter {
+impl HarnessProtocol for OhMyPiAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
@@ -117,13 +118,7 @@ impl HarnessDelivery for OhMyPiAdapter {
     fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
             let event = notification(value).map_err(HarnessError::source)?;
-            self.output.write(&event).await.map_err(|error| {
-                if error.completion_is_unknown() {
-                    HarnessError::completion_unknown(error)
-                } else {
-                    HarnessError::source(error)
-                }
-            })?;
+            self.output.write(&event).await?;
             Ok(())
         })
     }
@@ -131,13 +126,7 @@ impl HarnessDelivery for OhMyPiAdapter {
     fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-
-impl HarnessProtocol for OhMyPiAdapter {
-    fn capabilities(&self) -> Value {
-        json!({"tools": {}})
-    }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {
@@ -173,45 +162,32 @@ impl HarnessProtocol for OhMyPiAdapter {
         Box::pin(async move {
             let control = self.control.as_ref()?;
             Some(match name {
-                "teams_bind_session" => async {
+                "resident_bind_session" => async {
                     let args: BindArguments = control_arguments(args)?;
                     let binding = control.bind(args.session_id).await.map_err(HarnessError::source)?;
                     Ok(json!({"bound":true,"session_id":binding.session_id,"binding_id":binding.binding_id}))
                 }.await,
-                "teams_check_session" => async {
+                "resident_check_session" => async {
                     let args: RecoveryArguments = control_arguments(args)?;
                     let status = control.check(args.session_id, args.binding_id).await.map_err(HarnessError::source)?;
                     Ok(json!(status))
                 }.await,
-                "teams_recover_session" => async {
+                "resident_recover_session" => async {
                     let args: RecoveryArguments = control_arguments(args)?;
                     let status = control.recover(args.session_id, args.binding_id).await.map_err(HarnessError::source)?;
                     Ok(json!(status))
                 }.await,
-                "teams_unbind_session" => async {
+                "resident_unbind_session" => async {
                     let args: UnbindArguments = control_arguments(args)?;
                     control.disconnect(Some(args.binding_id)).await.map_err(HarnessError::source)?;
                     Ok(json!({"bound":false}))
                 }.await,
-                "teams_ack_event" => async {
+                "resident_ack_event" => async {
                     let args: AckArguments = control_arguments(args)?;
                     let acknowledged = control.ack(args.binding_id, args.delivery_token).await.map_err(HarnessError::source)?;
                     Ok(json!({"acknowledged":acknowledged}))
                 }.await,
                 _ => return None,
-            })
-        })
-    }
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        _args: &'a Value,
-    ) -> BoxFuture<'a, Option<Result<Value, HarnessError>>> {
-        Box::pin(async move {
-            recognizes(name).then(|| {
-                Err(HarnessError::source(ToolArgumentError(format!(
-                    "{name} is only available in Codex mode"
-                ))))
             })
         })
     }

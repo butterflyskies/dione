@@ -735,6 +735,56 @@ async fn mandatory_recovery_capacity_failure_keeps_owner_inspectable_across_rest
 }
 
 #[tokio::test]
+async fn recovery_capacity_failure_reaches_status_from_tick_and_from_the_timer() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for timer in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.limits.history = 1;
+            let service = fixture.open().await;
+            let observation = event("expiring", "body");
+            let mut binding = subscription(&observation, fixture.clock.now());
+            binding.binding = BindingState::NeedsRefresh;
+            service
+                .handle
+                .configure(operator(), vec![binding])
+                .await
+                .unwrap();
+            service.handle.admit(observation.clone()).await.unwrap();
+            service
+                .handle
+                .claim(
+                    fixture.recipient(),
+                    observation.key().clone(),
+                    RequestId::new(),
+                )
+                .await
+                .unwrap();
+            fixture.clock.advance(4);
+            let mut status = service.handle.status(fixture.recipient()).await.unwrap();
+            for _ in 0..300 {
+                if status.capacity_blocked {
+                    break;
+                }
+                if timer {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                } else {
+                    let _ = service.handle.tick().await;
+                }
+                status = service.handle.status(fixture.recipient()).await.unwrap();
+            }
+            assert!(status.capacity_blocked, "timer={timer}");
+            assert_eq!(
+                status.events[0].required_action,
+                RequiredAction::IncreaseCapacity
+            );
+            service.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .expect("capacity scenario did not complete");
+}
+
+#[tokio::test]
 async fn corrupted_retained_sender_source_is_refused_on_reopen() {
     let fixture = Fixture::new();
     let service = fixture.open().await;
@@ -1211,6 +1261,63 @@ async fn policy_revokes_claim_but_binding_renewal_does_not() {
         EventDisposition::Parked(ParkReason::AccessDenied)
     );
     service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_completion_after_binding_renewal_or_policy_change_changes_nothing() {
+    for policy_change in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.limits.attempts_per_binding = 2;
+        fixture.transport.block.store(true, Ordering::SeqCst);
+        let service = fixture.open().await;
+        let observation = event("in-flight", "body");
+        let mut binding = subscription(&observation, fixture.clock.now());
+        service
+            .handle
+            .configure(operator(), vec![binding.clone()])
+            .await
+            .unwrap();
+        service.handle.admit(observation.clone()).await.unwrap();
+        service.handle.tick().await.unwrap();
+        fixture.next().await;
+        // Access is unavailable from here on, so nothing dispatches again.
+        fixture.access.decision.store(2, Ordering::SeqCst);
+        let subscriptions = if policy_change {
+            vec![
+                binding.clone(),
+                subscription(&observation, fixture.clock.now()),
+            ]
+        } else {
+            binding.binding = BindingState::Verified {
+                generation: BindingGeneration::new(2),
+                refresh_before: fixture.clock.now() + chrono::Duration::hours(2),
+            };
+            vec![binding]
+        };
+        service
+            .handle
+            .configure(operator(), subscriptions)
+            .await
+            .unwrap();
+        let interrupted = retained(&fixture).await;
+        fixture.transport.release.notify_one();
+        service.handle.drain_callbacks_for_test().await.unwrap();
+        let after = retained(&fixture).await;
+        service.shutdown().await.unwrap();
+        assert!(matches!(
+            interrupted.events[0].links[0].wake,
+            WakeState::Retry {
+                failure: DeliveryFailure::Unavailable,
+                ..
+            }
+        ));
+        assert_eq!(
+            after.events[0].links[0].wake,
+            interrupted.events[0].links[0].wake
+        );
+        assert_eq!(after.events[0].links[0].attempts, 1);
+        assert_eq!(after.events[0].accepted_deadline, None);
+    }
 }
 
 #[tokio::test]
@@ -1734,4 +1841,26 @@ async fn shutdown_wake_drop_panic_retains_typed_join_and_uncertain_state() {
 #[tokio::test]
 async fn shutdown_expected_wake_cancellation_drains_without_error() {
     shutdown_drop_case(false).await;
+}
+
+#[test]
+fn sender_filter_keeps_its_wire_shape() {
+    let source = ModuleInstanceId::new(
+        ProviderId::new("test").unwrap(),
+        ModuleSlotId::new("primary").unwrap(),
+    );
+    let actor = ActorRef::new(source, ActorId::opaque("author").unwrap());
+    let only = SenderFilter::Only(BTreeSet::from([actor.clone()]));
+    let wire = serde_json::to_value(&only).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({"mode": "only", "actors": [serde_json::to_value(&actor).unwrap()]})
+    );
+    assert_eq!(serde_json::from_value::<SenderFilter>(wire).unwrap(), only);
+    let everyone = serde_json::to_value(SenderFilter::<ActorRef>::EveryoneInRoom).unwrap();
+    assert_eq!(everyone, serde_json::json!({"mode": "everyone_in_room"}));
+    assert_eq!(
+        serde_json::from_value::<SenderFilter>(everyone).unwrap(),
+        SenderFilter::EveryoneInRoom
+    );
 }

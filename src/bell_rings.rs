@@ -7,6 +7,7 @@
 
 use crate::{
     config::{BellProviderConfig, BellRingsConfig, BellTrigger},
+    core::BellStatus,
     discord::events::{MessageEvent, NotificationEvent},
 };
 use futures_util::future::join_all;
@@ -57,68 +58,6 @@ impl BellTimbre {
     }
 }
 
-/// Retrieval status for bell evaluation — orthogonal to bell results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BellStatus {
-    /// Retrieval completed successfully (bells may still be empty).
-    Ok,
-    /// Some providers completed, others timed out. Partial results available.
-    PartialTimeout,
-    /// Some providers completed, others failed (non-timeout). Partial results available.
-    PartialError,
-    /// Total deadline elapsed before retrieval completed.
-    Timeout,
-    /// Retrieval failed due to provider error or malformed response.
-    Error,
-}
-
-impl BellStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BellStatus::Ok => "ok",
-            BellStatus::PartialTimeout => "partial_timeout",
-            BellStatus::PartialError => "partial_error",
-            BellStatus::Timeout => "timeout",
-            BellStatus::Error => "error",
-        }
-    }
-}
-
-/// Outcome of a single provider connection attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConnectOutcome {
-    Ready,
-    TimedOut,
-    Error,
-}
-
-/// Result of one bell evaluation.
-#[derive(Debug, Clone, PartialEq)]
-pub enum BellOutcome {
-    /// The event was outside the enabled, directed, configured slice.
-    Skipped,
-    /// Recall completed and produced zero or more admitted bells.
-    Success(Vec<Bell>),
-    /// The total hard deadline elapsed.
-    Timeout,
-    /// Provider transport or tool execution failed.
-    ProviderError,
-    /// The provider response did not satisfy the recall wire contract.
-    MalformedResponse,
-}
-
-impl BellOutcome {
-    /// The retrieval status for this outcome — orthogonal to whether any bells rang.
-    pub fn status(&self) -> Option<BellStatus> {
-        match self {
-            BellOutcome::Skipped => None,
-            BellOutcome::Success(_) => Some(BellStatus::Ok),
-            BellOutcome::Timeout => Some(BellStatus::Timeout),
-            BellOutcome::ProviderError | BellOutcome::MalformedResponse => Some(BellStatus::Error),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct RecallRequest {
     pub query: String,
@@ -133,8 +72,10 @@ pub enum BellProviderError {
     MalformedResponse,
 }
 
-/// Narrow provider seam used by shadow evaluation and behavior tests.
+/// Provider seam: memory-mcp in production, mocks in behavior tests.
 pub trait BellProvider: Send + Sync {
+    /// Opens or reuses the provider session.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = Result<(), BellProviderError>> + Send + '_>>;
     fn recall(
         &self,
         request: RecallRequest,
@@ -161,23 +102,19 @@ impl MemoryMcpProvider {
 
     /// Ensure the client is connected. Called outside the per-message deadline
     /// so cold starts don't eat into recall time.
-    async fn ensure_connected(&self) -> ConnectOutcome {
+    async fn ensure_connected(&self) -> Result<(), BellProviderError> {
         let mut client = self.client.lock().await;
         if client.as_ref().is_none_or(RunningService::is_closed) {
             let transport = StreamableHttpClientTransport::from_uri(self.endpoint.clone());
             match ClientConfig::default().serve(transport).await {
-                Ok(connected) => {
-                    *client = Some(connected);
-                    ConnectOutcome::Ready
-                }
+                Ok(connected) => *client = Some(connected),
                 Err(e) => {
                     tracing::warn!(endpoint = %self.endpoint, error = ?e, "bell provider cold-start failed");
-                    ConnectOutcome::Error
+                    return Err(BellProviderError::Transport);
                 }
             }
-        } else {
-            ConnectOutcome::Ready
         }
+        Ok(())
     }
 
     async fn recall_inner(&self, request: RecallRequest) -> Result<Value, BellProviderError> {
@@ -223,6 +160,10 @@ impl MemoryMcpProvider {
 }
 
 impl BellProvider for MemoryMcpProvider {
+    fn connect(&self) -> Pin<Box<dyn Future<Output = Result<(), BellProviderError>> + Send + '_>> {
+        Box::pin(self.ensure_connected())
+    }
+
     fn recall(
         &self,
         request: RecallRequest,
@@ -244,7 +185,7 @@ struct ProviderKey {
 
 struct ProviderSlot {
     key: ProviderKey,
-    provider: Arc<MemoryMcpProvider>,
+    provider: Arc<dyn BellProvider>,
 }
 
 /// Render admitted bells into the compact wire format with full provenance.
@@ -290,35 +231,27 @@ impl BellEvaluator {
     }
 
     /// Evaluates one event and returns bells (if any) alongside it plus retrieval status.
+    /// An ineligible event makes no provider call and has no status.
     pub async fn evaluate(
         &self,
         event: NotificationEvent,
         config: &BellRingsConfig,
     ) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
-        let eligible = match &event {
-            NotificationEvent::Message(message) if config.enabled => {
-                let channel_id = message.chat_id.get().to_string();
-                match config.trigger_for_channel(&channel_id) {
-                    BellTrigger::Directed => message.targeting.is_directed(),
-                    BellTrigger::All => true,
-                }
-            }
-            _ => false,
+        let NotificationEvent::Message(message) = &event else {
+            return (event, Vec::new(), None);
         };
-        if eligible && !config.providers.is_empty() {
-            let provider_instances = self.providers_for(config).await;
-            if !provider_instances.is_empty() {
-                return evaluate_multi_provider(event, config, &provider_instances).await;
-            }
+        if config.providers.is_empty() || !should_ring(config, message) {
+            return (event, Vec::new(), None);
         }
-        record_outcome(&BellOutcome::Skipped);
-        (event, vec![], None)
+        let providers = self.providers_for(config).await;
+        let (bells, status) = evaluate_multi_provider(message, config, &providers).await;
+        (event, bells, Some(status))
     }
 
     async fn providers_for(
         &self,
         config: &BellRingsConfig,
-    ) -> Vec<(BellProviderConfig, Arc<MemoryMcpProvider>)> {
+    ) -> Vec<(BellProviderConfig, Arc<dyn BellProvider>)> {
         let mut slots = self.providers.lock().await;
 
         // Build the set of keys the current config needs.
@@ -344,7 +277,8 @@ impl BellEvaluator {
             let provider = if let Some(idx) = existing {
                 slots[idx].provider.clone()
             } else {
-                let provider = Arc::new(MemoryMcpProvider::new(key.endpoint.clone()));
+                let provider: Arc<dyn BellProvider> =
+                    Arc::new(MemoryMcpProvider::new(key.endpoint.clone()));
                 slots.push(ProviderSlot {
                     key,
                     provider: provider.clone(),
@@ -357,131 +291,77 @@ impl BellEvaluator {
     }
 }
 
-/// Fan out recall to multiple providers concurrently, merge results.
-async fn evaluate_multi_provider(
-    event: NotificationEvent,
-    config: &BellRingsConfig,
-    providers: &[(BellProviderConfig, Arc<MemoryMcpProvider>)],
-) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
-    let message = match &event {
-        NotificationEvent::Message(m) => m,
-        _ => {
-            record_outcome(&BellOutcome::Skipped);
-            return (event, vec![], None);
+/// Whether bells ring for `message`: enabled, and directed unless the
+/// channel's trigger is `all`.
+fn should_ring(config: &BellRingsConfig, message: &MessageEvent) -> bool {
+    config.enabled
+        && match config.trigger_for_channel(&message.chat_id.get().to_string()) {
+            BellTrigger::Directed => message.targeting.is_directed(),
+            BellTrigger::All => true,
         }
-    };
+}
 
-    // Phase 1: ensure all providers are connected (outside the per-message
-    // deadline). Each provider gets a bounded timeout so a hanging handshake
-    // cannot stall the live inbound loop. Providers that fail or time out are
-    // skipped for this message and reported in aggregate status.
+/// Fans recall out to every provider concurrently and merges the results.
+///
+/// Each provider connects within `CONNECT_TIMEOUT`, outside the per-message
+/// deadline, and then recalls within `deadline_ms`. A provider that fails or
+/// times out is skipped for this message and reported in the status.
+async fn evaluate_multi_provider(
+    message: &MessageEvent,
+    config: &BellRingsConfig,
+    providers: &[(BellProviderConfig, Arc<dyn BellProvider>)],
+) -> (Vec<Bell>, BellStatus) {
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-    let connect_futures: Vec<_> = providers
-        .iter()
-        .map(|(pc, p)| {
-            let p = p.clone();
-            let pc = pc.clone();
-            async move {
-                match tokio::time::timeout(CONNECT_TIMEOUT, p.ensure_connected()).await {
-                    Ok(outcome) => (pc, outcome, p),
+    let deadline = Duration::from_millis(config.deadline_ms);
+    let results = join_all(
+        providers
+            .iter()
+            .map(|(provider_config, provider)| async move {
+                match tokio::time::timeout(CONNECT_TIMEOUT, provider.connect()).await {
+                    Ok(connected) => connected?,
                     Err(_) => {
                         tracing::warn!(
-                            endpoint = pc.url.as_str(),
+                            endpoint = provider_config.url.as_str(),
                             "bell provider connection timed out after {}s",
                             CONNECT_TIMEOUT.as_secs()
                         );
-                        (pc, ConnectOutcome::TimedOut, p)
+                        return Err(BellProviderError::TimedOut);
                     }
                 }
-            }
-        })
-        .collect();
-    let connect_results = join_all(connect_futures).await;
-    let connect_timeout_count = connect_results
-        .iter()
-        .filter(|(_, o, _)| *o == ConnectOutcome::TimedOut)
-        .count();
-    let connect_error_count = connect_results
-        .iter()
-        .filter(|(_, o, _)| *o == ConnectOutcome::Error)
-        .count();
-    let connected: Vec<_> = connect_results
-        .into_iter()
-        .filter(|(_, o, _)| *o == ConnectOutcome::Ready)
-        .map(|(pc, _, p)| (pc, p))
-        .collect();
+                let request = RecallRequest {
+                    query: message.content.clone(),
+                    scope: provider_config.scope.as_str().to_owned(),
+                    limit: config.max_bells,
+                };
+                let response = tokio::time::timeout(deadline, provider.recall(request))
+                    .await
+                    .map_err(|_| BellProviderError::TimedOut)??;
+                parse_bells(response, provider_config, config.max_semantic_distance)
+                    .map_err(|()| BellProviderError::MalformedResponse)
+            }),
+    )
+    .await;
 
-    if connected.is_empty() {
-        record_outcome(&BellOutcome::ProviderError);
-        let status = if connect_timeout_count > 0 && connect_error_count == 0 {
-            BellStatus::Timeout
-        } else if connect_error_count > 0 && connect_timeout_count == 0 {
-            BellStatus::Error
-        } else {
-            BellStatus::Timeout
-        };
-        return (event, vec![], Some(status));
-    }
-
-    // Phase 2: recall within the per-message deadline. Init cost is already paid.
-    let deadline = Duration::from_millis(config.deadline_ms);
-    let futures: Vec<_> = connected
-        .iter()
-        .map(|(provider_config, provider)| {
-            let request = RecallRequest {
-                query: message.content.clone(),
-                scope: provider_config.scope.as_str().to_owned(),
-                limit: config.max_bells,
-            };
-            let pc = provider_config.clone();
-            let p = provider.clone();
-            async move {
-                let result = tokio::time::timeout(deadline, p.recall(request)).await;
-                match result {
-                    Err(_) => (pc, Err(BellProviderError::TimedOut)),
-                    Ok(r) => (pc, r),
-                }
-            }
-        })
-        .collect();
-
-    let results = join_all(futures).await;
-
-    let mut all_bells = Vec::new();
+    let mut bells = Vec::new();
     let mut any_ok = false;
     let mut any_timeout = false;
-    let mut any_transport_error = false;
-    let mut any_malformed = false;
-
-    for (provider_config, result) in results {
+    let mut any_error = false;
+    for result in results {
         match result {
-            Ok(response) => match parse_bells(
-                response,
-                &provider_config,
-                config.max_semantic_distance,
-                config.max_bells,
-            ) {
-                Ok(bells) => {
-                    any_ok = true;
-                    all_bells.extend(bells);
-                }
-                Err(()) => {
-                    any_malformed = true;
-                }
-            },
-            Err(BellProviderError::TimedOut) => {
-                any_timeout = true;
+            Ok(admitted) => {
+                any_ok = true;
+                bells.extend(admitted);
             }
-            Err(BellProviderError::Transport) => {
-                any_transport_error = true;
-            }
-            Err(BellProviderError::MalformedResponse) => {
-                any_malformed = true;
+            Err(BellProviderError::TimedOut) => any_timeout = true,
+            Err(BellProviderError::Transport | BellProviderError::MalformedResponse) => {
+                any_error = true;
             }
         }
     }
 
-    all_bells.sort_by(|left, right| {
+    // Loudest first, then nearest, so lexical bells (loudness 1, synthetic
+    // distance 0.0) never displace louder semantic hits when truncating.
+    bells.sort_by(|left, right| {
         right
             .loudness
             .cmp(&left.loudness)
@@ -489,113 +369,29 @@ async fn evaluate_multi_provider(
             .then_with(|| left.memory_name.cmp(&right.memory_name))
             .then_with(|| left.memory_id.cmp(&right.memory_id))
     });
-    all_bells.truncate(config.max_bells);
+    bells.truncate(config.max_bells);
 
-    let any_connect_timeout = connect_timeout_count > 0;
-    let any_connect_error = connect_error_count > 0;
-    let any_timed_out = any_timeout || any_connect_timeout;
-    let any_errored = any_transport_error || any_malformed || any_connect_error;
-    let any_failure = any_timed_out || any_errored;
-    let status = if any_ok && any_timed_out {
-        Some(BellStatus::PartialTimeout)
-    } else if any_ok && any_errored {
-        Some(BellStatus::PartialError)
-    } else if any_ok {
-        Some(BellStatus::Ok)
-    } else if any_timed_out && !any_errored {
-        Some(BellStatus::Timeout)
-    } else if any_errored && !any_timed_out {
-        Some(BellStatus::Error)
-    } else if any_failure {
-        Some(BellStatus::Timeout)
+    let status = match (any_ok, any_timeout, any_error) {
+        (true, true, _) => BellStatus::PartialTimeout,
+        (true, false, true) => BellStatus::PartialError,
+        (_, false, false) => BellStatus::Ok,
+        (false, true, _) => BellStatus::Timeout,
+        (false, false, true) => BellStatus::Error,
+    };
+    if status == BellStatus::Ok {
+        tracing::info!(
+            status = status.as_str(),
+            bell_count = bells.len(),
+            "bell evaluation completed"
+        );
     } else {
-        Some(BellStatus::Ok)
-    };
-
-    let outcome = if any_ok || !any_failure {
-        BellOutcome::Success(all_bells.clone())
-    } else if any_timeout || any_connect_timeout {
-        BellOutcome::Timeout
-    } else {
-        BellOutcome::ProviderError
-    };
-    record_outcome(&outcome);
-
-    (event, all_bells, status)
-}
-
-/// Testable evaluation seam. Returns the event, admitted bells, and retrieval status.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn evaluate_with_provider<P: BellProvider + ?Sized>(
-    event: NotificationEvent,
-    config: &BellRingsConfig,
-    provider: &P,
-) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
-    let outcome = match &event {
-        NotificationEvent::Message(message) => evaluate_message(message, config, provider).await,
-        _ => BellOutcome::Skipped,
-    };
-    record_outcome(&outcome);
-    let status = outcome.status();
-    let bells = match outcome {
-        BellOutcome::Success(bells) => bells,
-        _ => vec![],
-    };
-    (event, bells, status)
-}
-
-/// Computes bells for one message against a single provider.
-///
-/// Used by the test seam; production uses `evaluate_multi_provider`.
-pub async fn evaluate_message<P: BellProvider + ?Sized>(
-    message: &MessageEvent,
-    config: &BellRingsConfig,
-    provider: &P,
-) -> BellOutcome {
-    let provider_config = match config.providers.first() {
-        Some(p) => p,
-        None => return BellOutcome::Skipped,
-    };
-    if !config.enabled || config.max_bells == 0 {
-        return BellOutcome::Skipped;
+        tracing::warn!(
+            status = status.as_str(),
+            bell_count = bells.len(),
+            "bell evaluation degraded"
+        );
     }
-    let channel_id = message.chat_id.get().to_string();
-    let should_ring = match config.trigger_for_channel(&channel_id) {
-        BellTrigger::Directed => message.targeting.is_directed(),
-        BellTrigger::All => true,
-    };
-    if !should_ring {
-        return BellOutcome::Skipped;
-    }
-    let request = RecallRequest {
-        query: message.content.clone(),
-        scope: provider_config.scope.as_str().to_owned(),
-        limit: config.max_bells,
-    };
-    let recall = tokio::time::timeout(
-        Duration::from_millis(config.deadline_ms),
-        provider.recall(request),
-    )
-    .await;
-    let response = match recall {
-        Err(_) => return BellOutcome::Timeout,
-        Ok(Err(BellProviderError::TimedOut)) => return BellOutcome::Timeout,
-        Ok(Err(BellProviderError::Transport)) => return BellOutcome::ProviderError,
-        Ok(Err(BellProviderError::MalformedResponse)) => {
-            return BellOutcome::MalformedResponse;
-        }
-        Ok(Ok(response)) => response,
-    };
-
-    match parse_bells(
-        response,
-        provider_config,
-        config.max_semantic_distance,
-        config.max_bells,
-    ) {
-        Ok(bells) => BellOutcome::Success(bells),
-        Err(()) => BellOutcome::MalformedResponse,
-    }
+    (bells, status)
 }
 
 #[derive(Deserialize)]
@@ -618,7 +414,6 @@ fn parse_bells(
     response: Value,
     provider: &BellProviderConfig,
     max_distance: f64,
-    max_bells: usize,
 ) -> Result<Vec<Bell>, ()> {
     let envelope: RecallEnvelope = serde_json::from_value(response).map_err(|_| ())?;
     if envelope.recall_id.is_empty() {
@@ -634,13 +429,13 @@ fn parse_bells(
         }
         let (timbre, effective_loudness) = match hit.match_type.as_deref().unwrap_or("semantic") {
             "semantic" => {
-                if !hit.distance.is_finite() || hit.distance < 0.0 || hit.distance > max_distance {
+                if !admitted(hit.distance, max_distance) {
                     continue;
                 }
                 (BellTimbre::Semantic, loudness(hit.distance, max_distance))
             }
             "both" => {
-                if !hit.distance.is_finite() || hit.distance < 0.0 || hit.distance > max_distance {
+                if !admitted(hit.distance, max_distance) {
                     continue;
                 }
                 let semantic_loudness = loudness(hit.distance, max_distance);
@@ -671,20 +466,12 @@ fn parse_bells(
             provider_rank,
         });
     }
-    bells.sort_by(|left, right| {
-        // Sort by loudness descending (loudest first), then distance ascending
-        // as tiebreaker among same-loudness bells. This prevents lexical bells
-        // (loudness 1, synthetic distance 0.0) from displacing louder semantic
-        // hits when max_bells truncation applies.
-        right
-            .loudness
-            .cmp(&left.loudness)
-            .then_with(|| left.distance.total_cmp(&right.distance))
-            .then_with(|| left.memory_name.cmp(&right.memory_name))
-            .then_with(|| left.memory_id.cmp(&right.memory_id))
-    });
-    bells.truncate(max_bells);
     Ok(bells)
+}
+
+/// Whether a semantic distance is within the admission bound.
+fn admitted(distance: f64, max_distance: f64) -> bool {
+    distance.is_finite() && distance >= 0.0 && distance <= max_distance
 }
 
 fn loudness(distance: f64, max_distance: f64) -> u8 {
@@ -694,24 +481,6 @@ fn loudness(distance: f64, max_distance: f64) -> u8 {
         2
     } else {
         1
-    }
-}
-
-fn record_outcome(outcome: &BellOutcome) {
-    match outcome {
-        BellOutcome::Skipped => {}
-        BellOutcome::Success(bells) => {
-            tracing::info!(bell_count = bells.len(), "bell evaluation completed");
-        }
-        BellOutcome::Timeout => {
-            tracing::warn!(outcome = "timeout", "bell evaluation degraded");
-        }
-        BellOutcome::ProviderError => {
-            tracing::warn!(outcome = "provider_error", "bell evaluation degraded");
-        }
-        BellOutcome::MalformedResponse => {
-            tracing::warn!(outcome = "malformed_response", "bell evaluation degraded");
-        }
     }
 }
 
@@ -754,6 +523,12 @@ mod tests {
     }
 
     impl BellProvider for MockProvider {
+        fn connect(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), BellProviderError>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+
         fn recall(
             &self,
             request: RecallRequest,
@@ -810,6 +585,25 @@ mod tests {
         }
     }
 
+    /// Drives the production fan-out with one mock provider.
+    async fn ring(
+        provider: &Arc<MockProvider>,
+        config: &BellRingsConfig,
+        targeting: MessageTargeting,
+    ) -> (Vec<Bell>, BellStatus) {
+        let providers: Vec<(BellProviderConfig, Arc<dyn BellProvider>)> =
+            vec![(config.providers[0].clone(), provider.clone())];
+        evaluate_multi_provider(&message(targeting), config, &providers).await
+    }
+
+    /// A config whose one provider is the `spawn_memory_mcp` fixture at `url`.
+    fn fixture_config(url: String) -> BellRingsConfig {
+        let mut config = config();
+        config.providers[0].url = BellProviderUrl::parse(url).unwrap();
+        config.deadline_ms = 2_000;
+        config
+    }
+
     fn hit(id: &str, name: &str, distance: f64, match_type: &str) -> Value {
         json!({
             "id": id,
@@ -826,14 +620,14 @@ mod tests {
 
     #[tokio::test]
     async fn directed_enabled_calls_one_provider_with_exact_scope() {
-        let provider = MockProvider::value(envelope(vec![]));
-        let outcome = evaluate_message(
-            &message(MessageTargeting::GuildDirected(MentionKind::DirectMention)),
-            &config(),
+        let provider = Arc::new(MockProvider::value(envelope(vec![])));
+        let outcome = ring(
             &provider,
+            &config(),
+            MessageTargeting::GuildDirected(MentionKind::DirectMention),
         )
         .await;
-        assert_eq!(outcome, BellOutcome::Success(vec![]));
+        assert_eq!(outcome, (vec![], BellStatus::Ok));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -844,7 +638,6 @@ mod tests {
     /// TC-07: embed text neither rings an ambient message nor joins the recall query.
     #[tokio::test]
     async fn recall_query_never_includes_embed_text() {
-        let provider = MockProvider::value(envelope(vec![]));
         let mut event = message(MessageTargeting::DirectMessage);
         event.embeds = crate::discord::events::RichEmbeds::from_discord(
             &serde_json::from_value::<Vec<serenity::model::channel::Embed>>(json!([
@@ -855,12 +648,19 @@ mod tests {
         assert_eq!(event.embeds.len(), 1);
         let mut ambient = event.clone();
         ambient.targeting = MessageTargeting::Ambient;
-        assert_eq!(
-            evaluate_message(&ambient, &config(), &provider).await,
-            BellOutcome::Skipped
-        );
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        evaluate_message(&event, &config(), &provider).await;
+        let (url, calls) = spawn_memory_mcp(envelope(vec![])).await;
+        let (_, bells, status) = BellEvaluator::default()
+            .evaluate(NotificationEvent::Message(ambient), &fixture_config(url))
+            .await;
+        assert!(bells.is_empty());
+        assert_eq!(status, None);
+        assert!(calls.lock().unwrap().is_empty());
+
+        let provider = Arc::new(MockProvider::value(envelope(vec![])));
+        let config = config();
+        let providers: Vec<(BellProviderConfig, Arc<dyn BellProvider>)> =
+            vec![(config.providers[0].clone(), provider.clone())];
+        evaluate_multi_provider(&event, &config, &providers).await;
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].query, "query text");
@@ -868,34 +668,23 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_undirected_and_missing_provider_make_zero_calls() {
-        let provider = MockProvider::value(envelope(vec![]));
-        let mut disabled = config();
+        let (url, calls) = spawn_memory_mcp(envelope(vec![])).await;
+        let evaluator = BellEvaluator::default();
+        let mut disabled = fixture_config(url.clone());
         disabled.enabled = false;
-        assert_eq!(
-            evaluate_message(
-                &message(MessageTargeting::DirectMessage),
-                &disabled,
-                &provider
-            )
-            .await,
-            BellOutcome::Skipped
-        );
-        assert_eq!(
-            evaluate_message(&message(MessageTargeting::Ambient), &config(), &provider).await,
-            BellOutcome::Skipped
-        );
-        let mut missing = config();
+        let mut missing = fixture_config(url.clone());
         missing.providers = vec![];
-        assert_eq!(
-            evaluate_message(
-                &message(MessageTargeting::DirectMessage),
-                &missing,
-                &provider
-            )
-            .await,
-            BellOutcome::Skipped
-        );
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        for (config, targeting) in [
+            (disabled, MessageTargeting::DirectMessage),
+            (fixture_config(url), MessageTargeting::Ambient),
+            (missing, MessageTargeting::DirectMessage),
+        ] {
+            let event = NotificationEvent::Message(message(targeting));
+            let (_, bells, status) = evaluator.evaluate(event, &config).await;
+            assert!(bells.is_empty());
+            assert_eq!(status, None);
+        }
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -939,22 +728,15 @@ mod tests {
 
     #[tokio::test]
     async fn loudness_tiers_and_timbre_mapping() {
-        let provider = MockProvider::value(envelope(vec![
+        let provider = Arc::new(MockProvider::value(envelope(vec![
             hit("a", "loud", 0.05, "semantic"),
             hit("b", "middle", 0.15, "both"),
             hit("c", "quiet", 0.28, "semantic"),
             hit("d", "lexical-hit", -1.0, "lexical"),
             hit("e", "far", 0.31, "semantic"),
-        ]));
-        let outcome = evaluate_message(
-            &message(MessageTargeting::DirectMessage),
-            &config(),
-            &provider,
-        )
-        .await;
-        let BellOutcome::Success(bells) = outcome else {
-            panic!("expected success");
-        };
+        ])));
+        let (bells, status) = ring(&provider, &config(), MessageTargeting::DirectMessage).await;
+        assert_eq!(status, BellStatus::Ok);
         // max_bells=3, sorted by loudness descending then distance ascending.
         // semantic(a)=3 dist=0.05, both(b)=3 dist=0.15, lexical(d)=1 dist=0.0
         assert_eq!(
@@ -988,47 +770,42 @@ mod tests {
             })),
             MockResponse::Value(envelope(vec![hit("x", "unknown", 0.01, "mystery")])),
         ] {
-            let provider = MockProvider {
+            let provider = Arc::new(MockProvider {
                 calls: AtomicUsize::new(0),
                 requests: StdMutex::new(Vec::new()),
                 response,
-            };
-            let original = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
-            let before = original.clone().fixture_notification();
-            let (observed, bells, _status) =
-                evaluate_with_provider(original, &config(), &provider).await;
-            assert_eq!(observed.fixture_notification(), before);
-            assert!(bells.is_empty());
+            });
+            let outcome = ring(&provider, &config(), MessageTargeting::DirectMessage).await;
+            assert_eq!(outcome, (vec![], BellStatus::Error));
             assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         }
 
-        let provider = MockProvider {
+        let provider = Arc::new(MockProvider {
             calls: AtomicUsize::new(0),
             requests: StdMutex::new(Vec::new()),
             response: MockResponse::Pending,
-        };
+        });
         let mut short = config();
         short.deadline_ms = 1;
-        let original = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
-        let before = original.clone().fixture_notification();
-        let (observed, bells, _status) = evaluate_with_provider(original, &short, &provider).await;
-        assert_eq!(observed.fixture_notification(), before);
-        assert!(bells.is_empty());
+        let outcome = ring(&provider, &short, MessageTargeting::DirectMessage).await;
+        assert_eq!(outcome, (vec![], BellStatus::Timeout));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn evaluate_returns_bells_without_injecting_metadata() {
-        let provider =
-            MockProvider::value(envelope(vec![hit("a", "memory-name", 0.1, "semantic")]));
+        let (url, calls) =
+            spawn_memory_mcp(envelope(vec![hit("a", "memory-name", 0.1, "semantic")])).await;
         let original = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
         let before = original.clone().fixture_notification();
-        let (observed, bells, _status) =
-            evaluate_with_provider(original, &config(), &provider).await;
+        let (observed, bells, status) = BellEvaluator::default()
+            .evaluate(original, &fixture_config(url))
+            .await;
         assert_eq!(observed.fixture_notification(), before);
+        assert_eq!(status, Some(BellStatus::Ok));
         assert_eq!(bells.len(), 1);
         assert_eq!(bells[0].memory_name, "memory-name");
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1067,22 +844,14 @@ mod tests {
 
     #[tokio::test]
     async fn max_bells_truncation_is_deterministic() {
-        let provider = MockProvider::value(envelope(vec![
+        let provider = Arc::new(MockProvider::value(envelope(vec![
             hit("c", "same", 0.1, "semantic"),
             hit("b", "same", 0.1, "semantic"),
             hit("a", "first", 0.05, "semantic"),
-        ]));
+        ])));
         let mut limited = config();
         limited.max_bells = 2;
-        let outcome = evaluate_message(
-            &message(MessageTargeting::DirectMessage),
-            &limited,
-            &provider,
-        )
-        .await;
-        let BellOutcome::Success(bells) = outcome else {
-            panic!("expected success");
-        };
+        let (bells, _) = ring(&provider, &limited, MessageTargeting::DirectMessage).await;
         assert_eq!(
             bells
                 .iter()
@@ -1094,21 +863,13 @@ mod tests {
 
     #[tokio::test]
     async fn lexical_bell_does_not_displace_louder_semantic_on_truncation() {
-        let provider = MockProvider::value(envelope(vec![
+        let provider = Arc::new(MockProvider::value(envelope(vec![
             hit("semantic-hit", "loud-semantic", 0.05, "semantic"),
             hit("lexical-hit", "quiet-lexical", -1.0, "lexical"),
-        ]));
+        ])));
         let mut limited = config();
         limited.max_bells = 1;
-        let outcome = evaluate_message(
-            &message(MessageTargeting::DirectMessage),
-            &limited,
-            &provider,
-        )
-        .await;
-        let BellOutcome::Success(bells) = outcome else {
-            panic!("expected success");
-        };
+        let (bells, _) = ring(&provider, &limited, MessageTargeting::DirectMessage).await;
         assert_eq!(bells.len(), 1);
         assert_eq!(bells[0].memory_id, "semantic-hit");
         assert_eq!(bells[0].loudness, 3);
@@ -1117,37 +878,33 @@ mod tests {
 
     #[tokio::test]
     async fn all_trigger_rings_on_ambient_messages() {
-        let provider = MockProvider::value(envelope(vec![hit("a", "found", 0.1, "semantic")]));
-        let mut all_config = config();
+        let (url, calls) =
+            spawn_memory_mcp(envelope(vec![hit("a", "found", 0.1, "semantic")])).await;
+        let mut all_config = fixture_config(url);
         all_config.trigger = crate::config::BellTrigger::All;
-        let outcome =
-            evaluate_message(&message(MessageTargeting::Ambient), &all_config, &provider).await;
-        let BellOutcome::Success(bells) = outcome else {
-            panic!("expected success on ambient message with All trigger");
-        };
+        let event = NotificationEvent::Message(message(MessageTargeting::Ambient));
+        let (_, bells, status) = BellEvaluator::default().evaluate(event, &all_config).await;
+        assert_eq!(status, Some(BellStatus::Ok));
         assert_eq!(bells.len(), 1);
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn channel_override_trigger_takes_precedence() {
-        let provider = MockProvider::value(envelope(vec![hit("a", "found", 0.1, "semantic")]));
-        let mut override_config = config();
+        let (url, calls) =
+            spawn_memory_mcp(envelope(vec![hit("a", "found", 0.1, "semantic")])).await;
+        let mut override_config = fixture_config(url);
         override_config.trigger = crate::config::BellTrigger::Directed;
         override_config.channel_overrides = vec![crate::config::BellChannelOverride {
             channel_id: "1".to_owned(),
             trigger: crate::config::BellTrigger::All,
         }];
-        let outcome = evaluate_message(
-            &message(MessageTargeting::Ambient),
-            &override_config,
-            &provider,
-        )
-        .await;
-        let BellOutcome::Success(bells) = outcome else {
-            panic!("expected success: channel 1 has All trigger override");
-        };
-        assert_eq!(bells.len(), 1);
+        let event = NotificationEvent::Message(message(MessageTargeting::Ambient));
+        let (_, bells, _) = BellEvaluator::default()
+            .evaluate(event, &override_config)
+            .await;
+        assert_eq!(bells.len(), 1, "channel 1 has All trigger override");
+        assert_eq!(calls.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1162,24 +919,24 @@ mod tests {
 
     #[tokio::test]
     async fn global_all_with_directed_channel_override_skips_ambient() {
-        let provider = MockProvider::value(envelope(vec![hit("a", "found", 0.1, "semantic")]));
-        let mut override_config = config();
+        let (url, calls) =
+            spawn_memory_mcp(envelope(vec![hit("a", "found", 0.1, "semantic")])).await;
+        let mut override_config = fixture_config(url);
         override_config.trigger = crate::config::BellTrigger::All;
         override_config.channel_overrides = vec![crate::config::BellChannelOverride {
             channel_id: "1".to_owned(),
             trigger: crate::config::BellTrigger::Directed,
         }];
-        let outcome = evaluate_message(
-            &message(MessageTargeting::Ambient),
-            &override_config,
-            &provider,
-        )
-        .await;
+        let event = NotificationEvent::Message(message(MessageTargeting::Ambient));
+        let (_, bells, status) = BellEvaluator::default()
+            .evaluate(event, &override_config)
+            .await;
+        assert!(bells.is_empty());
         assert_eq!(
-            outcome,
-            BellOutcome::Skipped,
+            status, None,
             "channel 1 overrides to directed, ambient should be skipped"
         );
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1313,12 +1070,10 @@ mod tests {
             deadline_ms: 300,
         };
         let providers = registry.providers_for(&cfg).await;
-        let event = NotificationEvent::Message(message(MessageTargeting::GuildDirected(
-            MentionKind::DirectMention,
-        )));
+        let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
         let start = tokio::time::Instant::now();
-        let (_, bells, status) = evaluate_multi_provider(event, &cfg, &providers).await;
+        let (bells, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
         let elapsed = start.elapsed();
 
         assert!(
@@ -1332,7 +1087,7 @@ mod tests {
         );
         assert_eq!(
             status,
-            Some(BellStatus::Timeout),
+            BellStatus::Timeout,
             "hanging provider (timeout, not error) should produce Timeout, got {status:?}"
         );
     }
@@ -1395,13 +1150,11 @@ mod tests {
             ..config()
         };
         let providers = registry.providers_for(&cfg).await;
-        let event = NotificationEvent::Message(message(MessageTargeting::GuildDirected(
-            MentionKind::DirectMention,
-        )));
+        let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
-        let (_, bells, status) = evaluate_multi_provider(event, &cfg, &providers).await;
+        let (bells, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
 
-        assert_eq!(status, Some(BellStatus::Ok));
+        assert_eq!(status, BellStatus::Ok);
         let names: Vec<_> = bells.iter().map(|bell| bell.memory_name.as_str()).collect();
         assert_eq!(names, ["bridge notes"]);
         let calls = calls.lock().unwrap();
@@ -1432,16 +1185,14 @@ mod tests {
             deadline_ms: 300,
         };
         let providers = registry.providers_for(&cfg).await;
-        let event = NotificationEvent::Message(message(MessageTargeting::GuildDirected(
-            MentionKind::DirectMention,
-        )));
+        let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
-        let (_, bells, status) = evaluate_multi_provider(event, &cfg, &providers).await;
+        let (bells, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
 
         assert!(bells.is_empty(), "no bells from a refused connection");
         assert_eq!(
             status,
-            Some(BellStatus::Error),
+            BellStatus::Error,
             "immediate connection failure should produce Error, got {status:?}"
         );
     }
@@ -1465,16 +1216,14 @@ mod tests {
             deadline_ms: 300,
         };
         let providers = registry.providers_for(&cfg).await;
-        let event = NotificationEvent::Message(message(MessageTargeting::GuildDirected(
-            MentionKind::DirectMention,
-        )));
+        let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
-        let (_, _, status) = evaluate_multi_provider(event, &cfg, &providers).await;
+        let (_, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
 
         // All providers errored (none connected) → Error, not Timeout
         assert_eq!(
             status,
-            Some(BellStatus::Error),
+            BellStatus::Error,
             "all-error (no timeouts) should produce Error, got {status:?}"
         );
     }

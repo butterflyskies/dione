@@ -21,7 +21,6 @@ use crate::{
     },
     codex::CodexEventQueue,
     config::ConfigRuntime,
-    core::{ModuleInstanceId, ModuleSlotId, ProviderId},
     discord::events::{MessageEvent, MessageTargeting},
 };
 use parking_lot::Mutex as SyncMutex;
@@ -414,10 +413,7 @@ impl Fixture {
             admissions: AdmissionController::default(),
             queue,
             consumer,
-            buffer: DeliveryBuffer::new(ModuleInstanceId::new(
-                ProviderId::new("discord").unwrap(),
-                ModuleSlotId::new("primary").unwrap(),
-            )),
+            buffer: DeliveryBuffer::new(),
             bells: Arc::new(BellEvaluator::new()),
         }
     }
@@ -489,6 +485,7 @@ impl Fixture {
         if let Some(event) = ordinary {
             forward_ordinary(
                 event,
+                self.attention.authority_module(),
                 &config,
                 &mut self.buffer,
                 &self.bells,
@@ -524,7 +521,6 @@ impl Fixture {
     }
 
     async fn rpc(&self, arguments: Value) -> Value {
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let mut server = super::DioneServer::new(
             self.attention.resolver.state.clone(),
             Arc::new(tokio::sync::Mutex::new(crate::queue::AccessQueue::load(
@@ -532,7 +528,6 @@ impl Fixture {
             ))),
             self.network.http(),
             self.path.clone(),
-            tx,
             crate::tracing_channel::TraceLevelController::noop(),
             test_connection_for_queue(self.queue.clone()),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&self.path)),
@@ -588,7 +583,6 @@ impl Fixture {
         let pending = self.buffer.flush_all();
         let flushed = deliver_flushed(
             &test_connection_for_queue(self.queue.clone()),
-            self.buffer.module(),
             pending,
             config.tz,
             config.delivery.evidence_markers_enabled,
@@ -1119,7 +1113,7 @@ fn missing_evidence_media_and_untrusted_controls_never_become_enforcement() {
         }]);
         let before = fixture.network.provider_requests().len();
         let event = fixture.event(100, 501).await;
-        assert_eq!(event.attachments[0].name, "evidence.png");
+        assert_eq!(event.attachments[0].name(), "evidence.png");
         assert!(fixture.dispatch(event).await.is_none());
         assert_eq!(fixture.network.provider_requests().len(), before);
         assert!(fixture.attention.health().last_unknown.is_some());

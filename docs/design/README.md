@@ -21,6 +21,9 @@ maps the current implementation.
 - [Historical R1 through R6 messaging roadmap](refactor-plan.md) records the earlier
   boundary proposal and its supersession by PR551's vertical slices. It does
   not authorize another implementation pass.
+- [Resident inbox](resident-inbox.md) sets one contract between the resident
+  platforms (Slack, Teams) and the hosts (Codex, OMP, Claude Code). It is the
+  plan for #795; #796 and #797 build it.
 
 ## Quick Reference
 

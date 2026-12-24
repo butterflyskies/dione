@@ -1,0 +1,26 @@
+{
+  "jsonrpc": "2.0",
+  "method": "notifications/dione/event",
+  "params": {
+    "version": 1,
+    "content": "<@UBOT> status?",
+    "meta": {
+      "binding_id": "00000000-0000-4000-8000-0000000000b1",
+      "channel_id": "C1",
+      "delivery_token": "lease",
+      "edited_ts": "1700000005.000000",
+      "event_id": "7",
+      "is_admin": false,
+      "mcp_session_id": "saved-one",
+      "message_ts": "1700000000.000100",
+      "provider": "slack",
+      "reply_handle": "slack-e30.AA",
+      "revision": "edited",
+      "surface": "mention",
+      "team_id": "T1",
+      "thread_ts": "1700000000.000100",
+      "timestamp": "2026-01-01T00:00:00+00:00",
+      "user_id": "U1"
+    }
+  }
+}

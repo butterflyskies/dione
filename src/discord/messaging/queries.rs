@@ -1,24 +1,29 @@
 //! Authorized Discord reads, message observations, and attachment downloads.
 
-use super::{MessagingCtx, MessagingError, MessagingErrorKind, check_outbound};
+use super::{
+    super::ids::{actor_ref, conversation_ref, message_ref},
+    MessagingCtx, MessagingError, MessagingErrorKind, check_outbound,
+};
 use crate::{
     config::LoadedConfig,
     core::{
         self, ModuleInstanceId,
         context::{
-            AttachmentSummary, Availability, ContextMetadata, ContextObservation, HistoryDirection,
-            HistoryQuery, ObservationExtent, ObservationOrigin, PageMetadata, ReferenceConsistency,
+            Availability, ContextMetadata, ContextObservation, HistoryDirection, HistoryQuery,
+            ObservationExtent, ObservationOrigin, PageMetadata, ReferenceConsistency,
             ReferenceObservation, ReferenceRelation, ResolvedReference, SenderObservation,
             UnavailableReason,
         },
         events::RichEmbeds,
     },
     evidence::{OfferedSentex, parse_offered_sentexes},
+    http_bounds::{CappedReadError, read_capped},
     timestamp::Timestamp,
     vaelii::{GetMessageReceipt, VaeliiError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use chrono::Utc;
+use serde::Serialize;
 use serenity::{
     http::MessagePagination,
     model::{
@@ -108,60 +113,32 @@ fn check_page_channel(messages: &[Message], channel_id: ChannelId) -> Result<(),
     Ok(())
 }
 
-/// An attachment size measured in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachmentBytes(u32);
-
-impl AttachmentBytes {
-    /// Returns the byte count reported by Discord.
-    pub fn get(self) -> u32 {
-        self.0
-    }
-}
-
-/// An attachment observed on a Discord message.
-#[derive(Debug)]
-pub struct MessageAttachment {
-    name: String,
-    url: String,
-    size: AttachmentBytes,
-    content_type: Option<String>,
-}
-
-impl MessageAttachment {
-    /// Returns the original filename.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-    /// Returns the URL supplied by Discord.
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-    /// Returns the attachment size.
-    pub fn size(&self) -> AttachmentBytes {
-        self.size
-    }
-    /// Returns the media type when Discord supplies one.
-    pub fn content_type(&self) -> Option<&str> {
-        self.content_type.as_deref()
-    }
-}
-
 /// Message content and metadata observed from Discord.
 #[derive(Debug)]
 pub struct MessageView {
-    id: MessageId,
-    author_id: UserId,
-    author_name: String,
     content: String,
     timestamp: Timestamp,
-    attachments: Vec<MessageAttachment>,
     embeds: RichEmbeds,
-    reply_to_message_id: Option<MessageId>,
-    reply_to_user_id: Option<UserId>,
     offered_sentexes: Vec<OfferedSentex>,
     native: DiscordNativeObservation,
     origin: ObservationOrigin,
+}
+
+/// Why a Discord timestamp has no exact instant.
+#[derive(Debug)]
+pub(crate) enum InstantError {
+    /// The SDK could not format the timestamp as RFC 3339.
+    Format,
+    /// The formatted timestamp did not parse back.
+    Parse(chrono::ParseError),
+}
+
+/// The exact instant of a Discord timestamp, keeping its offset and full precision.
+pub(crate) fn source_instant(
+    timestamp: serenity::model::Timestamp,
+) -> Result<Timestamp, InstantError> {
+    let text = timestamp.to_rfc3339().ok_or(InstantError::Format)?;
+    Timestamp::parse(&text).map_err(InstantError::Parse)
 }
 
 impl MessageView {
@@ -170,12 +147,14 @@ impl MessageView {
         message: &Message,
         origin: ObservationOrigin,
     ) -> Result<Self, ObservationError> {
-        let formatted = message
-            .timestamp
-            .to_rfc3339()
-            .ok_or_else(|| observation_error(message, ObservationErrorKind::TimestampFormat))?;
-        let timestamp = Timestamp::parse(&formatted).map_err(|source| {
-            observation_error(message, ObservationErrorKind::TimestampParse(source))
+        let timestamp = source_instant(message.timestamp).map_err(|error| {
+            observation_error(
+                message,
+                match error {
+                    InstantError::Format => ObservationErrorKind::TimestampFormat,
+                    InstantError::Parse(source) => ObservationErrorKind::TimestampParse(source),
+                },
+            )
         })?;
         let timestamp = if config.tz.is_some() {
             let utc = timestamp.as_datetime().with_timezone(&Utc);
@@ -186,36 +165,9 @@ impl MessageView {
         Ok(Self {
             native: DiscordNativeObservation::capture(message),
             origin,
-            id: message.id,
-            author_id: message.author.id,
-            author_name: message.author.name.clone(),
             content: message.content.clone(),
             timestamp,
-            attachments: message
-                .attachments
-                .iter()
-                .map(|attachment| MessageAttachment {
-                    name: attachment.filename.clone(),
-                    url: attachment.url.clone(),
-                    size: AttachmentBytes(attachment.size),
-                    content_type: attachment.content_type.clone(),
-                })
-                .collect(),
             embeds: RichEmbeds::from_discord(&message.embeds),
-            reply_to_message_id: message
-                .message_reference
-                .as_ref()
-                .and_then(|reference| reference.message_id)
-                .or_else(|| {
-                    message
-                        .referenced_message
-                        .as_deref()
-                        .map(|reference| reference.id)
-                }),
-            reply_to_user_id: message
-                .referenced_message
-                .as_deref()
-                .map(|reference| reference.author.id),
             offered_sentexes: if config.delivery.evidence_markers_enabled {
                 parse_offered_sentexes(&message.content, message.author.id)
             } else {
@@ -225,15 +177,15 @@ impl MessageView {
     }
     /// Returns the message identity.
     pub fn id(&self) -> MessageId {
-        self.id
+        self.native.message_id
     }
     /// Returns the Discord author identity.
     pub fn author_id(&self) -> UserId {
-        self.author_id
+        self.native.author_id
     }
     /// Returns the author's username.
     pub fn author_name(&self) -> &str {
-        &self.author_name
+        &self.native.author_name
     }
     /// Returns the message content.
     pub fn content(&self) -> &str {
@@ -244,8 +196,8 @@ impl MessageView {
         &self.timestamp
     }
     /// Returns attachments in Discord's order.
-    pub fn attachments(&self) -> &[MessageAttachment] {
-        &self.attachments
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.native.attachments
     }
     /// Returns the shown rich embeds in Discord's order.
     pub(crate) fn embeds(&self) -> &RichEmbeds {
@@ -253,11 +205,23 @@ impl MessageView {
     }
     /// Returns the referenced message identity, preferring the explicit reference.
     pub fn reply_to_message_id(&self) -> Option<MessageId> {
-        self.reply_to_message_id
+        self.native
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.message_id)
+            .or_else(|| {
+                self.native
+                    .resolved_reference
+                    .as_ref()
+                    .map(|reference| reference.message_id)
+            })
     }
     /// Returns the resolved reference's author, when available.
     pub fn reply_to_user_id(&self) -> Option<UserId> {
-        self.reply_to_user_id
+        self.native
+            .resolved_reference
+            .as_ref()
+            .map(|reference| reference.author_id)
     }
     pub(crate) fn offered_sentexes(&self) -> &[OfferedSentex] {
         &self.offered_sentexes
@@ -293,81 +257,27 @@ impl FetchedMessages {
         let channel_id = messages
             .first()
             .map_or(ChannelId::new(1), |message| message.channel_id);
-        Self::observed(
-            config,
-            messages,
+        Ok(Self {
+            messages: sorted_messages(config, messages, ObservationOrigin::History)?,
             limit,
-            DiscordHistoryQuery {
+            query: DiscordHistoryQuery {
                 channel_id,
                 direction: DiscordHistoryDirection::Recent,
                 limit: limit.unwrap_or(50),
             },
-        )
-    }
-    fn observed(
-        config: &LoadedConfig,
-        messages: Vec<Message>,
-        limit: Option<u8>,
-        query: DiscordHistoryQuery,
-    ) -> Result<Self, ObservationError> {
-        Ok(Self {
-            messages: sorted_messages(config, messages, ObservationOrigin::History)?,
-            limit,
-            query,
         })
     }
     /// Returns the messages in ascending ID order.
     pub fn messages(&self) -> &[MessageView] {
         &self.messages
+    }
+    pub(crate) fn into_messages(self) -> Vec<MessageView> {
+        self.messages
     }
     /// Returns a continuation hint only for cursor reads.
     pub fn has_more(&self) -> Option<bool> {
         self.limit
             .map(|limit| limit > 0 && self.messages.len() == usize::from(limit))
-    }
-}
-
-/// Messages newer than the requested cursor, ordered from oldest to newest.
-#[derive(Debug)]
-pub struct NewMessages {
-    messages: Vec<MessageView>,
-    limit: u8,
-}
-impl NewMessages {
-    fn new(
-        config: &LoadedConfig,
-        messages: Vec<Message>,
-        limit: u8,
-    ) -> Result<Self, ObservationError> {
-        Ok(Self {
-            messages: sorted_messages(config, messages, ObservationOrigin::NewSince)?,
-            limit,
-        })
-    }
-    /// Returns the messages in ascending ID order.
-    pub fn messages(&self) -> &[MessageView] {
-        &self.messages
-    }
-    /// Returns whether the requested page is full and may have a successor.
-    pub fn has_more(&self) -> bool {
-        self.limit > 0 && self.messages.len() == usize::from(self.limit)
-    }
-}
-
-/// Pinned messages ordered from oldest to newest.
-#[derive(Debug)]
-pub struct PinnedMessages {
-    messages: Vec<MessageView>,
-}
-impl PinnedMessages {
-    fn new(config: &LoadedConfig, messages: Vec<Message>) -> Result<Self, ObservationError> {
-        Ok(Self {
-            messages: sorted_messages(config, messages, ObservationOrigin::Pins)?,
-        })
-    }
-    /// Returns the messages in ascending ID order.
-    pub fn messages(&self) -> &[MessageView] {
-        &self.messages
     }
 }
 
@@ -382,25 +292,30 @@ impl RetrievedMessage {
     pub fn message(&self) -> &MessageView {
         &self.message
     }
+    pub(crate) fn into_message(self) -> MessageView {
+        self.message
+    }
     /// Returns the receipt outcome without treating receipt failure as read failure.
     pub fn receipt(&self) -> Option<Result<&GetMessageReceipt, &VaeliiError>> {
         self.receipt.as_ref().map(Result::as_ref)
     }
 }
 
-fn resolve_pagination(
-    before: Option<MessageId>,
-    after: Option<MessageId>,
-) -> Result<Option<MessagePagination>, MessagingError> {
-    match (before, after) {
-        (Some(_), Some(_)) => Err(MessagingErrorKind::ConflictingPagination.into()),
-        (Some(id), None) => Ok(Some(MessagePagination::Before(id))),
-        (None, Some(id)) => Ok(Some(MessagePagination::After(id))),
-        (None, None) => Ok(None),
-    }
+/// Maps a page read's Discord failure, checks every message's channel, and sorts the page.
+fn read_page(
+    config: &LoadedConfig,
+    channel_id: ChannelId,
+    page: serenity::Result<Vec<Message>>,
+    origin: ObservationOrigin,
+) -> Result<Vec<MessageView>, MessagingError> {
+    let messages = page.map_err(|error| MessagingErrorKind::Discord(error.into()))?;
+    check_page_channel(&messages, channel_id)?;
+    Ok(sorted_messages(config, messages, origin)?)
 }
 
 /// Fetch a permitted channel in ascending message ID order.
+///
+/// `fetch_new_since` is this read with an `after` cursor.
 pub async fn fetch_messages(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
@@ -410,75 +325,31 @@ pub async fn fetch_messages(
 ) -> Result<FetchedMessages, MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
-    let pagination = resolve_pagination(before, after)?;
-    let paginating = before.is_some() || after.is_some();
-
-    match ctx
+    let direction = DiscordHistoryDirection::from_cursors(before, after)?;
+    let page = ctx
         .http
-        .get_messages(channel_id, pagination, Some(limit))
-        .await
-    {
-        Ok(messages) => {
-            check_page_channel(&messages, channel_id)?;
-            Ok(FetchedMessages::observed(
-                &ctx.config,
-                messages,
-                paginating.then_some(limit),
-                DiscordHistoryQuery {
-                    channel_id,
-                    direction: match (before, after) {
-                        (Some(id), _) => DiscordHistoryDirection::Before(id),
-                        (_, Some(id)) => DiscordHistoryDirection::After(id),
-                        _ => DiscordHistoryDirection::Recent,
-                    },
-                    limit,
-                },
-            )?)
-        }
-        Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
-    }
+        .get_messages(channel_id, direction.pagination(), Some(limit))
+        .await;
+    Ok(FetchedMessages {
+        messages: read_page(&ctx.config, channel_id, page, ObservationOrigin::History)?,
+        limit: (!direction.is_recent()).then_some(limit),
+        query: DiscordHistoryQuery {
+            channel_id,
+            direction,
+            limit,
+        },
+    })
 }
 
 /// Fetch all visible pins in ascending message ID order.
 pub async fn fetch_pins(
     ctx: &MessagingCtx,
     channel_id: ChannelId,
-) -> Result<PinnedMessages, MessagingError> {
+) -> Result<Vec<MessageView>, MessagingError> {
     check_outbound(ctx, channel_id).await?;
 
-    match ctx.http.get_pins(channel_id).await {
-        Ok(messages) => {
-            check_page_channel(&messages, channel_id)?;
-            Ok(PinnedMessages::new(&ctx.config, messages)?)
-        }
-        Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
-    }
-}
-
-/// Fetch messages newer than the cursor in ascending message ID order.
-pub async fn fetch_new_since(
-    ctx: &MessagingCtx,
-    channel_id: ChannelId,
-    after_message_id: MessageId,
-    limit: u8,
-) -> Result<NewMessages, MessagingError> {
-    check_outbound(ctx, channel_id).await?;
-
-    match ctx
-        .http
-        .get_messages(
-            channel_id,
-            Some(MessagePagination::After(after_message_id)),
-            Some(limit),
-        )
-        .await
-    {
-        Ok(messages) => {
-            check_page_channel(&messages, channel_id)?;
-            Ok(NewMessages::new(&ctx.config, messages, limit)?)
-        }
-        Err(e) => Err(MessagingErrorKind::Discord(e.into()).into()),
-    }
+    let page = ctx.http.get_pins(channel_id).await;
+    read_page(&ctx.config, channel_id, page, ObservationOrigin::Pins)
 }
 
 /// Download each available attachment into the inbox, returning successful paths.
@@ -612,24 +483,16 @@ async fn download_url(url: &str) -> Result<Vec<u8>, DownloadError> {
         .await?
         .error_for_status()?;
 
-    if let Some(len) = resp.content_length()
-        && len > MAX_ATTACHMENT_BYTES
-    {
-        return Err(DownloadError {
-            kind: DownloadErrorKind::TooLarge { bytes: len },
-        });
-    }
-
-    let bytes = resp.bytes().await?;
-    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-        return Err(DownloadError {
-            kind: DownloadErrorKind::TooLarge {
-                bytes: bytes.len() as u64,
+    read_capped(resp, MAX_ATTACHMENT_BYTES)
+        .await
+        .map_err(|error| DownloadError {
+            kind: match error {
+                CappedReadError::TooLarge { observed } => {
+                    DownloadErrorKind::TooLarge { bytes: observed }
+                }
+                CappedReadError::Transport(source) => DownloadErrorKind::Request(source),
             },
-        });
-    }
-
-    Ok(bytes.to_vec())
+        })
 }
 
 /// Fetch a permitted message and attempt its configured provenance receipt.
@@ -646,28 +509,27 @@ pub async fn get_message(
         .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
     check_exact_target(&message, channel_id, message_id)?;
     let message = MessageView::from_discord(&ctx.config, &message, ObservationOrigin::Exact)?;
-    let receipt = if ctx.config.vaelii.is_enabled() {
-        match crate::vaelii::write_get_message_receipt(
-            &ctx.config.vaelii,
-            message_id.get(),
-            ctx.construct_id.as_str(),
-        )
-        .await
-        {
-            Ok(receipt) => receipt.map(Ok),
-            Err(error) => {
+    let receipt = match ctx.config.vaelii.enabled_url() {
+        Some(server_url) => {
+            let receipt = crate::vaelii::write_get_message_receipt(
+                &ctx.config.vaelii,
+                server_url,
+                message_id.get(),
+                ctx.construct_id.as_str(),
+            )
+            .await;
+            if let Err(error) = &receipt {
                 tracing::warn!(%error, message_id = message_id.get(), "Vaelii receipt write failed");
-                Some(Err(error))
             }
+            Some(receipt)
         }
-    } else {
-        None
+        None => None,
     };
     Ok(RetrievedMessage { message, receipt })
 }
 
 /// Native reference coordinates and sender, without recursively retained message bodies.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub(crate) struct DiscordResolvedReference {
     channel_id: ChannelId,
     message_id: MessageId,
@@ -698,12 +560,15 @@ impl DiscordResolvedReference {
 }
 
 /// Metadata captured from the SDK at the existing read boundary.
-#[derive(Debug)]
+///
+/// Its serialized form is the `discord.observation` v1 supplement; field order is part of it.
+#[derive(Debug, Serialize)]
 pub(crate) struct DiscordNativeObservation {
-    message_type: MessageType,
     channel_id: ChannelId,
     message_id: MessageId,
     guild_id: Option<GuildId>,
+    thread_parent: Option<ChannelId>,
+    message_type: MessageType,
     author_id: UserId,
     author_name: String,
     author_bot: bool,
@@ -717,10 +582,11 @@ pub(crate) struct DiscordNativeObservation {
 impl DiscordNativeObservation {
     fn capture(message: &Message) -> Self {
         Self {
-            message_type: message.kind,
             channel_id: message.channel_id,
             message_id: message.id,
             guild_id: message.guild_id,
+            thread_parent: None,
+            message_type: message.kind,
             author_id: message.author.id,
             author_name: message.author.name.clone(),
             author_bot: message.author.bot,
@@ -734,6 +600,11 @@ impl DiscordNativeObservation {
             attachments: message.attachments.clone(),
             edited_at: message.edited_timestamp,
         }
+    }
+    /// Records the parent channel when the message was observed in a thread.
+    pub(crate) fn with_thread_parent(mut self, thread_parent: Option<ChannelId>) -> Self {
+        self.thread_parent = thread_parent;
+        self
     }
     pub(crate) fn message_type(&self) -> MessageType {
         self.message_type
@@ -771,29 +642,6 @@ impl DiscordNativeObservation {
     pub(crate) fn attachments(&self) -> &[Attachment] {
         &self.attachments
     }
-    pub(crate) fn edited_at(&self) -> Option<serenity::model::Timestamp> {
-        self.edited_at
-    }
-}
-
-fn conversation_ref(source: &ModuleInstanceId, channel_id: ChannelId) -> core::ConversationRef {
-    core::ConversationRef::new(
-        source.clone(),
-        core::ConversationId::numeric(channel_id.into()),
-    )
-}
-fn message_ref(
-    source: &ModuleInstanceId,
-    channel_id: ChannelId,
-    message_id: MessageId,
-) -> core::MessageRef {
-    core::MessageRef::new(
-        conversation_ref(source, channel_id),
-        core::MessageId::numeric(message_id.into()),
-    )
-}
-fn actor_ref(source: &ModuleInstanceId, user_id: UserId) -> core::ActorRef {
-    core::ActorRef::new(source.clone(), core::ActorId::numeric(user_id.into()))
 }
 
 impl DiscordNativeObservation {
@@ -878,19 +726,23 @@ impl MessageView {
     ) -> Result<ContextObservation, ObservationError> {
         let invalid = |kind| ObservationError {
             channel_id: self.native.channel_id,
-            message_id: self.id,
+            message_id: self.native.message_id,
             kind,
         };
         let edited_at = self
             .native
             .edited_at
             .map(|timestamp| {
-                let text = timestamp
-                    .to_rfc3339()
-                    .ok_or_else(|| invalid(ObservationErrorKind::EditedTimestampFormat))?;
-                Timestamp::parse(&text)
+                source_instant(timestamp)
                     .map(|parsed| parsed.as_datetime().with_timezone(&Utc))
-                    .map_err(|error| invalid(ObservationErrorKind::EditedTimestampParse(error)))
+                    .map_err(|error| {
+                        invalid(match error {
+                            InstantError::Format => ObservationErrorKind::EditedTimestampFormat,
+                            InstantError::Parse(source) => {
+                                ObservationErrorKind::EditedTimestampParse(source)
+                            }
+                        })
+                    })
             })
             .transpose()?;
         let workspace = self
@@ -907,22 +759,13 @@ impl MessageView {
             .native
             .attachments
             .iter()
-            .map(|attachment| {
-                AttachmentSummary::new(
-                    attachment.filename.clone(),
-                    attachment.content_type.clone().map_or(
-                        Availability::Unavailable(UnavailableReason::NotReported),
-                        Availability::Known,
-                    ),
-                    u64::from(attachment.size),
-                )
-            })
+            .map(super::super::events::attachment_summary)
             .collect();
         Ok(ContextObservation::new(
-            message_ref(source, self.native.channel_id, self.id),
+            message_ref(source, self.native.channel_id, self.native.message_id),
             SenderObservation::new(
-                actor_ref(source, self.author_id),
-                self.author_name.clone(),
+                actor_ref(source, self.native.author_id),
+                self.native.author_name.clone(),
                 Availability::Known(self.native.author_bot),
                 Availability::Unavailable(UnavailableReason::NotResolved),
             ),
@@ -946,6 +789,29 @@ enum DiscordHistoryDirection {
     Before(MessageId),
     After(MessageId),
 }
+impl DiscordHistoryDirection {
+    fn from_cursors(
+        before: Option<MessageId>,
+        after: Option<MessageId>,
+    ) -> Result<Self, MessagingError> {
+        match (before, after) {
+            (Some(_), Some(_)) => Err(MessagingErrorKind::ConflictingPagination.into()),
+            (Some(id), None) => Ok(Self::Before(id)),
+            (None, Some(id)) => Ok(Self::After(id)),
+            (None, None) => Ok(Self::Recent),
+        }
+    }
+    fn pagination(&self) -> Option<MessagePagination> {
+        match *self {
+            Self::Recent => None,
+            Self::Before(id) => Some(MessagePagination::Before(id)),
+            Self::After(id) => Some(MessagePagination::After(id)),
+        }
+    }
+    fn is_recent(&self) -> bool {
+        matches!(self, Self::Recent)
+    }
+}
 #[derive(Debug)]
 struct DiscordHistoryQuery {
     channel_id: ChannelId,
@@ -967,7 +833,7 @@ impl FetchedMessages {
         let observed = self
             .messages
             .iter()
-            .map(|message| message_ref(source, message.native.channel_id, message.id))
+            .map(|message| message_ref(source, message.native.channel_id, message.id()))
             .collect::<Vec<_>>();
         PageMetadata::from_observed(
             HistoryQuery::new(
@@ -1653,10 +1519,10 @@ mod tests {
 
     #[test]
     fn new_since_sorts_oldest_first() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            20,
+            Some(20),
         )
         .unwrap()));
         let ids: Vec<&str> = resp["messages"]
@@ -1674,10 +1540,10 @@ mod tests {
 
     #[test]
     fn new_since_count_matches_returned_messages() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            20,
+            Some(20),
         )
         .unwrap()));
         assert_eq!(resp["count"], 3);
@@ -1689,10 +1555,10 @@ mod tests {
 
     #[test]
     fn new_since_has_more_set_at_exactly_limit() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            3,
+            Some(3),
         )
         .unwrap()));
         assert_eq!(
@@ -1704,10 +1570,10 @@ mod tests {
 
     #[test]
     fn new_since_has_more_unset_below_limit() {
-        let resp = query_wire::new_since(Ok(NewMessages::new(
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
             &test_config(),
             newest_first_batch(),
-            4,
+            Some(4),
         )
         .unwrap()));
         assert_eq!(
@@ -1719,8 +1585,12 @@ mod tests {
 
     #[test]
     fn new_since_empty_when_caught_up() {
-        let resp =
-            query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 20).unwrap()));
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
+            &test_config(),
+            Vec::new(),
+            Some(20),
+        )
+        .unwrap()));
         assert_eq!(resp["messages"], json!([]));
         assert_eq!(resp["count"], 0);
         assert_eq!(resp["has_more"], json!(false));
@@ -1728,8 +1598,12 @@ mod tests {
 
     #[test]
     fn new_since_zero_limit_never_signals_more() {
-        let resp =
-            query_wire::new_since(Ok(NewMessages::new(&test_config(), Vec::new(), 0).unwrap()));
+        let resp = query_wire::fetched(Ok(FetchedMessages::new(
+            &test_config(),
+            Vec::new(),
+            Some(0),
+        )
+        .unwrap()));
         assert_eq!(resp["count"], 0);
         assert_eq!(
             resp["has_more"],
@@ -1755,7 +1629,9 @@ mod tests {
                 "width": null
             }])
         )]));
-        let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch, 20).unwrap()));
+        let resp = query_wire::fetched(Ok(
+            FetchedMessages::new(&test_config(), batch, Some(20)).unwrap()
+        ));
         let msg = &resp["messages"][0];
 
         let mut keys: Vec<&str> = msg
@@ -1796,6 +1672,67 @@ mod tests {
                 .expect("string timestamp")
                 .starts_with("2026-06-09T12:00:00"),
             "timestamp must round-trip from the wire payload"
+        );
+    }
+
+    #[test]
+    fn get_message_v1_json_is_pinned_for_reply_forward_and_untyped_attachment() {
+        let mut reply = wire_message(
+            3002,
+            "replying",
+            "2026-06-09T12:01:00.000000+00:00",
+            json!([{
+                "id": "111", "filename": "notes.bin", "size": 7,
+                "url": "https://cdn.discordapp.com/notes.bin",
+                "proxy_url": "https://media.discordapp.net/notes.bin"
+            }]),
+        );
+        reply["type"] = json!(19);
+        reply["message_reference"] = json!({
+            "message_id": "3001",
+            "channel_id": "1080000000000000001"
+        });
+        let mut parent = wire_message(
+            3001,
+            "original",
+            "2026-06-09T12:00:00.000000+00:00",
+            json!([]),
+        );
+        parent["author"]["id"] = json!("333333333333333333");
+        reply["referenced_message"] = parent;
+        let mut forward = wire_message(3003, "", "2026-06-09T12:02:00.000000+00:00", json!([]));
+        forward["message_reference"] = json!({
+            "type": 1,
+            "message_id": "4001",
+            "channel_id": "1080000000000000002"
+        });
+        let messages = from_wire(json!([reply, forward]));
+        let projected = messages
+            .iter()
+            .map(|message| {
+                query_wire::retrieved(Ok(RetrievedMessage {
+                    message: MessageView::from_discord(
+                        &test_config(),
+                        message,
+                        ObservationOrigin::Exact,
+                    )
+                    .unwrap(),
+                    receipt: None,
+                }))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            Value::Array(projected),
+            json!([
+                {"id":"3002","author":"example-user","author_id":"210987654321098765",
+                 "content":"replying","timestamp":"2026-06-09T12:01:00+00:00",
+                 "attachments":[{"name":"notes.bin","url":"https://cdn.discordapp.com/notes.bin",
+                                 "size":7,"content_type":null}],
+                 "reply_to_message_id":"3001","reply_to_user_id":"333333333333333333"},
+                {"id":"3003","author":"example-user","author_id":"210987654321098765",
+                 "content":"","timestamp":"2026-06-09T12:02:00+00:00","attachments":[],
+                 "reply_to_message_id":"4001"}
+            ])
         );
     }
 
@@ -1878,11 +1815,18 @@ mod tests {
             json!({"messages":expected,"count":2,"has_more":true})
         );
         assert_eq!(
-            query_wire::new_since(Ok(NewMessages::new(&config, messages.clone(), 3).unwrap())),
+            query_wire::fetched(Ok(
+                FetchedMessages::new(&config, messages.clone(), Some(3)).unwrap()
+            )),
             json!({"messages":expected,"count":2,"has_more":false})
         );
         assert_eq!(
-            query_wire::pins(Ok(PinnedMessages::new(&config, messages).unwrap())),
+            query_wire::pins(Ok(sorted_messages(
+                &config,
+                messages,
+                ObservationOrigin::Pins
+            )
+            .unwrap())),
             json!({"messages":expected,"count":2})
         );
         assert_eq!(
@@ -1892,11 +1836,18 @@ mod tests {
             json!({"messages":[],"count":0,"has_more":false})
         );
         assert_eq!(
-            query_wire::new_since(Ok(NewMessages::new(&config, Vec::new(), 0).unwrap())),
+            query_wire::fetched(Ok(
+                FetchedMessages::new(&config, Vec::new(), Some(0)).unwrap()
+            )),
             json!({"messages":[],"count":0,"has_more":false})
         );
         assert_eq!(
-            query_wire::pins(Ok(PinnedMessages::new(&config, Vec::new()).unwrap())),
+            query_wire::pins(Ok(sorted_messages(
+                &config,
+                Vec::new(),
+                ObservationOrigin::Pins
+            )
+            .unwrap())),
             json!({"messages":[],"count":0})
         );
     }
@@ -2032,8 +1983,9 @@ mod tests {
             Arc::new(crate::ingress_ledger::IngressLedger::new()),
         );
 
-        let resp =
-            query_wire::new_since(fetch_new_since(&ctx, channel_id, after_message_id, 20).await);
+        let resp = query_wire::fetched(
+            fetch_messages(&ctx, channel_id, None, Some(after_message_id), 20).await,
+        );
         assert!(resp.get("error").is_none(), "live fetch failed: {resp}");
 
         let messages = resp["messages"].as_array().expect("messages array");
@@ -2080,7 +2032,7 @@ mod tests {
         proptest! {
             #[test]
             fn new_since_response_invariants(ids in ids_strategy(), limit in 0u8..=100) {
-                let resp = query_wire::new_since(Ok(NewMessages::new(&test_config(), batch_from_ids(&ids), limit).unwrap()));
+                let resp = query_wire::fetched(Ok(FetchedMessages::new(&test_config(), batch_from_ids(&ids), Some(limit)).unwrap()));
 
                 let msgs = resp["messages"].as_array().expect("messages array");
                 prop_assert_eq!(
@@ -2118,29 +2070,34 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pagination_neither_yields_none() {
-        assert!(resolve_pagination(None, None).unwrap().is_none());
+    fn from_cursors_neither_yields_none() {
+        let direction = DiscordHistoryDirection::from_cursors(None, None).unwrap();
+        assert!(direction.pagination().is_none());
     }
 
     #[test]
-    fn resolve_pagination_before_yields_before() {
+    fn from_cursors_before_yields_before() {
         let id = MessageId::new(1234);
-        let result = resolve_pagination(Some(id), None).unwrap();
+        let result = DiscordHistoryDirection::from_cursors(Some(id), None)
+            .unwrap()
+            .pagination();
         assert!(matches!(result, Some(MessagePagination::Before(m)) if m == id));
     }
 
     #[test]
-    fn resolve_pagination_after_yields_after() {
+    fn from_cursors_after_yields_after() {
         let id = MessageId::new(5678);
-        let result = resolve_pagination(None, Some(id)).unwrap();
+        let result = DiscordHistoryDirection::from_cursors(None, Some(id))
+            .unwrap()
+            .pagination();
         assert!(matches!(result, Some(MessagePagination::After(m)) if m == id));
     }
 
     #[test]
-    fn resolve_pagination_both_is_error() {
+    fn from_cursors_both_is_error() {
         let a = MessageId::new(1);
         let b = MessageId::new(2);
-        let result = resolve_pagination(Some(a), Some(b));
+        let result = DiscordHistoryDirection::from_cursors(Some(a), Some(b));
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.to_string().contains("cannot specify both"));
@@ -2162,9 +2119,10 @@ mod tests {
 
     #[test]
     fn build_pins_response_sorts_oldest_first_and_counts_messages() {
-        let resp = query_wire::pins(Ok(PinnedMessages::new(
+        let resp = query_wire::pins(Ok(sorted_messages(
             &test_config(),
             newest_first_batch(),
+            ObservationOrigin::Pins,
         )
         .unwrap()));
         let ids = resp["messages"]
@@ -2180,7 +2138,12 @@ mod tests {
 
     #[test]
     fn build_pins_response_handles_empty_channels() {
-        let resp = query_wire::pins(Ok(PinnedMessages::new(&test_config(), Vec::new()).unwrap()));
+        let resp = query_wire::pins(Ok(sorted_messages(
+            &test_config(),
+            Vec::new(),
+            ObservationOrigin::Pins,
+        )
+        .unwrap()));
 
         assert_eq!(resp["messages"], json!([]));
         assert_eq!(resp["count"], 0);
@@ -2324,8 +2287,7 @@ mod observation_tests {
             "invalid Discord observation for channel 1080000000000000001, message 7: timestamp cannot be formatted as RFC 3339"
         );
         assert!(FetchedMessages::new(&test_config(), vec![message.clone()], None).is_err());
-        assert!(NewMessages::new(&test_config(), vec![message.clone()], 20).is_err());
-        assert!(PinnedMessages::new(&test_config(), vec![message]).is_err());
+        assert!(sorted_messages(&test_config(), vec![message], ObservationOrigin::Pins).is_err());
     }
 }
 

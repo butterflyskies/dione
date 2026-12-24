@@ -29,16 +29,6 @@ fn error(kind: QueueErrorKind) -> QueueError {
 fn integrity(issue: SnapshotIssue) -> QueueError {
     error(QueueErrorKind::Integrity(issue))
 }
-fn canonical_number(text: &str) -> Option<u64> {
-    let value = text.parse::<u64>().ok()?;
-    (value.to_string() == text).then_some(value)
-}
-fn token_generation(token: &DeliveryToken) -> Option<u64> {
-    let tail = token.as_str().strip_prefix("dione-")?;
-    let (event, generation) = tail.split_once('-')?;
-    canonical_number(event)?;
-    canonical_number(generation)
-}
 pub(super) fn validate_snapshot<P, K: Eq + Hash>(
     state: &QueueSnapshot<P, K>,
     options: &QueueOptions<K>,
@@ -72,9 +62,7 @@ pub(super) fn validate_snapshot<P, K: Eq + Hash>(
         )
     {
         if id
-            .as_str()
-            .strip_prefix(options.consumer_prefix)
-            .and_then(canonical_number)
+            .generation(options.consumer_prefix)
             .is_some_and(|generation| generation >= state.next_consumer_generation)
         {
             return Err(integrity(SnapshotIssue::StaleCounter));
@@ -100,7 +88,9 @@ pub(super) fn validate_snapshot<P, K: Eq + Hash>(
             if !tokens.insert(&lease.token) {
                 return Err(integrity(SnapshotIssue::DuplicateLease));
             }
-            if token_generation(&lease.token)
+            if lease
+                .token
+                .generation()
                 .is_some_and(|generation| generation >= state.next_lease_generation)
             {
                 return Err(integrity(SnapshotIssue::StaleCounter));
@@ -162,11 +152,24 @@ pub(super) fn duplicate<P, K: Eq>(
         .entries
         .iter()
         .any(|entry| entry.replay_keys.contains(key))
-        || state.acknowledged.iter().any(|receipt| {
-            &receipt.key == key
-                && ((options.replay_class)(key) == ReplayClass::Rolling
-                    || receipt.acknowledged_at > now - options.timed_retention)
-        })
+        || state
+            .acknowledged
+            .iter()
+            .any(|receipt| &receipt.key == key && retained(options, receipt, now))
+}
+/// Rolling receipts stay until FIFO eviction; timed receipts stay for the retention window.
+fn retained<K>(options: &QueueOptions<K>, receipt: &ReplayReceipt<K>, now: DateTime<Utc>) -> bool {
+    (options.replay_class)(&receipt.key) == ReplayClass::Rolling
+        || receipt.acknowledged_at > now - options.timed_retention
+}
+/// The live primary registration when it is the owner's resident.
+fn resident_primary<P, K>(state: &QueueSnapshot<P, K>, options: &QueueOptions<K>) -> Option<usize> {
+    let primary = state.primary_consumer.as_ref()?;
+    state.consumers.iter().position(|consumer| {
+        &consumer.id == primary
+            && consumer.kind == ConsumerKind::Resident
+            && consumer.label == options.resident_label
+    })
 }
 pub(super) enum AdmissionRoute {
     Public,
@@ -190,6 +193,7 @@ pub(super) fn enqueue<P, K: Clone + Eq + Hash>(
         payload,
         replay_key: key,
         deferrable,
+        deliver_after,
     } = admission;
     let resident = matches!(route, AdmissionRoute::Resident);
     if key
@@ -198,10 +202,9 @@ pub(super) fn enqueue<P, K: Clone + Eq + Hash>(
     {
         return Ok(false);
     }
-    state.acknowledged.retain(|receipt| {
-        (options.replay_class)(&receipt.key) == ReplayClass::Rolling
-            || receipt.acknowledged_at > now - options.timed_retention
-    });
+    state
+        .acknowledged
+        .retain(|receipt| retained(options, receipt, now));
     if key
         .as_ref()
         .is_some_and(|key| (options.replay_class)(key) == ReplayClass::Timed)
@@ -218,18 +221,7 @@ pub(super) fn enqueue<P, K: Clone + Eq + Hash>(
         }
     }
     expire(state, now);
-    let resident_primary = state
-        .primary_consumer
-        .as_ref()
-        .and_then(|primary| {
-            state
-                .consumers
-                .iter()
-                .find(|consumer| &consumer.id == primary)
-        })
-        .is_some_and(|consumer| {
-            consumer.kind == ConsumerKind::Resident && consumer.label == options.resident_label
-        });
+    let resident_primary = resident_primary(state, options).is_some();
     let endpoint = if resident_primary {
         state.endpoint.clone()
     } else {
@@ -255,7 +247,7 @@ pub(super) fn enqueue<P, K: Clone + Eq + Hash>(
         endpoint,
         visibility,
         deferrable,
-        deferred_until: None,
+        deferred_until: deliver_after.filter(|at| *at > now),
         lease: None,
     });
     Ok(true)
@@ -345,11 +337,10 @@ pub(super) fn ack_checked<P, K: Clone + Eq>(
         entry.visibility == EntryVisibility::ResidentOnly
             && entry.consumer_id.as_ref() == Some(consumer)
             && entry.endpoint.as_ref() == Some(endpoint)
-            && entry.lease.as_ref().is_some_and(|lease| {
-                &lease.token == token
-                    && lease.consumer_id.as_ref() == Some(consumer)
-                    && lease.expires_at > now
-            })
+            && entry
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.held_by(consumer, token) && lease.expires_at > now)
     });
     if !valid {
         return Err(error(QueueErrorKind::UnknownDeliveryToken));
@@ -425,9 +416,10 @@ pub(super) fn ack<P, K: Clone + Eq>(
         .entries
         .iter()
         .position(|entry| {
-            entry.lease.as_ref().is_some_and(|lease| {
-                &lease.token == token && lease.consumer_id.as_ref() == Some(access.id())
-            })
+            entry
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.held_by(access.id(), token))
         })
         .ok_or_else(|| error(QueueErrorKind::UnknownDeliveryToken))?;
     if !access.permits(state.entries[index].visibility) {
@@ -472,9 +464,10 @@ pub(super) fn defer<P, K>(
         .entries
         .iter_mut()
         .find(|entry| {
-            entry.lease.as_ref().is_some_and(|lease| {
-                &lease.token == token && lease.consumer_id.as_ref() == Some(consumer)
-            })
+            entry
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.held_by(consumer, token))
         })
         .ok_or_else(|| error(QueueErrorKind::UnknownDeliveryToken))?;
     if !entry.deferrable {
@@ -563,15 +556,8 @@ pub(super) fn register<P, K>(
         kind,
     } = request;
     let resident = kind == ConsumerKind::Resident;
-    if resident
-        && let Some(consumer) = state.primary_consumer.as_ref().and_then(|primary| {
-            state.consumers.iter_mut().find(|consumer| {
-                &consumer.id == primary
-                    && consumer.kind == ConsumerKind::Resident
-                    && consumer.label == options.resident_label
-            })
-        })
-    {
+    if resident && let Some(index) = resident_primary(state, options) {
+        let consumer = &mut state.consumers[index];
         consumer.ttl_seconds = 86_400;
         consumer.expires_at = expiry(now, Duration::from_secs(86_400));
         return Ok(ConsumerRegistrationResult {
@@ -592,7 +578,7 @@ pub(super) fn register<P, K>(
         &mut state.next_consumer_generation,
         AllocationKind::Consumer,
     )?;
-    let id = ConsumerId::from_stored(&format!("{}{generation}", options.consumer_prefix))
+    let id = ConsumerId::parse(&format!("{}{generation}", options.consumer_prefix))
         .map_err(|cause| error(QueueErrorKind::Identity(cause)))?;
     if state.consumers.iter().any(|consumer| consumer.id == id)
         || state.entries.iter().any(|entry| {

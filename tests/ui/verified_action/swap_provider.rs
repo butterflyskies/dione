@@ -1,19 +1,13 @@
 #[path = "../../../src/discord/verified_action.rs"]
 mod verified_action;
 
-use verified_action::{
-    PrincipalResolver, TransportProvider, Unresolved, VerifiedAppAction,
-};
+use verified_action::{TransportProvider, VerifiedAppAction};
 
-fn resolver() -> PrincipalResolver {
-    loop {}
-}
-
-fn action() -> VerifiedAppAction<Unresolved> {
+fn action() -> VerifiedAppAction {
     loop {}
 }
 
 fn main() {
-    let mut session = resolver().begin(action());
-    session.provider = TransportProvider::PluralKit;
+    let mut action = action();
+    action.provider = TransportProvider::PluralKit;
 }

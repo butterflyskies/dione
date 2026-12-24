@@ -423,6 +423,12 @@ Use the [type review checklist](docs/pr-ready.md#review-type-contracts) for evid
 
 ## Positive patterns
 
+- Prefer a method in an `impl` block over a free function when the function
+  works on a type that the crate owns. When several helpers take the same type
+  and read its fields, move them onto that type. If no existing type owns the
+  job, ask whether the function reveals a missing type. If not, leave it free.
+  Do not move an unrelated helper onto the nearest type only to have fewer free
+  functions.
 - `const` slices for rule sets (zero-cost, no allocation).
 - `.contains()` over `.iter().any()` for slice membership.
 - Stripped + LTO release builds for deployment.
@@ -435,23 +441,85 @@ Use the [type review checklist](docs/pr-ready.md#review-type-contracts) for evid
 ## Compatibility and review
 
 The checked-in workflows do not run `cargo-semver-checks`. For `src/` changes,
-release hygiene checks version ordering and changelog entries; it does not prove
-Rust API compatibility. For changes outside `src/`, the script exits without
-those checks.
+release hygiene checks the changelog and, when the version moves, its ordering;
+it does not prove Rust API compatibility. Version changes trigger the release checks even
+without a source change.
 For public API changes, identify affected consumers and verify their builds and
-behavior. Keep the compile-fail tests that protect verified-action boundaries.
+behavior. Dione's library surface has no external consumers and is not a
+compatibility promise. Before relying on that, check that no other
+repository's `Cargo.toml` depends on `dione`, and say so in the changelog.
+Keep the compile-fail tests that protect verified-action boundaries.
 
-Every PR requires an independent six-lens review and approval of the final
-candidate. Any member of `lacuna-constructs`, `friends-of-lacuna`, or
-`lacuna-blinkers` is an official reviewer and may review and approve a PR.
-The author of a PR cannot review or approve it. Once others have reviewed and
-approved, any member of `lacuna-blinkers` may merge, including the author or
-the reviewer.
+Every PR into `develop` or `main` requires an independent six-lens review and
+approval of the final candidate. Any member of `lacuna-constructs`,
+`friends-of-lacuna`, or `lacuna-blinkers` is an official reviewer and may
+review and approve a PR. The author of a PR cannot review or approve it.
+Spread review requests across the official reviewers. Do not send every
+request to the same reviewer.
 Resolve findings before approval and check the required CI results before
 merging. Verify the repository's current branch protection settings separately
 before claiming that the server enforces these requirements.
 For pre-PR review, consult the group's pinned design principles and review
 lenses linked from [docs/pr-ready.md](docs/pr-ready.md).
+
+### Branches, versions, and releases
+
+Work PRs target protected `develop` after the owner creates it (#849). Until
+then use `main`. A change under `src/` adds a new entry under the single
+`## [Unreleased]` heading. A work PR leaves the package version alone (#1035).
+Keep unfinished features off by configuration. Do not start new long-lived
+integration branches. Existing integration branches can keep prerelease
+counters until they merge; reset the version to the target branch's version
+and move their changes under Unreleased before merging.
+
+To release:
+
+1. Fetch both branches. Cut `release/X.Y.Z` from `origin/develop` after it
+   includes the last release on `main`.
+2. Run `scripts/prepare-release.sh X.Y.Z`. Commit just its changes to
+   `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md` as one release commit.
+3. Open the release PR into `main`. Hygiene checks that the release commit
+   sits on develop history, changes only release metadata and advances
+   main's version. After merge, the main push checks the version and
+   changelog again, not the release parent (a squash loses that parent).
+   The tag job runs only on main. If it fails, re-run the release commit's
+   workflow; never tag later source changes as that release.
+4. Merge `main` back into `develop` by PR. Keep newer Unreleased entries.
+   Use a merge commit or fast-forward for this back-merge, not squash or
+   rebase. The next release cut must contain the previous main commit.
+
+### Merging
+
+A member of `lacuna-blinkers` may merge a PR into `develop` without waiting
+for the repository owner when the PR has both of these at its exact head
+commit:
+
+- An official approval from someone other than the author, with a six-lens
+  receipt in the review body.
+- Green required CI.
+
+These PRs into `develop` wait for the repository owner even when reviewed and
+green:
+
+- A change to a persisted storage format.
+- A wire or MCP protocol change that existing peers can see.
+- A change that publishes or deploys anything.
+
+The repository owner decides every merge into `main`, including the release
+PR.
+
+### Blocking review findings
+
+A blocking review finding must say how the problem actually happens: the
+input, the order of events, or the state that triggers it. A rare
+interleaving does not block a merge. Record it in the PR's known gaps or
+limits, with the manual steps that recover from it.
+
+### Changes that break stored data
+
+A PR that breaks an existing persisted format ships its migration in the same
+PR. Test the migration against data written by the previous release. The PR
+reports the source revision that wrote that data and the test results.
 
 ---
 

@@ -9,6 +9,8 @@ pub(crate) use crate::durable::PersistFailure;
 #[cfg(test)]
 pub(crate) use queue_codec::LegacyReplayIdentity;
 #[cfg(test)]
+mod inbox_tests;
+#[cfg(test)]
 mod legacy_tests;
 #[cfg(test)]
 mod owned_tests;
@@ -25,42 +27,28 @@ pub use app_server::{
 };
 use chrono::{DateTime, Utc};
 pub use error::{CodexQueueError, CodexQueueErrorKind};
-pub(crate) use error::{LiveQueueError, LiveQueueErrorKind};
 #[cfg(test)]
 pub(crate) use legacy_delivery::decode_attention as decode_legacy_attention_for_test;
 pub use legacy_delivery::{LegacyDeliveryError, LegacyDiscordScope};
 pub use queue::CodexEventQueue;
-pub(crate) use queue::{CodexBindingController, CodexResidentHandle, LiveAdmissionOutcome};
+pub(crate) use queue::{CodexBindingController, CodexResidentHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fmt, str::FromStr, time::Duration};
 
-const MAX_WAIT: Duration = Duration::from_secs(55);
 const DEFAULT_WAIT: Duration = Duration::from_secs(45);
-const MAX_LEASE: Duration = Duration::from_secs(3600);
 const DEFAULT_LEASE: Duration = Duration::from_secs(120);
-const MAX_CONSUMER_TTL: Duration = Duration::from_secs(86400);
 const DEFAULT_CONSUMER_TTL: Duration = Duration::from_secs(900);
-const MIN_ATTENTION_DEFER: Duration = Duration::from_millis(100);
-const MAX_ATTENTION_DEFER: Duration = Duration::from_secs(30);
 
-fn validate_ascii_id(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
 /// Exact Codex conversation receiving live inbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct CodexThreadId(String);
 
 impl CodexThreadId {
-    /// Parses an external Codex thread ID using the historical trim policy.
+    /// Validates an exact Codex thread ID without changing its spelling.
     pub fn parse(value: &str) -> Result<Self, CodexQueueError> {
-        let value = value.trim();
-        if !validate_ascii_id(value, 128) {
+        if !crate::core::ascii_id(value, Some(128)) {
             return Err(CodexQueueErrorKind::InvalidThreadId.into());
         }
         Ok(Self(value.to_owned()))
@@ -91,11 +79,7 @@ impl<'de> Deserialize<'de> for CodexThreadId {
     where
         D: serde::Deserializer<'de>,
     {
-        let value = String::deserialize(deserializer)?;
-        if value.trim() != value {
-            return Err(serde::de::Error::custom("invalid stored Codex thread id"));
-        }
-        Self::parse(&value).map_err(serde::de::Error::custom)
+        Self::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -139,28 +123,25 @@ pub enum AttentionInvalidation<'a> {
     Record(&'a RecordId),
 }
 
-/// Converts an optional RPC wait duration to its bounded value.
+/// Converts an optional RPC wait duration. The queue caps every wait.
 pub fn wait_duration(seconds: Option<u64>) -> Duration {
-    seconds
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_WAIT)
-        .min(MAX_WAIT)
+    seconds.map_or(DEFAULT_WAIT, Duration::from_secs)
 }
 
-/// Converts an optional RPC lease duration to its bounded value.
+/// Converts an optional RPC lease duration to at least one second. The queue
+/// caps every lease.
 pub fn lease_duration(seconds: Option<u64>) -> Duration {
     seconds
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_LEASE)
-        .clamp(Duration::from_secs(1), MAX_LEASE)
+        .map_or(DEFAULT_LEASE, Duration::from_secs)
+        .max(Duration::from_secs(1))
 }
 
-/// Converts an optional RPC registration TTL to its bounded value.
+/// Converts an optional RPC registration TTL to at least a minute. The queue
+/// caps every TTL.
 pub fn consumer_ttl(seconds: Option<u64>) -> Duration {
     seconds
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_CONSUMER_TTL)
-        .clamp(Duration::from_secs(60), MAX_CONSUMER_TTL)
+        .map_or(DEFAULT_CONSUMER_TTL, Duration::from_secs)
+        .max(Duration::from_secs(60))
 }
 
 /// The stable pull-protocol response when no event was leased.

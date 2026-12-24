@@ -32,6 +32,8 @@ policy, event delivery and the MCP tools.
   events survive restarts.
 - Optional Microsoft Teams ingress with single-use reply handles, for harnesses
   that have a durable inbox.
+- Optional Slack ingress over Socket Mode with threaded replies, for the same
+  harnesses, with or without Discord (see [Slack](docs/slack.md)).
 - Configuration in one TOML file, reloaded when the file changes.
 - `dione-send`, a separate binary that posts one message without starting the
   gateway.
@@ -44,14 +46,16 @@ policy, event delivery and the MCP tools.
 
 Choose the harness with `--mode`. The default is `claude-code`.
 
-| `--mode` | Harness | Discord delivery | Teams | Permission relay |
+| `--mode` | Harness | Discord delivery | Teams and Slack | Permission relay |
 |----------|---------|------------------|-------|------------------|
-| `claude-code` | Claude Code | Channel notifications on the MCP connection; buffered in memory, not durable | No | Yes |
+| `claude-code` | Claude Code | Channel notifications on the MCP connection; buffered in memory, not durable | Yes, through a durable inbox | Yes |
 | `codex` | Codex | Written to a durable inbox, then injected into one bound thread through the Codex app-server | Yes | No |
 | `oh-my-pi` | Oh My Pi | Custom notifications handled by the bundled extension; no inbox, acknowledgement or replay | Yes, with `--resident-control-socket` | No |
 
-Teams needs a durable inbox, so Dione refuses to start Teams in `claude-code`
-mode or in `oh-my-pi` mode without `--resident-control-socket`.
+Teams and Slack need a durable inbox, so Dione refuses to start either in
+`oh-my-pi` mode without `--resident-control-socket`. In `claude-code` mode, give
+each session that receives Slack or Teams its own `DIONE_STATE_DIR`; see
+[Slack on Claude Code](docs/slack.md#run-with-claude-code).
 
 Dione uses Unix sockets and Unix signal handling, so it does not build for
 native Windows. CI builds and tests it on Linux.
@@ -182,6 +186,34 @@ Setting `TEAMS_APP_ID` enables Teams ingress. Dione then also requires:
 The listener binds `TEAMS_LISTEN_ADDR`, default `127.0.0.1:3978`. Each inbound
 Teams event carries a single-use reply handle for the `teams_reply` tool.
 
+### Slack
+
+Setting `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` enables Slack over Socket
+Mode. `[slack]` in the config file lists the allowed channels, users, and
+admins; empty lists deny everyone. Dione can run Slack without a Discord
+token. [Slack](docs/slack.md) has the app manifest, policy, and tools.
+
+### Periapsis voice
+
+Setting `PERIAPSIS_BODY_TOKEN` enables a WebSocket endpoint that speaks for one
+voice body over the Periapsis voice endpoint contract. Dione then also
+requires:
+
+- `body` and `construct` in `[periapsis]` in the config file (changes need a
+  restart);
+- `--mode claude-code` or `--mode codex`. Dione refuses Periapsis in
+  `--mode oh-my-pi` for now: the extension cannot consume voice events yet.
+
+The listener binds `PERIAPSIS_LISTEN_ADDR`, default `127.0.0.1:3979`, and
+speaks plain WebSocket: put TLS in front of it. The bridge sends the token as
+`Authorization: Bearer`. Each `heard` reaches the seat with a single-use reply
+handle for `periapsis_say`, which expires after `turn_timeout_secs` (default
+60). At the deadline Dione speaks `timeout_notice`, if set, and ends the turn.
+Voice events are marked `private`, which is advisory: it asks the seat not
+to repost them, and Dione enforces nothing with it. What was heard and played
+is written to the resident inbox on disk and stays there until the seat
+acknowledges it. Dione can run Periapsis without a Discord token.
+
 ## Configuration
 
 Dione keeps its state in `DIONE_STATE_DIR`, default `~/.claude/channels/dione`,
@@ -200,6 +232,7 @@ The main sections:
 | `[delivery]` | Reply chunking and threading, coalescing delay, event preamble |
 | `[access_requests]` | Expiry, queue size and notification cooldown for unknown senders |
 | `[teams]` | Teams conversation allowlist |
+| `[periapsis]` | Voice body name, construct name, turn timeout and timeout notice |
 | `[attention]` | Optional ambient-message scoring; see the [attention guide](docs/attention.md) |
 
 A channel entry:
@@ -330,9 +363,11 @@ your local work. Do not discard or force-refresh files in the old checkout.
 
 Read [CODING_STANDARDS.md](CODING_STANDARDS.md) before changing code. Before
 opening a pull request, follow [the PR readiness checks](docs/pr-ready.md),
-which run `sh scripts/pr-ready.sh origin/main` on a committed head. A change
-under `src/` needs a version bump in `Cargo.toml` and a matching
-[CHANGELOG.md](CHANGELOG.md) entry.
+which run `sh scripts/pr-ready.sh origin/develop` on a committed head. Open
+work PRs against `develop`. A change under `src/` needs an entry under
+`## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), not a version bump. The
+release PR from `develop` into `main` sets the version, as described in
+[Branches, versions, and releases](CODING_STANDARDS.md#branches-versions-and-releases).
 
 ## License
 

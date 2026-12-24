@@ -1,28 +1,41 @@
 //! Source occurrences independent of attention and delivery order.
 
-use chrono::{DateTime, Utc};
-
 use super::{
     MessageRef,
     context::{Availability, ContextObservation},
 };
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum MessageOccurrence {
+/// Whether a source event is a message's creation or one exact edit revision.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessageOccurrence {
+    /// The message was created.
     Created,
-    Edited { revision: DateTime<Utc> },
+    /// The message was edited at this exact revision time.
+    Edited {
+        /// The provider's edit timestamp, at full precision.
+        revision: DateTime<Utc>,
+    },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct SourceEventIdentity {
+/// An exact source message occurrence, independent of delivery order.
+///
+/// Field order fixes the derived ordering; Rook persists this value as its event key.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEventIdentity {
     message: MessageRef,
     occurrence: MessageOccurrence,
 }
 impl SourceEventIdentity {
-    pub(crate) fn message(&self) -> &MessageRef {
+    /// Returns the exact message associated with this occurrence.
+    pub fn message(&self) -> &MessageRef {
         &self.message
     }
-    pub(crate) fn occurrence(&self) -> &MessageOccurrence {
+    /// Returns whether this is the creation or an exact edit revision.
+    pub fn occurrence(&self) -> &MessageOccurrence {
         &self.occurrence
     }
 }

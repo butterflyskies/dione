@@ -1,11 +1,16 @@
 use super::*;
 use crate::{
-    attention::{delivery::AttentionDirective, types::RecordId},
-    core::delivery::DeliveryKind,
-    discord::events::AttachmentMeta,
+    attention::{
+        delivery::AttentionDirective,
+        types::{RecordId, SourceAuthorKind},
+    },
+    core::{AttachmentSummary, BellStatus, delivery::DeliveryKind},
+    discord::events::MessageTargeting,
+    gate::MentionKind,
     harness::test_support,
     timestamp::Timestamp,
 };
+use serenity::model::id::{ChannelId, MessageId as DiscordMessageId, UserId};
 
 fn fixture() -> MessageEvent {
     MessageEvent {
@@ -19,10 +24,12 @@ fn fixture() -> MessageEvent {
         timestamp: Timestamp::parse("2026-01-01T01:02:03+02:00").unwrap(),
         attachments: [0, 1023, 1024, 1025]
             .into_iter()
-            .map(|size| AttachmentMeta {
-                name: format!("file-{size}"),
-                content_type: Some("text/plain".into()),
-                size,
+            .map(|size| {
+                AttachmentSummary::new(
+                    format!("file-{size}"),
+                    Availability::Known("text/plain".into()),
+                    size,
+                )
             })
             .collect(),
         embeds: Default::default(),
@@ -33,7 +40,7 @@ fn fixture() -> MessageEvent {
         reply_to_user: Some("original author".into()),
         reply_to_content_preview: Some("preview\n".into()),
         bells: Some("bell text".into()),
-        bells_status: Some(bell_rings::BellStatus::PartialTimeout),
+        bells_status: Some(BellStatus::PartialTimeout),
     }
 }
 
@@ -43,13 +50,14 @@ fn conversion_retains_every_observed_create_field_and_exact_sizes() {
     let converted = message(&module, fixture());
     assert_eq!(
         converted.source(),
-        &source(&module, ChannelId::new(10), DiscordMessageId::new(20))
+        &message_ref(&module, ChannelId::new(10), DiscordMessageId::new(20))
     );
-    assert_eq!(converted.author().actor(), &actor(&module, UserId::new(30)));
+    assert_eq!(
+        converted.author().reference(),
+        &actor_ref(&module, UserId::new(30))
+    );
     assert_eq!(converted.author().name(), "same display (she/her)");
-    assert_eq!(converted.author().origin(), AuthorOrigin::VerifiedWebhook);
     assert_eq!(converted.content().text(), "exact original\n\n");
-    assert_eq!(converted.targeting(), Targeting::ConfiguredPattern);
     assert_eq!(
         converted.occurred_at().to_rfc3339(),
         "2026-01-01T01:02:03+02:00"
@@ -60,8 +68,8 @@ fn conversion_retains_every_observed_create_field_and_exact_sizes() {
             .iter()
             .map(|attachment| (
                 attachment.name(),
-                attachment.media_type(),
-                attachment.size().get()
+                attachment.media_type().known().map(String::as_str),
+                attachment.size_bytes()
             ))
             .collect::<Vec<_>>(),
         vec![
@@ -74,11 +82,11 @@ fn conversion_retains_every_observed_create_field_and_exact_sizes() {
     assert!(converted.is_voice());
     assert_eq!(
         converted.thread_parent(),
-        Some(&conversation(&module, ChannelId::new(9)))
+        Some(&conversation_ref(&module, ChannelId::new(9)))
     );
     assert_eq!(
         converted.reply().target(),
-        Some(&source(
+        Some(&message_ref(
             &module,
             ChannelId::new(10),
             DiscordMessageId::new(19)
@@ -86,7 +94,7 @@ fn conversion_retains_every_observed_create_field_and_exact_sizes() {
     );
     assert_eq!(
         converted.reply().author(),
-        Some(&actor(&module, UserId::new(29)))
+        Some(&actor_ref(&module, UserId::new(29)))
     );
     assert_eq!(converted.reply().name(), Some("original author"));
     assert_eq!(converted.reply().preview(), Some("preview\n"));
@@ -118,69 +126,6 @@ fn independent_reply_observations_and_attachment_only_text_remain_representable(
         assert_eq!(converted.reply().author().is_some(), mask & 2 != 0);
         assert_eq!(converted.reply().name().is_some(), mask & 4 != 0);
         assert_eq!(converted.reply().preview().is_some(), mask & 8 != 0);
-    }
-}
-
-#[test]
-fn origin_targeting_and_bell_classes_convert_exhaustively() {
-    for (raw, expected) in [
-        (SourceAuthorKind::Unknown, AuthorOrigin::Unknown),
-        (SourceAuthorKind::DirectHuman, AuthorOrigin::DirectHuman),
-        (SourceAuthorKind::DirectBot, AuthorOrigin::DirectBot),
-        (
-            SourceAuthorKind::VerifiedWebhook,
-            AuthorOrigin::VerifiedWebhook,
-        ),
-    ] {
-        let mut event = fixture();
-        event.author_kind = raw;
-        assert_eq!(
-            message(&test_support::module(), event).author().origin(),
-            expected
-        );
-    }
-    for (raw, expected) in [
-        (MessageTargeting::DirectMessage, Targeting::DirectMessage),
-        (MessageTargeting::Ambient, Targeting::Ambient),
-        (
-            MessageTargeting::GuildDirected(MentionKind::DirectMention),
-            Targeting::DirectMention,
-        ),
-        (
-            MessageTargeting::GuildDirected(MentionKind::ReplyToConstruct),
-            Targeting::ReplyToConstruct,
-        ),
-        (
-            MessageTargeting::GuildDirected(MentionKind::ConfiguredPattern),
-            Targeting::ConfiguredPattern,
-        ),
-    ] {
-        let mut event = fixture();
-        event.targeting = raw;
-        assert_eq!(
-            message(&test_support::module(), event).targeting(),
-            expected
-        );
-    }
-    for (raw, expected) in [
-        (bell_rings::BellStatus::Ok, BellStatus::Ok),
-        (
-            bell_rings::BellStatus::PartialTimeout,
-            BellStatus::PartialTimeout,
-        ),
-        (
-            bell_rings::BellStatus::PartialError,
-            BellStatus::PartialError,
-        ),
-        (bell_rings::BellStatus::Timeout, BellStatus::Timeout),
-        (bell_rings::BellStatus::Error, BellStatus::Error),
-    ] {
-        let mut event = fixture();
-        event.bells_status = Some(raw);
-        assert_eq!(
-            message(&test_support::module(), event).bells().status(),
-            Some(expected)
-        );
     }
 }
 
@@ -267,15 +212,15 @@ fn managed_descriptor_uses_the_retained_message_and_cannot_override_it() {
         assert_eq!(descriptor.directive(), directive);
         assert_eq!(
             descriptor.source(),
-            &source(&module, ChannelId::new(10), DiscordMessageId::new(20))
+            &message_ref(&module, ChannelId::new(10), DiscordMessageId::new(20))
         );
-        assert_eq!(descriptor.author(), &actor(&module, UserId::new(30)));
+        assert_eq!(descriptor.author(), &actor_ref(&module, UserId::new(30)));
         assert_eq!(descriptor.original_text(), "exact original\n\n");
     }
 }
 
 #[test]
-fn permission_is_a_control_and_mixed_batches_fail_before_any_projection() {
+fn permission_is_a_control_and_an_empty_request_is_refused() {
     let module = test_support::module();
     for granted in [true, false] {
         let delivery = single(
@@ -311,28 +256,6 @@ fn permission_is_a_control_and_mixed_batches_fail_before_any_projection() {
             test_support::context()
         )
         .is_err()
-    );
-    for controls_first in [true, false] {
-        let permission = NotificationEvent::PermissionResponse {
-            request_id: "valid".into(),
-            granted: true,
-        };
-        let ordinary = NotificationEvent::Message(fixture());
-        let (first, rest) = if controls_first {
-            (permission, ordinary)
-        } else {
-            (ordinary, permission)
-        };
-        assert!(batch(&module, first, vec![rest], test_support::context()).is_err());
-    }
-    assert!(
-        batch(
-            &module,
-            NotificationEvent::Message(fixture()),
-            vec![NotificationEvent::Message(fixture())],
-            test_support::context()
-        )
-        .is_ok()
     );
 }
 

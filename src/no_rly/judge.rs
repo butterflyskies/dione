@@ -1,9 +1,7 @@
-//! The judge seam — who decides whether outbound text passes.
+//! The judge — whether outbound text passes.
 //!
 //! The queue machinery in [`super::consent`] and [`super::queue`] only ever
-//! sees a [`Verdict`]. Today the judge is the contradictionary word-matcher;
-//! a future classifier can implement [`OutboundJudge`] and slot in without the
-//! queue, handles, journal, or expiry changing shape.
+//! sees a [`Verdict`]. The contradictionary word-matcher renders it.
 
 use crate::contradictionary::Contradictionary;
 use serde::{Deserialize, Serialize};
@@ -68,20 +66,13 @@ pub enum Verdict {
     Bounce(RejectReason),
 }
 
-/// The seam between the hold-queue machinery and whatever decides that a
-/// message should not go out as written.
-pub trait OutboundJudge: Send + Sync {
-    /// Judge outbound text. [`Verdict::Bounce`] holds the message under a
-    /// single-use handle instead of sending it.
-    fn judge(&self, content: &str) -> Verdict;
-}
-
-/// The contradictionary judges by its `block`-tier entries. Log and celebrate
-/// hits are not the judge's concern — they ride along after the
-/// send as before. An `auto` hit still present in the judged text was not
-/// rewritten, so it fails closed and bounces like `block`.
-impl OutboundJudge for Contradictionary {
-    fn judge(&self, content: &str) -> Verdict {
+impl Contradictionary {
+    /// Judge outbound text by the `block`-tier entries. [`Verdict::Bounce`]
+    /// holds the message under a single-use handle instead of sending it.
+    /// Log and celebrate hits are not the judge's concern — they ride along
+    /// after the send. An `auto` hit still present in the judged text was not
+    /// rewritten, so it fails closed and bounces like `block`.
+    pub fn judge(&self, content: &str) -> Verdict {
         let mut matches: Vec<ReasonEntry> = Vec::new();
         for hit in self.check(content) {
             if !hit.action.gates() {
@@ -100,18 +91,6 @@ impl OutboundJudge for Contradictionary {
         } else {
             Verdict::Bounce(RejectReason { matches })
         }
-    }
-}
-
-/// A judge that clears everything. Stands in when the contradictionary is
-/// disabled mid-flight (config reload between bounce and rephrase), and keeps
-/// tests honest about which paths involve no judgment at all.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct AlwaysClear;
-
-impl OutboundJudge for AlwaysClear {
-    fn judge(&self, _content: &str) -> Verdict {
-        Verdict::Clear
     }
 }
 
@@ -224,11 +203,6 @@ mod tests {
     fn clean_text_is_clear() {
         let judge = Contradictionary::new(entries());
         assert_eq!(judge.judge("the tests pass"), Verdict::Clear);
-    }
-
-    #[test]
-    fn always_clear_never_bounces() {
-        assert_eq!(AlwaysClear.judge("straightforward trivial"), Verdict::Clear);
     }
 
     #[test]

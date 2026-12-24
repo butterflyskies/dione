@@ -1,50 +1,14 @@
 //! Lossless bounded native metadata beside the durable common observation.
 
-use serde::Serialize;
-use serenity::model::{
-    Timestamp,
-    channel::{Attachment, MessageReference, MessageType},
-    id::{ApplicationId, ChannelId, GuildId, MessageId, UserId, WebhookId},
-};
-use thiserror::Error;
-
 use super::{messaging::queries::DiscordNativeObservation, observation::DiscordMessageObservation};
-use crate::{
-    core::context::{Availability, UnavailableReason},
-    rook::{NativeSupplement, ObservationError, RetainedObservation},
-};
-
-#[derive(Serialize)]
-struct NativeMetadata<'a> {
-    channel_id: ChannelId,
-    message_id: MessageId,
-    guild_id: Option<GuildId>,
-    thread_parent: Option<ChannelId>,
-    message_type: MessageType,
-    author_id: UserId,
-    author_name: &'a str,
-    author_bot: bool,
-    webhook_id: Option<WebhookId>,
-    application_id: Option<ApplicationId>,
-    reference: Option<&'a MessageReference>,
-    resolved_reference: Option<ResolvedCoordinates>,
-    attachments: &'a [Attachment],
-    edited_at: Option<Timestamp>,
-}
-
-#[derive(Serialize)]
-struct ResolvedCoordinates {
-    channel_id: ChannelId,
-    message_id: MessageId,
-    guild_id: Option<GuildId>,
-    author_id: UserId,
-}
+use crate::rook::{NativeSupplement, ObservationError, RetainedObservation};
+use thiserror::Error;
 
 /// A rejected Discord-to-durable observation conversion.
 #[derive(Debug, Error)]
 #[error("cannot retain Discord observation: {kind}")]
 pub struct NativeObservationError {
-    /// The failed coordinate, encoding, or common validation operation.
+    /// The failed encoding or common validation operation.
     #[source]
     pub kind: NativeObservationErrorKind,
 }
@@ -52,12 +16,6 @@ pub struct NativeObservationError {
 /// Failures while preserving Discord's modeled native metadata.
 #[derive(Debug, Error)]
 pub enum NativeObservationErrorKind {
-    /// Common message coordinates or raw sender disagree with native values.
-    #[error("native and common message coordinates differ")]
-    MessageCoordinates,
-    /// Common workspace coordinates disagree with the native guild.
-    #[error("native and common workspace coordinates differ")]
-    WorkspaceCoordinates,
     /// Native metadata could not be serialized.
     #[error("cannot encode native observation")]
     Encoding(#[source] serde_json::Error),
@@ -78,78 +36,17 @@ impl TryFrom<&DiscordMessageObservation> for RetainedObservation {
     type Error = NativeObservationError;
 
     fn try_from(value: &DiscordMessageObservation) -> Result<Self, Self::Error> {
-        let supplement =
-            native_supplement(value.common.context(), &value.native, value.thread_parent)?;
-        Self::capture(&value.common)
+        let supplement = native_supplement(value.native())?;
+        Self::capture(value.common())
             .with_native(supplement)
             .map_err(Into::into)
     }
 }
 
 pub(crate) fn native_supplement(
-    context: &crate::core::context::ContextObservation,
     native: &DiscordNativeObservation,
-    thread_parent: Option<ChannelId>,
 ) -> Result<NativeSupplement, NativeObservationError> {
-    let reference = context.reference();
-    let source = reference.conversation().module();
-    if reference.local().as_numeric().map(|id| id.get()) != Some(native.message_id().get())
-        || reference
-            .conversation()
-            .local()
-            .as_numeric()
-            .map(|id| id.get())
-            != Some(native.channel_id().get())
-        || context.sender().reference().module() != source
-        || context
-            .sender()
-            .reference()
-            .local()
-            .as_numeric()
-            .map(|id| id.get())
-            != Some(native.author_id().get())
-    {
-        return Err(NativeObservationError {
-            kind: NativeObservationErrorKind::MessageCoordinates,
-        });
-    }
-    let workspace_matches = match (context.workspace(), native.guild_id()) {
-        (Availability::Known(workspace), Some(guild)) => {
-            workspace.module() == source
-                && workspace.local().as_numeric().map(|id| id.get()) == Some(guild.get())
-        }
-        (Availability::Unavailable(UnavailableReason::NotReported), None) => true,
-        _ => false,
-    };
-    if !workspace_matches {
-        return Err(NativeObservationError {
-            kind: NativeObservationErrorKind::WorkspaceCoordinates,
-        });
-    }
-    let metadata = NativeMetadata {
-        channel_id: native.channel_id(),
-        message_id: native.message_id(),
-        guild_id: native.guild_id(),
-        thread_parent,
-        message_type: native.message_type(),
-        author_id: native.author_id(),
-        author_name: native.author_name(),
-        author_bot: native.author_bot(),
-        webhook_id: native.webhook_id(),
-        application_id: native.application_id(),
-        reference: native.reference(),
-        resolved_reference: native
-            .resolved_reference()
-            .map(|reference| ResolvedCoordinates {
-                channel_id: reference.channel_id(),
-                message_id: reference.message_id(),
-                guild_id: reference.guild_id(),
-                author_id: reference.author_id(),
-            }),
-        attachments: native.attachments(),
-        edited_at: native.edited_at(),
-    };
-    let bytes = serde_json::to_vec(&metadata).map_err(|error| NativeObservationError {
+    let bytes = serde_json::to_vec(native).map_err(|error| NativeObservationError {
         kind: NativeObservationErrorKind::Encoding(error),
     })?;
     let supplement = NativeSupplement::new("discord.observation".into(), 1, bytes)?;
@@ -158,15 +55,10 @@ pub(crate) fn native_supplement(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::observation::project, *};
     use crate::{
         config::{Config, LoadedConfig},
-        core::{
-            ModuleInstanceId, ModuleSlotId, ProviderId,
-            context::ObservationOrigin,
-            observation::{MessageObservation, MessageOccurrence},
-        },
-        discord::messaging::queries::MessageView,
+        core::{MessageOccurrence, ModuleInstanceId, ModuleSlotId, ProviderId},
     };
     use serenity::model::channel::Message;
 
@@ -180,25 +72,21 @@ mod tests {
             "message_reference":{"type":0,"channel_id":"70","message_id":"80","guild_id":"90","fail_if_not_exists":false},
             "attachments":[{"id":"100","filename":"sample.bin","size":123,"url":"https://example.invalid/original","proxy_url":"https://example.invalid/proxy","description":"native description","content_type":"application/octet-stream","ephemeral":true}]
         })).unwrap();
-        let source = ModuleInstanceId::new(
-            ProviderId::new("discord").unwrap(),
-            ModuleSlotId::new("secondary").unwrap(),
-        );
-        let view = MessageView::from_discord(
+        project(
+            &source(),
             &LoadedConfig::from_raw(Config::default()),
             &message,
-            ObservationOrigin::GatewayCreate,
+            Some(5),
+            MessageOccurrence::Created,
         )
-        .unwrap();
-        DiscordMessageObservation {
-            common: MessageObservation::new(
-                view.context(&source).unwrap(),
-                MessageOccurrence::Created,
-            )
-            .unwrap(),
-            native: view.into_native(),
-            thread_parent: Some(ChannelId::new(5)),
-        }
+        .unwrap()
+    }
+
+    fn source() -> ModuleInstanceId {
+        ModuleInstanceId::new(
+            ProviderId::new("discord").unwrap(),
+            ModuleSlotId::new("secondary").unwrap(),
+        )
     }
 
     #[test]
@@ -223,38 +111,65 @@ mod tests {
             "native description"
         );
         assert!(native.get("referenced_message").is_none());
-        assert_eq!(
-            native["edited_at"],
-            serde_json::to_value(observed.native.edited_at()).unwrap()
-        );
+        assert_eq!(native["edited_at"], "2026-10-13T12:00:01.123456789Z");
+    }
+
+    fn supplement_text(observed: &DiscordMessageObservation) -> String {
+        let retained = RetainedObservation::try_from(observed).unwrap();
+        let supplement = serde_json::to_value(retained.native().unwrap()).unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(supplement["bytes"].clone()).unwrap();
+        String::from_utf8(bytes).unwrap()
     }
 
     #[test]
-    fn adapter_rejects_mismatched_common_coordinates() {
-        let mut observed = fixture();
-        let context = observed.common.context();
-        let source = context.reference().conversation().module().clone();
-        let altered = crate::core::context::ContextObservation::new(
-            crate::core::MessageRef::new(
-                crate::core::ConversationRef::new(
-                    source,
-                    crate::core::ConversationId::opaque("wrong").unwrap(),
-                ),
-                crate::core::MessageId::opaque("wrong").unwrap(),
-            ),
-            context.sender().clone(),
-            context.content().into(),
-            *context.created_at(),
-            crate::core::context::ContextMetadata::new(
-                context.workspace().clone(),
-                context.edited_at().clone(),
-                context.relation().clone(),
-                context.attachments().clone(),
-                context.embeds().clone(),
-                context.observation().clone(),
-            ),
+    fn supplement_bytes_are_pinned_for_reply_forward_thread_and_attachment() {
+        let reply = fixture();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id":"31", "channel_id":"10", "type":0,
+            "author":{"id":"21", "username":"forwarder", "discriminator":"0000"},
+            "content":"", "timestamp":"2026-10-13T12:00:02Z", "edited_timestamp":null,
+            "tts":false, "mention_everyone":false, "mentions":[], "mention_roles":[], "embeds":[], "pinned":false,
+            "message_reference":{"type":1,"channel_id":"71","message_id":"81","guild_id":"91"},
+            "referenced_message":{"id":"81", "channel_id":"71", "type":0,
+                "author":{"id":"22", "username":"origin", "discriminator":"0000"},
+                "content":"forwarded parent body", "timestamp":"2026-10-13T11:00:00Z", "edited_timestamp":null,
+                "tts":false, "mention_everyone":false, "mentions":[], "mention_roles":[], "embeds":[], "pinned":false,
+                "attachments":[]},
+            "attachments":[]
+        })).unwrap();
+        let forward = project(
+            &source(),
+            &LoadedConfig::from_raw(Config::default()),
+            &message,
+            None,
+            MessageOccurrence::Created,
+        )
+        .unwrap();
+        assert_eq!(
+            supplement_text(&reply),
+            concat!(
+                r#"{"channel_id":"10","message_id":"30","guild_id":"40","thread_parent":"5","#,
+                r#""message_type":19,"author_id":"20","author_name":"native sender","author_bot":true,"#,
+                r#""webhook_id":"50","application_id":"60","#,
+                r#""reference":{"type":0,"message_id":"80","channel_id":"70","guild_id":"90","fail_if_not_exists":false},"#,
+                r#""resolved_reference":null,"#,
+                r#""attachments":[{"id":"100","filename":"sample.bin","description":"native description","#,
+                r#""height":null,"proxy_url":"https://example.invalid/proxy","size":123,"#,
+                r#""url":"https://example.invalid/original","width":null,"#,
+                r#""content_type":"application/octet-stream","ephemeral":true,"duration_secs":null,"waveform":null}],"#,
+                r#""edited_at":"2026-10-13T12:00:01.123456789Z"}"#,
+            )
         );
-        observed.common = MessageObservation::new(altered, MessageOccurrence::Created).unwrap();
-        assert!(RetainedObservation::try_from(&observed).is_err());
+        assert_eq!(
+            supplement_text(&forward),
+            concat!(
+                r#"{"channel_id":"10","message_id":"31","guild_id":null,"thread_parent":null,"#,
+                r#""message_type":0,"author_id":"21","author_name":"forwarder","author_bot":false,"#,
+                r#""webhook_id":null,"application_id":null,"#,
+                r#""reference":{"type":1,"message_id":"81","channel_id":"71","guild_id":"91","fail_if_not_exists":null},"#,
+                r#""resolved_reference":{"channel_id":"71","message_id":"81","guild_id":null,"author_id":"22"},"#,
+                r#""attachments":[],"edited_at":null}"#,
+            )
+        );
     }
 }

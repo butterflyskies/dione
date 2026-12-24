@@ -5,11 +5,16 @@ use crate::{
     contradictionary::{Contradictionary, ContradictionaryConfig, Entry, load_sidecar_entries},
     coordination::{CoordinationConfig, Coordinator},
     discord::verified_action::PLURALKIT_APPLICATION_ID,
+    owned_lane::{LaneGuard, OwnedLane},
+    periapsis::{
+        BlankConstructName, BodyName, ConstructName, TimeoutNotice, TimeoutNoticeError,
+        TurnTimeout, TurnTimeoutError,
+    },
     pre_send::ConstructId,
+    slack::{SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
 };
-use arc_swap::ArcSwap;
 use camino::{Utf8Path, Utf8PathBuf};
 use regex::RegexSet;
 use serde::{Deserialize, Deserializer, de::Error as _};
@@ -24,6 +29,7 @@ use std::{
     },
 };
 use thiserror::Error;
+use tokio::sync::watch;
 
 /// Default maximum size of one GAIE attachment (25 MiB).
 pub const DEFAULT_ARCHIVE_MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
@@ -106,6 +112,319 @@ pub struct TeamsConfig {
     pub allowed_conversations: BTreeSet<ConversationId>,
 }
 
+/// The voice body this Dione speaks for. `PERIAPSIS_BODY_TOKEN` turns
+/// Periapsis on; the token stays in the environment.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawPeriapsisConfig")]
+pub struct PeriapsisConfig {
+    /// The one body the bridge may connect as. Required when Periapsis is on.
+    pub body: Option<BodyName>,
+    /// The construct name sent to the bridge in `ready`. Required when
+    /// Periapsis is on.
+    pub construct: Option<ConstructName>,
+    /// How long the seat has to answer a turn.
+    pub turn_timeout: TurnTimeout,
+    /// Spoken when a turn times out. `None`, from an empty value, times out
+    /// in silence.
+    pub timeout_notice: Option<TimeoutNotice>,
+}
+
+impl Default for PeriapsisConfig {
+    fn default() -> Self {
+        Self {
+            body: None,
+            construct: None,
+            turn_timeout: TurnTimeout::DEFAULT,
+            timeout_notice: None,
+        }
+    }
+}
+
+/// `[periapsis]` as written.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPeriapsisConfig {
+    body: Option<BodyName>,
+    construct: Option<String>,
+    turn_timeout_secs: u64,
+    timeout_notice: String,
+}
+
+impl Default for RawPeriapsisConfig {
+    fn default() -> Self {
+        Self {
+            body: None,
+            construct: None,
+            turn_timeout_secs: TurnTimeout::DEFAULT.as_secs(),
+            timeout_notice: String::new(),
+        }
+    }
+}
+
+/// Why `[periapsis]` was refused.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PeriapsisConfigError {
+    /// The timeout notice is longer than 1,024 bytes.
+    #[error(transparent)]
+    TimeoutNotice(TimeoutNoticeError),
+    /// The construct name is empty or blank.
+    #[error(transparent)]
+    Construct(BlankConstructName),
+    /// The turn timeout is out of range.
+    #[error(transparent)]
+    TurnTimeout(TurnTimeoutError),
+}
+
+impl TryFrom<RawPeriapsisConfig> for PeriapsisConfig {
+    type Error = PeriapsisConfigError;
+
+    fn try_from(raw: RawPeriapsisConfig) -> Result<Self, PeriapsisConfigError> {
+        let construct = raw
+            .construct
+            .map(ConstructName::new)
+            .transpose()
+            .map_err(PeriapsisConfigError::Construct)?;
+        // An empty notice is written as no notice: a turn times out in silence.
+        let timeout_notice = Some(raw.timeout_notice)
+            .filter(|notice| !notice.is_empty())
+            .map(TimeoutNotice::new)
+            .transpose()
+            .map_err(PeriapsisConfigError::TimeoutNotice)?;
+        Ok(Self {
+            body: raw.body,
+            construct,
+            turn_timeout: TurnTimeout::from_secs(raw.turn_timeout_secs)
+                .map_err(PeriapsisConfigError::TurnTimeout)?,
+            timeout_notice,
+        })
+    }
+}
+
+/// Slack access policy; tokens remain in the environment.
+///
+/// Every list starts empty, which denies every Slack sender.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields, try_from = "RawSlackConfig")]
+pub struct SlackConfig {
+    /// Channels where a mention of the bot is answered.
+    allowed_channels: BTreeSet<SlackChannelId>,
+    /// Allowed channels where every message from an allowed user is answered, mentioned or not.
+    free_response_channels: BTreeSet<SlackChannelId>,
+    /// Users who may be the DM user, and bots and external senders answered
+    /// in allowed channels. Bots are listed by their Slack user ID.
+    allowed_users: BTreeSet<SlackUserId>,
+    /// Users treated as allowed users, marked as admins to the host.
+    admins: BTreeSet<SlackUserId>,
+    /// Allowed users and admins whose DMs are answered. Unset, every one of them.
+    direct_message_users: Option<BTreeSet<SlackUserId>>,
+    /// What happens to a DM from anyone but the DM user, with Discord's
+    /// `access.dm_policy` values. `disabled` also turns off the DM user's DMs.
+    dm_policy: DmPolicy,
+    /// Senders never answered, whatever the other lists say.
+    ignore_from: BTreeSet<SlackUserId>,
+    /// Per-channel sender lists, as `[[channels]]` gives Discord.
+    channels: Vec<SlackChannelConfig>,
+    /// Whether Slack Connect channels and external senders can be answered.
+    external_users: SlackExternalUsers,
+    /// Largest reply chunk in bytes, as `[delivery] text_chunk_limit` is for
+    /// Discord. Unset, Slack's 40000.
+    text_chunk_limit: Option<usize>,
+    /// How a long reply splits, as `[delivery] chunk_mode` is for Discord.
+    chunk_mode: ChunkMode,
+}
+
+/// Slack's limit on one message, which also caps `[slack] text_chunk_limit`.
+pub const SLACK_MAX_CHUNK: usize = 40_000;
+
+/// One `[[slack.channels]]` entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackChannelConfig {
+    /// The allowed channel this entry narrows.
+    pub id: SlackChannelId,
+    /// When not empty, the only senders this channel answers, people and bots
+    /// alike, whether or not `allowed_users` lists them.
+    #[serde(default)]
+    pub allow_from: BTreeSet<SlackUserId>,
+    /// Coalescing delay for this channel's events, overriding
+    /// `[delivery] delivery_delay_ms`, as a Discord `[[channels]]` entry's does.
+    #[serde(default)]
+    pub delivery_delay_ms: Option<u64>,
+}
+
+/// `[slack]` as written, before the subset checks.
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawSlackConfig {
+    allowed_channels: BTreeSet<SlackChannelId>,
+    free_response_channels: BTreeSet<SlackChannelId>,
+    allowed_users: BTreeSet<SlackUserId>,
+    admins: BTreeSet<SlackUserId>,
+    direct_message_users: Option<BTreeSet<SlackUserId>>,
+    dm_policy: DmPolicy,
+    ignore_from: BTreeSet<SlackUserId>,
+    channels: Vec<SlackChannelConfig>,
+    external_users: SlackExternalUsers,
+    text_chunk_limit: Option<usize>,
+    chunk_mode: ChunkMode,
+}
+
+/// Why `[slack]` was refused.
+#[derive(Debug, Error)]
+pub enum SlackConfigError {
+    /// A free-response channel is not an allowed channel.
+    #[error("slack.free_response_channels lists {0}, which is not in slack.allowed_channels")]
+    FreeResponseChannelNotAllowed(SlackChannelId),
+    /// A DM user is neither an allowed user nor an admin.
+    #[error(
+        "slack.direct_message_users lists {0}, which is not in slack.allowed_users or slack.admins"
+    )]
+    DirectMessageUserNotAllowed(SlackUserId),
+    /// `text_chunk_limit` is outside Slack's message size.
+    #[error("slack.text_chunk_limit is {0}; it must be between 1 and {SLACK_MAX_CHUNK}")]
+    TextChunkLimit(usize),
+    /// A `[[slack.channels]]` entry names a channel that is not allowed.
+    #[error("slack.channels lists {0}, which is not in slack.allowed_channels")]
+    ChannelNotAllowed(SlackChannelId),
+    /// Two `[[slack.channels]]` entries name one channel.
+    #[error("slack.channels lists {0} twice")]
+    DuplicateChannel(SlackChannelId),
+}
+
+impl TryFrom<RawSlackConfig> for SlackConfig {
+    type Error = SlackConfigError;
+
+    fn try_from(raw: RawSlackConfig) -> Result<Self, SlackConfigError> {
+        if let Some(channel) = raw
+            .free_response_channels
+            .difference(&raw.allowed_channels)
+            .next()
+        {
+            return Err(SlackConfigError::FreeResponseChannelNotAllowed(
+                channel.clone(),
+            ));
+        }
+        let sender =
+            |user: &SlackUserId| raw.allowed_users.contains(user) || raw.admins.contains(user);
+        if let Some(user) = raw
+            .direct_message_users
+            .iter()
+            .flatten()
+            .find(|user| !sender(user))
+        {
+            return Err(SlackConfigError::DirectMessageUserNotAllowed(user.clone()));
+        }
+        if let Some(limit) = raw.text_chunk_limit
+            && !(1..=SLACK_MAX_CHUNK).contains(&limit)
+        {
+            return Err(SlackConfigError::TextChunkLimit(limit));
+        }
+        let mut seen = BTreeSet::new();
+        for channel in &raw.channels {
+            if !raw.allowed_channels.contains(&channel.id) {
+                return Err(SlackConfigError::ChannelNotAllowed(channel.id.clone()));
+            }
+            if !seen.insert(&channel.id) {
+                return Err(SlackConfigError::DuplicateChannel(channel.id.clone()));
+            }
+        }
+        Ok(Self {
+            allowed_channels: raw.allowed_channels,
+            free_response_channels: raw.free_response_channels,
+            allowed_users: raw.allowed_users,
+            admins: raw.admins,
+            direct_message_users: raw.direct_message_users,
+            dm_policy: raw.dm_policy,
+            ignore_from: raw.ignore_from,
+            channels: raw.channels,
+            external_users: raw.external_users,
+            text_chunk_limit: raw.text_chunk_limit,
+            chunk_mode: raw.chunk_mode,
+        })
+    }
+}
+
+impl SlackConfig {
+    /// The reply chunk size in bytes.
+    pub fn text_chunk_limit(&self) -> usize {
+        self.text_chunk_limit.unwrap_or(SLACK_MAX_CHUNK)
+    }
+
+    /// How a long reply splits.
+    pub fn chunk_mode(&self) -> ChunkMode {
+        self.chunk_mode
+    }
+
+    /// The admission policy this configuration describes, without mention
+    /// patterns; [`LoadedConfig::slack_policy`] adds them.
+    ///
+    /// Every host gives one Dione process one context, so Slack DMs from two
+    /// users would share it. That configuration is refused. Only Slack DM
+    /// users are counted: Discord DMs and Teams personal chats on the same
+    /// process share that context too.
+    pub fn policy(&self) -> Result<SlackPolicy, SharedDirectMessages> {
+        let mut users = self.direct_message_users();
+        if users.len() > 1 {
+            return Err(SharedDirectMessages { users });
+        }
+        Ok(SlackPolicy {
+            allowed_channels: self.allowed_channels.clone(),
+            free_response_channels: self.free_response_channels.clone(),
+            allowed_users: self.allowed_users.clone(),
+            admins: self.admins.clone(),
+            direct_message_user: users.pop_first(),
+            dm_policy: if self.direct_messages_off() {
+                DmPolicy::Disabled
+            } else {
+                self.dm_policy
+            },
+            channel_allow_from: self
+                .channels
+                .iter()
+                .filter(|channel| !channel.allow_from.is_empty())
+                .map(|channel| (channel.id.clone(), channel.allow_from.clone()))
+                .collect(),
+            ignore_from: self.ignore_from.clone(),
+            external_users: self.external_users,
+            mention_patterns: None,
+        })
+    }
+}
+
+impl SlackConfig {
+    /// Whether DMs are off: `dm_policy = "disabled"`, or an empty
+    /// `direct_message_users`, which means the same.
+    pub fn direct_messages_off(&self) -> bool {
+        self.dm_policy == DmPolicy::Disabled
+            || self
+                .direct_message_users
+                .as_ref()
+                .is_some_and(BTreeSet::is_empty)
+    }
+
+    /// The users whose DMs this configuration admits: the listed DM users,
+    /// else every allowed user and admin, and nobody when DMs are off.
+    pub fn direct_message_users(&self) -> BTreeSet<SlackUserId> {
+        if self.direct_messages_off() {
+            return BTreeSet::new();
+        }
+        match &self.direct_message_users {
+            Some(users) => users.clone(),
+            None => self.allowed_users.union(&self.admins).cloned().collect(),
+        }
+    }
+}
+
+/// A Slack configuration that admits DMs from more than one user.
+#[derive(Debug, Error)]
+#[error(
+    "Slack DMs from {} would share this Dione process's one host context; set slack.direct_message_users to at most one user and run a separate Dione, with its own DIONE_STATE_DIR, for each other user. This limit counts Slack DM users only: Discord DMs and Teams personal chats on this Dione share the same context",
+    users.iter().map(SlackUserId::as_str).collect::<Vec<_>>().join(", ")
+)]
+pub struct SharedDirectMessages {
+    users: BTreeSet<SlackUserId>,
+}
+
 /// Top-level configuration loaded from `config.toml`.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -117,6 +436,10 @@ pub struct Config {
     pub timezone: Option<String>,
     /// Teams conversation admission, applied at startup.
     pub teams: TeamsConfig,
+    /// Slack access policy, reread when the config reloads.
+    pub slack: SlackConfig,
+    /// The voice body Periapsis speaks for, applied at startup.
+    pub periapsis: PeriapsisConfig,
     pub access: AccessConfig,
     pub channels: Vec<ChannelConfig>,
     pub mentions: MentionConfig,
@@ -196,31 +519,18 @@ impl Default for ArchiveConfig {
 impl ArchiveConfig {
     /// Validates the archive gate and its relationship to configured channels.
     pub fn validate(&self, channels: &[ChannelConfig]) -> Result<(), String> {
+        use crate::gaie::AttachmentLimitError as Limit;
         if !self.enabled {
             return Err("archive is disabled; set archive.enabled = true".to_owned());
         }
-        let channel_id = self
-            .channel_id
-            .parse::<u64>()
+        self.channel_id
+            .parse::<crate::discord::ids::Snowflake>()
             .map_err(|_| "archive.channel_id must be a nonzero Discord ID".to_owned())?;
-        if channel_id == 0 {
-            return Err("archive.channel_id must be a nonzero Discord ID".to_owned());
-        }
-        let guild_id = self
-            .guild_id
-            .parse::<u64>()
+        self.guild_id
+            .parse::<crate::discord::ids::Snowflake>()
             .map_err(|_| "archive.guild_id must be a nonzero Discord ID".to_owned())?;
-        if guild_id == 0 {
-            return Err("archive.guild_id must be a nonzero Discord ID".to_owned());
-        }
         crate::gaie::CorpusId::parse(&self.corpus_id).map_err(|error| error.to_string())?;
-        if self.data_dir.as_str().is_empty()
-            || !self.data_dir.is_absolute()
-            || self
-                .data_dir
-                .components()
-                .any(|component| component.as_str() == "..")
-        {
+        if !crate::gaie::is_safe_data_dir(&self.data_dir) {
             return Err("archive.data_dir must be an absolute path without `..`".to_owned());
         }
         let occurrences = channels
@@ -232,19 +542,18 @@ impl ArchiveConfig {
                 "archive.channel_id must appear exactly once in [[channels]]; found {occurrences}"
             ));
         }
-        if self.max_attachment_bytes == 0 {
-            return Err("archive.max_attachment_bytes must be nonzero".to_owned());
-        }
-        if self.max_run_download_bytes == 0 {
-            return Err("archive.max_run_download_bytes must be nonzero".to_owned());
-        }
-        if self.max_run_download_bytes < self.max_attachment_bytes {
-            return Err(
+        let reason = match crate::gaie::check_attachment_limits(
+            self.max_attachment_bytes,
+            self.max_run_download_bytes,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(Limit::ZeroAttachment) => "archive.max_attachment_bytes must be nonzero",
+            Err(Limit::ZeroRun) => "archive.max_run_download_bytes must be nonzero",
+            Err(Limit::RunBelowAttachment) => {
                 "archive.max_run_download_bytes must be at least archive.max_attachment_bytes"
-                    .to_owned(),
-            );
-        }
-        Ok(())
+            }
+        };
+        Err(reason.to_owned())
     }
 }
 
@@ -661,22 +970,11 @@ fn deserialize_optional_user_id<'de, D>(deserializer: D) -> Result<Option<UserId
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum UserIdValue {
-        String(String),
-        Integer(u64),
-    }
-
-    Option::<UserIdValue>::deserialize(deserializer)?
+    Option::<serde_json::Value>::deserialize(deserializer)?
         .map(|value| {
-            let raw = match value {
-                UserIdValue::String(value) => value.parse::<u64>().map_err(D::Error::custom)?,
-                UserIdValue::Integer(value) => value,
-            };
-            crate::discord::ids::Snowflake::new(raw)
+            crate::discord::ids::Snowflake::from_json(&value)
                 .map(crate::discord::ids::Snowflake::user)
-                .ok_or_else(|| D::Error::custom("Discord user ID must be nonzero"))
+                .map_err(D::Error::custom)
         })
         .transpose()
 }
@@ -754,27 +1052,21 @@ impl TrustedWebhookCreators {
         Self(
             ids.iter()
                 .enumerate()
-                .filter_map(|(index, s)| match s.parse::<u64>() {
-                    Ok(0) => {
-                        tracing::error!(
-                            field = "trusted_webhook_creators",
-                            index,
-                            "zero is not a Discord user ID — entry rejected"
-                        );
-                        None
-                    }
-                    Ok(id) => Some(id),
-                    Err(error) => {
-                        tracing::error!(
-                            field = "trusted_webhook_creators",
-                            index,
-                            len = s.len(),
-                            %error,
-                            "invalid trusted webhook creator ID in config — entry rejected"
-                        );
-                        None
-                    }
-                })
+                .filter_map(
+                    |(index, s)| match s.parse::<crate::discord::ids::Snowflake>() {
+                        Ok(id) => Some(id.get()),
+                        Err(error) => {
+                            tracing::error!(
+                                field = "trusted_webhook_creators",
+                                index,
+                                len = s.len(),
+                                %error,
+                                "invalid trusted webhook creator ID in config — entry rejected"
+                            );
+                            None
+                        }
+                    },
+                )
                 .collect(),
         )
     }
@@ -936,7 +1228,6 @@ impl<'de> Deserialize<'de> for PreambleTemplate {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct DeliveryConfig {
-    pub ack_reaction: String,
     pub reply_to_mode: ReplyToMode,
     pub text_chunk_limit: usize,
     pub chunk_mode: ChunkMode,
@@ -967,7 +1258,6 @@ pub struct DeliveryConfig {
 impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
-            ack_reaction: "👀".to_string(),
             reply_to_mode: ReplyToMode::First,
             text_chunk_limit: 2000,
             chunk_mode: ChunkMode::Paragraph,
@@ -1174,11 +1464,6 @@ impl ChannelPolicy {
             || !self.allow_pk_members.is_empty()
             || self.raw_had_identity_entries
     }
-
-    /// Whether raw user/system/member selectors expressed restriction intent.
-    pub(crate) fn raw_had_identity_entries(&self) -> bool {
-        self.raw_had_identity_entries
-    }
 }
 
 impl std::ops::Deref for LoadedConfig {
@@ -1354,6 +1639,26 @@ impl LoadedConfig {
         self.generation
     }
 
+    /// How long a Slack channel's events wait before the host receives them:
+    /// the channel's `[[slack.channels]]` override, else `[delivery]`'s.
+    pub(crate) fn slack_delivery_delay_ms(&self, channel: &SlackChannelId) -> u64 {
+        self.raw
+            .slack
+            .channels
+            .iter()
+            .find(|entry| &entry.id == channel)
+            .and_then(|entry| entry.delivery_delay_ms)
+            .unwrap_or(self.raw.delivery.delivery_delay_ms)
+    }
+
+    /// The Slack admission policy, with the `[mentions]` patterns that direct
+    /// a channel message at the bot.
+    pub fn slack_policy(&self) -> Result<SlackPolicy, SharedDirectMessages> {
+        let mut policy = self.raw.slack.policy()?;
+        policy.mention_patterns = self.mention_patterns.clone();
+        Ok(policy)
+    }
+
     /// O(1) check if a user is in the allowlist.
     pub fn is_allowed(&self, user_id: u64) -> bool {
         self.allowed_ids.contains(&user_id)
@@ -1393,8 +1698,8 @@ impl LoadedConfig {
     ///
     /// Clamped to a sane ceiling (24h): a hold queue is a short decision
     /// window, and an absurd `hold_ttl_secs` (billions of years) would
-    /// otherwise overflow `Instant + ttl` at the first bounce. The queue also
-    /// saturates the deadline defensively, so this is the primary guard.
+    /// otherwise overflow `Instant + ttl` at the first bounce. This is the
+    /// primary guard; the queue also falls back to a one-year deadline.
     pub fn no_rly_hold_ttl(&self) -> std::time::Duration {
         const MAX_HOLD_TTL_SECS: u64 = 24 * 60 * 60;
         std::time::Duration::from_secs(
@@ -1580,40 +1885,41 @@ pub fn config_path(state_dir: &Utf8Path) -> Utf8PathBuf {
         .unwrap_or_else(|| state_dir.join("config.toml"))
 }
 
-static LAST_VALID_CONFIG: std::sync::LazyLock<ArcSwap<LoadedConfig>> =
+/// The last valid published config. Holds generation-0 defaults until the first publication, and
+/// wakes subscribers on every publication.
+static CONFIG: std::sync::LazyLock<watch::Sender<Arc<LoadedConfig>>> =
     std::sync::LazyLock::new(|| {
-        ArcSwap::from_pointee(LoadedConfig::from_raw_with_generation(Config::default(), 0))
+        watch::channel(Arc::new(LoadedConfig::from_raw_with_generation(
+            Config::default(),
+            0,
+        )))
+        .0
     });
 
-static CONFIG_GENERATION: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
-
-/// Observe actual published configuration changes without polling or a second reader.
-pub(crate) fn subscribe_generation() -> tokio::sync::watch::Receiver<u64> {
-    CONFIG_GENERATION.subscribe()
+/// Observe published configuration changes without polling or a second reader.
+pub(crate) fn subscribe_config() -> watch::Receiver<Arc<LoadedConfig>> {
+    CONFIG.subscribe()
 }
 
 #[cfg(test)]
 fn build_and_store_raw_config(
     raw: Config,
     counter: &AtomicU64,
-    cache: &ArcSwap<LoadedConfig>,
+    cache: &watch::Sender<Arc<LoadedConfig>>,
 ) -> Result<LoadedConfig, ConfigGenerationError> {
     let loaded = compose_candidate(raw, Vec::new(), counter)?;
-    cache.store(Arc::new(loaded.clone()));
+    cache.send_replace(Arc::new(loaded.clone()));
     Ok(loaded)
 }
 
-/// Returns the current config from the in-memory cache.
+/// Returns the current config from the published cell without cloning the
+/// inner config. Callers that need ownership can `Arc::clone()`.
 ///
-/// Returns an `Arc<LoadedConfig>` loaded from the ArcSwap without cloning
-/// the inner config. Callers that need ownership can `Arc::clone()`.
-///
-/// If the cache has not been populated by [`reload_config`] yet, returns
+/// If nothing has been published by [`reload_config`] yet, returns
 /// defaults. In practice, `reload_config` is called at startup before any
 /// reader.
 pub fn load_config(_state_dir: &Utf8Path) -> Arc<LoadedConfig> {
-    LAST_VALID_CONFIG.load_full()
+    CONFIG.borrow().clone()
 }
 
 // ── Durability: last-known-good and bounded quarantine ───────────────────────
@@ -1811,30 +2117,23 @@ struct CanonicalSnapshot {
 /// the security feature there.
 ///
 /// "Exactly one LKG" falls out of rename replacing rather than accumulating.
-fn promote_lkg_from(
-    config_path: &Utf8Path,
-    bytes: &[u8],
-    permissions: &std::fs::Permissions,
-) -> std::io::Result<()> {
-    let tmp = unique_sibling(config_path, "lkg.tmp");
-    let copy = (|| {
-        let mut file = create_secret_temp(&tmp, permissions)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(tmp.as_std_path(), lkg_path(config_path).as_std_path())
-    })();
-    if let Err(e) = copy {
-        let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(e);
-    }
-    fsync_parent_dir(config_path)
-}
-
-/// Best-effort LKG promotion used by the success paths: a promotion failure
-/// never fails a reload/mutation that already validated, persisted, and
-/// published — it only degrades future recovery, so it warns.
+///
+/// Best-effort, used by the success paths: a promotion failure never fails a
+/// reload/mutation that already validated, persisted, and published — it
+/// only degrades future recovery, so it warns.
 fn promote_lkg_or_warn(config_path: &Utf8Path, bytes: &[u8], permissions: &std::fs::Permissions) {
-    if let Err(e) = promote_lkg_from(config_path, bytes, permissions) {
+    let failure = match replace_secret(
+        config_path,
+        "lkg.tmp",
+        &lkg_path(config_path),
+        bytes,
+        permissions,
+        || Ok(()),
+    ) {
+        Ok(durability_error) => durability_error,
+        Err(e) => Some(e),
+    };
+    if let Some(e) = failure {
         tracing::warn!(
             path = %config_path,
             error = %e,
@@ -1892,9 +2191,8 @@ fn quarantine_canonical(config_path: &Utf8Path) -> std::io::Result<bool> {
 /// token-bearing config on every recovery.
 enum RestoreOutcome {
     Missing,
-    Applied {
-        durability_error: Option<std::io::Error>,
-    },
+    /// The restore renamed; carries the parent-directory fsync error, if any.
+    Applied(Option<std::io::Error>),
 }
 
 fn restore_from_lkg(config_path: &Utf8Path) -> std::io::Result<RestoreOutcome> {
@@ -1908,25 +2206,17 @@ fn restore_from_lkg(config_path: &Utf8Path) -> std::io::Result<RestoreOutcome> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RestoreOutcome::Missing),
         Err(e) => return Err(e),
     };
-    let good_tmp = unique_sibling(config_path, "good.tmp");
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = create_secret_temp(&good_tmp, &permissions)?;
-            file.write_all(&bytes)?;
-            // fsync(good.tmp): the restored bytes are durable before any
-            // rename can expose them as the canonical.
-            file.sync_all()?;
-        }
-        // ENOENT inside → Ok(false): nothing to quarantine, proceed.
-        quarantine_canonical(config_path)?;
-        std::fs::rename(good_tmp.as_std_path(), config_path.as_std_path())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(good_tmp.as_std_path());
-    }
-    result.map(|()| RestoreOutcome::Applied {
-        durability_error: fsync_recovery_parent(config_path).err(),
-    })
+    // The quarantine runs after good.tmp is durable and before the rename
+    // exposes it. ENOENT inside → Ok(false): nothing to quarantine, proceed.
+    replace_secret(
+        config_path,
+        "good.tmp",
+        config_path,
+        &bytes,
+        &permissions,
+        || quarantine_canonical(config_path).map(drop),
+    )
+    .map(RestoreOutcome::Applied)
 }
 
 /// Durable canonical persist for the mutation path: write a `mut.tmp`
@@ -1944,11 +2234,6 @@ struct PersistedCanonical {
     durability_error: Option<std::io::Error>,
 }
 
-#[derive(Debug)]
-struct AppliedFile {
-    durability_error: Option<std::io::Error>,
-}
-
 fn persist_canonical(config_path: &Utf8Path, bytes: &[u8]) -> std::io::Result<PersistedCanonical> {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -1959,23 +2244,52 @@ fn persist_canonical(config_path: &Utf8Path, bytes: &[u8]) -> std::io::Result<Pe
         }
         Err(e) => return Err(e),
     };
-    let tmp_path = unique_sibling(config_path, "mut.tmp");
-    let staged = (|| {
-        let mut file = create_secret_temp(&tmp_path, &permissions)?;
-        file.write_all(bytes)?;
-        // fsync(tmp): contents are durable before the rename exposes them.
-        file.sync_all()?;
-        std::fs::rename(tmp_path.as_std_path(), config_path.as_std_path())
-    })();
-    if let Err(e) = staged {
-        let _ = std::fs::remove_file(tmp_path.as_std_path());
-        return Err(e);
-    }
-    let durability_error = fsync_mutation_parent(config_path).err();
+    let durability_error = replace_secret(
+        config_path,
+        "mut.tmp",
+        config_path,
+        bytes,
+        &permissions,
+        || Ok(()),
+    )?;
     Ok(PersistedCanonical {
         permissions,
         durability_error,
     })
+}
+
+/// The one secret replace behind every config artifact write: write `bytes`
+/// to a fresh `tag` [`unique_sibling`] of `config_path` created at
+/// `permissions` (see [`create_secret_temp`]), fsync it, run
+/// `before_rename`, rename it over `target`, then fsync the parent directory.
+///
+/// A failure before the rename removes the temp and leaves `target` as it
+/// was. Once the rename applied, a parent-directory fsync failure is not a
+/// non-application: it comes back as `Ok(Some(error))`, durability unknown.
+fn replace_secret(
+    config_path: &Utf8Path,
+    tag: &str,
+    target: &Utf8Path,
+    bytes: &[u8],
+    permissions: &std::fs::Permissions,
+    before_rename: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<Option<std::io::Error>> {
+    let tmp = unique_sibling(config_path, tag);
+    let staged = (|| {
+        {
+            let mut file = create_secret_temp(&tmp, permissions)?;
+            file.write_all(bytes)?;
+            // fsync(tmp): contents are durable before the rename exposes them.
+            file.sync_all()?;
+        }
+        before_rename()?;
+        std::fs::rename(tmp.as_std_path(), target.as_std_path())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(tmp.as_std_path());
+        return Err(e);
+    }
+    Ok(fsync_replaced_parent(target).err())
 }
 
 /// The single publisher for every config pipeline.
@@ -2003,7 +2317,7 @@ fn persist_canonical(config_path: &Utf8Path, bytes: &[u8]) -> std::io::Result<Pe
 /// generations publish in the order they are allocated (monotonic).
 ///
 /// Runtime values are cheap handles: the published snapshot
-/// (`LAST_VALID_CONFIG`), the generation counter, and the mutation writer lock
+/// (`CONFIG`), the generation counter, and the mutation writer lock
 /// are all process-scoped, because the resource they guard — one config file
 /// feeding one process-wide snapshot — is process-scoped.
 pub struct ConfigRuntime {
@@ -2039,45 +2353,40 @@ pub struct ConfigMutationOutcome {
 /// around this lock. Process-global rather than per-instance because runtime
 /// values are transient handles to the one process-scoped pipeline — a
 /// per-instance lock would serialize nothing.
-static CONFIG_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CONFIG_WRITER: std::sync::LazyLock<OwnedLane<()>> =
+    std::sync::LazyLock::new(|| OwnedLane::new(()));
 
 /// Serialize durable attention admission with the canonical config publication.
 /// Callers must perform network work before acquiring this guard.
-pub(crate) async fn attention_effect_guard() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn attention_effect_guard() -> LaneGuard<'static, ()> {
     CONFIG_WRITER.lock().await
 }
 
-/// Loads contradictionary sidecar entries for an already-parsed raw config.
+/// Reads contradictionary sidecar entries for an already-parsed raw config,
+/// without logging.
 ///
 /// Returns an empty list when the contradictionary is disabled or the sidecar
 /// file is missing/empty. An unparseable sidecar is an `Err` for the whole
-/// file — both pipelines treat that as fatal for the operation rather than
+/// file — every pipeline treats that as fatal for the operation rather than
 /// silently publishing a config without its gate entries.
-fn load_sidecar_for(config_path: &Utf8Path, raw: &Config) -> Result<Vec<Entry>, String> {
+fn read_sidecar_for(config_path: &Utf8Path, raw: &Config) -> Result<Vec<Entry>, String> {
     if !raw.contradictionary.enabled {
         return Ok(Vec::new());
     }
-    let sidecar = resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path);
-    match load_sidecar_entries(sidecar.as_std_path()) {
-        Ok(entries) => {
-            if !entries.is_empty() {
-                tracing::info!(
-                    path = %sidecar,
-                    count = entries.len(),
-                    "loaded contradictionary sidecar entries"
-                );
-            }
-            Ok(entries)
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %sidecar,
-                error = %e,
-                "contradictionary sidecar parse error"
-            );
-            Err(e)
-        }
-    }
+    load_sidecar_entries(
+        resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path).as_std_path(),
+    )
+}
+
+/// [`read_sidecar_for`] for the seat's pipelines, which also log a parse error.
+fn load_sidecar_for(config_path: &Utf8Path, raw: &Config) -> Result<Vec<Entry>, String> {
+    read_sidecar_for(config_path, raw).inspect_err(|e| {
+        tracing::warn!(
+            path = %resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path),
+            error = %e,
+            "contradictionary sidecar parse error"
+        );
+    })
 }
 
 impl ConfigRuntime {
@@ -2103,20 +2412,14 @@ impl ConfigRuntime {
     /// disk read and held across the publish. File I/O runs on the blocking
     /// pool so fsync stalls never park the async runtime.
     pub async fn reload(&self) -> (LoadedConfig, Option<String>) {
-        let state_dir = self.state_dir.clone();
-        let task = tokio::spawn(async move {
-            // The spawned owner, not its caller, holds the writer. Dropping a
-            // request future detaches this task but cannot release the writer
-            // while its non-cancellable blocking operation is still running.
-            let _writer = CONFIG_WRITER.lock().await;
-            let runtime = Self::new(state_dir);
-            tokio::task::spawn_blocking(move || runtime.reload_locked()).await
-        });
-        match task.await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) | Err(e) => {
+        let runtime = Self::new(self.state_dir.clone());
+        // Once the writer is taken, the blocking reload owns it: dropping the
+        // caller cannot release the writer before the reload finishes.
+        match CONFIG_WRITER.run(move |_| runtime.reload_locked()).await {
+            Ok(result) => result,
+            Err(e) => {
                 tracing::error!(error = %e, "config reload task failed to run");
-                let cached = (**LAST_VALID_CONFIG.load()).clone();
+                let cached = (**CONFIG.borrow()).clone();
                 (
                     cached,
                     Some(format!("config reload task failed to run: {e}")),
@@ -2130,12 +2433,42 @@ impl ConfigRuntime {
     /// publish serialized against `mutate`.
     fn reload_locked(&self) -> (LoadedConfig, Option<String>) {
         let config_path = config_path(&self.state_dir);
-        match try_load_config(&config_path) {
-            Ok((raw, snapshot)) => self.finish(&config_path, raw, None, Some(snapshot)),
-            Err(ConfigError::NotFound { .. }) => match write_default_config(&config_path) {
-                Ok(applied) => {
-                    let warning = default_durability_warning(&config_path, applied);
-                    self.finish(&config_path, Config::default(), warning, None)
+        match self.load_locked(&config_path) {
+            Ok(result) => result,
+            Err(e) => {
+                let error_msg = format!("config parse error: {e}");
+                let cached = (**CONFIG.borrow()).clone();
+                tracing::warn!(
+                    path = %config_path,
+                    error = %e,
+                    "config parse error and no last-known-good to restore, continuing with last valid config"
+                );
+                (cached, Some(error_msg))
+            }
+        }
+    }
+
+    /// The load process shared by reload and startup. Callers MUST hold
+    /// [`CONFIG_WRITER`].
+    ///
+    /// - Valid config → normal pipeline (and LKG maintenance).
+    /// - Missing file → write the default template and publish defaults,
+    ///   surfacing a failed or unsynced write instead of "generated".
+    /// - Invalid config + LKG → quarantine, restore, publish the restored
+    ///   config.
+    /// - Invalid config + no LKG (or a failed restore) → `Err` with the parse
+    ///   error and nothing published; each caller applies its own rule.
+    /// - Unreadable file → publish defaults and report the I/O error.
+    fn load_locked(
+        &self,
+        config_path: &Utf8Path,
+    ) -> Result<(LoadedConfig, Option<String>), toml::de::Error> {
+        match try_load_config(config_path) {
+            Ok((raw, snapshot)) => Ok(self.finish(config_path, raw, None, Some(snapshot))),
+            Err(ConfigError::NotFound { .. }) => match write_default_config(config_path) {
+                Ok(durability_error) => {
+                    let warning = default_durability_warning(config_path, durability_error);
+                    Ok(self.finish(config_path, Config::default(), warning, None))
                 }
                 Err(e) => {
                     // Defaults are still published (the seat keeps running),
@@ -2144,40 +2477,24 @@ impl ConfigRuntime {
                     let error_msg =
                         format!("config file not found and writing the default config failed: {e}");
                     tracing::warn!(path = %config_path, error = %e, "failed to write default config");
-                    self.finish(&config_path, Config::default(), Some(error_msg), None)
+                    Ok(self.finish(config_path, Config::default(), Some(error_msg), None))
                 }
             },
-            Err(ConfigError::Parse(e)) => match self.recover_and_finish(&config_path, &e) {
-                Some(result) => result,
-                None => {
-                    let error_msg = format!("config parse error: {e}");
-                    let cached = (**LAST_VALID_CONFIG.load()).clone();
-                    tracing::warn!(
-                        path = %config_path,
-                        error = %e,
-                        "config parse error and no last-known-good to restore, continuing with last valid config"
-                    );
-                    (cached, Some(error_msg))
-                }
-            },
+            Err(ConfigError::Parse(e)) => self.recover_and_finish(config_path, &e).ok_or(e),
             Err(ConfigError::Io(e)) => {
                 let error_msg = format!("config IO error: {e}");
                 tracing::warn!(path = %config_path, error = %e, "failed to read config, using defaults");
-                self.finish(&config_path, Config::default(), Some(error_msg), None)
+                Ok(self.finish(config_path, Config::default(), Some(error_msg), None))
             }
         }
     }
 
-    /// Startup-time load with boot-brick-proof recovery.
-    ///
-    /// - Valid config → normal pipeline (and LKG maintenance).
-    /// - Missing file → today's first-boot path: write the default template
-    ///   and proceed. This is NOT open decision #1.
-    /// - Invalid config + LKG present → quarantine + restore + boot from the
-    ///   restored config.
-    /// - Invalid config + NO LKG → governed by `no_lkg_policy`
-    ///   (PROVISIONAL default: [`NoLkgPolicy::FailStartup`]; open decision
-    ///   #1, owner 🦋, unresolved).
+    /// Startup-time load with boot-brick-proof recovery: sweep leftover temp
+    /// siblings, then run the shared load process ([`Self::load_locked`]).
+    /// A missing file is today's first-boot path (write the default template
+    /// and proceed), NOT open decision #1. An invalid config with NO LKG is
+    /// governed by `no_lkg_policy` (PROVISIONAL default:
+    /// [`NoLkgPolicy::FailStartup`]; open decision #1, owner 🦋, unresolved).
     ///
     /// Startup is single-threaded, so taking `CONFIG_WRITER` here is
     /// trivially uncontended — held anyway for uniformity: every canonical
@@ -2199,75 +2516,51 @@ impl ConfigRuntime {
                 "swept leftover config temp siblings from a previous crash"
             );
         }
-        match try_load_config(&config_path) {
-            Ok((raw, snapshot)) => Ok(self.finish(&config_path, raw, None, Some(snapshot))),
-            Err(ConfigError::NotFound { .. }) => match write_default_config(&config_path) {
-                Ok(applied) => {
-                    let warning = default_durability_warning(&config_path, applied);
-                    Ok(self.finish(&config_path, Config::default(), warning, None))
+        let e = match self.load_locked(&config_path) {
+            Ok(result) => return Ok(result),
+            Err(e) => e,
+        };
+        match no_lkg_policy {
+            NoLkgPolicy::FailStartup => Err(StartupConfigError::InvalidConfigNoLkg {
+                path: config_path.clone(),
+                // Sanitized one-liner: this string is stored on the
+                // typed error and may be forwarded; it must never
+                // embed a source-line snippet of the config.
+                parse_error: sanitize_toml_error(&e),
+            }),
+            NoLkgPolicy::RegenerateDefaults => {
+                // Quarantine first: the bad file may hold the only
+                // copy of the Discord token. Then regenerate the
+                // template — which cannot regenerate that token
+                // (mute-but-running seat; see the threat model).
+                if let Err(qe) = quarantine_canonical(&config_path) {
+                    tracing::warn!(path = %config_path, error = %qe, "failed to quarantine invalid config");
                 }
-                Err(e) => {
-                    // Boot proceeds on published defaults, but the degraded
-                    // state — no config file on disk — is surfaced instead
-                    // of reported as "generated".
-                    let error_msg =
-                        format!("config file not found and writing the default config failed: {e}");
-                    tracing::warn!(path = %config_path, error = %e, "failed to write default config");
-                    Ok(self.finish(&config_path, Config::default(), Some(error_msg), None))
-                }
-            },
-            Err(ConfigError::Parse(e)) => {
-                if let Some(result) = self.recover_and_finish(&config_path, &e) {
-                    return Ok(result);
-                }
-                match no_lkg_policy {
-                    NoLkgPolicy::FailStartup => Err(StartupConfigError::InvalidConfigNoLkg {
-                        path: config_path.clone(),
-                        // Sanitized one-liner: this string is stored on the
-                        // typed error and may be forwarded; it must never
-                        // embed a source-line snippet of the config.
-                        parse_error: sanitize_toml_error(&e),
-                    }),
-                    NoLkgPolicy::RegenerateDefaults => {
-                        // Quarantine first: the bad file may hold the only
-                        // copy of the Discord token. Then regenerate the
-                        // template — which cannot regenerate that token
-                        // (mute-but-running seat; see the threat model).
-                        if let Err(qe) = quarantine_canonical(&config_path) {
-                            tracing::warn!(path = %config_path, error = %qe, "failed to quarantine invalid config");
+                // Sanitized one-liner: this message is returned to
+                // the caller and may be forwarded; it must never
+                // embed a source-line snippet of the config.
+                let msg = match write_default_config(&config_path) {
+                    Ok(durability_error) => {
+                        let base = format!(
+                            "config parse error: {}; regenerated default config (the Discord token cannot be regenerated)",
+                            sanitize_toml_error(&e)
+                        );
+                        match durability_error {
+                            None => base,
+                            Some(error) => format!(
+                                "{base}; the rename applied but parent-directory durability is unknown: {error}"
+                            ),
                         }
-                        // Sanitized one-liner: this message is returned to
-                        // the caller and may be forwarded; it must never
-                        // embed a source-line snippet of the config.
-                        let msg = match write_default_config(&config_path) {
-                            Ok(applied) => {
-                                let base = format!(
-                                    "config parse error: {}; regenerated default config (the Discord token cannot be regenerated)",
-                                    sanitize_toml_error(&e)
-                                );
-                                match applied.durability_error {
-                                    None => base,
-                                    Some(error) => format!(
-                                        "{base}; the rename applied but parent-directory durability is unknown: {error}"
-                                    ),
-                                }
-                            }
-                            Err(we) => {
-                                tracing::warn!(path = %config_path, error = %we, "failed to write regenerated default config");
-                                format!(
-                                    "config parse error: {}; writing the regenerated default config failed: {we}",
-                                    sanitize_toml_error(&e)
-                                )
-                            }
-                        };
-                        Ok(self.finish(&config_path, Config::default(), Some(msg), None))
                     }
-                }
-            }
-            Err(ConfigError::Io(e)) => {
-                let error_msg = format!("config IO error: {e}");
-                tracing::warn!(path = %config_path, error = %e, "failed to read config, using defaults");
-                Ok(self.finish(&config_path, Config::default(), Some(error_msg), None))
+                    Err(we) => {
+                        tracing::warn!(path = %config_path, error = %we, "failed to write regenerated default config");
+                        format!(
+                            "config parse error: {}; writing the regenerated default config failed: {we}",
+                            sanitize_toml_error(&e)
+                        )
+                    }
+                };
+                Ok(self.finish(&config_path, Config::default(), Some(msg), None))
             }
         }
     }
@@ -2296,21 +2589,27 @@ impl ConfigRuntime {
                 // installing that would silently disable the whole gate. Keep
                 // the last valid config instead, matching the fallback used for
                 // a corrupt `config.toml`.
-                let cached = (**LAST_VALID_CONFIG.load()).clone();
+                let cached = (**CONFIG.borrow()).clone();
                 return (cached, Some(config_error.unwrap_or(e)));
             }
         };
+        if !sidecar_entries.is_empty() {
+            tracing::info!(
+                path = %resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path),
+                count = sidecar_entries.len(),
+                "loaded contradictionary sidecar entries"
+            );
+        }
 
         let loaded = match compose_candidate(raw, sidecar_entries, &NEXT_CONFIG_GENERATION) {
             Ok(loaded) => loaded,
             Err(error) => {
-                let cached = (**LAST_VALID_CONFIG.load()).clone();
+                let cached = (**CONFIG.borrow()).clone();
                 tracing::error!(%error, "failed to allocate configuration generation");
                 return (cached, Some(error.to_string()));
             }
         };
-        LAST_VALID_CONFIG.store(Arc::new(loaded.clone()));
-        CONFIG_GENERATION.send_replace(loaded.generation());
+        CONFIG.send_replace(Arc::new(loaded.clone()));
         if let Some(snapshot) = promote {
             promote_lkg_or_warn(
                 config_path,
@@ -2331,7 +2630,7 @@ impl ConfigRuntime {
         parse_error: &toml::de::Error,
     ) -> Option<(LoadedConfig, Option<String>)> {
         let durability_error = match restore_from_lkg(config_path) {
-            Ok(RestoreOutcome::Applied { durability_error }) => durability_error,
+            Ok(RestoreOutcome::Applied(durability_error)) => durability_error,
             Ok(RestoreOutcome::Missing) => return None,
             Err(e) => {
                 tracing::warn!(
@@ -2401,12 +2700,12 @@ impl ConfigRuntime {
         F: FnOnce(&mut ConfigStore) -> Result<(), BoxError> + Send + 'static,
     {
         let state_dir = self.state_dir.clone();
-        let task = tokio::spawn(async move {
-            // Cancellation safety is ownership, not caller discipline: this
-            // task owns the writer until every blocking effect and publish is
-            // complete, even if the request awaiting it is dropped.
-            let _writer = CONFIG_WRITER.lock().await;
-            tokio::task::spawn_blocking(move || {
+        // Cancellation safety is ownership, not caller discipline: once the
+        // writer is taken, the blocking mutation owns it until every effect
+        // and publish is complete, even if the caller is dropped. A caller
+        // dropped while it waits for the writer changes nothing.
+        CONFIG_WRITER
+            .run(move |_| {
                 let config_path = config_path(&state_dir);
                 let mut editor = ConfigStore::load_blocking(&state_dir)?;
                 edit(&mut editor)?;
@@ -2422,8 +2721,7 @@ impl ConfigRuntime {
                 // Rename already applied. Publish the validated bytes even
                 // when parent fsync failed so disk and live policy agree.
                 let generation = loaded.generation();
-                LAST_VALID_CONFIG.store(Arc::new(loaded));
-                CONFIG_GENERATION.send_replace(generation);
+                CONFIG.send_replace(Arc::new(loaded));
                 let durability = match persisted.durability_error {
                     None => ConfigDurability::Durable,
                     Some(error) => {
@@ -2453,9 +2751,6 @@ impl ConfigRuntime {
             })
             .await
             .map_err(|error| -> BoxError { Box::new(error) })?
-        });
-
-        task.await.map_err(|e| -> BoxError { Box::new(e) })?
     }
 }
 
@@ -2492,14 +2787,11 @@ pub enum ReadOnlyConfigError {
 /// Nothing on this path logs a raw parse/IO error: their `Display` can
 /// embed the offending source line (a `token = "..."` line included), and
 /// one-shot callers treat stderr as human-readable but not secret-safe.
+/// A corrupt sidecar is not logged either: the caller reports the error.
 pub fn load_config_readonly(config_path: &Utf8Path) -> Result<LoadedConfig, ReadOnlyConfigError> {
     let (raw, _snapshot) = try_load_config(config_path)?;
-    let sidecar_entries = if raw.contradictionary.enabled {
-        let sidecar = resolve_sidecar_path(config_path, &raw.contradictionary.sidecar_path);
-        load_sidecar_entries(sidecar.as_std_path()).map_err(ReadOnlyConfigError::Sidecar)?
-    } else {
-        Vec::new()
-    };
+    let sidecar_entries =
+        read_sidecar_for(config_path, &raw).map_err(ReadOnlyConfigError::Sidecar)?;
     Ok(compose_candidate(
         raw,
         sidecar_entries,
@@ -2518,26 +2810,23 @@ pub fn resolve_token(config: &Config) -> Option<String> {
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
 
-/// Test-only failure injection for [`write_default_config`]'s final
-/// parent-directory fsync — that step has no natural filesystem-level
-/// trigger a test can arrange, unlike create (missing parent dir) and
-/// rename (directory occupying the canonical path). Checked ONLY by
-/// `write_default_config`; tests that flip it hold the config-cache lock.
+/// Test-only failure injection for the parent-directory fsync inside
+/// [`replace_secret`] — that step has no natural filesystem-level trigger a
+/// test can arrange, unlike create (missing parent dir) and rename
+/// (directory occupying the target). Keyed by the rename target, so failing
+/// the canonical's fsync (mutation, restore, default template) never fails
+/// the LKG promotion that follows.
 #[cfg(test)]
-static FAIL_DEFAULT_CONFIG_DIR_FSYNC: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-static FAIL_MUTATION_DIR_FSYNC_PATH: std::sync::Mutex<Option<Utf8PathBuf>> =
+static FAIL_CONFIG_DIR_FSYNC_PATH: std::sync::Mutex<Option<Utf8PathBuf>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) struct MutationDirFsyncFailureGuard(Utf8PathBuf);
+pub(crate) struct ConfigDirFsyncFailureGuard(Utf8PathBuf);
 
 #[cfg(test)]
-impl Drop for MutationDirFsyncFailureGuard {
+impl Drop for ConfigDirFsyncFailureGuard {
     fn drop(&mut self) {
-        let mut path = FAIL_MUTATION_DIR_FSYNC_PATH
+        let mut path = FAIL_CONFIG_DIR_FSYNC_PATH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if path.as_ref() == Some(&self.0) {
@@ -2546,92 +2835,60 @@ impl Drop for MutationDirFsyncFailureGuard {
     }
 }
 
+/// Fails the parent-directory fsync of every replace onto `target` until
+/// the guard drops.
 #[cfg(test)]
-pub(crate) fn fail_mutation_dir_fsync_for_test(
-    config_path: Utf8PathBuf,
-) -> MutationDirFsyncFailureGuard {
-    let mut path = FAIL_MUTATION_DIR_FSYNC_PATH
+pub(crate) fn fail_config_dir_fsync_for_test(target: Utf8PathBuf) -> ConfigDirFsyncFailureGuard {
+    let mut path = FAIL_CONFIG_DIR_FSYNC_PATH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(path.is_none(), "mutation fsync injector already in use");
-    *path = Some(config_path.clone());
-    MutationDirFsyncFailureGuard(config_path)
+    assert!(path.is_none(), "config dir fsync injector already in use");
+    *path = Some(target.clone());
+    ConfigDirFsyncFailureGuard(target)
 }
 
-#[cfg(test)]
-static FAIL_RECOVERY_DIR_FSYNC: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn fsync_mutation_parent(config_path: &Utf8Path) -> std::io::Result<()> {
+fn fsync_replaced_parent(target: &Utf8Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if FAIL_MUTATION_DIR_FSYNC_PATH
+    if FAIL_CONFIG_DIR_FSYNC_PATH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_deref()
-        == Some(config_path)
+        == Some(target)
     {
-        return Err(std::io::Error::other(
-            "injected mutation parent-directory fsync failure",
-        ));
-    }
-    fsync_parent_dir(config_path)
-}
-
-fn fsync_recovery_parent(config_path: &Utf8Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if FAIL_RECOVERY_DIR_FSYNC.load(Ordering::Relaxed) {
-        return Err(std::io::Error::other(
-            "injected recovery parent-directory fsync failure",
-        ));
-    }
-    fsync_parent_dir(config_path)
-}
-
-/// Writes the default config template: write a `template.tmp` temp sibling,
-/// fsync it, rename it over the canonical, fsync the parent directory.
-/// Every failure — create, write, fsync, rename, directory fsync — is
-/// returned to the caller: startup and reload must not report "generated
-/// default config" when nothing durable landed on disk.
-fn write_default_config(config_path: &Utf8Path) -> std::io::Result<AppliedFile> {
-    const TEMPLATE: &str = include_str!("config_template.toml");
-    use std::os::unix::fs::PermissionsExt as _;
-    // Replace by rename (NEW inode), never in place: the canonical's inode
-    // may be shared with `config.toml.bad` (after a startup quarantine) or
-    // with the LKG, and an in-place truncate+write would rewrite those
-    // artifacts through the shared inode.
-    let tmp = unique_sibling(config_path, "template.tmp");
-    let result = (|| {
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        let mut file = create_secret_temp(&tmp, &permissions)?;
-        file.write_all(TEMPLATE.as_bytes())?;
-        // fsync(tmp): the template bytes are durable before the rename can
-        // expose them as the canonical — same discipline as every other
-        // canonical writer.
-        file.sync_all()?;
-        std::fs::rename(tmp.as_std_path(), config_path.as_std_path())
-    })();
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(tmp.as_std_path());
-        return Err(e);
-    }
-    // fsync(parent dir): the rename that exposed the template is durable —
-    // same discipline as every other completed link/rename sequence.
-    let durability_error = fsync_default_parent(config_path).err();
-    Ok(AppliedFile { durability_error })
-}
-
-fn fsync_default_parent(config_path: &Utf8Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if FAIL_DEFAULT_CONFIG_DIR_FSYNC.load(Ordering::Relaxed) {
         return Err(std::io::Error::other(
             "injected parent-directory fsync failure",
         ));
     }
-    fsync_parent_dir(config_path)
+    fsync_parent_dir(target)
 }
 
-fn default_durability_warning(config_path: &Utf8Path, applied: AppliedFile) -> Option<String> {
-    match applied.durability_error {
+/// Writes the default config template at 0600 through [`replace_secret`]
+/// with a `template.tmp` temp. Every failure before the rename — create,
+/// write, fsync, rename — is returned to the caller: startup and reload must
+/// not report "generated default config" when nothing landed on disk. A
+/// parent-directory fsync failure after the rename is `Ok(Some(error))`.
+///
+/// Replace by rename (NEW inode), never in place: the canonical's inode may
+/// be shared with `config.toml.bad` (after a startup quarantine), and an
+/// in-place truncate+write would rewrite it through the shared inode.
+fn write_default_config(config_path: &Utf8Path) -> std::io::Result<Option<std::io::Error>> {
+    const TEMPLATE: &str = include_str!("config_template.toml");
+    use std::os::unix::fs::PermissionsExt as _;
+    replace_secret(
+        config_path,
+        "template.tmp",
+        config_path,
+        TEMPLATE.as_bytes(),
+        &std::fs::Permissions::from_mode(0o600),
+        || Ok(()),
+    )
+}
+
+fn default_durability_warning(
+    config_path: &Utf8Path,
+    durability_error: Option<std::io::Error>,
+) -> Option<String> {
+    match durability_error {
         None => {
             tracing::info!(path = %config_path, "config file not found, generated default config");
             None
@@ -2664,9 +2921,6 @@ fn try_load_config(config_path: &Utf8Path) -> Result<(Config, CanonicalSnapshot)
         }
         Err(e) => return Err(ConfigError::Io(e)),
     };
-
-    // Best-effort shared lock — if another process holds an exclusive lock, skip.
-    let _ = file.try_lock();
 
     let permissions = file.metadata()?.permissions();
     let mut contents = String::new();
@@ -2860,15 +3114,15 @@ mod tests {
     #[test]
     fn generation_exhaustion_preserves_the_exact_published_snapshot() {
         let prior = LoadedConfig::from_raw_with_generation(Config::default(), 77);
-        let cache = ArcSwap::from_pointee(prior);
-        let before = cache.load_full();
+        let (cache, _) = watch::channel(Arc::new(prior));
+        let before = cache.borrow().clone();
         let counter = AtomicU64::new(u64::MAX);
 
         assert!(matches!(
             build_and_store_raw_config(Config::default(), &counter, &cache),
             Err(ConfigGenerationError)
         ));
-        let after = cache.load_full();
+        let after = cache.borrow().clone();
         assert!(Arc::ptr_eq(&before, &after));
         assert_eq!(after.generation(), 77);
     }
@@ -3165,7 +3419,7 @@ mod tests {
     /// document alone — no sidecar merge — and published it directly, so the
     /// snapshot immediately after any tool mutation was missing every sidecar
     /// contradictionary entry until the file watcher re-merged it seconds
-    /// later. This test reads the published ArcSwap synchronously after
+    /// later. This test reads the published config synchronously after
     /// `mutate` returns, with NO watcher running; on the old code the
     /// `sidecar-only` gate entry below is absent from the published snapshot.
     #[test]
@@ -3270,6 +3524,42 @@ mod tests {
         assert_eq!(parsed.access.allow_from, vec!["111", "222"]);
     }
 
+    #[test]
+    fn mutation_dropped_before_it_takes_the_writer_does_not_apply() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        fs::write(state_dir.join("config.toml").as_std_path(), b"").unwrap();
+        let runtime = Arc::new(ConfigRuntime::new(state_dir.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        rt.block_on(async {
+            let held = CONFIG_WRITER.lock().await;
+            let waiting = tokio::spawn({
+                let runtime = Arc::clone(&runtime);
+                async move {
+                    runtime
+                        .mutate(|editor| editor.add_to_allow_from("111"))
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            waiting.abort();
+            assert!(waiting.await.unwrap_err().is_cancelled());
+            drop(held);
+            runtime
+                .mutate(|editor| editor.add_to_allow_from("222"))
+                .await
+                .expect("later mutation");
+        });
+
+        let disk = fs::read_to_string(state_dir.join("config.toml").as_std_path()).unwrap();
+        let parsed: Config = toml::from_str(&disk).unwrap();
+        assert_eq!(parsed.access.allow_from, vec!["222"]);
+    }
+
     /// Once rename succeeds, a directory-fsync failure is
     /// applied-with-unknown-durability, not a false non-application error.
     #[test]
@@ -3278,7 +3568,7 @@ mod tests {
         let (_dir, state_dir) = temp_state_dir();
         let config_path = state_dir.join("config.toml");
         fs::write(config_path.as_std_path(), b"").unwrap();
-        let _fsync_failure = fail_mutation_dir_fsync_for_test(config_path.clone());
+        let _fsync_failure = fail_config_dir_fsync_for_test(config_path.clone());
         let outcome = single_thread_rt()
             .block_on(
                 ConfigRuntime::new(state_dir.clone())
@@ -3317,9 +3607,9 @@ mod tests {
         assert!(prime_error.is_none());
 
         replace_file(&config_path, b"broken {{{{");
-        FAIL_RECOVERY_DIR_FSYNC.store(true, Ordering::Relaxed);
+        let fsync_failure = fail_config_dir_fsync_for_test(config_path.clone());
         let (loaded, warning) = reload_now(&runtime);
-        FAIL_RECOVERY_DIR_FSYNC.store(false, Ordering::Relaxed);
+        drop(fsync_failure);
 
         let warning = warning.expect("recovery reports its degraded durability");
         assert!(warning.contains("durability is unknown"), "got: {warning}");
@@ -4097,7 +4387,7 @@ mod tests {
 
         let restored = restore_from_lkg(&config_path).expect("ENOENT canonical must not error");
         assert!(
-            matches!(restored, RestoreOutcome::Applied { .. }),
+            matches!(restored, RestoreOutcome::Applied(_)),
             "an LKG was present, so restore must report application"
         );
         assert_eq!(
@@ -4364,12 +4654,12 @@ mod tests {
 
         // (c) parent-directory fsync failure (injected — no natural
         // filesystem trigger exists for this step alone).
-        FAIL_DEFAULT_CONFIG_DIR_FSYNC.store(true, Ordering::Relaxed);
+        let fsync_failure = fail_config_dir_fsync_for_test(config_path.clone());
         let result = write_default_config(&config_path);
-        FAIL_DEFAULT_CONFIG_DIR_FSYNC.store(false, Ordering::Relaxed);
-        let applied = result.expect("rename-applied default write returns an applied outcome");
-        let err = applied
-            .durability_error
+        drop(fsync_failure);
+        let durability_error =
+            result.expect("rename-applied default write returns an applied outcome");
+        let err = durability_error
             .expect("parent-directory fsync failure must surface on the applied outcome");
         assert!(
             err.to_string()
@@ -4416,6 +4706,49 @@ mod tests {
                 .is_some_and(|w| w.contains("writing the default config failed")),
             "reload must surface the failed default write, got {warning:?}"
         );
+    }
+
+    /// A canonical that exists but cannot be read publishes defaults and
+    /// reports the I/O error, at startup and on reload alike — it does not
+    /// keep the last valid config the way a parse error without an LKG does.
+    #[test]
+    fn unreadable_config_publishes_defaults_at_startup_and_reload() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let config_path = state_dir.join("config.toml");
+        let runtime = ConfigRuntime::new(state_dir.clone());
+
+        for load in [
+            (|runtime| startup_load_now(runtime, NoLkgPolicy::default()).unwrap())
+                as fn(&ConfigRuntime) -> (LoadedConfig, Option<String>),
+            reload_now,
+        ] {
+            if config_path.is_dir() {
+                fs::remove_dir(config_path.as_std_path()).unwrap();
+            }
+            fs::write(config_path.as_std_path(), VALID_DROP.as_bytes()).unwrap();
+            let (_, prime_error) = reload_now(&runtime);
+            assert!(prime_error.is_none());
+            assert_eq!(load_config(&state_dir).access.dm_policy, DmPolicy::Drop);
+
+            // A directory at the canonical path opens but cannot be read.
+            fs::remove_file(config_path.as_std_path()).unwrap();
+            fs::create_dir(config_path.as_std_path()).unwrap();
+            let (loaded, warning) = load(&runtime);
+
+            assert!(
+                warning
+                    .as_deref()
+                    .is_some_and(|w| w.starts_with("config IO error")),
+                "an unreadable canonical must be reported, got {warning:?}"
+            );
+            assert_eq!(
+                loaded.access.dm_policy,
+                DmPolicy::Queue,
+                "defaults published"
+            );
+            assert_eq!(load_config(&state_dir).access.dm_policy, DmPolicy::Queue);
+        }
     }
 
     /// Token-canary oracle for the `RegenerateDefaults` startup branch: the
@@ -4647,7 +4980,6 @@ enabled = true
         assert!(!cfg.channels[0].require_mention);
         assert_eq!(cfg.delivery.text_chunk_limit, 1000);
         assert_eq!(cfg.delivery.chunk_mode, ChunkMode::Length);
-        assert_eq!(cfg.delivery.ack_reaction, "✅");
         assert_eq!(cfg.delivery.reply_to_mode, ReplyToMode::All);
         assert_eq!(cfg.access_requests.expiry_seconds, 3600);
         assert_eq!(cfg.access_requests.max_pending, 10);
@@ -5820,5 +6152,109 @@ action = "celebrate"
         "#;
         let config: Config = toml::from_str(toml).expect("valid config");
         assert_eq!(config.bell_rings.providers[0].alias(), "personal");
+    }
+
+    #[test]
+    fn periapsis_section_defaults_and_validates() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.periapsis.body, None);
+        assert_eq!(config.periapsis.turn_timeout, TurnTimeout::DEFAULT);
+        assert_eq!(config.periapsis.timeout_notice, None);
+        let config: Config = toml::from_str(
+            "[periapsis]
+body = 'test-body'
+construct = 'TestConstruct'
+turn_timeout_secs = 5
+timeout_notice = 'Sorry, I lost my thread.'",
+        )
+        .unwrap();
+        let periapsis = config.periapsis;
+        assert_eq!(periapsis.body, Some("test-body".parse().unwrap()));
+        assert_eq!(
+            periapsis.construct.as_ref().map(ConstructName::as_str),
+            Some("TestConstruct")
+        );
+        assert_eq!(periapsis.turn_timeout, TurnTimeout::from_secs(5).unwrap());
+        assert_eq!(
+            periapsis.timeout_notice.as_ref().map(TimeoutNotice::as_str),
+            Some("Sorry, I lost my thread.")
+        );
+        let config: Config = toml::from_str("[periapsis]\ntimeout_notice = ''").unwrap();
+        assert_eq!(config.periapsis.timeout_notice, None);
+        let longest = "x".repeat(crate::periapsis::MAX_TIMEOUT_NOTICE_BYTES);
+        let config: Config =
+            toml::from_str(&format!("[periapsis]\ntimeout_notice = '{longest}'")).unwrap();
+        assert_eq!(
+            config
+                .periapsis
+                .timeout_notice
+                .as_ref()
+                .map(TimeoutNotice::as_str),
+            Some(longest.as_str())
+        );
+        let refused = RawPeriapsisConfig {
+            timeout_notice: format!("{longest}x"),
+            ..RawPeriapsisConfig::default()
+        };
+        assert_eq!(
+            PeriapsisConfig::try_from(refused).unwrap_err(),
+            PeriapsisConfigError::TimeoutNotice(TimeoutNoticeError::TooLong)
+        );
+        let blank = RawPeriapsisConfig {
+            construct: Some(" ".to_owned()),
+            ..RawPeriapsisConfig::default()
+        };
+        assert_eq!(
+            PeriapsisConfig::try_from(blank).unwrap_err(),
+            PeriapsisConfigError::Construct(BlankConstructName)
+        );
+        assert!(
+            toml::from_str::<Config>(&format!("[periapsis]\ntimeout_notice = '{longest}x'"))
+                .is_err()
+        );
+        for refused in [
+            "[periapsis]\nbody = 'Test Body'",
+            "[periapsis]\nconstruct = ' '",
+            "[periapsis]\nturn_timeout_secs = 0",
+            "[periapsis]\nturn_timeout_secs = 3601",
+            "[periapsis]\nunknown = true",
+        ] {
+            assert!(toml::from_str::<Config>(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn invalid_slack_sections_are_refused_with_a_typed_cause() {
+        let refused = |slack: RawSlackConfig| SlackConfig::try_from(slack).unwrap_err();
+        assert!(matches!(
+            refused(RawSlackConfig {
+                text_chunk_limit: Some(0),
+                ..RawSlackConfig::default()
+            }),
+            SlackConfigError::TextChunkLimit(0)
+        ));
+        let channel: SlackChannelId = "C1".parse().unwrap();
+        assert!(matches!(
+            refused(RawSlackConfig {
+                free_response_channels: [channel.clone()].into(),
+                ..RawSlackConfig::default()
+            }),
+            SlackConfigError::FreeResponseChannelNotAllowed(named) if named == channel
+        ));
+        let user: SlackUserId = "U1".parse().unwrap();
+        assert!(matches!(
+            refused(RawSlackConfig {
+                direct_message_users: Some([user.clone()].into()),
+                ..RawSlackConfig::default()
+            }),
+            SlackConfigError::DirectMessageUserNotAllowed(named) if named == user
+        ));
+        let config: Config = toml::from_str(
+            "[slack]
+allowed_channels = ['C1']
+text_chunk_limit = 12",
+        )
+        .unwrap();
+        assert_eq!(config.slack.text_chunk_limit(), 12);
     }
 }

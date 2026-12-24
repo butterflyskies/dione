@@ -30,12 +30,13 @@ impl HarnessSelection {
         self,
         state_dir: &Utf8Path,
         options: CodexSessionOptions,
-        omp_resident: bool,
+        resident: bool,
     ) -> Result<HarnessSession, HarnessSessionError> {
         match self {
+            Self::ClaudeCode if resident => HarnessSession::claude_resident(state_dir).await,
             Self::ClaudeCode => Ok(HarnessSession::claude()),
             Self::Codex => HarnessSession::codex(state_dir, options).await,
-            Self::OhMyPi if omp_resident => HarnessSession::oh_my_pi_resident(state_dir).await,
+            Self::OhMyPi if resident => HarnessSession::oh_my_pi_resident(state_dir).await,
             Self::OhMyPi => Ok(HarnessSession::oh_my_pi()),
         }
     }

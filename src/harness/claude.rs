@@ -1,11 +1,10 @@
 //! Claude channel delivery over the shared MCP writer.
 use super::{
-    AttentionPolicy, HarnessConnection, HarnessDelivery, HarnessError, ProtocolOutput,
-    codex::{ToolArgumentError, recognizes},
+    AttentionPolicy, HarnessConnection, HarnessError, ProtocolOutput, claude_inbox::ClaudeLink,
 };
 use crate::{
-    core::{MessageRef, delivery::Delivery, events::PermissionDecision},
-    mcp::harness_wire::HarnessProtocol,
+    core::{MessageRef, delivery::Delivery},
+    mcp::{harness_wire::HarnessProtocol, tool_registry::ToolDefinition},
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -14,30 +13,18 @@ pub(super) const ATTENTION_POLICY: AttentionPolicy = AttentionPolicy::Direct;
 pub(crate) fn notification(delivery: &Delivery) -> Value {
     match super::presentation::project(delivery) {
         super::presentation::Presentation::Channel(channel) => {
-            let meta: serde_json::Map<String, Value> = channel
-                .meta
-                .into_iter()
-                .map(|(key, value)| {
-                    let value = match value {
-                        super::presentation::MetadataValue::Text(value) => value,
-                        super::presentation::MetadataValue::Flag(value) => value.to_string(),
-                        super::presentation::MetadataValue::Locators(value) => {
-                            json!(value).to_string()
-                        }
-                    };
-                    (key.to_owned(), Value::String(value))
-                })
-                .collect();
-            json!({"jsonrpc":"2.0","method":"notifications/claude/channel","params":{"content":channel.content,"meta":meta}})
+            let (content, meta) = channel.into_parts();
+            super::frame::claude_channel(&content, meta)
         }
         super::presentation::Presentation::Permission { request, decision } => {
-            json!({"jsonrpc":"2.0","method":"notifications/claude/channel/permission","params":{"request_id":request,"behavior":match decision {PermissionDecision::Granted=>"allow",PermissionDecision::Denied=>"deny"}}})
+            super::frame::permission(&request, decision)
         }
     }
 }
 
 struct ClaudeAdapter {
     output: ProtocolOutput,
+    inbox: Option<ClaudeLink>,
 }
 impl HarnessConnection {
     /// Connects Claude channel notifications and responses to one stdout writer.
@@ -45,42 +32,54 @@ impl HarnessConnection {
         Self::claude_with_output(ProtocolOutput::new(tokio::io::stdout()))
     }
     pub(crate) fn claude_with_output(output: ProtocolOutput) -> Self {
+        Self::claude_with_inbox_and_output(None, output)
+    }
+    /// Also tells the resident inbox when Claude Code is ready and when it leaves.
+    pub(crate) fn claude_with_inbox(inbox: ClaudeLink) -> Self {
+        Self::claude_with_inbox_and_output(Some(inbox), ProtocolOutput::new(tokio::io::stdout()))
+    }
+    pub(crate) fn claude_with_inbox_and_output(
+        inbox: Option<ClaudeLink>,
+        output: ProtocolOutput,
+    ) -> Self {
         Self::from_adapter(
             ClaudeAdapter {
                 output: output.clone(),
+                inbox,
             },
             output,
         )
     }
 }
-impl HarnessDelivery for ClaudeAdapter {
+impl HarnessProtocol for ClaudeAdapter {
     fn attention_policy(&self) -> AttentionPolicy {
         ATTENTION_POLICY
     }
     fn deliver<'a>(&'a self, value: &'a Delivery) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
-            self.output
-                .write(&notification(value))
-                .await
-                .map_err(|error| {
-                    if error.completion_is_unknown() {
-                        HarnessError::completion_unknown(error)
-                    } else {
-                        HarnessError::source(error)
-                    }
-                })?;
+            self.output.write(&notification(value)).await?;
             Ok(())
         })
     }
     fn invalidate_attention(&self, _source: MessageRef) -> BoxFuture<'_, Result<(), HarnessError>> {
         Box::pin(async { Ok(()) })
     }
-}
-impl HarnessProtocol for ClaudeAdapter {
+    fn stdio_initialized(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
+        if let Some(inbox) = &self.inbox {
+            inbox.initialized();
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn stdio_disconnected(&self) -> BoxFuture<'_, Result<(), HarnessError>> {
+        if let Some(inbox) = &self.inbox {
+            inbox.disconnected();
+        }
+        Box::pin(async { Ok(()) })
+    }
     fn capabilities(&self) -> Value {
         json!({"tools": {}, "experimental": {"claude/channel": {}, "claude/channel/permission": {}}})
     }
-    fn tools(&self) -> Vec<Value> {
+    fn tools(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
     fn resident_control(&self) -> bool {
@@ -88,19 +87,6 @@ impl HarnessProtocol for ClaudeAdapter {
     }
     fn permission_relay(&self) -> bool {
         true
-    }
-    fn call<'a>(
-        &'a self,
-        name: &'a str,
-        _args: &'a Value,
-    ) -> BoxFuture<'a, Option<Result<Value, HarnessError>>> {
-        Box::pin(async move {
-            recognizes(name).then(|| {
-                Err(HarnessError::source(ToolArgumentError(format!(
-                    "{name} is only available in Codex mode"
-                ))))
-            })
-        })
     }
 }
 

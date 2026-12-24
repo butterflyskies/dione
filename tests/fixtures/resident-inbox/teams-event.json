@@ -1,0 +1,23 @@
+{
+  "key": {
+    "provider": "teams",
+    "id": {
+      "tenant_id": "tenant",
+      "bot_id": "bot",
+      "conversation_id": "19:conversation@thread.v2",
+      "activity_id": "activity/with-native-spelling"
+    }
+  },
+  "content": "external conversation",
+  "meta": {
+    "bot_id": "bot",
+    "channel_id": "msteams",
+    "conversation_id": "19:conversation@thread.v2",
+    "message_id": "activity/with-native-spelling",
+    "provider": "teams",
+    "reply_handle": "teams-00000000-0000-4000-8000-000000000001",
+    "tenant_id": "tenant",
+    "timestamp": "2026-01-01T00:00:00+00:00",
+    "user_id": "29:participant"
+  }
+}

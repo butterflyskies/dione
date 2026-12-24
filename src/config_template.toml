@@ -9,6 +9,29 @@
 # Admission changes require restarting Dione; an empty list denies startup.
 allowed_conversations = []
 
+[slack]
+# Used when SLACK_APP_TOKEN enables Slack; SLACK_BOT_TOKEN is also required.
+# Native IDs such as C0123ABCD and U0123ABCD are preserved exactly. Empty lists
+# deny every channel and DM. An allowed channel answers every person in the
+# workspace unless a [[slack.channels]] allow_from names its senders. Bots are
+# answered only when allowed_users or allow_from lists their user ID.
+allowed_channels = []
+# Allowed channels answered without a mention. Each must be in allowed_channels.
+free_response_channels = []
+allowed_users = []
+admins = []
+
+[periapsis]
+# Used when PERIAPSIS_BODY_TOKEN enables the voice endpoint, which listens on
+# PERIAPSIS_LISTEN_ADDR (default 127.0.0.1:3979). Put TLS in front of it.
+# body and construct are required then. Changes need a restart.
+# body = "my-body"
+# construct = "MyConstruct"
+# Seconds the seat has to answer one turn, 1 to 3600.
+turn_timeout_secs = 60
+# Spoken when a turn times out, at most 1024 bytes. Empty times out in silence.
+timeout_notice = ""
+
 # GAIE archive jobs are explicit one-shot commands and never run in the daemon.
 [archive]
 enabled = false

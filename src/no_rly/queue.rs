@@ -7,11 +7,11 @@
 //! # Invariants
 //!
 //! - **Single use**: [`HoldQueue::settle`] removes the entry; a settled
-//!   handle can never be claimed again. There is no way to read a payload
-//!   out of the queue without going through claim/settle.
+//!   handle can never be reserved again. There is no way to read a payload
+//!   out of the queue without going through reserve/settle.
 //! - **No pre-emption**: handles are minted by [`HoldQueue::hold`] at bounce
 //!   time — a handle for a message that has not bounced does not exist.
-//! - **Expiry is time-based, not sweep-based**: [`HoldQueue::claim`] checks
+//! - **Expiry is time-based, not sweep-based**: [`HoldQueue::reserve`] checks
 //!   the deadline itself, so an entry past its TTL is dead even if the
 //!   background sweep has not run yet.
 //!
@@ -132,7 +132,7 @@ impl<T> Held<T> {
     }
 }
 
-/// Why [`HoldQueue::claim`] refused to hand back an entry.
+/// Why [`HoldQueue::reserve`] refused to hand back an entry.
 #[derive(Debug)]
 pub enum ClaimError<T> {
     /// The handle never existed, was already used, or expired and was swept.
@@ -165,7 +165,8 @@ impl<T> HoldQueue<T> {
     }
 
     /// Park a bounced payload and mint its handle. `ttl` is captured per
-    /// entry so a live config reload only affects future bounces.
+    /// entry so a live config reload only affects future bounces. A `ttl`
+    /// too large for an `Instant` holds the entry for a year instead.
     pub fn hold(
         &mut self,
         payload: T,
@@ -184,14 +185,9 @@ impl<T> HoldQueue<T> {
                 parent,
                 bounced_at: Timestamp::now(),
                 bounced_instant: now,
-                // A pathological `ttl` (a mis-set `hold_ttl_secs` in the
-                // billions of years) would overflow `now + ttl` and panic at
-                // the first bounce; saturate to a far-future deadline instead
-                // so a bad config never kills the request loop. The config
-                // layer also caps `hold_ttl_secs`, so this is defense in depth.
                 deadline: now
                     .checked_add(ttl)
-                    .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 3600)))
+                    .or_else(|| now.checked_add(Duration::from_secs(365 * 24 * 60 * 60)))
                     .unwrap_or(now),
                 in_flight: false,
                 sent_ids: Vec::new(),
@@ -200,29 +196,6 @@ impl<T> HoldQueue<T> {
             },
         );
         handle
-    }
-
-    /// Look up a live entry, returning a snapshot of it. The entry stays
-    /// queued — callers that act on the payload call [`HoldQueue::settle`]
-    /// once the action succeeds, so a failed send does not burn the handle.
-    ///
-    /// A claim past the deadline removes the entry and reports it via
-    /// [`ClaimError::Expired`] — expiry does not wait for the sweep.
-    pub fn claim(&mut self, handle: &HoldHandle, now: Instant) -> Result<Held<T>, ClaimError<T>>
-    where
-        T: Clone,
-    {
-        match self.entries.get(handle) {
-            None => Err(ClaimError::Unknown),
-            Some(entry) if entry.is_expired(now) => {
-                let entry = self
-                    .entries
-                    .remove(handle)
-                    .expect("entry present under held map key");
-                Err(ClaimError::Expired(Box::new(entry)))
-            }
-            Some(entry) => Ok(entry.clone()),
-        }
     }
 
     /// Reserve a live entry for an in-flight delivery: hand back a snapshot
@@ -423,28 +396,13 @@ mod tests {
     }
 
     #[test]
-    fn hold_then_claim_returns_payload() {
+    fn hold_then_reserve_returns_payload() {
         let mut q: HoldQueue<String> = HoldQueue::new();
         let now = Instant::now();
         let handle = q.hold("held text".into(), reason(), None, TTL, now);
-        let entry = q.claim(&handle, now).expect("live entry");
+        let entry = q.reserve(&handle, now).expect("live entry");
         assert_eq!(entry.payload, "held text");
         assert_eq!(entry.parent, None);
-    }
-
-    #[test]
-    fn claim_does_not_consume_settle_does() {
-        let mut q: HoldQueue<String> = HoldQueue::new();
-        let now = Instant::now();
-        let handle = q.hold("msg".into(), reason(), None, TTL, now);
-        assert!(q.claim(&handle, now).is_ok());
-        assert!(q.claim(&handle, now).is_ok(), "claim is not consumption");
-        assert!(q.settle(&handle).is_some());
-        assert!(
-            matches!(q.claim(&handle, now), Err(ClaimError::Unknown)),
-            "settled handle must be dead"
-        );
-        assert!(q.settle(&handle).is_none(), "double settle yields nothing");
     }
 
     #[test]
@@ -453,7 +411,7 @@ mod tests {
         let now = Instant::now();
         let handle = q.hold("original".into(), reason(), None, TTL, now);
         assert!(q.update_payload(&handle, "replacement".into()));
-        let entry = q.claim(&handle, now).expect("handle stays live");
+        let entry = q.reserve(&handle, now).expect("handle stays live");
         assert_eq!(entry.payload, "replacement");
         assert_eq!(entry.expires_in(now), TTL, "deadline is untouched");
         assert!(
@@ -467,34 +425,51 @@ mod tests {
         let mut q: HoldQueue<String> = HoldQueue::new();
         let bogus = HoldHandle::new("nr-0000-999");
         assert!(matches!(
-            q.claim(&bogus, Instant::now()),
+            q.reserve(&bogus, Instant::now()),
             Err(ClaimError::Unknown)
         ));
     }
 
     #[test]
-    fn claim_past_deadline_expires_even_without_sweep() {
+    fn reserve_past_deadline_expires_even_without_sweep() {
         let mut q: HoldQueue<String> = HoldQueue::new();
         let now = Instant::now();
         let handle = q.hold("msg".into(), reason(), None, TTL, now);
         let later = now + TTL + Duration::from_secs(1);
-        match q.claim(&handle, later) {
+        match q.reserve(&handle, later) {
             Err(ClaimError::Expired(entry)) => assert_eq!(entry.payload, "msg"),
             other => panic!("expected Expired, got {other:?}"),
         }
         assert!(
-            matches!(q.claim(&handle, later), Err(ClaimError::Unknown)),
-            "expired entry must be removed by the failed claim"
+            matches!(q.reserve(&handle, later), Err(ClaimError::Unknown)),
+            "expired entry must be removed by the failed reserve"
         );
     }
 
     #[test]
-    fn claim_at_exact_deadline_is_expired() {
+    fn hold_with_an_overflowing_ttl_stays_live_for_a_year() {
+        let mut q: HoldQueue<String> = HoldQueue::new();
+        let now = Instant::now();
+        let handle = q.hold("msg".into(), reason(), None, Duration::MAX, now);
+        let year = Duration::from_secs(365 * 24 * 60 * 60);
+        assert!(
+            q.reserve(&handle, now + year - Duration::from_secs(1))
+                .is_ok()
+        );
+        q.release_reservation(&handle);
+        assert!(matches!(
+            q.reserve(&handle, now + year),
+            Err(ClaimError::Expired(_))
+        ));
+    }
+
+    #[test]
+    fn reserve_at_exact_deadline_is_expired() {
         let mut q: HoldQueue<String> = HoldQueue::new();
         let now = Instant::now();
         let handle = q.hold("msg".into(), reason(), None, TTL, now);
         assert!(matches!(
-            q.claim(&handle, now + TTL),
+            q.reserve(&handle, now + TTL),
             Err(ClaimError::Expired(_))
         ));
     }
@@ -510,7 +485,7 @@ mod tests {
         assert_eq!(swept.len(), 1);
         assert_eq!(swept[0].0, old);
         assert_eq!(q.len(), 1);
-        assert!(q.claim(&fresh, now + Duration::from_secs(11)).is_ok());
+        assert!(q.reserve(&fresh, now + Duration::from_secs(11)).is_ok());
     }
 
     #[test]
@@ -546,7 +521,7 @@ mod tests {
         let now = Instant::now();
         let first = q.hold("first".into(), reason(), None, TTL, now);
         let second = q.hold("second".into(), reason(), Some(first.clone()), TTL, now);
-        let entry = q.claim(&second, now).unwrap();
+        let entry = q.reserve(&second, now).unwrap();
         assert_eq!(entry.parent, Some(first));
     }
 
@@ -555,7 +530,7 @@ mod tests {
         let mut q: HoldQueue<String> = HoldQueue::new();
         let now = Instant::now();
         let handle = q.hold("msg".into(), reason(), None, TTL, now);
-        let entry = q.claim(&handle, now).unwrap();
+        let entry = q.reserve(&handle, now).unwrap();
         assert_eq!(entry.expires_in(now), TTL);
         assert_eq!(
             entry.expires_in(now + Duration::from_secs(60)),
@@ -581,10 +556,11 @@ mod tests {
     #[derive(Debug, Clone)]
     enum Op {
         Hold,
-        /// Claim + settle-on-success — models a release attempt where the
+        /// Reserve + settle-on-success — models a release attempt where the
         /// send succeeds.
         ReleaseOk(usize),
-        /// Claim without settle — models a release attempt whose send fails.
+        /// Reserve, then release the reservation — models a release attempt
+        /// whose send fails.
         ReleaseFailed(usize),
         /// Replace a live entry's payload — models a rephrase that shifted the
         /// held text (v2 mutation).
@@ -647,7 +623,7 @@ mod tests {
                     Op::ReleaseOk(i) | Op::ReleaseFailed(i) if i < minted.len() => {
                         let settle = matches!(op, Op::ReleaseOk(_));
                         let (handle, deadline) = minted[i].clone();
-                        match q.claim(&handle, now) {
+                        match q.reserve(&handle, now) {
                             Ok(entry) => {
                                 prop_assert!(now < deadline, "claim must not succeed past deadline");
                                 prop_assert!(!released[i], "released handle must never be claimable");
@@ -656,6 +632,8 @@ mod tests {
                                     prop_assert!(q.settle(&handle).is_some());
                                     released[i] = true;
                                     gone[i] = true;
+                                } else {
+                                    q.release_reservation(&handle);
                                 }
                             }
                             Err(ClaimError::Expired(_)) => {

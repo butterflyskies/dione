@@ -15,13 +15,14 @@ use super::{
 };
 use crate::{
     attention::delivery::AttentionGuardFailure as Failure,
-    config::{attention_effect_guard, load_config, subscribe_generation},
+    config::{attention_effect_guard, load_config, subscribe_config},
     discord::{
         events::{MessageTargeting, NotificationEvent},
         messaging::{self, MessagingCtx},
     },
     ingress_ledger::SourceDeliveryFailure,
     no_rly::consent::ConsentGate,
+    owned_lane::OwnedLane,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,6 +63,9 @@ pub struct AttentionHealth {
 pub struct AttentionRuntime {
     pub resolver: SourceResolver,
     authority_module: crate::core::ModuleInstanceId,
+    // The lane orders transactions. The store keeps its own lock so the
+    // delivery guard can probe it without waiting and a panic poisons it.
+    store_lane: OwnedLane<()>,
     store: Mutex<Result<AttentionStore, Arc<AttentionInitializationError>>>,
     health: Mutex<AttentionHealth>,
     health_dirty: AtomicBool,
@@ -118,12 +122,7 @@ impl AttentionRuntime {
     ) -> Self {
         let config = load_config(&resolver.state_dir);
         let attention = &config.raw.attention;
-        let limits = StoreLimits {
-            max_records: attention.max_records,
-            max_record_ttl_ms: attention.retention_ms,
-            revalidation_interval_ms: attention.revalidate_ms,
-            ..StoreLimits::default()
-        };
+        let limits = StoreLimits::for_config(attention);
         let outage_retry_ms = attention.outage_retry_ms;
         let store_path = resolver.state_dir.join("attention").join("records.json");
         let health_path = resolver.state_dir.join("attention-status.json");
@@ -174,6 +173,7 @@ impl AttentionRuntime {
         Self {
             authority_module,
             resolver,
+            store_lane: OwnedLane::new(()),
             store: Mutex::new(store),
             health: Mutex::new(health),
             health_dirty: AtomicBool::new(true),
@@ -210,24 +210,25 @@ impl AttentionRuntime {
         F: FnOnce(&mut AttentionStore) -> Result<R, E> + Send + 'static,
     {
         let runtime = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = runtime
-                .store
-                .lock()
-                .map_err(|_| AttentionStoreAccessError {
-                    kind: AttentionStoreAccessErrorKind::LockPoisoned,
+        self.store_lane
+            .run(move |_| {
+                let mut guard = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| AttentionStoreAccessError {
+                        kind: AttentionStoreAccessErrorKind::LockPoisoned,
+                    })?;
+                let store = guard.as_mut().map_err(|error| AttentionStoreAccessError {
+                    kind: AttentionStoreAccessErrorKind::Initialization(Arc::clone(error)),
                 })?;
-            let store = guard.as_mut().map_err(|error| AttentionStoreAccessError {
-                kind: AttentionStoreAccessErrorKind::Initialization(Arc::clone(error)),
-            })?;
-            operation(store).map_err(|error| AttentionStoreAccessError {
-                kind: AttentionStoreAccessErrorKind::Operation(error),
+                operation(store).map_err(|error| AttentionStoreAccessError {
+                    kind: AttentionStoreAccessErrorKind::Operation(error),
+                })
             })
-        })
-        .await
-        .map_err(|error| AttentionStoreAccessError {
-            kind: AttentionStoreAccessErrorKind::Worker(error),
-        })?
+            .await
+            .map_err(|error| AttentionStoreAccessError {
+                kind: AttentionStoreAccessErrorKind::Worker(error),
+            })?
     }
 
     /// Persists dirty health state off the async worker and reports persistence failure.
@@ -499,24 +500,32 @@ impl AttentionRuntime {
             && record.sources.iter().all(|source| {
                 attention.effective_mode(source.key.channel_id) != AttentionMode::Off
                     && attention.provider_eligible(source.key.channel_id)
-                    && self
-                        .resolver
-                        .ledger
-                        .delivery_check(
-                            source.key.message_id,
-                            source.key.channel_id,
-                            &source.content_hash,
-                            &config,
-                            MessageTargeting::Ambient,
-                        )
-                        .is_ok()
             })
+            && self.ledger_current(&config, &record.sources).is_ok()
+    }
+
+    /// Checks each exact source as ambient work against the ingress ledger under `config`,
+    /// returning the first failure.
+    pub(crate) fn ledger_current<'a>(
+        &self,
+        config: &crate::config::LoadedConfig,
+        sources: impl IntoIterator<Item = &'a SourceVersion>,
+    ) -> Result<(), SourceDeliveryFailure> {
+        sources.into_iter().try_for_each(|source| {
+            self.resolver.ledger.delivery_check(
+                source.key.message_id,
+                source.key.channel_id,
+                &source.content_hash,
+                config,
+                MessageTargeting::Ambient,
+            )
+        })
     }
 
     /// Evaluates authorized work, rejecting stale configuration and preserving ordinary fallback.
     pub async fn evaluate(self: Arc<Self>, work: JudgmentWork) -> DecisionRecord {
         let mut record = work.record;
-        let mut changes = subscribe_generation();
+        let mut changes = subscribe_config();
         if work.cancel.is_cancelled() || !self.export_current(&record) {
             record.actual = Admission::Ordinary;
             return record;
@@ -566,8 +575,9 @@ impl AttentionRuntime {
                 let mut finalized = record.clone();
                 match self
                     .with_store(move |store| {
-                        // Move the publication guard into the blocking transaction: cancelling
-                        // its async waiter must not release authority while fsync is running.
+                        // Move the publication guard into the blocking transaction: once the
+                        // store lane accepts it, cancelling its async waiter must not release
+                        // authority while fsync is running.
                         let _publication = publication;
                         if cancelled.is_cancelled() || !runtime.export_current(&finalized) {
                             finalized.actual = Admission::Ordinary;
@@ -587,23 +597,9 @@ impl AttentionRuntime {
                                 let membership_current = store
                                     .active_artifact(&finalized.recipient)
                                     .is_some_and(|artifact| {
-                                        artifact
-                                            .members
-                                            .iter()
-                                            .chain(&artifact.promotion_sources)
-                                            .all(|source| {
-                                                runtime
-                                                    .resolver
-                                                    .ledger
-                                                    .delivery_check(
-                                                        source.key.message_id,
-                                                        source.key.channel_id,
-                                                        &source.content_hash,
-                                                        &current,
-                                                        MessageTargeting::Ambient,
-                                                    )
-                                                    .is_ok()
-                                            })
+                                        runtime
+                                            .ledger_current(&current, artifact.evidence())
+                                            .is_ok()
                                     });
                                 if !membership_current {
                                     policy_failure = Some(
@@ -676,7 +672,7 @@ impl AttentionRuntime {
             Err(EvaluationFailure::Source(error)) => {
                 self.unknown(error.to_string());
                 record.actual = Admission::Ordinary;
-                if error != SourceFailure::Unknown {
+                if ValidationStatus::from(error) == ValidationStatus::Invalid {
                     record.delivery = DeliveryState::Invalidated;
                     let fact = ValidationFact {
                         source: record.sources[0].clone(),
@@ -779,9 +775,7 @@ impl AttentionRuntime {
     ) -> Result<(), SourceFailure> {
         let mut unique = std::collections::BTreeMap::new();
         for source in sources {
-            unique
-                .entry((source.key, source.content_hash.as_str()))
-                .or_insert(source);
+            unique.entry(source.version_key()).or_insert(source);
         }
         if unique.len() > 8_192 {
             return Err(SourceFailure::Unknown);
@@ -797,8 +791,7 @@ impl AttentionRuntime {
                 .unwrap_or(Err(SourceFailure::Unknown));
             let status = match &result {
                 Ok(_) => ValidationStatus::Known,
-                Err(SourceFailure::Unknown) => ValidationStatus::Unknown,
-                Err(_) => ValidationStatus::Invalid,
+                Err(error) => ValidationStatus::from(*error),
             };
             if let Err(error) = result {
                 failure = Some(error);
@@ -824,12 +817,7 @@ impl AttentionRuntime {
     pub async fn maintain(self: Arc<Self>) {
         let config = load_config(&self.resolver.state_dir);
         let recipient = config.raw.attention.recipient.clone();
-        let limits = StoreLimits {
-            max_records: config.raw.attention.max_records,
-            max_record_ttl_ms: config.raw.attention.retention_ms,
-            revalidation_interval_ms: config.raw.attention.revalidate_ms,
-            ..StoreLimits::default()
-        };
+        let limits = StoreLimits::for_config(&config.raw.attention);
         let sources = self
             .with_store(move |store| {
                 store.prune(now_ms()).map_err(|error| error.to_string())?;
@@ -838,14 +826,7 @@ impl AttentionRuntime {
                     .map_err(|error| error.to_string())?;
                 Ok(store
                     .selected_artifact(&recipient)
-                    .map(|artifact| {
-                        artifact
-                            .members
-                            .iter()
-                            .chain(&artifact.promotion_sources)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|artifact| artifact.evidence().cloned().collect::<Vec<_>>())
                     .unwrap_or_default())
             })
             .await;
@@ -882,9 +863,7 @@ impl AttentionRuntime {
                     })
                     .cloned()
                     .collect();
-                rows.sort_by(|left, right| {
-                    (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
-                });
+                rows.sort_by(|left, right| creation_order(left).cmp(&creation_order(right)));
                 Ok(rows)
             })
             .await;
@@ -900,9 +879,7 @@ impl AttentionRuntime {
             % rows.len();
         rows.rotate_left(start);
         rows.truncate(64);
-        rows.sort_by(|left, right| {
-            (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
-        });
+        rows.sort_by(|left, right| creation_order(left).cmp(&creation_order(right)));
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(config.raw.attention.revalidate_ms);
         let mut recovered = Vec::new();
@@ -974,18 +951,7 @@ impl AttentionRuntime {
         }
         let current = load_config(&self.resolver.state_dir);
         if current.raw.attention.recipient != record.recipient
-            || !record.sources.iter().all(|source| {
-                self.resolver
-                    .ledger
-                    .delivery_check(
-                        source.key.message_id,
-                        source.key.channel_id,
-                        &source.content_hash,
-                        &current,
-                        MessageTargeting::Ambient,
-                    )
-                    .is_ok()
-            })
+            || self.ledger_current(&current, &record.sources).is_err()
         {
             return Err("attention source unavailable".to_owned());
         }
@@ -1041,11 +1007,8 @@ impl crate::attention::delivery::AttentionDeliveryGuard for AttentionRuntime {
         let store = guard.as_ref().map_err(|_| Failure::Unavailable)?;
         let record = store.state.records.get(id).ok_or(Failure::Invalidated)?;
         let config = load_config(&self.resolver.state_dir);
-        let expected = match descriptor.directive() {
-            crate::attention::delivery::AttentionDirective::Prompt => Admission::Prompt,
-            crate::attention::delivery::AttentionDirective::NextTurn => Admission::NextTurn,
-        };
-        if record.actual != expected
+        if crate::attention::delivery::AttentionDirective::for_admission(record.actual)
+            != Some(descriptor.directive())
             || record.recipient != config.raw.attention.recipient
             || record.expires_at_ms <= now_ms()
             || !matches!(
@@ -1055,21 +1018,8 @@ impl crate::attention::delivery::AttentionDeliveryGuard for AttentionRuntime {
         {
             return Err(Failure::Invalidated);
         }
-        for source in &record.sources {
-            self.resolver
-                .ledger
-                .delivery_check(
-                    source.key.message_id,
-                    source.key.channel_id,
-                    &source.content_hash,
-                    &config,
-                    MessageTargeting::Ambient,
-                )
-                .map_err(|error| match error {
-                    SourceDeliveryFailure::Unavailable => Failure::Unavailable,
-                    SourceDeliveryFailure::Invalidated => Failure::Invalidated,
-                })?;
-        }
+        self.ledger_current(&config, &record.sources)
+            .map_err(Failure::from)?;
         if !store.sources_current(
             &record.sources,
             now_ms(),
@@ -1107,6 +1057,11 @@ impl crate::attention::delivery::AttentionDeliveryGuard for AttentionRuntime {
             self.mark_delivery(id, state).await
         })
     }
+}
+
+/// Recovery's processing order: oldest first, the record id breaking ties.
+fn creation_order(record: &DecisionRecord) -> (u64, &RecordId) {
+    (record.created_at_ms, &record.id)
 }
 
 impl AttentionHealth {
@@ -1520,15 +1475,13 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            if !self.runtime.probe_due() {
-                return None;
-            }
             let config = load_config(&self.path);
             let Submission::Judge { work, .. } = self.admissions.submit(
                 NotificationEvent::Message(event),
                 &config,
                 now_ms(),
                 self.runtime.enforcement_supported,
+                self.runtime.probe_due(),
             ) else {
                 return None;
             };
@@ -1564,10 +1517,10 @@ mod tests {
 
             let fixture = NoticeFixture::new(AttentionMode::Log, NoticeMode::Failures, 200).await;
             let current = load_config(&fixture.path);
-            assert!(crate::gate::OutboundGate::check_channel(
+            assert!(crate::gate::OutboundGate::allows(
                 &current,
-                101,
-                &std::collections::HashSet::new()
+                &crate::state::SharedState::new(),
+                101
             ));
             let mut settings = current.raw.attention.clone();
             settings.notice_channel = Some(ChannelId::new(101));
@@ -1708,6 +1661,48 @@ mod tests {
                 observed,
                 Ok(Err(AttentionGuardFailure::Unavailable))
             ));
+        });
+    }
+
+    #[test]
+    fn a_store_write_dropped_before_it_takes_the_lane_has_no_effect() {
+        scenario(|| async {
+            let fixture = NoticeFixture::new(AttentionMode::Log, NoticeMode::Off, 200).await;
+            let before = fixture
+                .runtime
+                .with_store(|store| Ok(store.limits()))
+                .await
+                .unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let held = fixture.runtime.store_lane.lock().await;
+            let writer = tokio::spawn({
+                let runtime = fixture.runtime.clone();
+                let ran = ran.clone();
+                async move {
+                    runtime
+                        .with_store(move |store| {
+                            ran.store(true, Ordering::SeqCst);
+                            store
+                                .update_limits(StoreLimits {
+                                    max_records: before.max_records - 1,
+                                    ..before
+                                })
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            writer.abort();
+            assert!(writer.await.unwrap_err().is_cancelled());
+            drop(held);
+            let after = fixture
+                .runtime
+                .with_store(|store| Ok(store.limits()))
+                .await
+                .unwrap();
+            assert!(!ran.load(Ordering::SeqCst));
+            assert_eq!(after, before);
         });
     }
 

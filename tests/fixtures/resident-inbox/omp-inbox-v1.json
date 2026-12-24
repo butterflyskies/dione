@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "next_id": 9,
+  "next_lease_generation": 4,
+  "next_consumer_generation": 1,
+  "primary_consumer": "omp-0",
+  "endpoint": "saved-one",
+  "consumers": [
+    {
+      "id": "omp-0",
+      "label": "omp-resident",
+      "expires_at": "2026-01-01T00:05:00Z",
+      "ttl_seconds": 300
+    }
+  ],
+  "acknowledged": [
+    {
+      "key": {
+        "provider": "teams",
+        "id": {
+          "tenant_id": "tenant",
+          "bot_id": "bot",
+          "conversation_id": "19:conversation@thread.v2",
+          "activity_id": "acknowledged"
+        }
+      },
+      "acknowledged_at": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "entries": [
+    {
+      "id": 7,
+      "payload": {
+        "provider": "slack",
+        "message": {
+          "team_id": "T1",
+          "channel_id": "C1",
+          "user_id": "U1",
+          "surface": "mention",
+          "message_ts": "1700000000.000100",
+          "thread_ts": "1700000000.000100",
+          "revision": { "kind": "edited", "edited_ts": "1700000005.000000" },
+          "text": "<@UBOT> status?",
+          "is_admin": false
+        },
+        "reply_handle": "slack-e30.AA",
+        "timestamp": "2026-01-01T00:00:00+00:00"
+      },
+      "replay_key": {
+        "provider": "slack",
+        "id": {
+          "team_id": "T1",
+          "channel_id": "C1",
+          "message_ts": "1700000000.000100",
+          "revision": { "kind": "edited", "edited_ts": "1700000005.000000" }
+        }
+      },
+      "consumer_id": "omp-0",
+      "endpoint": "saved-one",
+      "lease": null
+    },
+    {
+      "id": 8,
+      "payload": {
+        "provider": "teams",
+        "content": "external conversation",
+        "message_id": "activity/with-native-spelling",
+        "conversation_id": "19:conversation@thread.v2",
+        "channel_id": "msteams",
+        "user_id": "29:participant",
+        "bot_id": "bot",
+        "tenant_id": "tenant",
+        "reply_handle": "teams-00000000-0000-4000-8000-000000000001",
+        "timestamp": "2026-01-01T00:00:00+00:00"
+      },
+      "replay_key": {
+        "provider": "teams",
+        "id": {
+          "tenant_id": "tenant",
+          "bot_id": "bot",
+          "conversation_id": "19:conversation@thread.v2",
+          "activity_id": "activity/with-native-spelling"
+        }
+      },
+      "consumer_id": "omp-0",
+      "endpoint": "saved-one",
+      "lease": {
+        "token": "lease-3",
+        "consumer_id": "omp-0",
+        "expires_at": "2026-01-01T00:02:00Z"
+      }
+    }
+  ]
+}

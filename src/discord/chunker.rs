@@ -25,41 +25,12 @@ pub fn chunk(text: &str, limit: usize, mode: ChunkMode) -> Vec<&str> {
             chunks.push(remaining);
             break;
         }
-        let split_at = match mode {
-            ChunkMode::Paragraph => find_split_paragraph(remaining, limit),
-            ChunkMode::Length => find_split_length(remaining, limit),
-        };
+        let split_at = split_piece(remaining, limit, mode).unwrap_or(1);
         let (next, rest) = remaining.split_at(split_at);
         chunks.push(next);
         remaining = rest.trim_start_matches(['\n', '\r']);
     }
     chunks
-}
-
-/// Find the best split point: paragraph, line, space, then a hard UTF-8 cut.
-fn find_split_paragraph(text: &str, limit: usize) -> usize {
-    debug_assert!(text.len() > limit);
-    let safe_limit = text.floor_char_boundary(limit);
-    if let Some(pos) = text[..safe_limit].rfind("\n\n")
-        && pos > 0
-    {
-        return pos + 2;
-    }
-    if let Some(pos) = text[..safe_limit].rfind('\n')
-        && pos > 0
-    {
-        return pos + 1;
-    }
-    if let Some(pos) = text[..safe_limit].rfind(' ')
-        && pos > 0
-    {
-        return pos + 1;
-    }
-    safe_limit.max(1)
-}
-
-fn find_split_length(text: &str, limit: usize) -> usize {
-    text.floor_char_boundary(limit).max(1)
 }
 
 /// One Discord-ready chunk and the exact original bytes it represents.
@@ -128,6 +99,8 @@ fn source_line_end(text: &str, start: usize) -> usize {
         .map_or(text.len(), |offset| start + offset + 1)
 }
 
+/// Pick the split point: paragraph, line, space, then a hard UTF-8 cut.
+/// `None` when not one whole scalar fits in `limit`.
 fn split_piece(text: &str, limit: usize, mode: ChunkMode) -> Option<usize> {
     let safe_limit = text.floor_char_boundary(limit.min(text.len()));
     if safe_limit == 0 {

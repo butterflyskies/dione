@@ -38,30 +38,6 @@ impl From<QueueError> for CodexQueueError {
     }
 }
 
-/// Live admission rejected before insertion.
-#[derive(Debug, Error)]
-#[error("{kind}")]
-pub(crate) struct LiveQueueError {
-    #[source]
-    pub(crate) kind: LiveQueueErrorKind,
-}
-#[derive(Debug, Error)]
-pub(crate) enum LiveQueueErrorKind {
-    #[error("{0}")]
-    Queue(#[source] CodexQueueError),
-    #[error("no exact live resident route is ready")]
-    ResidentUnavailable(#[source] QueueError),
-    #[error("teams replay-identity capacity is full")]
-    ReplayCapacity(#[source] QueueError),
-}
-impl From<CodexQueueError> for LiveQueueError {
-    fn from(error: CodexQueueError) -> Self {
-        Self {
-            kind: LiveQueueErrorKind::Queue(error),
-        }
-    }
-}
-
 fn legacy_queue_message(error: &QueueError) -> String {
     let path = error.path.as_deref();
     match &error.kind {
@@ -92,7 +68,7 @@ fn legacy_queue_message(error: &QueueError) -> String {
             "delivery token does not identify an attention-managed event".into()
         }
         QueueErrorKind::ResidentUnavailable => "no exact live resident route is ready".into(),
-        QueueErrorKind::ReplayCapacity => "teams replay-identity capacity is full".into(),
+        QueueErrorKind::ReplayCapacity => "resident replay-identity capacity is full".into(),
         QueueErrorKind::Identity(source) => source.to_string(),
         QueueErrorKind::InvalidStorageLayout => "invalid durable storage layout".into(),
         QueueErrorKind::Integrity(source) => format!("invalid durable snapshot: {source}"),
@@ -126,33 +102,5 @@ fn legacy_queue_message(error: &QueueError) -> String {
             ),
             CodecErrorKind::UnsupportedVersion => "unsupported durable snapshot version".into(),
         },
-    }
-}
-
-impl From<QueueError> for LiveQueueError {
-    fn from(error: QueueError) -> Self {
-        match &error.kind {
-            QueueErrorKind::ResidentUnavailable => LiveQueueError {
-                kind: LiveQueueErrorKind::ResidentUnavailable(error),
-            },
-            QueueErrorKind::ReplayCapacity => LiveQueueError {
-                kind: LiveQueueErrorKind::ReplayCapacity(error),
-            },
-            QueueErrorKind::Io(_)
-            | QueueErrorKind::Locked(_)
-            | QueueErrorKind::Codec(_)
-            | QueueErrorKind::PriorSync(_)
-            | QueueErrorKind::DurabilityUncertain(_)
-            | QueueErrorKind::CompletionUnknown(_)
-            | QueueErrorKind::Identity(_)
-            | QueueErrorKind::Integrity(_)
-            | QueueErrorKind::AllocationExhausted { .. }
-            | QueueErrorKind::UnknownConsumer
-            | QueueErrorKind::NotPrimaryConsumer
-            | QueueErrorKind::PrimaryConsumerExists
-            | QueueErrorKind::UnknownDeliveryToken
-            | QueueErrorKind::NotDeferrable
-            | QueueErrorKind::InvalidStorageLayout => CodexQueueError::from(error).into(),
-        }
     }
 }

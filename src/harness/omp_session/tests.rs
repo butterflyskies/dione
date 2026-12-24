@@ -1,9 +1,8 @@
 //! Lifecycle regressions exercise the retained command owner and persisted inbox.
 use super::*;
 use crate::{
+    delivery::{InboxMeta, MetaValue},
     durable::{PersistFailure, QueueCodec},
-    teams::{ActivityId, BotId, ConversationId, ReplyHandle, TenantId},
-    timestamp::Timestamp,
 };
 use camino::Utf8PathBuf;
 use chrono::Utc;
@@ -13,28 +12,28 @@ use tokio::{
     time::timeout,
 };
 
-fn event(activity: &str) -> TeamsResidentEvent {
-    let tenant_id: TenantId = "tenant".parse().unwrap();
-    let bot_id: BotId = "bot".parse().unwrap();
-    let conversation_id: ConversationId = "19:conversation@thread.v2".parse().unwrap();
-    let message_id: ActivityId = activity.parse().unwrap();
-    TeamsResidentEvent {
-        provider_key: ProviderEventKey::teams(
-            tenant_id.clone(),
-            bot_id.clone(),
-            conversation_id.clone(),
-            message_id.clone(),
-        ),
-        content: "external conversation".into(),
-        message_id,
-        conversation_id,
-        channel_id: "msteams".into(),
-        user_id: "29:participant".parse().unwrap(),
-        tenant_id,
-        bot_id,
-        reply_handle: ReplyHandle::generate(),
-        timestamp: Timestamp::now(),
-    }
+fn event(activity: &str) -> InboxEvent {
+    let conversation = "19:conversation@thread.v2";
+    let key = ProviderEventKey::teams(
+        "tenant".parse().unwrap(),
+        "bot".parse().unwrap(),
+        conversation.parse().unwrap(),
+        activity.parse().unwrap(),
+    );
+    let meta = InboxMeta::new([
+        ("provider", MetaValue::from("teams")),
+        ("message_id", activity.into()),
+        ("conversation_id", conversation.into()),
+    ])
+    .unwrap();
+    InboxEvent::new(key, "external conversation".into(), meta).unwrap()
+}
+fn fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/resident-inbox/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 fn path(directory: &TempDir) -> Utf8PathBuf {
     Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap()
@@ -67,7 +66,7 @@ async fn lease(queue: &Inbox) -> DeliveryToken {
 async fn paused_admission(
     admission: OmpAdmission,
 ) -> (
-    JoinHandle<Result<AdmissionOutcome, OmpSessionError>>,
+    JoinHandle<Result<Admission, OmpSessionError>>,
     oneshot::Sender<()>,
 ) {
     let (controls, received) = oneshot::channel();
@@ -131,12 +130,12 @@ async fn duplicate_survives_disconnect_and_restart_without_admitting_fresh_event
     ready(&control, "saved-one").await;
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     control.disconnect(None).await.unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Duplicate
+        Admission::Duplicate
     ));
     assert!(matches!(
         admission.enqueue(event("two")).await.unwrap_err().kind,
@@ -151,7 +150,7 @@ async fn duplicate_survives_disconnect_and_restart_without_admitting_fresh_event
     );
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Duplicate
+        Admission::Duplicate
     ));
     assert!(matches!(
         admission.enqueue(event("two")).await.unwrap_err().kind,
@@ -181,7 +180,7 @@ async fn continuously_ready_commands_do_not_starve_delivery_or_shutdown() {
     release.send(()).unwrap();
     assert!(matches!(
         admitting.await.unwrap().unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     timeout(Duration::from_secs(5), async {
         while handled.load(Ordering::Relaxed) <= COMMAND_CAPACITY {
@@ -219,7 +218,7 @@ async fn cancelled_admission_finishes_before_rebind_and_keeps_original_endpoint(
     );
     ready(&control, "saved-one").await;
     let (request, release) = paused_admission(admission).await;
-    let committed = OmpCodec
+    let committed = OmpCodec::new()
         .decode(
             &tokio::fs::read(path(&directory).join("omp-inbox.json"))
                 .await
@@ -267,7 +266,7 @@ async fn cancelled_bind_publishes_authoritative_state_before_following_admission
     release.send(()).unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     assert_eq!(
         queue.test_snapshot().await.entries[0]
@@ -340,7 +339,7 @@ async fn another_session_cannot_receive_old_backlog_but_global_duplicate_is_reta
         .unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Duplicate
+        Admission::Duplicate
     ));
     let before = queue.test_snapshot().await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -380,7 +379,7 @@ async fn uncertain_rebind_revokes_admission_until_explicit_rebind() {
         matches!(&error.kind, OmpSessionErrorKind::Queue(error) if matches!(error.kind, QueueErrorKind::DurabilityUncertain(_))),
         "rebind must fail after its own rename: {error:?}"
     );
-    let persisted = OmpCodec
+    let persisted = OmpCodec::new()
         .decode(
             &tokio::fs::read(path(&directory).join("omp-inbox.json"))
                 .await
@@ -398,7 +397,7 @@ async fn uncertain_rebind_revokes_admission_until_explicit_rebind() {
         .unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     running.shutdown().await.unwrap();
 }
@@ -451,7 +450,7 @@ async fn pump_uncertainty_makes_later_rebind_report_prior_sync() {
         matches!(&error.kind, OmpSessionErrorKind::Queue(error) if matches!(error.kind, QueueErrorKind::PriorSync(_))),
         "earlier pump uncertainty must stop rebind at prior sync: {error:?}"
     );
-    let persisted = OmpCodec.decode(&persisted.unwrap()).unwrap();
+    let persisted = OmpCodec::new().decode(&persisted.unwrap()).unwrap();
     assert_eq!(persisted.endpoint.unwrap().as_str(), "saved-one");
     let error = unavailable.unwrap_err();
     assert!(
@@ -459,7 +458,7 @@ async fn pump_uncertainty_makes_later_rebind_report_prior_sync() {
         "pump uncertainty must revoke fresh admission: {error:?}"
     );
     recovery.unwrap();
-    assert!(matches!(accepted.unwrap(), AdmissionOutcome::Committed));
+    assert!(matches!(accepted.unwrap(), Admission::Committed));
 }
 
 #[tokio::test]
@@ -481,7 +480,7 @@ async fn shutdown_drains_accepted_admission_before_releasing_lock() {
     release.send(()).unwrap();
     assert!(matches!(
         request.await.unwrap().unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     shutdown.await.unwrap().unwrap();
     assert_eq!(queue.test_snapshot().await.entries.len(), 1);
@@ -516,7 +515,7 @@ async fn lost_durable_bind_response_revokes_binding_and_explicit_bind_recovers()
         .unwrap();
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     running.shutdown().await.unwrap();
 }
@@ -542,7 +541,7 @@ async fn failed_precommit_rebind_keeps_previous_session_binding() {
     queue.test_set_persist_failure(None).await;
     assert!(matches!(
         admission.enqueue(event("one")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     assert_eq!(
         queue.test_snapshot().await.entries[0]
@@ -578,14 +577,14 @@ async fn expired_lease_is_rejected_and_resident_renews_after_long_idle() {
     assert_eq!(queue.test_snapshot().await.entries.len(), 1);
     assert!(matches!(
         admission.enqueue(event("two")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     running.shutdown().await.unwrap();
 }
 
 #[test]
 fn notification_keeps_native_ids_and_large_event_id_as_decimal_string() {
-    let payload = OmpPayload::from_event(event("activity/with-native-spelling")).unwrap();
+    let payload = event("activity/with-native-spelling");
     let frame = Frame {
         binding: OmpBinding {
             session_id: SavedSessionId::parse("saved-one").unwrap(),
@@ -614,10 +613,10 @@ fn notification_keeps_native_ids_and_large_event_id_as_decimal_string() {
 #[test]
 fn codec_rejects_public_records_and_mismatched_native_replay_identity() {
     let mut snapshot = crate::durable::QueueSnapshot::default();
-    let payload = OmpPayload::from_event(event("one")).unwrap();
+    let payload = event("one");
     snapshot.entries.push_back(crate::durable::state::Entry {
         id: crate::durable::EventId::new(0),
-        replay_keys: vec![payload.key()],
+        replay_keys: vec![payload.key().clone()],
         payload,
         consumer_id: Some(crate::durable::ConsumerId::parse("omp-1").unwrap()),
         endpoint: Some(crate::durable::EndpointId::new("saved-one").unwrap()),
@@ -626,12 +625,12 @@ fn codec_rejects_public_records_and_mismatched_native_replay_identity() {
         deferred_until: None,
         lease: None,
     });
-    assert!(OmpCodec.encode(&snapshot).is_err());
+    assert!(OmpCodec::new().encode(&snapshot).is_err());
     snapshot.entries[0].visibility = crate::durable::EntryVisibility::ResidentOnly;
-    let valid = OmpCodec.encode(&snapshot).unwrap();
-    assert_eq!(OmpCodec.decode(&valid).unwrap().entries.len(), 1);
-    snapshot.entries[0].replay_keys = vec![event("different").provider_key];
-    assert!(OmpCodec.encode(&snapshot).is_err());
+    let valid = OmpCodec::new().encode(&snapshot).unwrap();
+    assert_eq!(OmpCodec::new().decode(&valid).unwrap().entries.len(), 1);
+    snapshot.entries[0].replay_keys = vec![event("different").key().clone()];
+    assert!(OmpCodec::new().encode(&snapshot).is_err());
 }
 
 #[tokio::test]
@@ -689,7 +688,7 @@ async fn fenced_recovery_survives_actual_renewal_uncertainty_and_retries_its_rec
     );
     assert!(matches!(
         admission.enqueue(event("recovered")).await.unwrap(),
-        AdmissionOutcome::Committed
+        Admission::Committed
     ));
     let token = lease(&queue).await;
     assert!(matches!(
@@ -909,4 +908,312 @@ fn fenced_recovery_wire_has_exact_private_discriminants_and_no_bound_field() {
         serde_json::to_value(BindingRecovery::Unavailable).unwrap(),
         json!({"state":"unavailable"})
     );
+}
+
+fn entry(event: InboxEvent) -> crate::durable::state::Entry<InboxEvent, ProviderEventKey> {
+    crate::durable::state::Entry {
+        id: crate::durable::EventId::new(7),
+        replay_keys: vec![event.key().clone()],
+        payload: event,
+        consumer_id: Some(crate::durable::ConsumerId::parse("omp-1").unwrap()),
+        endpoint: Some(crate::durable::EndpointId::new("saved-one").unwrap()),
+        visibility: crate::durable::EntryVisibility::ResidentOnly,
+        deferrable: false,
+        deferred_until: None,
+        lease: None,
+    }
+}
+
+#[test]
+fn every_platform_event_persists_and_renders_its_pinned_omp_frame() {
+    for (source, platform) in [
+        ("slack", "slack"),
+        ("slack-dm", "slack-dm"),
+        ("teams", "teams"),
+        ("periapsis", "periapsis-heard"),
+        ("periapsis-played", "periapsis-played"),
+        ("periapsis-interrupted", "periapsis-interrupted"),
+        ("periapsis-played-timed-out", "periapsis-played-timed-out"),
+        (
+            "periapsis-played-timed-out-empty-notice",
+            "periapsis-played-timed-out-empty-notice",
+        ),
+        (
+            "periapsis-interrupted-timed-out",
+            "periapsis-interrupted-timed-out",
+        ),
+    ] {
+        let event: InboxEvent =
+            serde_json::from_value(fixture(&format!("{source}-event.json"))).unwrap();
+        let mut snapshot = crate::durable::QueueSnapshot::default();
+        snapshot.entries.push_back(entry(event.clone()));
+        let bytes = OmpCodec::new().encode(&snapshot).unwrap();
+        let stored: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(stored["version"], 2);
+        assert_eq!(
+            stored["entries"][0]["event"],
+            fixture(&format!("{source}-event.json"))
+        );
+        let restored = OmpCodec::new().decode(&bytes).unwrap();
+        assert_eq!(restored.entries[0].payload, event);
+        assert_eq!(restored.entries[0].replay_keys, [event.key().clone()]);
+        let frame = Frame {
+            binding: OmpBinding {
+                session_id: SavedSessionId::parse("saved-one").unwrap(),
+                binding_id: BindingId::parse("00000000-0000-4000-8000-0000000000b1").unwrap(),
+            },
+            event: LeasedEvent {
+                event_id: crate::durable::EventId::new(7),
+                delivery_token: DeliveryToken::parse("lease").unwrap(),
+                lease_expires_at: Utc::now(),
+                consumer_id: crate::durable::ConsumerId::parse("omp-1").unwrap(),
+                payload: restored.entries[0].payload.clone(),
+            },
+        };
+        assert_eq!(
+            notification(frame),
+            fixture(&format!("{platform}-omp-frame.json")),
+            "{platform}"
+        );
+    }
+}
+
+#[test]
+fn version_one_inbox_loads_as_the_events_platforms_build_today() {
+    let bytes = std::fs::read(format!(
+        "{}/tests/fixtures/resident-inbox/omp-inbox-v1.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let restored = OmpCodec::new().decode(&bytes).unwrap();
+    let events: Vec<_> = restored
+        .entries
+        .iter()
+        .map(|entry| &entry.payload)
+        .collect();
+    for (event, platform) in events.iter().zip(["slack", "teams"]) {
+        let expected: InboxEvent =
+            serde_json::from_value(fixture(&format!("{platform}-event.json"))).unwrap();
+        assert_eq!(**event, expected, "{platform}");
+    }
+    assert_eq!(events.len(), 2);
+    assert!(restored.entries[1].lease.is_some());
+    assert_eq!(restored.acknowledged.len(), 1);
+    let rewritten: Value =
+        serde_json::from_slice(&OmpCodec::new().encode(&restored).unwrap()).unwrap();
+    assert_eq!(rewritten["version"], 2);
+    assert_eq!(
+        rewritten["entries"][1]["event"],
+        fixture("teams-event.json")
+    );
+
+    let mut mismatched: Value = serde_json::from_slice(&bytes).unwrap();
+    mismatched["entries"][0]["replay_key"] = mismatched["entries"][1]["replay_key"].clone();
+    let mismatched = serde_json::to_vec(&mismatched).unwrap();
+    assert!(OmpCodec::new().decode(&mismatched).is_err());
+    let mut wrong_endpoint: Value = serde_json::from_slice(&bytes).unwrap();
+    wrong_endpoint["entries"][0]["endpoint"] = json!("not a saved session");
+    let wrong_endpoint = serde_json::to_vec(&wrong_endpoint).unwrap();
+    assert!(OmpCodec::new().decode(&wrong_endpoint).is_err());
+    let mut future: Value = serde_json::from_slice(&bytes).unwrap();
+    future["version"] = json!(3);
+    assert!(
+        OmpCodec::new()
+            .decode(&serde_json::to_vec(&future).unwrap())
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn version_one_inbox_on_disk_delivers_both_entries_after_upgrade() {
+    let directory = TempDir::new().unwrap();
+    let version_one = std::fs::read(format!(
+        "{}/tests/fixtures/resident-inbox/omp-inbox-v1.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let stored = path(&directory).join("omp-inbox.json");
+    std::fs::write(&stored, version_one).unwrap();
+    std::fs::set_permissions(&stored, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let control = session.control();
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let running = session.start(ProtocolOutput::new(writer), CancellationToken::new());
+    let binding = ready(&control, "saved-one").await;
+    let mut lines = BufReader::new(reader).lines();
+    for platform in ["slack", "teams"] {
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let mut frame: Value = serde_json::from_str(&line).unwrap();
+        let token = frame["params"]["meta"]["delivery_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            frame["params"]["meta"]["binding_id"],
+            json!(binding.binding_id)
+        );
+        let mut expected = fixture(&format!("{platform}-omp-frame.json"));
+        for key in ["binding_id", "delivery_token", "event_id"] {
+            frame["params"]["meta"][key] = Value::Null;
+            expected["params"]["meta"][key] = Value::Null;
+        }
+        assert_eq!(frame, expected, "{platform}");
+        assert!(
+            control
+                .ack(
+                    binding.binding_id.clone(),
+                    DeliveryToken::parse(&token).unwrap()
+                )
+                .await
+                .unwrap()
+        );
+    }
+    running.shutdown().await.unwrap();
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(path(&directory).join("omp-inbox.json")).unwrap())
+            .unwrap();
+    assert_eq!(stored["version"], 2);
+    assert_eq!(stored["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn every_omp_admission_result_keeps_its_kind_and_cause() {
+    use crate::{delivery::InboxErrorKind, durable::QueueError};
+    let lost = {
+        let (sender, receiver) = oneshot::channel::<()>();
+        drop(sender);
+        receiver.await.unwrap_err()
+    };
+    let joined = || async {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        task.await.unwrap_err()
+    };
+    let io = || std::io::Error::other("cause");
+    let queue = |kind| -> OmpSessionError { QueueError::new("admit", kind).into() };
+
+    let Ok(Admission::CompletionUnknown(cause)) =
+        admission(Err(OmpSessionErrorKind::CompletionUnknown(lost).into()))
+    else {
+        panic!("a lost actor reply is not a refusal")
+    };
+    assert!(cause.downcast_ref::<OmpSessionError>().is_some());
+
+    let refusals: Vec<(OmpSessionError, InboxErrorKind)> = vec![
+        (
+            OmpSessionErrorKind::Unavailable.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::StaleBinding.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::InvalidSession.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::InvalidBinding.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::OutputUnavailable.into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            OmpSessionErrorKind::Worker(joined().await).into(),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::ResidentUnavailable),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::UnknownConsumer),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::NotPrimaryConsumer),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::PrimaryConsumerExists),
+            InboxErrorKind::Unavailable,
+        ),
+        (
+            queue(QueueErrorKind::ReplayCapacity),
+            InboxErrorKind::ReplayCapacity,
+        ),
+        (queue(QueueErrorKind::Io(io())), InboxErrorKind::Storage),
+        (queue(QueueErrorKind::Locked(io())), InboxErrorKind::Storage),
+        (
+            queue(QueueErrorKind::PriorSync(io())),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::DurabilityUncertain(io())),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::CompletionUnknown(joined().await)),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::InvalidStorageLayout),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::UnknownDeliveryToken),
+            InboxErrorKind::Storage,
+        ),
+        (
+            queue(QueueErrorKind::NotDeferrable),
+            InboxErrorKind::Storage,
+        ),
+    ];
+    for (error, expected) in refusals {
+        let label = error.to_string();
+        let refused = admission(Err(error)).unwrap_err();
+        assert_eq!(refused.kind, expected, "{label}");
+        assert!(
+            refused.source.downcast_ref::<OmpSessionError>().is_some(),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn omp_inbox_refuses_unbound_and_closed_sessions_as_unavailable() {
+    let directory = TempDir::new().unwrap();
+    let session = OmpSession::open(&path(&directory)).await.unwrap();
+    let inbox = crate::delivery::Inbox::new(session.admission());
+    let control = session.control();
+    let running = session.start(
+        ProtocolOutput::new(tokio::io::sink()),
+        CancellationToken::new(),
+    );
+    let refused = inbox.admit(event("one")).await.unwrap_err();
+    assert_eq!(refused.kind, crate::delivery::InboxErrorKind::Unavailable);
+    ready(&control, "saved-one").await;
+    assert!(matches!(
+        inbox.admit(event("one")).await.unwrap(),
+        Admission::Committed
+    ));
+    assert!(matches!(
+        inbox.admit(event("one")).await.unwrap(),
+        Admission::Duplicate
+    ));
+    running.shutdown().await.unwrap();
+    let closed = inbox.admit(event("two")).await.unwrap_err();
+    assert_eq!(closed.kind, crate::delivery::InboxErrorKind::Unavailable);
+    assert!(matches!(
+        closed.source.downcast_ref::<OmpSessionError>(),
+        Some(OmpSessionError {
+            kind: OmpSessionErrorKind::Unavailable
+        })
+    ));
 }

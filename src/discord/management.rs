@@ -63,28 +63,21 @@ pub(crate) enum ManagementErrorKind {
     Discord(Box<serenity::Error>),
 }
 
-async fn check_outbound(ctx: &ManagementCtx, channel: ChannelId) -> Result<(), ManagementError> {
-    let state = ctx.state.read().await;
-    if !OutboundGate::check_channel_with_threads(
-        &ctx.config,
-        channel.get(),
-        &state.dm_channel_ids,
-        &state.thread_parents,
-    ) {
+/// Runs the channel gate, then the target policy when the operation names a message.
+async fn authorize(
+    ctx: &ManagementCtx,
+    channel: ChannelId,
+    target: Option<(MessageId, TargetOperation)>,
+) -> Result<(), ManagementError> {
+    if !OutboundGate::allows(&ctx.config, &*ctx.state.read().await, channel.get()) {
         return Err(ManagementError {
             channel,
             kind: ManagementErrorKind::OutboundDenied,
         });
     }
-    Ok(())
-}
-
-async fn verify_target(
-    ctx: &ManagementCtx,
-    channel: ChannelId,
-    message: MessageId,
-    operation: TargetOperation,
-) -> Result<(), ManagementError> {
+    let Some((message, operation)) = target else {
+        return Ok(());
+    };
     let own_send = ctx.state.read().await.is_own_send(message.get());
     verify_message_target(
         &ctx.ingress_ledger,
@@ -111,13 +104,12 @@ pub(crate) async fn mutate_message(
         message,
         action,
     } = command;
-    check_outbound(ctx, channel).await?;
     let operation = match action {
         MessageAction::Pin => TargetOperation::PinMessage,
         MessageAction::Unpin => TargetOperation::UnpinMessage,
         MessageAction::Delete => TargetOperation::DeleteMessage,
     };
-    verify_target(ctx, channel, message, operation).await?;
+    authorize(ctx, channel, Some((message, operation))).await?;
     let result = match action {
         MessageAction::Pin => ctx.http.pin_message(channel, message, None).await,
         MessageAction::Unpin => ctx.http.unpin_message(channel, message, None).await,
@@ -135,10 +127,12 @@ pub(crate) async fn create_thread(
     message: Option<MessageId>,
     name: &str,
 ) -> Result<CreatedThread, ManagementError> {
-    check_outbound(ctx, channel).await?;
-    if let Some(message) = message {
-        verify_target(ctx, channel, message, TargetOperation::CreateThread).await?;
-    }
+    authorize(
+        ctx,
+        channel,
+        message.map(|message| (message, TargetOperation::CreateThread)),
+    )
+    .await?;
     let builder = CreateThread::new(name).kind(ChannelType::PublicThread);
     let result = match message {
         Some(message) => {
@@ -200,13 +194,13 @@ mod tests {
     #[tokio::test]
     async fn configured_channel_is_allowed() {
         let ctx = ctx(config_with_channel(100));
-        assert!(check_outbound(&ctx, ChannelId::new(100)).await.is_ok());
+        assert!(authorize(&ctx, ChannelId::new(100), None).await.is_ok());
     }
 
     #[tokio::test]
     async fn unknown_channel_is_denied() {
         let ctx = ctx(config_with_channel(100));
-        assert!(check_outbound(&ctx, ChannelId::new(999)).await.is_err());
+        assert!(authorize(&ctx, ChannelId::new(999), None).await.is_err());
     }
 
     #[tokio::test]
@@ -219,7 +213,7 @@ mod tests {
             state.record_thread_parent(thread, Some(parent));
         }
         assert!(
-            check_outbound(&ctx, ChannelId::new(thread)).await.is_err(),
+            authorize(&ctx, ChannelId::new(thread), None).await.is_err(),
             "thread whose parent is absent from config must be denied"
         );
     }
@@ -950,7 +944,6 @@ mod tests {
             ))),
             ctx.http.clone(),
             path.clone(),
-            tokio::sync::mpsc::channel(1).0,
             crate::tracing_channel::TraceLevelController::noop(),
             crate::harness::HarnessConnection::claude(),
             Arc::new(crate::no_rly::consent::ConsentGate::new(&path)),
