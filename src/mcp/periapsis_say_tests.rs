@@ -457,11 +457,15 @@ async fn a_turn_sent_again_on_a_newer_connection_is_never_answered() {
     // The queue already holds this turn, so it is not stored or offered again.
     let mut new = connect(hosted.address).await;
     send_frame(&mut new, heard(CONVERSATION, 1)).await;
-    assert_eq!(next_frame(&mut new).await, state("away", CONVERSATION, 1));
+    assert_eq!(
+        next_frame(&mut new).await,
+        json!({"type": "error", "code": "busy", "message": "this turn was already heard"})
+    );
     assert_eq!(
         next_frame(&mut new).await,
         turn_frame("done", CONVERSATION, 1)
     );
+    assert_eq!(next_frame(&mut new).await, state("idle", CONVERSATION, 1));
     assert!(events.try_recv().is_err());
     assert_refused(&hosted.say(&handle, "an answer").await, "names no turn");
 

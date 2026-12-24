@@ -1,0 +1,26 @@
+{
+  "about": "The seat's inbox already holds this turn, so the endpoint refuses it. The person can talk again at once.",
+  "waits_for": "Dione sends `away` here until its pull request for lacuna/cardputer-periapsis#31 merges.",
+  "spoken": [
+    "Hello."
+  ],
+  "steps": [
+    {"by": "link", "does": "opens"},
+    {"by": "inbox", "does": "holds the next turn"},
+    {"by": "person", "says": "hi"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 1, "text": "hi", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "error", "code": "busy"}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 1}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 1}},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 1, "spoken": ""}},
+    {"by": "person", "says": "hi again"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 2, "text": "hi again", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 2}},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 2}, "text": "Hello.", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c1", "turn": 2, "text": "Hello."}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 2}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 2}},
+    {"by": "body", "plays": "Hello."},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 2, "spoken": "Hello."}}
+  ]
+}

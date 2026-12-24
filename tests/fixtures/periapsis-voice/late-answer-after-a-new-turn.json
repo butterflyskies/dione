@@ -1,0 +1,30 @@
+{
+  "about": "Turn 1 times out and turn 2 starts. The answer to turn 1 then arrives, and is never spoken.",
+  "endpoint": {
+    "turn_timeout_secs": 60,
+    "timeout_notice": ""
+  },
+  "spoken": [
+    "On time."
+  ],
+  "steps": [
+    {"by": "link", "does": "opens"},
+    {"by": "person", "says": "first"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 1, "text": "first", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 1}},
+    {"by": "clock", "seconds": 60},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 1}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 1}},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 1, "spoken": ""}},
+    {"by": "person", "says": "second"},
+    {"by": "bridge", "sends": {"type": "heard", "conversation": "c1", "turn": 2, "text": "second", "audience": [{"name": "unknown"}]}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "thinking", "conversation": "c1", "turn": 2}},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 1}, "text": "Late.", "result": "refused"},
+    {"by": "seat", "answers": {"conversation": "c1", "turn": 2}, "text": "On time.", "result": "accepted"},
+    {"by": "endpoint", "sends": {"type": "say", "conversation": "c1", "turn": 2, "text": "On time."}},
+    {"by": "endpoint", "sends": {"type": "done", "conversation": "c1", "turn": 2}},
+    {"by": "endpoint", "sends": {"type": "state", "state": "idle", "conversation": "c1", "turn": 2}},
+    {"by": "body", "plays": "On time."},
+    {"by": "bridge", "sends": {"type": "played", "conversation": "c1", "turn": 2, "spoken": "On time."}}
+  ]
+}
