@@ -41,7 +41,7 @@ pub(crate) fn rejected_handle_json(error: RejectedHandle) -> Value {
 
 pub(crate) fn add_partial_receipt(value: &mut Value, sent: &PostedMessages) {
     value["partially_delivered"] = json!(true);
-    value["message_ids"] = json!(sent.iter().map(|id| id.get()).collect::<Vec<_>>());
+    value["message_ids"] = json!(sent.iter().map(|id| id.to_string()).collect::<Vec<_>>());
 }
 
 /// A released or rephrased send: Discord message IDs, or the Slack reply
@@ -49,7 +49,7 @@ pub(crate) fn add_partial_receipt(value: &mut Value, sent: &PostedMessages) {
 pub(crate) fn delivered_json(delivered: &Delivered) -> Value {
     match delivered {
         Delivered::Discord(ids) => {
-            json!({"ok": true, "message_ids": ids.iter().map(|id| id.get()).collect::<Vec<_>>()})
+            json!({"ok": true, "message_ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>()})
         }
         Delivered::Slack(receipt) => {
             let mut value = receipt.to_json();

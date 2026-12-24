@@ -11,6 +11,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Changed
 
+- Breaking MCP surface: `reply`, `send_dm`, `no_rly` and `rephrase` return
+  `message_ids` as strings, in full and partial receipts. They were JSON numbers, which JavaScript
+  clients round to another ID. A caller that reads them as numbers has to
+  read strings now (#1077).
+
 - Prepare protected `develop` for work PRs with CI and six-lens review
   (#849). A release PR carries reviewed changes into `main`, where the
   tag job remains. See CODING_STANDARDS.md for rollout and merge rules.

@@ -51,7 +51,7 @@ pub(crate) fn hook_halted_json(reason: &str, feedback: &[String]) -> Value {
 }
 
 fn receipt(delivery: DeliveryReceipt) -> Value {
-    let mut value = json!({"ok": true, "message_ids": delivery.message_ids.iter().map(|id| id.get()).collect::<Vec<_>>()});
+    let mut value = json!({"ok": true, "message_ids": delivery.message_ids.iter().map(ToString::to_string).collect::<Vec<_>>()});
     for (role, key) in [
         (SentexRole::Claim, "claim_locators"),
         (SentexRole::Citation, "citation_locators"),
@@ -298,15 +298,15 @@ mod tests {
         );
     }
     #[test]
-    fn delivery_ids_are_numeric_and_dm_route_is_success_only() {
+    fn delivery_ids_are_strings_and_dm_route_is_success_only() {
         for (route, expected) in [
             (
                 DmDeliveryRoute::Direct(serenity::model::id::ChannelId::new(42)),
-                json!({"ok":true,"message_ids":[101],"channel_id":"42"}),
+                json!({"ok":true,"message_ids":["101"],"channel_id":"42"}),
             ),
             (
                 DmDeliveryRoute::Redirected,
-                json!({"ok":true,"message_ids":[101]}),
+                json!({"ok":true,"message_ids":["101"]}),
             ),
         ] {
             let result = Ok(Report {
@@ -333,7 +333,7 @@ mod tests {
                 outcome: DmOutcome::PartiallyDelivered(partial),
                 auto_rewrites: vec![]
             })),
-            json!({"error":"failed to send chunk 1: connection lost","partially_delivered":true,"message_ids":[101]})
+            json!({"error":"failed to send chunk 1: connection lost","partially_delivered":true,"message_ids":["101"]})
         );
     }
 
@@ -352,7 +352,7 @@ mod tests {
         };
         assert_eq!(
             rejected_handle_json(failure),
-            json!({"error":"send failed: failed to send chunk 1: connection lost (handle nr-test-1 still live for 30s)","handle_still_live":"nr-test-1","expires_in_secs":30,"partially_delivered":true,"message_ids":[101]})
+            json!({"error":"send failed: failed to send chunk 1: connection lost (handle nr-test-1 still live for 30s)","handle_still_live":"nr-test-1","expires_in_secs":30,"partially_delivered":true,"message_ids":["101"]})
         );
     }
 
@@ -373,7 +373,7 @@ mod tests {
                     replacement: "possible".into(),
                 }],
             })),
-            json!({"error":"failed to send chunk 2: connection lost","partially_delivered":true,"message_ids":[18_446_744_073_709_551_615_u64,101],"auto_rewrites":["auto: easy → possible"]})
+            json!({"error":"failed to send chunk 2: connection lost","partially_delivered":true,"message_ids":["18446744073709551615","101"],"auto_rewrites":["auto: easy → possible"]})
         );
     }
 
@@ -404,7 +404,7 @@ mod tests {
                     release(&handle, Err(failure))
                 };
                 let expected = if partial {
-                    json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30,"partially_delivered":true,"message_ids":[103,101]})
+                    json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30,"partially_delivered":true,"message_ids":["103","101"]})
                 } else {
                     json!({"error":"send failed: failed to send chunk 2: connection lost (handle nr-test-2 still live for 30s)","handle_still_live":"nr-test-2","expires_in_secs":30})
                 };
@@ -423,7 +423,7 @@ mod tests {
                 }),
                 auto_rewrites: vec![],
             })),
-            json!({"ok":true,"message_ids":[101]})
+            json!({"ok":true,"message_ids":["101"]})
         );
         assert_eq!(
             reply(Err(MessagingErrorKind::OutboundDenied(
