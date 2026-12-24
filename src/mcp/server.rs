@@ -42,7 +42,7 @@ use crate::{
         dispatch::call_tool,
         harness_wire::{PRIVATE_CONTROL_TOOLS, RequestOrigin},
         protocol::{builtin_resident, initialize_response, tools_list},
-        stdio_input::StdioInput,
+        stdio_input::{REFUSAL_FLUSH, StdioInput},
         tool_registry::{RegisteredTool, RegistrationError, ToolRegistry},
         tools::{diagnostics::DiagnosticsCtx, no_rly::NoRlyCtx},
     },
@@ -732,8 +732,14 @@ async fn run_with_input(
         }
     }
 
-    for line in input.unstarted() {
-        answer_unrun(&stdout, line, REFUSED_STOPPING).await;
+    // Bounded, so that a client that stopped reading can't stall the stop.
+    let answers = async {
+        for line in input.unstarted() {
+            answer_unrun(&stdout, line, REFUSED_STOPPING).await;
+        }
+    };
+    if tokio::time::timeout(REFUSAL_FLUSH, answers).await.is_err() {
+        tracing::warn!("stopped with requests still unanswered");
     }
 
     if let Err(error) = server.harness.protocol().stdio_disconnected().await {

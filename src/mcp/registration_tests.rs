@@ -1325,6 +1325,21 @@ async fn a_hung_call_is_cut_off_with_an_unknown_outcome(
     assert!(message.contains("not run"), "{message}");
 }
 
+/// A call that finishes soon never has a request refused behind it, however
+/// many are waiting.
+#[tokio::test(start_paused = true)]
+async fn a_burst_past_the_read_ahead_limit_is_all_served_in_order() {
+    let extra: Vec<u64> = (2..102).collect();
+    let (end, responses) = stop_with_waiting(Duration::from_secs(1), None, &extra).await;
+    assert_eq!(end, StdioEnd::ClientClosed);
+    let ids: Vec<u64> = responses
+        .iter()
+        .map(|response| response["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, (1..102).collect::<Vec<_>>());
+    assert!(responses.iter().all(|response| response["error"].is_null()));
+}
+
 /// The loop holds 64 lines behind a call. One fewer, exactly that many and one
 /// more must all see the end of stdin and answer every request once.
 #[test_case::test_case(63, 0; "below the read ahead limit")]
