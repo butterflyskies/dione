@@ -2032,6 +2032,67 @@ async fn test_no_rly_condense_and_vacuum_empty_journal() {
 }
 
 #[tokio::test]
+async fn test_no_rly_cleanup_refuses_a_bad_cutoff_and_deletes_nothing() {
+    let (_dir, state_dir) = temp_state_dir();
+    let server = make_server(&state_dir).await;
+    // Each line is one that a default cutoff removes or rewrites.
+    let journal = state_dir.join("no_rly_journal.jsonl");
+    let seeded = concat!(
+        r#"{"kind":"bounce","handle":"nr-0001-1","message":"text","reason":{"matches":[]},"#,
+        r#""outcome":"released","bounced_at":"2000-01-01T00:00:00+00:00","#,
+        r#""resolved_at":"2000-01-01T00:00:01+00:00","latency_ms":1000}"#,
+        "\n",
+        r#"{"kind":"summary","date":"2000-01-01","patterns":"","outcome":"expired","count":1,"#,
+        r#""latency_ms_total":1,"latency_ms_max":1,"condensed_at":"2000-01-02T00:00:00+00:00"}"#,
+        "\nnot json\n",
+    );
+    std::fs::write(&journal, seeded).unwrap();
+    let call = |name: &'static str, arguments: serde_json::Value| {
+        let server = &server;
+        async move {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 67,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            test_helpers::dispatch_request(server, req).await.unwrap()
+        }
+    };
+
+    for tool in ["no_rly_condense", "no_rly_vacuum"] {
+        for (arguments, named) in [
+            (json!({ "older_than_day": 100_000 }), "`older_than_day`"),
+            (json!({ "older_than_days": "100000" }), "older_than_days"),
+            (json!({ "older_than_days": -1 }), "older_than_days"),
+            (json!({ "older_than_days": 1.5 }), "older_than_days"),
+            (json!(r#"{"older_than_days":100000}"#), "arguments"),
+            (json!([100_000]), "arguments"),
+        ] {
+            let resp = call(tool, arguments.clone()).await;
+            let message = resp["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(named), "{tool} {arguments}: {resp}");
+            assert_eq!(
+                std::fs::read_to_string(&journal).unwrap(),
+                seeded,
+                "{tool} {arguments}"
+            );
+        }
+    }
+
+    // The same journal loses records once the call is well formed.
+    for (tool, count) in [
+        ("no_rly_condense", "condensed_bounces"),
+        ("no_rly_vacuum", "dropped_summaries"),
+    ] {
+        let resp = call(tool, json!({ "older_than_days": 30 })).await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let report: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_ne!(report[count], 0, "{tool}: {report}");
+    }
+}
+
+#[tokio::test]
 async fn test_reply_tool_schema_includes_suppress_ping() {
     let (_dir, state_dir) = temp_state_dir();
     let list = served_tools_list(&state_dir).await;

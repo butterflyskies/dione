@@ -152,6 +152,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   messages and edits are now dropped, and a reply to one of its earlier
   messages carries no preview of it. PluralKit messages are still judged by the
   person behind them (#484).
+- `no_rly_condense` and `no_rly_vacuum` refuse a call with a misspelled or
+  unknown argument, or a cutoff that is not a whole number of days, and name it.
+  They used to take the default cutoff and delete records (#1088).
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
