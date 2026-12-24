@@ -41,7 +41,7 @@ use serenity::{
     builder::{CreateAllowedMentions, CreateAttachment, CreateMessage, EditMessage},
     http::{LightMethod, Request, Route},
     model::{
-        channel::{Channel, MessageFlags},
+        channel::{Channel, MessageFlags, MessageReference},
         id::{ChannelId, MessageId, UserId},
     },
 };
@@ -1222,7 +1222,13 @@ async fn deliver_reply(
             (ReplyToMode::All, Some(first)) => Some(first),
         };
         if let Some(target) = reply_target {
-            builder = builder.reference_message((ch, target));
+            let mut reference = MessageReference::from((ch, target));
+            // Threading onto this reply's own first message is cosmetic. It
+            // may be deleted by the time a held reply resumes.
+            if first_posted == Some(target) {
+                reference = reference.fail_if_not_exists(false);
+            }
+            builder = builder.reference_message(reference);
         }
 
         if request.suppress_ping {
@@ -3753,6 +3759,34 @@ pub(crate) mod tests {
             three_chunk_reply_targets(ReplyToMode::All).await,
             [Some(7001), Some(9001), Some(9001)]
         );
+    }
+
+    /// Without this, Discord refuses a chunk that replies to a deleted
+    /// message, and a resumed held reply could never finish.
+    #[tokio::test]
+    async fn only_the_reference_to_the_reply_itself_may_be_missing() {
+        let (ctx, requests, server, _dir) = threading_ctx(ReplyToMode::All).await;
+        reply(
+            &ctx,
+            ChannelId::new(42),
+            "first chunk goes out\n\nsecond chunk goes too",
+            Some(MessageId::new(7001)),
+            ReplyPing::Allow,
+        )
+        .await
+        .expect("reply sends");
+        server.abort();
+        let may_be_missing: Vec<bool> = requests
+            .lock()
+            .expect("request capture lock")
+            .iter()
+            .filter(|(path, _)| path.ends_with("/channels/42/messages"))
+            .map(|(_, body)| {
+                let body: Value = serde_json::from_str(body).expect("message body");
+                body["message_reference"]["fail_if_not_exists"] == false
+            })
+            .collect();
+        assert_eq!(may_be_missing, [false, true]);
     }
 
     // TC-57: reply_to_mode=off never threads.
