@@ -2047,7 +2047,8 @@ impl Handler {
             ..
         } = blocked;
         let message_id = message.message_id;
-        let mention_required = policy.require_mention;
+        let mention_required =
+            policy.require_mention && !policy.mention_exempt.contains(&bot_user_id.get());
         if !first {
             tracing::debug!(
                 %bot_user_id, %channel_id, %message_id, %config_channel_id,
