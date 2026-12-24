@@ -1,7 +1,10 @@
 //! Authorized Discord reads, message observations, and attachment downloads.
 
 use super::{
-    super::ids::{actor_ref, conversation_ref, message_ref},
+    super::{
+        events::{forwarded_snapshot, judge_forward},
+        ids::{actor_ref, conversation_ref, message_ref},
+    },
     MessagingCtx, MessagingError, MessagingErrorKind, check_outbound,
 };
 use crate::{
@@ -120,6 +123,22 @@ pub struct MessageView {
     offered_sentexes: Vec<OfferedSentex>,
     native: DiscordNativeObservation,
     origin: ObservationOrigin,
+    forwarded: Option<ForwardedView>,
+}
+
+/// The copy of another message that a forward carries.
+#[derive(Debug)]
+pub(crate) struct ForwardedView {
+    text: String,
+    attachments: Vec<Attachment>,
+    withheld: bool,
+}
+impl ForwardedView {
+    /// Returns the forwarded text and files, or `None` when the ignore list
+    /// keeps them out.
+    pub(crate) fn shown(&self) -> Option<(&str, &[Attachment])> {
+        (!self.withheld).then_some((self.text.as_str(), self.attachments.as_slice()))
+    }
 }
 
 /// Why a Discord timestamp has no exact instant.
@@ -163,6 +182,12 @@ impl MessageView {
         Ok(Self {
             native: DiscordNativeObservation::capture(message),
             origin,
+            // Withheld until `check_forwards` has looked up the original author.
+            forwarded: forwarded_snapshot(message).map(|snapshot| ForwardedView {
+                text: snapshot.content.clone(),
+                attachments: snapshot.attachments.clone(),
+                withheld: !config.ignored_ids.is_empty(),
+            }),
             content: message.content.clone(),
             timestamp,
             offered_sentexes: if config.delivery.evidence_markers_enabled {
@@ -216,9 +241,37 @@ impl MessageView {
             .as_ref()
             .map(|reference| reference.author_id)
     }
+    /// Returns what the message forwards, when it is a forward.
+    pub(crate) fn forwarded(&self) -> Option<&ForwardedView> {
+        self.forwarded.as_ref()
+    }
     pub(crate) fn offered_sentexes(&self) -> &[OfferedSentex] {
         &self.offered_sentexes
     }
+}
+
+/// Shows each forward whose original author can be found and isn't ignored.
+/// The lookups run together, so a page waits for one timeout at most.
+pub(super) async fn check_forwards(ctx: &MessagingCtx, messages: Vec<&mut MessageView>) {
+    let mut checks = Vec::new();
+    for message in messages {
+        checks.push(check_forward(ctx, message));
+    }
+    futures_util::future::join_all(checks).await;
+}
+
+async fn check_forward(ctx: &MessagingCtx, message: &mut MessageView) {
+    let Some(forwarded) = message.forwarded.as_mut().filter(|view| view.withheld) else {
+        return;
+    };
+    forwarded.withheld = judge_forward(
+        &ctx.config,
+        &ctx.ingress_ledger,
+        &ctx.http,
+        message.native.reference.as_ref(),
+    )
+    .await
+    .drops();
 }
 
 fn sorted_messages(
@@ -323,8 +376,10 @@ pub async fn fetch_messages(
         .http
         .get_messages(channel_id, direction.pagination(), Some(limit))
         .await;
+    let mut messages = read_page(&ctx.config, channel_id, page, ObservationOrigin::History)?;
+    check_forwards(ctx, messages.iter_mut().collect()).await;
     Ok(FetchedMessages {
-        messages: read_page(&ctx.config, channel_id, page, ObservationOrigin::History)?,
+        messages,
         limit: (!direction.is_recent()).then_some(limit),
         query: DiscordHistoryQuery {
             channel_id,
@@ -342,7 +397,9 @@ pub async fn fetch_pins(
     check_outbound(ctx, channel_id).await?;
 
     let page = ctx.http.get_pins(channel_id).await;
-    read_page(&ctx.config, channel_id, page, ObservationOrigin::Pins)
+    let mut messages = read_page(&ctx.config, channel_id, page, ObservationOrigin::Pins)?;
+    check_forwards(ctx, messages.iter_mut().collect()).await;
+    Ok(messages)
 }
 
 /// Download each available attachment into the inbox, returning successful paths.
@@ -360,7 +417,21 @@ pub async fn download_attachment(
 
     check_exact_target(&msg, channel_id, message_id)?;
 
-    if msg.attachments.is_empty() {
+    let mut attachments: Vec<&Attachment> = msg.attachments.iter().collect();
+    if let Some(snapshot) = forwarded_snapshot(&msg)
+        && !judge_forward(
+            &ctx.config,
+            &ctx.ingress_ledger,
+            &ctx.http,
+            msg.message_reference.as_ref(),
+        )
+        .await
+        .drops()
+    {
+        attachments.extend(&snapshot.attachments);
+    }
+
+    if attachments.is_empty() {
         return Err(MessagingErrorKind::NoAttachments.into());
     }
 
@@ -371,7 +442,7 @@ pub async fn download_attachment(
 
     let mut saved_paths = Vec::new();
 
-    for attachment in &msg.attachments {
+    for attachment in attachments {
         let safe_name = crate::gate::sanitize_filename(&attachment.filename);
         match download_url(&attachment.url).await {
             Ok(bytes) => match save_attachment(&inbox_dir, &safe_name, &bytes).await {
@@ -501,7 +572,8 @@ pub async fn get_message(
         .await
         .map_err(|error| MessagingError::from(MessagingErrorKind::Discord(error.into())))?;
     check_exact_target(&message, channel_id, message_id)?;
-    let message = MessageView::from_discord(&ctx.config, &message, ObservationOrigin::Exact)?;
+    let mut message = MessageView::from_discord(&ctx.config, &message, ObservationOrigin::Exact)?;
+    check_forwards(ctx, vec![&mut message]).await;
     let receipt = match ctx.config.vaelii.enabled_url() {
         Some(server_url) => {
             let receipt = crate::vaelii::write_get_message_receipt(
@@ -1363,6 +1435,72 @@ mod tests {
             .expect("Vaelii request was sent");
         assert!(request.starts_with("POST /op HTTP/1.1\r\n"));
         discord_server.abort();
+    }
+
+    fn forward_read_ctx(http: Arc<serenity::http::Http>, ignored: Option<&str>) -> MessagingCtx {
+        let mut raw = Config::default();
+        raw.channels.push(ChannelConfig {
+            id: "42".into(),
+            ..Default::default()
+        });
+        raw.access.ignore_from = ignored.into_iter().map(str::to_owned).collect();
+        messaging_ctx_with_http(LoadedConfig::from_raw(raw), http)
+    }
+
+    /// Reads show a forward's text and files (#337), unless the ignore list
+    /// rules out its original author (#373).
+    #[tokio::test]
+    async fn reads_show_a_forward_unless_its_author_is_ignored_or_unknown() {
+        let (http, _requests, server) = fake_discord_http().await;
+        let shown = json!({
+            "content": "forwarded <@999> words",
+            "attachments": [{
+                "name": "notes.bin", "url": "https://cdn.discordapp.com/notes.bin", "size": 2048,
+                "content_type": null,
+            }],
+        });
+        let withheld = json!({"withheld": true});
+        // 9019 forwards a message by 210987654321098765, 9020 a deleted one.
+        for (ignored, id, expected) in [
+            (None, 9019, &shown),
+            (None, 9020, &shown),
+            (Some("600"), 9019, &shown),
+            (Some("600"), 9020, &withheld),
+            (Some("210987654321098765"), 9019, &withheld),
+        ] {
+            let ctx = forward_read_ctx(http.clone(), ignored);
+            let read = || get_message(&ctx, ChannelId::new(42), MessageId::new(id));
+            let v1 = query_wire::retrieved(read().await);
+            assert_eq!(v1["content"], "", "{ignored:?} {id}");
+            assert_eq!(v1["forwarded"], *expected, "{ignored:?} {id}");
+            let module = crate::harness::test_support::module();
+            let v2 = query_wire::retrieved_v2(read().await, &module);
+            assert_eq!(v2["message"]["forwarded"], *expected, "{ignored:?} {id}");
+        }
+
+        let ctx = forward_read_ctx(http.clone(), Some("600"));
+        let page =
+            query_wire::fetched(fetch_messages(&ctx, ChannelId::new(42), None, None, 7).await);
+        assert_eq!(
+            page["messages"][0]["forwarded"]["content"],
+            shown["content"]
+        );
+        assert_eq!(page["messages"][1]["forwarded"], withheld);
+
+        let plain = get_message(&ctx, ChannelId::new(42), MessageId::new(9001)).await;
+        assert!(query_wire::retrieved(plain).get("forwarded").is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_withheld_forward_has_no_attachments_to_download() {
+        let (http, _requests, server) = fake_discord_http().await;
+        let ctx = forward_read_ctx(http, Some("210987654321098765"));
+        let error = download_attachment(&ctx, ChannelId::new(42), MessageId::new(9019))
+            .await
+            .unwrap_err();
+        assert!(matches!(error.kind, MessagingErrorKind::NoAttachments));
+        server.abort();
     }
 
     #[tokio::test]

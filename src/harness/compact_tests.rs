@@ -54,6 +54,7 @@ fn msg_event(channel: u64, msg_id: u64, user: &str, content: &str) -> Notificati
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -266,6 +267,7 @@ fn wire_format_snapshot_events_v1() {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Reaction {
             chat_id: ChannelId::new(555),

@@ -45,6 +45,7 @@ fn msg_event_with_id(
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 

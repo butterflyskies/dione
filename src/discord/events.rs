@@ -1,4 +1,5 @@
 use super::observation::PreparedAdmission;
+pub use crate::core::events::ForwardedContent;
 use crate::{
     attention::types::{DirectAuthorKind, SourceAuthorKind},
     discord::{
@@ -15,7 +16,7 @@ use crate::{
     gate::{
         GateDecision, GuildPreflight, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
         ReplyParentResolution, bot_author_dropped, channel_admits, channel_envelope,
-        classify_reply_parent_ignore_default, gate_channel, sender_ignored,
+        classify_forward, classify_reply_parent_ignore_default, gate_channel, sender_ignored,
     },
     ingress_ledger::LifecycleSnapshot,
     mute_store::guild_muted,
@@ -92,6 +93,8 @@ pub struct MessageEvent {
     pub bells: Option<String>,
     /// Retrieval status for bell evaluation.
     pub bells_status: Option<crate::core::BellStatus>,
+    /// If the message is a forward, what it carries of the original.
+    pub forwarded: Option<ForwardedContent>,
 }
 
 /// Whether Discord ingress had explicit evidence that a message targeted this construct.
@@ -365,7 +368,8 @@ impl EventHandler for Handler {
                     if reply_parent.drops() {
                         tracing::trace!(
                             sender_id,
-                            "DM dropped: reply parent unresolvable (identity-ignore fail-closed)"
+                            ?reply_parent,
+                            "DM dropped: identity ignore list"
                         );
                         return;
                     }
@@ -465,10 +469,21 @@ impl EventHandler for Handler {
                     &delivery_msg,
                 )
                 .await;
-                if reply_parent.drops() {
+                let gate_scope = gate_channel(
+                    &plan.config,
+                    channel_id,
+                    plan.admission.thread_parent_id().map(ChannelId::get),
+                );
+                if drops_for_parent(
+                    reply_parent,
+                    crate::drop_ledger::global(),
+                    ChannelId::new(gate_scope),
+                    delivery_msg.id,
+                ) {
                     tracing::trace!(
                         channel_id,
-                        "verified guild message dropped: reply parent unresolvable (identity-ignore fail-closed)"
+                        ?reply_parent,
+                        "verified guild message dropped: identity ignore list"
                     );
                     return;
                 }
@@ -532,10 +547,16 @@ impl EventHandler for Handler {
                         &msg,
                     )
                     .await;
-                    if reply_parent.drops() {
+                    if drops_for_parent(
+                        reply_parent,
+                        crate::drop_ledger::global(),
+                        ChannelId::new(gate_channel_id),
+                        msg.id,
+                    ) {
                         tracing::trace!(
                             channel_id,
-                            "guild message dropped: reply parent unresolvable (identity-ignore fail-closed)"
+                            ?reply_parent,
+                            "guild message dropped: identity ignore list"
                         );
                         return;
                     }
@@ -1154,6 +1175,16 @@ async fn resolve_reply_parent_ignore(
     if config.ignored_ids.is_empty() {
         return classify_reply_parent_ignore_default(ReplyParentResolution::Clear);
     }
+    if is_forward(msg) {
+        let action =
+            judge_forward(config, ingress_ledger, http, msg.message_reference.as_ref()).await;
+        if let Some(reason) = action.forward_drop_reason() {
+            // The reason only: naming the message or its author would point at
+            // the ignored person.
+            tracing::info!(reason, "forward dropped by the ignore list");
+        }
+        return action;
+    }
     let resolution = resolve_reply_parent_resolution(config, ingress_ledger, http, msg).await;
     classify_reply_parent_ignore_default(resolution)
 }
@@ -1175,17 +1206,11 @@ async fn resolve_reply_parent_resolution(
         }
     };
 
-    let recorded = |snapshot: LifecycleSnapshot| match snapshot.attributable_user_id() {
-        None => ReplyParentResolution::Unresolvable,
-        Some(_) if sender_ignored(config, snapshot.actor_id(), snapshot.provenance()) => {
-            ReplyParentResolution::ParentIgnored
-        }
-        Some(_) => ReplyParentResolution::Clear,
-    };
+    let recorded = |snapshot: LifecycleSnapshot| recorded_author(config, &snapshot);
 
-    // Establish that this is a genuine reply. A forward/crosspost is decided
-    // explicitly as Unresolvable: we do not trust its reference to name an
-    // author, and it carries no quoted preview to leak.
+    // Establish that this is a genuine reply. Any other kind of reference is
+    // decided explicitly as Unresolvable: we do not trust it to name an author.
+    // Forwards are judged before this, by `judge_forward`.
     match msg.message_reference.as_ref() {
         Some(reference) if !is_reply_reference(reference) => {
             return ReplyParentResolution::Unresolvable;
@@ -1246,6 +1271,114 @@ async fn resolve_reply_parent_resolution(
         // Fetch error, or the timeout elapsed → parent author unknown.
         Ok(Err(_)) | Err(_) => ReplyParentResolution::Unresolvable,
     }
+}
+
+/// How the ignore list judges the author the ledger recorded for a message.
+fn recorded_author(
+    config: &crate::config::LoadedConfig,
+    snapshot: &LifecycleSnapshot,
+) -> ReplyParentResolution {
+    match snapshot.attributable_user_id() {
+        None => ReplyParentResolution::Unresolvable,
+        Some(_) if sender_ignored(config, snapshot.actor_id(), snapshot.provenance()) => {
+            ReplyParentResolution::ParentIgnored
+        }
+        Some(_) => ReplyParentResolution::Clear,
+    }
+}
+
+/// Finds who wrote a forwarded message and judges them by the ignore list (#373).
+///
+/// Discord leaves the author out of a forward's snapshot, but the reference
+/// always names the original message. An ignored author in the ledger settles
+/// it. Otherwise the original is fetched once, because only the fetch shows
+/// whether it is itself a forward: its sender then didn't write the words, so
+/// the author is unknown.
+async fn resolve_forward_author(
+    config: &crate::config::LoadedConfig,
+    ingress_ledger: &crate::ingress_ledger::IngressLedger,
+    http: &serenity::http::Http,
+    reference: &MessageReference,
+) -> ReplyParentResolution {
+    let Some(original_id) = reference.message_id else {
+        return ReplyParentResolution::Unresolvable;
+    };
+    let recorded = ingress_ledger
+        .active_snapshot(
+            original_id,
+            reference.channel_id,
+            EventContext::of(reference.guild_id),
+        )
+        .map(|snapshot| recorded_author(config, &snapshot));
+    if recorded == Some(ReplyParentResolution::ParentIgnored) {
+        return ReplyParentResolution::ParentIgnored;
+    }
+    match tokio::time::timeout(
+        IGNORE_PARENT_FETCH_TIMEOUT,
+        http.get_message(reference.channel_id, original_id),
+    )
+    .await
+    {
+        Ok(Ok(original)) if is_forward(&original) => ReplyParentResolution::Unresolvable,
+        // The transport author isn't the person behind a webhook message.
+        Ok(Ok(original)) if original.webhook_id.is_some() => {
+            recorded.unwrap_or(ReplyParentResolution::Unresolvable)
+        }
+        Ok(Ok(original)) if config.is_ignored(original.author.id.get()) => {
+            ReplyParentResolution::ParentIgnored
+        }
+        Ok(Ok(_)) => ReplyParentResolution::Clear,
+        Ok(Err(_)) | Err(_) => ReplyParentResolution::Unresolvable,
+    }
+}
+
+/// What the ignore list decides about a forward. An empty list admits it with
+/// no lookup.
+pub(crate) async fn judge_forward(
+    config: &crate::config::LoadedConfig,
+    ingress_ledger: &crate::ingress_ledger::IngressLedger,
+    http: &serenity::http::Http,
+    reference: Option<&MessageReference>,
+) -> ReplyParentAction {
+    if config.ignored_ids.is_empty() {
+        return ReplyParentAction::Admit;
+    }
+    let author = match reference {
+        Some(reference) => resolve_forward_author(config, ingress_ledger, http, reference).await,
+        None => ReplyParentResolution::Unresolvable,
+    };
+    classify_forward(author)
+}
+
+/// The copy of the original that a forward carries. Discord sends at most one.
+pub(crate) fn forwarded_snapshot(msg: &Message) -> Option<&MessageSnapshot> {
+    msg.message_snapshots.first()
+}
+
+/// What a message carries of the message it forwards, or `None` for any other message.
+pub(crate) fn forwarded_content(msg: &Message) -> Option<ForwardedContent> {
+    forwarded_snapshot(msg).map(|snapshot| ForwardedContent {
+        text: snapshot.content.clone(),
+        attachments: snapshot
+            .attachments
+            .iter()
+            .map(attachment_summary)
+            .collect(),
+    })
+}
+
+/// Whether an admitted guild message is dropped for its parent. A dropped
+/// forward is recorded, so replies to it are dropped too (#373).
+fn drops_for_parent(
+    action: ReplyParentAction,
+    ledger: &crate::drop_ledger::DropLedger,
+    gate_scope: ChannelId,
+    message_id: MessageId,
+) -> bool {
+    if action.forward_drop_reason().is_some() {
+        ledger.record(gate_scope, message_id);
+    }
+    action.drops()
 }
 
 /// One admission decision for a direct (non-webhook) guild message. The
@@ -1631,6 +1764,18 @@ fn is_reply_reference(reference: &MessageReference) -> bool {
     matches!(reference.kind, MessageReferenceKind::Default)
 }
 
+fn is_forward_reference(reference: &MessageReference) -> bool {
+    matches!(reference.kind, MessageReferenceKind::Forward)
+}
+
+pub(super) fn is_forward(msg: &Message) -> bool {
+    forwarded_snapshot(msg).is_some()
+        || msg
+            .message_reference
+            .as_ref()
+            .is_some_and(is_forward_reference)
+}
+
 /// Extracts the replied-to message ID from a Discord message reference.
 ///
 /// A reference can exist without a message ID (for example a channel-only
@@ -1799,6 +1944,7 @@ fn build_message_event(
         reply_to_content_preview,
         bells: None,
         bells_status: None,
+        forwarded: forwarded_content(msg),
     })
 }
 
@@ -3738,6 +3884,136 @@ mod tests {
         );
         let resolution = resolve_reply_parent_resolution(&config, &ledger, &http, &msg).await;
         assert_eq!(resolution, ReplyParentResolution::Unresolvable);
+    }
+
+    fn wire_forward(original: u64) -> Message {
+        let mut payload = wire_message_body(100, wire_author(1, "alice"), "");
+        crate::discord::messaging::tests::make_forward(&mut payload, original);
+        message_from_wire(payload)
+    }
+
+    /// #337: a live forward arrives with its text and files, marked as
+    /// forwarded, and its words stay apart from the sender's own.
+    #[test]
+    fn a_live_forward_shows_what_it_forwards() {
+        let config = LoadedConfig::from_raw(Config::default());
+        let deliver = |msg: &Message| {
+            let ledger = crate::ingress_ledger::IngressLedger::new();
+            admitted_direct_event(msg, &config, &ledger, MessageTargeting::Ambient, false)
+        };
+        let msg = wire_forward(9001);
+        assert_eq!(create_mention(999, &msg, &config), None);
+        let NotificationEvent::Message(message) = deliver(&msg) else {
+            panic!("expected message event");
+        };
+        // Bell queries and evidence read `content`.
+        assert_eq!(message.content, "");
+
+        let body = |delivery: &crate::core::delivery::Delivery| {
+            match crate::harness::presentation::project(delivery) {
+                crate::harness::presentation::Presentation::Channel(shown) => shown.into_parts(),
+                other => panic!("channel presentation, got {other:?}"),
+            }
+        };
+        let block = "[forwarded message]\nforwarded <@999> words\n\
+                     [forwarded attachments: notes.bin (unknown, 2KB)]";
+        let (content, meta) = body(&crate::harness::test_support::delivery(deliver(&msg)));
+        assert_eq!(content, block);
+        assert_eq!(meta["forwarded"], serde_json::json!(true));
+
+        let plain = message_from_wire(wire_message_body(101, wire_author(1, "alice"), "plain"));
+        let batch = crate::discord::delivery::batch(
+            &crate::harness::test_support::module(),
+            deliver(&msg),
+            vec![deliver(&plain)],
+            crate::core::delivery::PresentationContext::new(
+                None,
+                crate::core::delivery::EvidenceVisibility::Disabled,
+            ),
+        )
+        .unwrap();
+        let (content, _) = body(&batch);
+        assert!(
+            content.contains(&format!("|alice|L=3|fwd\n{block}\n")),
+            "{content}"
+        );
+        assert!(content.contains("|alice|L=1\nplain\n"), "{content}");
+    }
+
+    /// #373: while the ignore list has entries, a forward is dropped when its
+    /// original author is on it or can't be found. An empty list looks nothing up.
+    #[tokio::test]
+    async fn the_ignore_list_covers_a_forwards_original_author() {
+        use ReplyParentAction::{Admit, DropForwardIgnored, DropForwardUnresolved};
+        const AUTHOR: u64 = 210_987_654_321_098_765;
+        let (http, requests, server) = crate::discord::messaging::tests::fake_discord_http().await;
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        let judge = async |ignored: &[u64], original: u64| {
+            let config = ignore_channel_config(1, &[], ignored, false);
+            resolve_reply_parent_ignore(&config, 999, &ledger, &http, &wire_forward(original)).await
+        };
+        assert_eq!(judge(&[], 9001).await, Admit);
+        assert_eq!(judge(&[], 8).await, Admit);
+        assert!(requests.lock().unwrap().is_empty(), "no lookup is needed");
+
+        assert_eq!(judge(&[AUTHOR], 9001).await, DropForwardIgnored);
+        assert_eq!(judge(&[600], 9001).await, Admit);
+        for (original, why) in [
+            (8, "deleted"),
+            (9003, "in a channel the bot can't read"),
+            (9017, "itself a forward"),
+            (9018, "posted by a webhook the ledger doesn't know"),
+        ] {
+            assert_eq!(
+                judge(&[600], original).await,
+                DropForwardUnresolved,
+                "the original is {why}"
+            );
+        }
+        server.abort();
+    }
+
+    /// An ignored author in the ledger settles it, even if the original is gone.
+    #[tokio::test]
+    async fn a_recorded_ignored_author_drops_a_forward_without_a_lookup() {
+        let config = ignore_channel_config(1, &[], &[600], false);
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        let mut original = wire_message_body(9001, wire_author(600, "ignored"), "words");
+        original["channel_id"] = serde_json::json!("42");
+        original["guild_id"] = serde_json::json!("500");
+        admit_direct_message(&ledger, &message_from_wire(original), None).expect("admits");
+        let action =
+            resolve_reply_parent_ignore(&config, 999, &ledger, &unused_http(), &wire_forward(9001))
+                .await;
+        assert_eq!(action, ReplyParentAction::DropForwardIgnored);
+        assert_eq!(action.forward_drop_reason(), Some("ignored-author"));
+        assert_eq!(
+            ReplyParentAction::DropForwardUnresolved.forward_drop_reason(),
+            Some("unresolvable-source")
+        );
+    }
+
+    /// Only a dropped forward is recorded, so a reply to it inherits the drop.
+    #[test]
+    fn a_dropped_forward_is_recorded_for_its_replies() {
+        let scope = ChannelId::new(1);
+        for (action, drops, recorded) in [
+            (ReplyParentAction::Admit, false, false),
+            (ReplyParentAction::AdmitRedactPreview, false, false),
+            (ReplyParentAction::DropUnresolved, true, false),
+            (ReplyParentAction::DropForwardIgnored, true, true),
+            (ReplyParentAction::DropForwardUnresolved, true, true),
+        ] {
+            let ledger = crate::drop_ledger::DropLedger::new();
+            let message = MessageId::new(100);
+            assert_eq!(action.forward_drop_reason().is_some(), recorded);
+            assert_eq!(drops_for_parent(action, &ledger, scope, message), drops);
+            assert_eq!(
+                ledger.reply_inherits_drop(scope, Some(message)),
+                recorded,
+                "{action:?}"
+            );
+        }
     }
 
     /// Handler-level: an unresolvable parent under fail-CLOSED yields

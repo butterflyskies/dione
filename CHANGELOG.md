@@ -147,6 +147,18 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   hasn't seen. Rust callers of the library: `MessagingErrorKind` and
   `DeliveryCause` have a new `OutboundLookup` variant, and `TypingError` has
   `Lookup`.
+- A forwarded message now arrives with its text and attachments, marked as
+  forwarded (#337). Before, it arrived empty, because Dione never read the copy
+  Discord sends with a forward. Live delivery, message reads, pins, search and
+  attachment downloads all cover it. The forwarded words never count as a
+  mention or ring a bell, and a forward is not sent to the attention provider.
+  Text that is only in a forwarded embed is not shown yet. Rust callers of the
+  library: `MessageEvent` has a new `forwarded` field.
+- `access.ignore_from` now covers whoever wrote a forwarded message (#373). While
+  the list has entries, a forward from a person on it is dropped, and so is one
+  whose author can't be found, such as a message from a server or channel the
+  bot can't read. **A seat with an ignore list therefore gets no forwards from
+  outside.** Replies to a dropped forward are dropped too.
 - `access.ignore_from` now covers whoever made a webhook. A person on the list
   could still reach the seat by posting through a webhook they made. Its new
   messages and edits are now dropped, and a reply to one of its earlier

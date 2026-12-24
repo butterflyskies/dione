@@ -12,6 +12,9 @@
 //! that `access.allow_from` doesn't list (#1007). For the last two, the reply
 //! is delivered without the quoted text.
 //!
+//! A forward dropped by the identity ignore list is recorded (#373), so replies
+//! to it are dropped too.
+//!
 //! The ledger is bounded in-memory state: no receipts, no persistence, no
 //! TTL. Restart forgets it — a reply that arrives after a restart is judged
 //! by the ordinary gate alone, which fails open to exactly the pre-#361

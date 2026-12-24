@@ -623,6 +623,7 @@ mod tests {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }
     }
 

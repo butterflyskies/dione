@@ -40,6 +40,7 @@ fn fixture() -> MessageEvent {
         reply_to_content_preview: Some("preview\n".into()),
         bells: Some("bell text".into()),
         bells_status: Some(BellStatus::PartialTimeout),
+        forwarded: None,
     }
 }
 

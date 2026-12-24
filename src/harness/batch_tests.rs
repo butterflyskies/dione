@@ -62,6 +62,7 @@ fn msg(message_id: u64, user: &str, user_id: u64, content: &str) -> Notification
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -90,6 +91,7 @@ fn msg_with_reply(
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -128,6 +130,7 @@ fn msg_with_attachments(
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })
 }
 
@@ -281,6 +284,7 @@ fn timestamp_with_nonzero_seconds() {
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
 
@@ -332,6 +336,7 @@ fn reply_and_attachments_both_present() {
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
 
@@ -371,6 +376,7 @@ fn full_conversation_batch() {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -390,6 +396,7 @@ fn full_conversation_batch() {
             reply_to_content_preview: Some("hey, check this out".to_string()),
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -413,6 +420,7 @@ fn full_conversation_batch() {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
     ];
 
@@ -469,6 +477,7 @@ fn multiline_message_content() {
         reply_to_content_preview: None,
         bells: None,
         bells_status: None,
+        forwarded: None,
     })];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
 
@@ -587,6 +596,7 @@ fn wire_format_snapshot() {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -606,6 +616,7 @@ fn wire_format_snapshot() {
             reply_to_content_preview: Some("hey, check this out".to_string()),
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
         NotificationEvent::Message(MessageEvent {
             chat_id: ChannelId::new(555),
@@ -629,6 +640,7 @@ fn wire_format_snapshot() {
             reply_to_content_preview: None,
             bells: None,
             bells_status: None,
+            forwarded: None,
         }),
     ];
 
