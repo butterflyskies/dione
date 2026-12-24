@@ -210,6 +210,14 @@ impl DeliverError {
         }
     }
 
+    /// The cause alone, once the retry state is no longer wanted.
+    pub(crate) fn into_cause(self) -> DeliveryCause {
+        match self {
+            Self::Total(failure) => failure.cause,
+            Self::Partial(failure) => failure.cause,
+        }
+    }
+
     /// Progress made by this attempt.
     pub fn progress(&self) -> DeliveryProgress {
         match self {
