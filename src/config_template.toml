@@ -115,8 +115,10 @@ trusted_webhook_creators = ["466378653216014359"]   # PluralKit
 # require_mention = true
 # coordinate = "claim-once"   # name of a [coordination.*] block; absent = no reply coordination
 # allow_from = []       # Discord user IDs (direct messages)
-# allow_pk_systems = [] # PluralKit system UUIDs (8-4-4-4-12 hex) or 5-char short IDs
-# allow_pk_members = [] # PluralKit member UUIDs (8-4-4-4-12 hex) or 5-char short IDs
+# allow_pk_systems = [] # full PluralKit system UUIDs (8-4-4-4-12 hex), not 5-char short IDs
+# allow_pk_members = [] # full PluralKit member UUIDs (8-4-4-4-12 hex), not 5-char short IDs
+# # Find a full UUID in the "uuid" field of PluralKit's API:
+# # https://api.pluralkit.me/v2/systems/<short ID> or .../v2/members/<short ID>
 # # Identity semantics: if ANY list is non-empty, only matching identities are
 # # admitted. PK system/member selectors use OR logic — any match admits.
 # # Missing or failed webhook-creator observation -> drop.

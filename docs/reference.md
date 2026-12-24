@@ -40,8 +40,8 @@ trusted_webhook_creators = ["466378653216014359"]  # default: PluralKit
 id = "846209..."
 require_mention = true
 allow_from = []                 # empty = any member (subject to require_mention)
-allow_pk_systems = []           # PluralKit system UUIDs or 5-char short IDs
-allow_pk_members = []           # PluralKit member UUIDs or 5-char short IDs
+allow_pk_systems = []           # full PluralKit system UUIDs
+allow_pk_members = []           # full PluralKit member UUIDs
 # delivery_delay_ms = 0         # per-channel coalescing delay; overrides [delivery]
 # coordinate = "claim-once"     # name of a [coordination.<name>] block
 
@@ -83,6 +83,12 @@ or failed observation of the webhook's creator drops the message. A creator
 not listed in `trusted_webhook_creators` is treated as an app, admitted only
 on channels with no identity filter. A PluralKit message is resolved to its
 system and member, and a filtered channel requires an allowed identity.
+
+`allow_pk_systems` and `allow_pk_members` take only full UUIDs, the `uuid` field
+in PluralKit's API. Dione compares them with the UUIDs that API returns, so a
+5-character short ID could never match. Dione logs an error for a short ID and
+ignores it. The channel stays filtered, so a list with only short IDs admits
+nobody.
 
 When Dione can't tell who sent a webhook message, the log says why: a warning
 the first time for each webhook and cause, then debug. `creator-no-permission`

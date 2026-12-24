@@ -162,6 +162,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- The reference, the requirements and the config template now say that
+  `allow_pk_systems` and `allow_pk_members` take only full PluralKit UUIDs
+  (#984). They promised that 5-character short IDs work too, which Dione has
+  always refused.
 - Memory bells no longer reject a provider's whole answer because one memory is
   in a sub-scope of the provider's scope, such as `my-seat/persona` for
   `my-seat` (#332). The message lost all of that provider's bells and showed
