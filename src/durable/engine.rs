@@ -540,7 +540,24 @@ pub(super) fn status<P, K>(state: &QueueSnapshot<P, K>, now: DateTime<Utc>) -> Q
             .iter()
             .filter(|entry| entry.consumer_id.is_none())
             .count(),
+        unbound: unbound(state),
     }
+}
+/// Entries that belong to a resident but name no endpoint, so it never leases them.
+pub(super) fn unbound<P, K>(state: &QueueSnapshot<P, K>) -> usize {
+    let resident = |id: &ConsumerId| {
+        state
+            .consumers
+            .iter()
+            .any(|consumer| &consumer.id == id && consumer.kind == ConsumerKind::Resident)
+    };
+    state
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.endpoint.is_none() && entry.consumer_id.as_ref().is_some_and(resident)
+        })
+        .count()
 }
 pub(super) fn register<P, K>(
     state: &mut QueueSnapshot<P, K>,

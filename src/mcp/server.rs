@@ -1330,6 +1330,7 @@ mod tests {
             "reload_config",
             "send_dm",
             "bind_codex_thread",
+            "bind_codex_session_start",
             "claim_event_consumer",
         ] {
             let denied = json!({

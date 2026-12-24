@@ -189,6 +189,37 @@ another one on the machine has its token logs a warning and tells its seat at
 `initialize`; it stops neither. The check uses empty lock files in
 `~/.dione-instances`, so it sees only processes that share that home directory.
 
+## Binding a Codex session
+
+The `SessionStart` hook in the [README](../README.md#codex-mode) calls
+`bind_codex_session_start`. It needs a Codex that supports `mcp_tool` hooks:
+0.148.0 is the first release whose source has them. This was written from the
+source of 0.172.0 and hasn't been tried with a running Codex.
+
+| Bound before the hook | Result |
+|-----------------------|--------|
+| Nothing | This session is bound |
+| This session | Nothing changes |
+| Another session | Refused, and nothing changes; Codex reports a failed hook |
+
+Dione refuses the last case because one Codex process can hold several
+sessions, and a wrong guess would send one session's messages to another. Call
+`bind_codex_thread` yourself:
+
+- when the session ID changes while Dione keeps running, as after `/clear`,
+  `/new` or a fork;
+- when the hook ran before Codex had connected to Dione.
+
+In the hook, Codex fills in the ID. The model can call either tool with any ID,
+so neither proves which session is asking. The resident control socket refuses
+both.
+
+Each event keeps the session that was bound when it arrived. Events that arrive
+while nothing is bound stay in the inbox: no later binding delivers them.
+`event_queue_status` counts them as `unbound`. When the hook then binds a
+session, Dione logs a warning and tells the session how many there are. Read
+the messages with `fetch_messages`.
+
 ## Codex event consumers
 
 In `--mode codex`, live delivery through the app-server is the normal path.

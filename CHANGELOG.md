@@ -11,6 +11,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Added
 
+- Codex can bind Dione to each session as it starts (#642). A `SessionStart`
+  hook calls the new `bind_codex_session_start` tool, and Codex fills in the
+  session ID. It binds only when nothing is bound and never replaces another
+  session. `bind_codex_thread` works as before. `event_queue_status` now counts
+  `unbound` events: those that arrived while no session was bound, which no
+  later binding delivers. No running Codex has tried this yet.
 - Messages read with `get_message`, `fetch_messages` and the other read tools
   now carry `reactions` (emoji, count, and whether this bot reacted), and a new
   `get_reactions` tool lists the IDs of everyone who reacted with one emoji

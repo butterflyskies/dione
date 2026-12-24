@@ -3,7 +3,7 @@ use super::{
     ConsumerId, ConsumerRegistrationResult, DeliveryToken, EndpointId, HandoffResult, LeasedEvent,
     QueueCodec, QueueError, QueueErrorKind, QueueOptions, QueueStatus, RemovalResult,
     engine::{self, Access, AdmissionRoute, RegistrationRequest},
-    state::ConsumerKind,
+    state::{ConsumerKind, FirstBinding},
     store::DurableStore,
 };
 #[cfg(test)]
@@ -110,6 +110,16 @@ fn wakes_commit<T>(result: &Result<T, QueueError>) -> bool {
                 ..
             })
         )
+}
+/// Tells the delivery worker which endpoint the store retains, if that changed.
+fn publish_endpoint(retained: Option<&EndpointId>, sender: &watch::Sender<Option<EndpointId>>) {
+    sender.send_if_modified(|published| {
+        if published.as_ref() == retained {
+            return false;
+        }
+        *published = retained.cloned();
+        true
+    });
 }
 /// An enqueue wakes consumers when it made an event visible: a new insert, or
 /// one whose directory sync failed. A duplicate inserts nothing.
@@ -779,13 +789,36 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
                         let _ = gate.reached.send(());
                         let _ = gate.release.blocking_recv();
                     }
-                    sender.send_if_modified(|published| {
-                        if *published == store.state.endpoint {
-                            return false;
-                        }
-                        *published = store.state.endpoint.clone();
-                        true
+                    publish_endpoint(store.state.endpoint.as_ref(), &sender);
+                    result
+                },
+                wakes_commit,
+            )
+            .await
+            .map_err(completion_error)?
+    }
+    /// Like [`Self::bind_and_publish`], but never replaces another endpoint.
+    /// The check and the change are one owned operation.
+    pub(crate) async fn bind_first_and_publish(
+        &self,
+        endpoint: EndpointId,
+        sender: watch::Sender<Option<EndpointId>>,
+    ) -> Result<FirstBinding, QueueError> {
+        self.queue
+            .run_owned(
+                move |store| {
+                    let found = match &store.state.endpoint {
+                        Some(current) if *current != endpoint => return Ok(FirstBinding::Taken),
+                        Some(_) => FirstBinding::Current,
+                        None => FirstBinding::Bound {
+                            unbound: engine::unbound(&store.state),
+                        },
+                    };
+                    let result = store.transaction(|state, _| {
+                        state.endpoint = Some(endpoint);
+                        Ok(found)
                     });
+                    publish_endpoint(store.state.endpoint.as_ref(), &sender);
                     result
                 },
                 wakes_commit,

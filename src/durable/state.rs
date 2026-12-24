@@ -132,6 +132,19 @@ pub struct QueueStatus {
     pub consumers: Vec<ConsumerStatus>,
     /// Entries with no assigned consumer.
     pub unassigned: usize,
+    /// Entries the resident took while no endpoint was bound. A later binding
+    /// doesn't deliver them.
+    pub unbound: usize,
+}
+/// What binding an endpoint found, when only the first may bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FirstBinding {
+    /// Nothing was bound; this endpoint now is. `unbound` entries stay behind.
+    Bound { unbound: usize },
+    /// This endpoint was already bound.
+    Current,
+    /// Another endpoint is bound, and stays bound.
+    Taken,
 }
 /// Public registration diagnostics.
 #[derive(Debug, Clone, Serialize)]
