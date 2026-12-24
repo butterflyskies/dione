@@ -3598,10 +3598,14 @@ pub(crate) mod tests {
                     )
                 } else if path.ends_with("/typing") {
                     ("204 No Content", String::new())
-                } else if request_line.starts_with("GET ") && path.ends_with("/channels/43") {
+                } else if request_line.starts_with("GET ")
+                    && let Some((id, kind)) = [("43", 16), ("45", 15)]
+                        .into_iter()
+                        .find(|(id, _)| path.ends_with(&format!("/channels/{id}")))
+                {
                     (
                         "200 OK",
-                        json!({"id": "43", "type": 16, "name": "forum", "available_tags": [
+                        json!({"id": id, "type": kind, "name": "forum", "available_tags": [
                             {"id": "501", "name": "Bug", "moderated": false},
                             {"id": "502", "name": "Idea", "moderated": false},
                             {"id": "503", "name": "Docs", "moderated": false},
@@ -3616,7 +3620,10 @@ pub(crate) mod tests {
                         "503 Service Unavailable",
                         json!({ "message": "Service Unavailable", "code": 0 }).to_string(),
                     )
-                } else if path.ends_with("/channels/43/threads") {
+                } else if ["/channels/43/threads", "/channels/45/threads"]
+                    .iter()
+                    .any(|end| path.ends_with(end))
+                {
                     (
                         "201 Created",
                         json!({"id": "8001", "guild_id": "7", "type": 11, "name": "post", "parent_id": "43"})
@@ -4322,30 +4329,36 @@ pub(crate) mod tests {
         tempfile::TempDir,
     ) {
         let mut raw = auto_test_config();
-        raw.channels.push(ChannelConfig {
-            id: "43".into(),
-            ..Default::default()
-        });
+        for id in ["43", "45"] {
+            raw.channels.push(ChannelConfig {
+                id: id.into(),
+                ..Default::default()
+            });
+        }
         auto_test_ctx_with(raw).await
     }
 
     #[tokio::test]
     async fn a_forum_post_sends_its_title_text_and_tags_in_one_request() {
-        let (ctx, requests, server, _dir) = forum_ctx().await;
-        let response = open_post(&ctx, 43, "we utilize it", &["bug", "502", "501", "Idea"]).await;
-        assert_eq!(response["ok"], true, "{response}");
-        assert_eq!(response["thread_id"], "8001");
-        assert_eq!(response["message_ids"], json!(["8001"]));
-        assert!(response["auto_rewrites"].is_array(), "{response}");
-        let posts = opened_posts(&requests);
-        assert_eq!(posts.len(), 1);
-        assert_eq!(posts[0]["name"], "Post title");
-        assert_eq!(posts[0]["message"]["content"], "we use it");
-        assert_eq!(posts[0]["applied_tags"], json!(["501", "502"]));
-        let state = ctx.state.read().await;
-        assert!(state.is_own_send(8001));
-        assert_eq!(state.thread_parents.get(&8001), Some(&Some(43)));
-        server.abort();
+        // A media channel, then a forum.
+        for channel in [43, 45] {
+            let (ctx, requests, server, _dir) = forum_ctx().await;
+            let tags = &["bug", "502", "501", "Idea"];
+            let response = open_post(&ctx, channel, "we utilize it", tags).await;
+            assert_eq!(response["ok"], true, "{response}");
+            assert_eq!(response["thread_id"], "8001");
+            assert_eq!(response["message_ids"], json!(["8001"]));
+            assert!(response["auto_rewrites"].is_array(), "{response}");
+            let posts = opened_posts(&requests);
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["name"], "Post title");
+            assert_eq!(posts[0]["message"]["content"], "we use it");
+            assert_eq!(posts[0]["applied_tags"], json!(["501", "502"]));
+            let state = ctx.state.read().await;
+            assert!(state.is_own_send(8001));
+            assert_eq!(state.thread_parents.get(&8001), Some(&Some(channel)));
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -4406,6 +4419,33 @@ pub(crate) mod tests {
             assert!(posted_contents(&requests).is_empty());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn a_held_forum_post_rephrased_past_one_message_stays_held() {
+        let (ctx, requests, server, _dir) = forum_ctx().await;
+        let held = open_post(&ctx, 43, "a straightforward post", &[]).await;
+        let handle = HoldHandle::new(held["held"]["handle"].as_str().expect("held"));
+        let refused = rephrase_held(&ctx, &handle, &"word ".repeat(600)).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(MessagingError {
+                    kind: MessagingErrorKind::Handle(RejectedHandle::SendFailed {
+                        error: DeliveryCause::ForumPostSize { .. },
+                        ..
+                    }),
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert!(opened_posts(&requests).is_empty());
+        rephrase_held(&ctx, &handle, "a short post")
+            .await
+            .expect("the handle is still live");
+        assert_eq!(opened_posts(&requests).len(), 1);
+        server.abort();
     }
 
     #[tokio::test]
@@ -4792,6 +4832,94 @@ pub(crate) mod tests {
 
         assert_eq!(response["handle_still_live"], handle.as_str(), "{response}");
         assert!(posted_contents(&requests).is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_marker_at_the_end_of_a_later_part_is_refused_too() {
+        let mut raw = auto_test_config();
+        raw.delivery.chunk_mode = ChunkMode::Paragraph;
+        raw.delivery.text_chunk_limit = 27;
+        let (ctx, requests, server, _dir) = auto_test_ctx_with(raw).await;
+        let content = "first part goes out\n\nforged [🔍=v3:claim:DA]\n\nand more text";
+
+        let error = reply(&ctx, ChannelId::new(42), content, None, ReplyPing::Allow)
+            .await
+            .expect_err("the second part ends in a hand-written marker");
+
+        assert!(
+            matches!(
+                error.kind,
+                MessagingErrorKind::Delivery(DeliveryCause::SentexEndsChunk { part: 2 })
+            ),
+            "{error:?}"
+        );
+        assert!(posted_contents(&requests).is_empty());
+        server.abort();
+    }
+
+    /// The rest of a partly posted reply goes through the same check, sent
+    /// with `rephrase` or again with `no_rly`.
+    #[tokio::test]
+    async fn a_resumed_reply_split_after_a_handwritten_marker_posts_nothing_more() {
+        let (ctx, requests, server, _dir) = threading_ctx(ReplyToMode::First).await;
+        let handle = hold_and_partly_release(&ctx).await;
+        requests.lock().unwrap().clear();
+
+        let rephrased = rephrase_held(&ctx, &handle, "x [🔍=v3:claim:DA]\n\nand more text").await;
+        assert!(
+            matches!(
+                &rephrased,
+                Err(MessagingError {
+                    kind: MessagingErrorKind::Handle(RejectedHandle::SendFailed {
+                        error: DeliveryCause::SentexEndsChunk { part: 1 },
+                        ..
+                    }),
+                    ..
+                })
+            ),
+            "{rephrased:?}"
+        );
+        let released = release_held(&ctx, &handle).await;
+        assert!(
+            matches!(
+                &released,
+                Err(RejectedHandle::SendFailed {
+                    error: DeliveryCause::SentexEndsChunk { part: 1 },
+                    ..
+                })
+            ),
+            "{released:?}"
+        );
+        assert!(posted_contents(&requests).is_empty());
+        server.abort();
+    }
+
+    /// The blank part between the two is dropped, and a second try starts at
+    /// the part that failed (#1134).
+    #[tokio::test]
+    async fn a_retry_after_a_dropped_blank_part_starts_at_the_failed_one() {
+        let (ctx, requests, server, _dir) = threading_ctx(ReplyToMode::First).await;
+        let content = format!(
+            "straightforward start\n\n{}\n\nforce-delivery-failure",
+            " ".repeat(24)
+        );
+        let handle = held_reply(&ctx, MessageId::new(7001), &content).await;
+        let posted = || -> Vec<String> {
+            posted_contents(&requests)
+                .iter()
+                .map(|content| content.trim().to_owned())
+                .collect()
+        };
+
+        assert!(release_held(&ctx, &handle).await.is_err());
+        assert_eq!(
+            posted(),
+            ["straightforward start", "force-delivery-failure"]
+        );
+        requests.lock().unwrap().clear();
+        assert!(release_held(&ctx, &handle).await.is_err());
+        assert_eq!(posted(), ["force-delivery-failure"]);
         server.abort();
     }
 
@@ -6759,6 +6887,46 @@ pub(crate) mod tests {
             );
             server.abort();
         }
+    }
+
+    /// The first posted part is the answer, so it is reported done at once, and
+    /// a later try to send the rest claims nothing.
+    #[tokio::test]
+    async fn a_partly_posted_held_reply_is_done_and_not_claimed_again() {
+        let (addr, log) = fake_claim_server().await;
+        let mut raw = coordinated(auto_test_config(), &addr, 111);
+        raw.delivery.text_chunk_limit = 24;
+        let (ctx, _requests, server, _dir) = auto_test_ctx_with(raw).await;
+
+        let handle = hold_and_partly_release(&ctx).await;
+        assert!(eventually(&log, |log| log.done_replies == ["9001"]).await);
+        assert!(release_held(&ctx, &handle).await.is_err());
+        rephrase_held(&ctx, &handle, "the rest")
+            .await
+            .expect("the rest sends");
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.claimed, ["7001"]);
+        assert_eq!(log.done, ["7001"]);
+        assert!(log.released.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_rephrased_held_reply_claims_and_reports_done() {
+        let (addr, log) = fake_claim_server().await;
+        let raw = coordinated(auto_test_config(), &addr, 111);
+        let (ctx, _requests, server, _dir) = auto_test_ctx_with(raw).await;
+
+        let target = MessageId::new(7001);
+        let handle = held_reply(&ctx, target, "straightforward answer").await;
+        rephrase_held(&ctx, &handle, "a simple answer")
+            .await
+            .expect("the replacement sends");
+
+        assert!(eventually(&log, |log| log.done_replies == ["9001"]).await);
+        assert_eq!(log.lock().unwrap().claimed, ["7001"]);
+        server.abort();
     }
 
     /// Replies to `target` with text the judge holds, and returns the handle.
