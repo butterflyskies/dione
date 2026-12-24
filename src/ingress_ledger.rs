@@ -78,7 +78,7 @@ struct ActiveRecord {
 #[derive(Debug)]
 struct Tombstone {
     binding: Binding,
-    lineage_confirmed: bool,
+    cause: TerminalCause,
     terminal_at: Instant,
     expires_at: Instant,
 }
@@ -90,6 +90,23 @@ pub(crate) struct QueuedMessage {
     pub(crate) channel_id: ChannelId,
     pub(crate) message_id: MessageId,
     pub(crate) content_hash: String,
+}
+
+/// Why a message id left the active set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalCause {
+    /// An admitted message was deleted.
+    Deleted,
+    /// An admitted message expired or was evicted for capacity.
+    Retired,
+    /// A delete arrived for a message this ledger never admitted.
+    UnadmittedDelete,
+}
+
+impl Tombstone {
+    fn lineage_confirmed(&self) -> bool {
+        self.cause != TerminalCause::UnadmittedDelete
+    }
 }
 
 struct LedgerState {
@@ -119,6 +136,8 @@ pub enum VerifyResult {
         channel: ChannelRef,
     },
     Unknown,
+    /// The message was admitted in the claimed channel and then deleted.
+    Deleted,
     Expired,
     ChannelMismatch {
         admitted_channel: ChannelRef,
@@ -390,7 +409,7 @@ impl IngressLedger {
         };
         self.cleanup(&mut state, now);
         if let Some(tombstone) = state.tombstones.get(&message_id) {
-            if tombstone.binding == binding || tombstone.lineage_confirmed {
+            if tombstone.binding == binding || tombstone.lineage_confirmed() {
                 return TransitionResult::Rejected;
             }
             state.tombstones.remove(&message_id);
@@ -421,7 +440,14 @@ impl IngressLedger {
                 .map(|(id, _)| *id)
             && let Some(record) = state.active.remove(&oldest)
         {
-            self.insert_tombstone(&mut state, oldest, record.binding, true, now, now);
+            self.insert_tombstone(
+                &mut state,
+                oldest,
+                record.binding,
+                TerminalCause::Retired,
+                now,
+                now,
+            );
         }
         let record = ActiveRecord {
             binding,
@@ -581,7 +607,14 @@ impl IngressLedger {
                     TransitionResult::Rejected
                 };
             }
-            self.insert_tombstone(&mut state, message_id, binding, false, now, now);
+            self.insert_tombstone(
+                &mut state,
+                message_id,
+                binding,
+                TerminalCause::UnadmittedDelete,
+                now,
+                now,
+            );
             return TransitionResult::Rejected;
         };
         if record.binding != binding {
@@ -591,7 +624,14 @@ impl IngressLedger {
             return TransitionResult::Unavailable;
         };
         let snapshot = Self::snapshot(message_id, &record);
-        self.insert_tombstone(&mut state, message_id, record.binding, true, now, now);
+        self.insert_tombstone(
+            &mut state,
+            message_id,
+            record.binding,
+            TerminalCause::Deleted,
+            now,
+            now,
+        );
         TransitionResult::Admitted(snapshot)
     }
 
@@ -608,7 +648,16 @@ impl IngressLedger {
                     VerifyResult::Expired
                 } else {
                     match state.active.get(&message_id) {
-                        None => VerifyResult::Unknown,
+                        None => match state.tombstones.get(&message_id) {
+                            Some(tombstone)
+                                if tombstone.cause == TerminalCause::Deleted
+                                    && tombstone.binding.channel_id == claimed_channel
+                                    && tombstone.expires_at > now =>
+                            {
+                                VerifyResult::Deleted
+                            }
+                            _ => VerifyResult::Unknown,
+                        },
                         Some(record) if record.binding.channel_id == claimed_channel => {
                             VerifyResult::Admitted {
                                 channel: ChannelRef::new(record.binding.channel_id.to_string()),
@@ -736,7 +785,7 @@ impl IngressLedger {
                 state,
                 message_id,
                 record.binding,
-                true,
+                TerminalCause::Retired,
                 record.expires_at,
                 now,
             );
@@ -748,7 +797,7 @@ impl IngressLedger {
         state: &mut LedgerState,
         message_id: MessageId,
         binding: Binding,
-        lineage_confirmed: bool,
+        cause: TerminalCause,
         terminal_at: Instant,
         now: Instant,
     ) {
@@ -769,7 +818,7 @@ impl IngressLedger {
             message_id,
             Tombstone {
                 binding,
-                lineage_confirmed,
+                cause,
                 terminal_at,
                 expires_at,
             },
@@ -1041,6 +1090,37 @@ mod tests {
         assert_eq!(
             ledger.verify(MessageId::new(12), ChannelId::new(100)),
             VerifyResult::Expired
+        );
+    }
+
+    #[test]
+    fn verify_reports_deleted_only_for_admitted_deletes_in_the_claimed_channel() {
+        let ledger = IngressLedger::new();
+        ledger.note_admitted(MessageId::new(10), ChannelId::new(100), UserId::new(1), "a");
+        ledger.transition_delete(
+            MessageId::new(10),
+            ChannelId::new(100),
+            EventContext::DirectMessage,
+        );
+        ledger.transition_delete(
+            MessageId::new(11),
+            ChannelId::new(100),
+            EventContext::DirectMessage,
+        );
+
+        assert_eq!(
+            ledger.verify(MessageId::new(10), ChannelId::new(100)),
+            VerifyResult::Deleted
+        );
+        assert_eq!(
+            ledger.verify(MessageId::new(10), ChannelId::new(200)),
+            VerifyResult::Unknown,
+            "a deleted id claimed in another channel is not this deletion"
+        );
+        assert_eq!(
+            ledger.verify(MessageId::new(11), ChannelId::new(100)),
+            VerifyResult::Unknown,
+            "a delete for a never-admitted message is not a known deletion"
         );
     }
 

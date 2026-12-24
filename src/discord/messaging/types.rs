@@ -372,6 +372,16 @@ pub enum TargetError {
         /// The blocked mutation.
         operation: TargetOperation,
     },
+    /// The target was admitted and then deleted.
+    #[error("target message {message} in channel {channel} was deleted; {operation} blocked")]
+    Deleted {
+        /// The requested message.
+        message: MessageId,
+        /// The requested channel.
+        channel: ChannelId,
+        /// The blocked mutation.
+        operation: TargetOperation,
+    },
     /// A known message belongs to another channel.
     #[error(
         "message {message} was admitted in channel {admitted}, not claimed channel {claimed}; {operation} blocked"

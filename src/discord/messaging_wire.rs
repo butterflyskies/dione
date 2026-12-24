@@ -135,6 +135,7 @@ pub(crate) fn target_error(error: TargetError) -> Value {
             QueuedRefusal::NotAllowed => "queued_message_not_allowed",
             QueuedRefusal::Unverifiable => "queued_message_unverifiable",
         },
+        TargetError::Deleted { .. } => "target_deleted",
         TargetError::ChannelMismatch {
             message,
             admitted,

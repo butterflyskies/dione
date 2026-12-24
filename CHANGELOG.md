@@ -713,6 +713,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   says so (#1053). Tests only.
 - A test of a stopped Periapsis bridge allows a busy machine time to encode its
   large message (#1053). Tests only.
+- A `reply_to` or react target that Dione admitted and then saw deleted no
+  longer posts a false `PHANTOM CANARY` alert (#815). The reply or reaction is
+  refused with reason `target_deleted`, and Dione makes no Discord request for
+  it. Without a current deletion record, the usual target checks still apply.
 
 ## [0.92.2]
 
