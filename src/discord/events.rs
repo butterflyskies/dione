@@ -1448,7 +1448,7 @@ fn verified_admission(
     if sender_ignored(config, observed_author, Some(facts.provenance())) {
         tracing::trace!(
             provenance = ?facts.provenance(),
-            "verified guild message dropped: sender on identity ignore list"
+            "verified guild message dropped: sender is on the ignore list, or couldn't be checked against it"
         );
         return None;
     }
@@ -4204,6 +4204,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #639: while PluralKit doesn't answer, a proxied message may come from
+    /// someone on the ignore list. With a list, it is dropped when it is posted,
+    /// when it is edited and when a recorded one is checked again. Without one,
+    /// all three go through.
+    #[tokio::test]
+    async fn an_ignore_list_drops_senders_pluralkit_cannot_name() {
+        use crate::{
+            discord::verified_action_runtime::{
+                resolve_test_create_with_sources, resolve_test_update_with_sources,
+            },
+            ingress_ledger::SourceDeliveryFailure,
+            pluralkit::PkResolveError,
+        };
+
+        let ignoring = |ignored: &[u64]| Arc::new(ignore_channel_config(20, &[], ignored, false));
+        let message = verified_message(160, "before", Some(60));
+        let create = async |ledger: &crate::ingress_ledger::IngressLedger, ignored: &[u64]| {
+            let action = resolve_test_create_with_sources(
+                message.clone(),
+                std::future::ready(Some(TEST_PK_CREATOR)),
+                std::future::ready(Err(PkResolveError::Timeout)),
+            );
+            admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
+                &message,
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        assert!(!create(&ledger, &[77]).await, "a create with a list");
+        assert!(create(&ledger, &[]).await, "a create without a list");
+
+        let recheck = |ignored: &[u64]| {
+            ledger.delivery_check(
+                message.id,
+                message.channel_id,
+                &crate::attention::types::content_hash("before"),
+                &ignoring(ignored),
+                MessageTargeting::Ambient,
+            )
+        };
+        assert_eq!(recheck(&[77]), Err(SourceDeliveryFailure::Invalidated));
+        assert_eq!(recheck(&[]), Ok(()));
+
+        let event = verified_update_event(160, 500, Some(60), Some(40));
+        let edit = async |ignored: &[u64]| {
+            let action = resolve_test_update_with_sources(
+                update_binding(&event, None, None)
+                    .expect("consistent raw update")
+                    .expect("raw update is sufficient"),
+                std::future::ready(Some(TEST_PK_CREATOR)),
+                std::future::ready(Err(PkResolveError::Timeout)),
+            );
+            admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
+                &event,
+                None,
+                None,
+                event.author.as_ref().expect("author"),
+                event.content.as_deref().expect("content"),
+                event.edited_timestamp.expect("edited timestamp"),
+                WebhookId::new(40),
+                999,
+                &ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        assert!(!edit(&[77]).await, "an edit with a list");
+        assert!(edit(&[]).await, "an edit without a list");
     }
 
     /// #369 (P1 fix): the passive guild EDIT path drops an edit whose effective

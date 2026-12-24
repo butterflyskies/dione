@@ -198,6 +198,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - A long message is refused, before anything is posted, when splitting it would
   end a part in a hand-written evidence marker. A reader could have taken that
   marker for one Dione attached. The error names the part (#685).
+- Someone on `access.ignore_from` no longer gets through while PluralKit
+  doesn't answer. If the list has any entry, a PluralKit message whose sender
+  can't be confirmed is now dropped, and so are its edits. Without a list
+  nothing changes (#639).
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
