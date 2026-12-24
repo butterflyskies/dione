@@ -12,7 +12,10 @@ use crate::{
 };
 use futures_util::future::join_all;
 use serenity::model::id::{ChannelId, GuildId};
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Instant,
+};
 use thiserror::Error;
 
 /// The most channels Discord accepts in one search.
@@ -78,10 +81,15 @@ impl SearchScope {
             .map(|channel| channel.id)
             .collect();
         let candidates: BTreeSet<ChannelId> = if named.is_empty() {
+            let now = Instant::now();
+            let mut state = ctx.state.write().await;
             ctx.config
                 .channel_policies
                 .keys()
                 .filter_map(|&id| Snowflake::new(id).map(Snowflake::channel))
+                .filter(|&channel| {
+                    in_guild.contains(&channel) || !state.channel_hidden(channel, now)
+                })
                 .collect()
         } else {
             named.clone()
@@ -100,6 +108,7 @@ impl SearchScope {
         .await;
 
         let mut channels = BTreeSet::new();
+        let mut hidden = Vec::new();
         let mut failed = Vec::new();
         for (channel, parent) in parents {
             match parent {
@@ -113,8 +122,15 @@ impl SearchScope {
                 }
                 // A configured channel that Discord doesn't show the bot has
                 // nothing to find, and mustn't stop every other search.
-                Err(source) if hidden_from_bot(&source) => {}
+                Err(source) if hidden_from_bot(&source) => hidden.push(channel),
                 Err(source) => failed.push((channel, source)),
+            }
+        }
+        if !hidden.is_empty() {
+            let now = Instant::now();
+            let mut state = ctx.state.write().await;
+            for channel in hidden {
+                state.record_hidden_channel(channel, now);
             }
         }
         if named.is_empty() {
@@ -389,6 +405,47 @@ mod tests {
             "{error}"
         );
         assert_eq!(requests.len(), 2);
+    }
+
+    /// A deleted channel that is still configured mustn't cost a request with
+    /// every search. Naming it still asks Discord.
+    #[tokio::test]
+    async fn a_hidden_configured_channel_is_not_looked_up_again_at_once() {
+        let (discord, server) = fixture(vec![
+            server_channels(),
+            (
+                "404 Not Found",
+                json!({"code": 10003, "message": "Unknown Channel"}),
+            ),
+            server_channels(),
+            server_channels(),
+            ("200 OK", channel(700, 11, Some(42))),
+        ])
+        .await;
+        let config = LoadedConfig::from_raw(Config {
+            channels: ["42", "700"]
+                .map(|id| ChannelConfig {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        });
+        let ctx = messaging_ctx_with_http(config, discord.http);
+        let thread = ChannelId::new(700);
+        for _ in 0..2 {
+            let scope = SearchScope::resolve(&ctx, GuildId::new(7), &[])
+                .await
+                .unwrap();
+            assert!(!scope.covers(thread, None));
+            assert!(scope.not_searched().is_empty());
+        }
+        let scope = SearchScope::resolve(&ctx, GuildId::new(7), &[thread])
+            .await
+            .unwrap();
+        assert!(scope.covers(thread, None));
+        let lookup = "GET /api/v10/channels/700 HTTP/1.1";
+        assert_eq!(server.await.unwrap(), [LIST, lookup, LIST, LIST, lookup]);
     }
 
     /// Every unknown channel costs a look-up, so the requests are counted.

@@ -109,6 +109,10 @@ pub struct SharedState {
     /// Threads whose starter Discord couldn't say a moment ago. Saves requests
     /// only, so that an outage doesn't hold up every message.
     unanswered_starters: RecentMap<ChannelId, ()>,
+    /// Channels Discord just said are gone or hidden from the bot. Saves
+    /// requests in a search over all configured channels: it never decides
+    /// access.
+    hidden_channels: RecentMap<ChannelId, ()>,
     /// Cache of webhook ID → the Discord user ID of the bot that created it.
     /// It stores an observed fact, not a classification verdict, so provider
     /// semantics are re-derived at use time under current policy (P3 —
@@ -136,6 +140,8 @@ const DM_RECORD_CAP: usize = 4096;
 
 const THREAD_CACHE_CAP: usize = 200;
 const UNANSWERED_STARTER_TTL: Duration = Duration::from_secs(60);
+/// Also how long a search can miss a channel the bot has just been let into.
+const HIDDEN_CHANNEL_TTL: Duration = Duration::from_secs(60);
 const WEBHOOK_CACHE_CAP: usize = 200;
 const WEBHOOK_CREATOR_TTL: Duration = Duration::from_secs(300);
 /// Also how long a newly granted Manage Webhooks can take to work.
@@ -164,6 +170,7 @@ impl SharedState {
                 Some(THREAD_CACHE_CAP),
                 Some(UNANSWERED_STARTER_TTL),
             ),
+            hidden_channels: RecentMap::new(Some(THREAD_CACHE_CAP), Some(HIDDEN_CHANNEL_TTL)),
             webhook_creators: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(WEBHOOK_CREATOR_TTL)),
             refused_webhooks: RecentMap::new(Some(WEBHOOK_CACHE_CAP), Some(REFUSED_WEBHOOK_TTL)),
             warned_webhooks: RecentMap::new(Some(WARNED_WEBHOOKS_CAP), None),
@@ -269,6 +276,16 @@ impl SharedState {
             };
             self.thread_parents.remove(&oldest);
         }
+    }
+
+    /// Whether Discord said a moment ago that `channel` is gone or hidden.
+    pub(crate) fn channel_hidden(&mut self, channel: ChannelId, now: Instant) -> bool {
+        self.hidden_channels.get(&channel, now).is_some()
+    }
+
+    /// Records that Discord said `channel` is gone or hidden from the bot.
+    pub(crate) fn record_hidden_channel(&mut self, channel: ChannelId, now: Instant) {
+        self.hidden_channels.insert(channel, (), now);
     }
 
     /// Whether a thread was started from a message, or `None` when Discord has
