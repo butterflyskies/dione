@@ -1153,6 +1153,7 @@ mod single_tests {
                     })
                     .collect(),
                 is_voice_message: false,
+                embeds: Default::default(),
                 thread_parent_id: None,
                 thread_starter_message_id: None,
                 reply_to_message_id: None,
