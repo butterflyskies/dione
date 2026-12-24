@@ -11,6 +11,7 @@ use dione::{
         CodexDeliveryConfig, CodexDeliveryErrorKind, CodexEventQueue, CodexQueueErrorKind,
         EndpointId, LegacyDiscordScope, QueueErrorKind, run_delivery_worker,
     },
+    config::load_config,
     core::{ModuleInstanceId, ModuleSlotId, ProviderId},
 };
 use serde_json::{Value, json};
@@ -58,7 +59,8 @@ fn scope() -> LegacyDiscordScope {
 }
 
 fn delivery_config(socket: &Utf8Path) -> CodexDeliveryConfig {
-    CodexDeliveryConfig::resolve(Some(socket.to_owned()), scope()).unwrap()
+    let settings = watch::channel(load_config(socket)).1;
+    CodexDeliveryConfig::resolve(Some(socket.to_owned()), scope(), settings).unwrap()
 }
 
 /// The saved thread, which the upgraded seat resumes.
