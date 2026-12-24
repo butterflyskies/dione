@@ -218,8 +218,9 @@ without leasing.
 
 If live delivery fails, Dione and its MCP tools stay up and it keeps trying.
 `live_delivery` in `event_queue_status`, and in `get_version` in every mode with
-a saved inbox, gives the `state` (`starting`, `running`, `retrying` or
-`stopped`), and for the last two the `reason` and `since`. While it is down,
+a saved inbox, gives the `state` (`starting`, `unbound`, `running`,
+`retrying` or `stopped`), and for the last two the `reason` and `since`.
+`unbound` means no Codex session is bound, so nothing is delivered. While it is down,
 every tool result also carries a second text item saying so. Another live
 consumer that is still primary counts as a failure: delivery starts by itself
 once that registration ends. Discord messages that arrive before then are saved

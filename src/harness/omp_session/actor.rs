@@ -611,19 +611,19 @@ impl Owner {
             return Ok(());
         };
         self.renew().await?;
-        self.live.running();
         let resident = self
             .resident
             .as_ref()
             .ok_or(OmpSessionErrorKind::Unavailable)?;
-        if let Some(event) = resident
+        let event = resident
             .next_event(
                 binding.session_id.endpoint(),
                 Duration::ZERO,
                 RESIDENT_LEASE,
             )
-            .await?
-        {
+            .await?;
+        self.live.running();
+        if let Some(event) = event {
             permit.send(Frame { binding, event });
         }
         Ok(())

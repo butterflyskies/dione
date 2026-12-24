@@ -728,8 +728,12 @@ async fn run_resident_delivery_worker_with_lease(
             binding.clone()
         };
         // An unreachable app server was the former thread's problem.
-        if binding != last_binding && !inbox_unconfirmed {
-            config.live.running();
+        if !inbox_unconfirmed {
+            if binding.is_none() {
+                config.live.unbound();
+            } else if binding != last_binding {
+                config.live.running();
+            }
         }
         last_binding.clone_from(&binding);
         let Some(endpoint) = binding else {

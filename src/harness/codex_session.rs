@@ -184,9 +184,10 @@ async fn deliver(
     }) = unbound
     {
         // Until the thread is saved, the inbox still names an earlier one, so
-        // the worker must not start.
+        // the worker must not start. Marked as seen once, so that a later bind
+        // is never overlooked.
+        thread_binding.borrow_and_update();
         loop {
-            thread_binding.borrow_and_update();
             retry.failed(&error);
             if !retry.wait(&cancel).await {
                 return Ok(());

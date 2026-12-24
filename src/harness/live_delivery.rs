@@ -23,6 +23,8 @@ enum State {
     /// Not registered yet.
     #[default]
     Starting,
+    /// Works, but no session is bound, so nothing is delivered.
+    Unbound,
     Running,
     /// Failed, and tried again without a restart.
     Retrying(Failure),
@@ -46,7 +48,7 @@ impl LiveDelivery {
         let mut state = self.state();
         match *state {
             State::Stopped(_) => false,
-            State::Starting | State::Running => {
+            State::Starting | State::Unbound | State::Running => {
                 *state = State::Running;
                 false
             }
@@ -54,6 +56,14 @@ impl LiveDelivery {
                 *state = State::Running;
                 true
             }
+        }
+    }
+
+    /// Records that the worker is ready but has no session to deliver to.
+    pub(crate) fn unbound(&self) {
+        let mut state = self.state();
+        if !matches!(*state, State::Stopped(_)) {
+            *state = State::Unbound;
         }
     }
 
@@ -68,7 +78,7 @@ impl LiveDelivery {
                 failure.reason = reason;
                 false
             }
-            State::Starting | State::Running => {
+            State::Starting | State::Unbound | State::Running => {
                 *state = State::Retrying(Failure {
                     reason,
                     since: Utc::now(),
@@ -95,6 +105,7 @@ impl LiveDelivery {
     pub(crate) fn status(&self) -> Value {
         let (state, failure) = match &*self.state() {
             State::Starting => return json!({ "state": "starting" }),
+            State::Unbound => return json!({ "state": "unbound" }),
             State::Running => return json!({ "state": "running" }),
             State::Retrying(failure) => ("retrying", failure.json()),
             State::Stopped(failure) => ("stopped", failure.json()),
@@ -107,7 +118,7 @@ impl LiveDelivery {
     /// A sentence for the seat while delivery is down.
     pub(crate) fn notice(&self) -> Option<String> {
         let (failure, next) = match &*self.state() {
-            State::Starting | State::Running => return None,
+            State::Starting | State::Unbound | State::Running => return None,
             State::Retrying(failure) => (failure.to_string(), "Dione keeps trying."),
             State::Stopped(failure) => (failure.to_string(), "Dione needs a restart."),
         };
@@ -210,6 +221,8 @@ mod tests {
         let live = LiveDelivery::default();
         assert_eq!(live.status(), json!({ "state": "starting" }));
         assert_eq!(live.notice(), None);
+        live.unbound();
+        assert_eq!(live.status(), json!({ "state": "unbound" }));
         assert!(!live.running());
 
         assert!(live.failed(&failure()));

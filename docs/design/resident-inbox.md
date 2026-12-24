@@ -590,8 +590,8 @@ them.
   lease or acknowledgement alike: it reports live delivery as down, waits 1 to
   30 seconds, and calls `rebind_resident` before the next lease. That clears
   its leases, so the same event comes first again, as it would in a new
-  process. An event whose acknowledgement failed is written twice. Only a dead
-  MCP output still stops the process.
+  process. An event whose acknowledgement failed isn't written again by the same
+  process, only settled. Only a dead MCP output still stops the process.
 - **Admission does not renew the resident.** `rebind_resident` at open
   registers it for 24 hours, and the pump renews it before each lease.
   Events that arrive before `notifications/initialized` wait in the store.

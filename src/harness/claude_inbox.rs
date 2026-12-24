@@ -14,7 +14,8 @@ use crate::{
         Admission, InboxError, InboxErrorKind, InboxEvent, ProviderEventKey, ResidentInbox,
     },
     durable::{
-        BindingController, DurableQueue, EndpointId, IdentityError, QueueError, ResidentHandle,
+        BindingController, DurableQueue, EndpointId, EventId, IdentityError, QueueError,
+        ResidentHandle,
     },
 };
 use camino::Utf8Path;
@@ -143,6 +144,7 @@ impl ClaudeInbox {
             output: output.clone(),
             live: self.live.clone(),
             failed: false,
+            written: None,
         };
         let live = self.live;
         let initialized = self.link.initialized;
@@ -213,6 +215,9 @@ struct Pump {
     live: LiveDelivery,
     /// Whether the last attempt failed, and may have left a lease behind.
     failed: bool,
+    /// The last event Claude got. If saving that failed, the event comes
+    /// again and must not be shown twice.
+    written: Option<EventId>,
 }
 impl Pump {
     /// Holds at most one lease and settles it before taking the next, so
@@ -268,7 +273,10 @@ impl Pump {
         else {
             return Ok(());
         };
-        self.write(&notification(&event.payload)).await?;
+        if self.written != Some(event.event_id) {
+            self.write(&notification(&event.payload)).await?;
+            self.written = Some(event.event_id);
+        }
         self.resident
             .ack_checked(&self.endpoint, &event.delivery_token)
             .await?;

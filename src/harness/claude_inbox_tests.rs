@@ -52,8 +52,11 @@ struct Client {
 }
 impl Client {
     async fn start(directory: &Utf8Path) -> Self {
+        Self::start_with_buffer(directory, 64 * 1024).await
+    }
+    async fn start_with_buffer(directory: &Utf8Path, buffer: usize) -> Self {
         let inbox = ClaudeInbox::open(directory).await.unwrap();
-        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let (writer, reader) = tokio::io::duplex(buffer);
         let process_shutdown = CancellationToken::new();
         let admission = inbox.admission();
         let link = inbox.link();
@@ -371,6 +374,45 @@ async fn a_storage_failure_is_reported_and_delivery_resumes_without_a_restart() 
     client.drained().await;
     assert_eq!(client.live.status()["state"], "running");
     assert!(!client.process_shutdown.is_cancelled());
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn an_event_whose_acknowledgement_failed_is_not_shown_twice() {
+    let directory = TempDir::new().unwrap();
+    // The buffer is smaller than a frame, so the pump waits in the write until
+    // the test reads, and the save that fails is the acknowledgement.
+    let mut client = Client::start_with_buffer(&path(&directory), 16).await;
+    for activity in ["first", "second"] {
+        client.admit(activity).await.unwrap();
+    }
+    client.link.initialized();
+    timeout(Duration::from_secs(5), async {
+        while client.queue.test_snapshot().await.entries[0]
+            .lease
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client
+        .queue
+        .test_set_persist_failure(Some(PersistFailure::BeforeWrite))
+        .await;
+    assert_eq!(client.message_id().await, "first");
+    let down = client.frame().await;
+    assert_eq!(down["params"]["meta"]["type"], "live_delivery");
+
+    client.queue.test_set_persist_failure(None).await;
+    let up = client.frame().await;
+    assert_eq!(
+        up["params"]["content"],
+        "Dione's live delivery works again."
+    );
+    assert_eq!(client.message_id().await, "second");
+    client.drained().await;
     client.stop().await;
 }
 
