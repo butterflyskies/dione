@@ -78,7 +78,6 @@ pub(crate) fn is_safe_data_dir(path: &Utf8Path) -> bool {
 /// A durable incremental cursor for one verified capture stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[non_exhaustive]
 pub struct StreamCheckpoint {
     pub after_message_id: Option<String>,
 }
@@ -86,7 +85,6 @@ pub struct StreamCheckpoint {
 /// A durable, root-bound set of independent capture-stream cursors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[non_exhaustive]
 pub struct Checkpoint {
     pub version: u8,
     pub corpus_id: String,
@@ -160,7 +158,6 @@ impl StoredOriginEvidence {
 
 /// Errors raised by archive validation or durable I/O.
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum ArchiveError {
     #[error("unsafe archive path `{0}`")]
     UnsafePath(Utf8PathBuf),

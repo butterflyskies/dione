@@ -69,7 +69,6 @@ fn config_projection(config: &LoadedConfig) -> Value {
             DmPolicy::Queue => "queue",
             DmPolicy::Drop => "drop",
             DmPolicy::Disabled => "disabled",
-            _ => "unknown",
         },
         "allow_from": config.raw.access.allow_from,
         "admins": config.raw.access.admins,

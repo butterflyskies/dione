@@ -381,7 +381,6 @@ impl OutboundGate {
 pub struct MentionDetector;
 
 /// Typed evidence that a guild message was directed to the construct.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MentionKind {
     /// Discord carried an explicit mention of the construct's bot user.

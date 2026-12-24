@@ -10,7 +10,6 @@ use std::{
 };
 
 /// Whether hook dispositions are observed or enforced.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PipelineMode {
     /// Record findings without changing, redirecting, or stopping output.
@@ -21,7 +20,6 @@ pub enum PipelineMode {
 }
 
 /// The destination kind for an outbound message.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelType {
     Public,
@@ -30,7 +28,6 @@ pub enum ChannelType {
 }
 
 /// The typed destination known before an outbound send reaches Discord.
-#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundDestination {
     Channel(ChannelId),
@@ -296,7 +293,6 @@ impl AuditTrail {
 }
 
 /// Assessment-free disposition returned by one hook.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookDecision {
     Continue,
@@ -352,7 +348,6 @@ pub trait PreSendHook: Send + Sync {
 }
 
 /// Pipeline construction, bypass or fail-closed execution error.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineError {
     InvalidHookName(String),
@@ -460,7 +455,6 @@ impl BypassedPipeline {
 }
 
 /// Final disposition of one pre-send pipeline run.
-#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineOutcome {
     decision: HookDecision,

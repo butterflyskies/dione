@@ -173,6 +173,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Removed
 
+- `#[non_exhaustive]` from the last 23 public enums and structs, as the coding
+  standards ask (#194). Nothing changes when Dione runs. Rust callers of the
+  library can now match the enums without a catch-all arm and build the structs
+  whose fields are all public, so a new variant or field will show up as a
+  compile error. No `Cargo.toml` in any other repository we can read depends on
+  `dione`.
 - `gaie_archive reconcile`. The subcommand now fails at argument parsing.
 - GAIE's outer 90 s request timeout and `DiscordArchiveError::RequestTimeout`.
 - The `.pre-repair-*.bak` copy GAIE kept when it repaired a torn events
