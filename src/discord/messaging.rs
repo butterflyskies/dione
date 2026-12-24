@@ -2658,7 +2658,7 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::ReplyTo,
             false,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a deleted target must be refused");
@@ -2681,13 +2681,13 @@ pub(crate) mod tests {
             ChannelId::new(42),
             TargetOperation::ReplyTo,
             false,
-            |channel, content| alerts.push((channel, content)),
+            |alarm| alerts.push(alarm),
         )
         .map_err(crate::discord::messaging_wire::target_error)
         .expect_err("a confirmed missing target must be refused");
         assert_eq!(never_admitted["reason"], "target_not_found");
         assert_eq!(alerts.len(), 1, "a confirmed missing target must page once");
-        assert_eq!(alerts[0].0, ChannelId::new(99));
+        assert_eq!(alerts[0].destination, ChannelId::new(99));
     }
 
     /// dione#815 on the live reply path: the deleted target is refused before
