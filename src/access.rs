@@ -164,7 +164,7 @@ impl AccessCtx {
                 let user = user.clone();
                 runtime
                     .mutate(move |editor| {
-                        let current: Config = toml::from_str(&editor.document())?;
+                        let current = Config::parse(&editor.document())?;
                         slack_seat_admits(&current.slack, &user)?;
                         editor.make_slack_dm_user(&mutation_user_id)
                     })
