@@ -135,6 +135,9 @@ fn query_error(error: &MessagingError) -> Value {
         | MessagingErrorKind::HooksNotRegistered
         | MessagingErrorKind::HookHalted { .. }
         | MessagingErrorKind::RedirectUnsupported(_)
+        | MessagingErrorKind::ForumLookup { .. }
+        | MessagingErrorKind::NotForum(_)
+        | MessagingErrorKind::UnknownForumTag { .. }
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
         | MessagingErrorKind::LiteralNewline

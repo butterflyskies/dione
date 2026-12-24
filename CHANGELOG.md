@@ -15,6 +15,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   now carry `reactions` (emoji, count, and whether this bot reacted), and a new
   `get_reactions` tool lists the IDs of everyone who reacted with one emoji
   (#452, #933).
+- `create_thread` can open a post in a forum or media channel (#107). Give it
+  `content`, the post's first message, and optionally `applied_tags`, by name
+  or ID. Before, Discord refused every forum post. The text is checked like a
+  reply, so it can be held for `no_rly` or `rephrase`. Text too long for one
+  message is refused, not cut. `content` on any other channel is refused too.
+  Threads without `content` work as before.
 - Dione now warns when another process on the machine already runs with its bot
   token, which splits messages and clicks between the two (#46). The newer
   process logs it and tells its seat; neither is stopped.

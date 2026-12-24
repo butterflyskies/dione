@@ -86,6 +86,9 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::PipelineTask(_)
         | MessagingErrorKind::HooksNotRegistered
         | MessagingErrorKind::RedirectUnsupported(_)
+        | MessagingErrorKind::ForumLookup { .. }
+        | MessagingErrorKind::NotForum(_)
+        | MessagingErrorKind::UnknownForumTag { .. }
         | MessagingErrorKind::CaptionlessHookOverrides
         | MessagingErrorKind::RawSentexLocators
         | MessagingErrorKind::LiteralNewline
@@ -168,6 +171,22 @@ pub(crate) fn reply(result: Result<Report<ReplyOutcome>, MessagingError>) -> Val
         }
         Err(cause) => error(cause),
     }
+}
+
+/// A forum post's thread has the same ID as its first message.
+pub(crate) fn forum_post(result: Result<Report<ReplyOutcome>, MessagingError>) -> Value {
+    let thread = match &result {
+        Ok(Report {
+            outcome: ReplyOutcome::Delivered(delivery),
+            ..
+        }) => delivery.message_ids.first().map(ToString::to_string),
+        _ => None,
+    };
+    let mut value = reply(result);
+    if let Some(thread) = thread {
+        value["thread_id"] = json!(thread);
+    }
+    value
 }
 
 pub(crate) fn dm(result: Result<Report<DmOutcome>, MessagingError>) -> Value {
