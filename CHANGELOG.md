@@ -149,6 +149,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   and Slack. The check that a message with sentex locators fits in one
   Discord message now splits the text the way the send does, so it no longer
   passes a message that the send would split or refuse (#1013).
+- An attachment's filename can no longer forge extra attachments or lines in
+  a notification. The `attachments` field now shows each name as
+  `download_attachment` cleans it before saving: without `[`, `]`, `;` or line
+  breaks, and only the part after the last `/`. Before, notifications showed
+  the name exactly as Discord sent it (#983).
 
 ## [0.92.2]
 
