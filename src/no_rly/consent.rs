@@ -478,8 +478,8 @@ impl ConsentGate {
     /// Park a bounced request and mint its ticket.
     ///
     /// `max_pending` caps the queue (values below 1 are treated as 1): a
-    /// bounce arriving at capacity first evicts the held entry closest to
-    /// expiry and journals it as expired, so a runaway loop cannot grow the
+    /// bounce arriving at capacity first evicts an entry whose send was cut off,
+    /// or else the one closest to expiry, and journals it as expired, so a runaway loop cannot grow the
     /// queue without bound between sweeps.
     pub async fn bounce(
         &self,
@@ -496,7 +496,7 @@ impl ConsentGate {
             };
             tracing::warn!(
                 handle = %evicted_handle,
-                "no_rly hold queue at capacity; evicting entry closest to expiry"
+                "no_rly hold queue at capacity; evicting an entry"
             );
             self.journal_expired(&evicted_handle, &entry, now);
         }
