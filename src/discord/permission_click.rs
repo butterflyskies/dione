@@ -144,11 +144,13 @@ pub(crate) async fn answer(
         "permission answer handed to the session"
     );
 
-    let label = if granted { "Allowed" } else { "Denied" };
+    // Claude Code doesn't say when a request was already answered in the
+    // terminal, so claim only what is known.
+    let label = if granted { "Allow" } else { "Deny" };
     let update = CreateInteractionResponse::UpdateMessage(
         CreateInteractionResponseMessage::new()
             .content(format!(
-                "Permission request `{request_id}` — **{label}** by <@{user_id}>"
+                "Permission request `{request_id}` — **{label}** sent to the session by <@{user_id}>"
             ))
             .components(vec![]),
     );
@@ -411,7 +413,9 @@ mod tests {
         assert_eq!(
             relay.told(),
             [
-                format!("Permission request `{REQUEST}` — **Allowed** by <@{ADMIN}>"),
+                format!(
+                    "Permission request `{REQUEST}` — **Allow** sent to the session by <@{ADMIN}>"
+                ),
                 ALREADY_ANSWERED.to_owned()
             ]
         );

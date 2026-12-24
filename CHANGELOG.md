@@ -136,11 +136,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message says "Allowed" (#98). The session gets the answer before Discord is
   updated, so it arrives even if another process with the same bot token
   responded to the click first, or if the click came before Discord confirmed
-  the DM. If an answer can't be used, the person who clicked is told and the
-  log says why: Dione restarted since, the request belongs to another process,
-  it was already answered, or the session isn't taking events. Buttons posted
-  before the upgrade can't be used; answer those in the terminal. Rust callers
-  of the library: `SharedState::pending_permissions` is keyed by request ID,
+  the DM. The message now says that the answer was sent to the session: Dione
+  isn't told whether the request was already answered in the terminal. If an
+  answer can't be used, the person who clicked is told and the log says why:
+  Dione restarted since, the request belongs to another process, it was already
+  answered, or the session isn't taking events. Buttons posted before the
+  upgrade can't be used; answer those in the terminal. Rust callers of the
+  library: `SharedState::pending_permissions` is keyed by request ID,
   `PendingPermission` lists its prompts, `remove_permissions_by_request_id` is
   gone, and `PermissionError` has a new `NotDelivered`.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
