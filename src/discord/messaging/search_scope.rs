@@ -43,7 +43,12 @@ pub(crate) enum ScopeError {
 
 /// The channels to name in one search. Never empty, and the seat may read each.
 #[derive(Debug)]
-pub(crate) struct SearchScope(BTreeSet<ChannelId>);
+pub(crate) struct SearchScope {
+    channels: BTreeSet<ChannelId>,
+    /// Configured channels that may be missing, because Discord didn't say
+    /// where they belong.
+    not_searched: Vec<ChannelId>,
+}
 
 impl SearchScope {
     /// Settles which channels of `guild` a search covers: those in `named` that
@@ -95,16 +100,21 @@ impl SearchScope {
         .await;
 
         let mut channels = BTreeSet::new();
+        let mut failed = Vec::new();
         for (channel, parent) in parents {
-            let parent = match parent {
-                Ok(parent) => parent,
+            match parent {
+                Ok(parent) => {
+                    if readable(&ctx.config, &in_guild, channel, parent) {
+                        channels.insert(channel);
+                    }
+                }
+                Err(source) if !named.is_empty() => {
+                    return Err(ScopeError::Lookup { channel, source });
+                }
                 // A configured channel that Discord doesn't show the bot has
                 // nothing to find, and mustn't stop every other search.
-                Err(_) if named.is_empty() => None,
-                Err(source) => return Err(ScopeError::Lookup { channel, source }),
-            };
-            if readable(&ctx.config, &in_guild, channel, parent) {
-                channels.insert(channel);
+                Err(source) if hidden_from_bot(&source) => {}
+                Err(source) => failed.push((channel, source)),
             }
         }
         if named.is_empty() {
@@ -120,13 +130,23 @@ impl SearchScope {
                 }
             }
         }
-        Self::new(channels)
+        if channels.is_empty()
+            && let Some((channel, source)) = failed.pop()
+        {
+            return Err(ScopeError::Lookup { channel, source });
+        }
+        let mut scope = Self::new(channels)?;
+        scope.not_searched = failed.into_iter().map(|(channel, _)| channel).collect();
+        Ok(scope)
     }
 
     fn new(channels: BTreeSet<ChannelId>) -> Result<Self, ScopeError> {
         match channels.len() {
             0 => Err(ScopeError::NoReadableChannel),
-            1..=MAX_CHANNELS => Ok(Self(channels)),
+            1..=MAX_CHANNELS => Ok(Self {
+                channels,
+                not_searched: Vec::new(),
+            }),
             count => Err(ScopeError::TooManyChannels(count)),
         }
     }
@@ -139,16 +159,29 @@ impl SearchScope {
     /// Whether a message in `channel` belongs in the answer: `channel` was
     /// named to Discord, or is a thread in a channel that was.
     pub(crate) fn covers(&self, channel: ChannelId, parent: Option<ChannelId>) -> bool {
-        self.0.contains(&channel) || parent.is_some_and(|parent| self.0.contains(&parent))
+        self.channels.contains(&channel)
+            || parent.is_some_and(|parent| self.channels.contains(&parent))
+    }
+
+    /// Configured channels the answer may lack.
+    pub(crate) fn not_searched(&self) -> &[ChannelId] {
+        &self.not_searched
     }
 
     /// The query parameters that limit Discord's search to these channels.
     pub(crate) fn query(&self) -> Vec<(&'static str, String)> {
-        self.0
+        self.channels
             .iter()
             .map(|channel| ("channel_id", channel.to_string()))
             .collect()
     }
+}
+
+/// Whether Discord said that the channel is gone or that the bot can't see it.
+/// Any other failure says nothing about the channel.
+fn hidden_from_bot(error: &serenity::Error) -> bool {
+    matches!(error, serenity::Error::Http(error)
+        if error.status_code().is_some_and(|status| matches!(status.as_u16(), 403 | 404)))
 }
 
 /// Whether `channel` is in the server and current policy lets the seat read it.
@@ -201,15 +234,25 @@ mod tests {
         arguments: Value,
         responses: Vec<(&'static str, Value)>,
     ) -> (Value, Vec<String>) {
+        search_with(&["42", "43", "600"], arguments, responses).await
+    }
+
+    /// [`search`] with these channels configured.
+    async fn search_with(
+        configured: &[&str],
+        arguments: Value,
+        responses: Vec<(&'static str, Value)>,
+    ) -> (Value, Vec<String>) {
         let (discord, server) = fixture(responses).await;
         let api_base = format!("{}/api/v10", discord.http.proxy.as_deref().unwrap());
         let config = LoadedConfig::from_raw(Config {
-            channels: ["42", "43", "600"]
-                .map(|id| ChannelConfig {
+            channels: configured
+                .iter()
+                .map(|&id| ChannelConfig {
                     id: id.into(),
                     ..Default::default()
                 })
-                .into(),
+                .collect(),
             ..Default::default()
         });
         let ctx = messaging_ctx_with_http(config, discord.http);
@@ -306,6 +349,46 @@ mod tests {
             "{error}"
         );
         assert_eq!(requests, [LIST, lookup]);
+    }
+
+    /// 700 is a configured thread that Dione hasn't seen since it started.
+    #[tokio::test]
+    async fn a_configured_channel_discord_cannot_look_up_is_named_in_the_answer() {
+        let refused = |status| (status, json!({"code": 0, "message": "fixture"}));
+        let arguments = json!({"content": "word"});
+        for (status, not_searched) in [
+            ("500 Internal Server Error", json!(["700"])),
+            ("429 Too Many Requests", json!(["700"])),
+            ("403 Forbidden", json!(null)),
+            ("404 Not Found", json!(null)),
+        ] {
+            let (answer, requests) = search_with(
+                &["42", "700"],
+                arguments.clone(),
+                vec![server_channels(), refused(status), nothing_found()],
+            )
+            .await;
+            assert_eq!(answer["count"], 0, "{status}: {answer}");
+            assert_eq!(answer["not_searched"], not_searched, "{status}");
+            assert!(
+                requests[2].ends_with("&channel_id=42&channel_id=77 HTTP/1.1"),
+                "{requests:?}"
+            );
+        }
+
+        // With nothing left to search, the failure is the answer.
+        let (answer, requests) = search_with(
+            &["700"],
+            arguments,
+            vec![server_channels(), refused("500 Internal Server Error")],
+        )
+        .await;
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("could not look up channel 700"),
+            "{error}"
+        );
+        assert_eq!(requests.len(), 2);
     }
 
     /// Every unknown channel costs a look-up, so the requests are counted.

@@ -72,7 +72,7 @@ impl ToolSet for QueryTool {
                 "List the IDs of everyone who reacted to a message with one emoji, super reactions included. The list is complete, or the call returns an error. A reaction that was taken back is not listed."
             }
             Self::Search => {
-                "Search messages in a guild. At least one filter required. Covers only configured channels and their threads; others named in channel_id are left out."
+                "Search messages in a guild. At least one filter required. Covers only configured channels and their threads; others named in channel_id are left out. The answer may be incomplete if it has `not_searched`: configured channels that Discord couldn't look up just now. Search again later for those."
             }
         }
     }

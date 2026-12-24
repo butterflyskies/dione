@@ -325,6 +325,7 @@ pub(crate) struct SearchPage {
     messages: Vec<SearchHit>,
     offset: SearchOffset,
     has_more: bool,
+    not_searched: Vec<ChannelId>,
 }
 
 impl SearchPage {
@@ -338,6 +339,7 @@ impl SearchPage {
             messages,
             offset,
             has_more: covered >= usize::from(limit.get()),
+            not_searched: Vec::new(),
         }
     }
     pub(crate) fn messages(&self) -> &[SearchHit] {
@@ -348,6 +350,10 @@ impl SearchPage {
     }
     pub(crate) fn has_more(&self) -> bool {
         self.has_more
+    }
+    /// Configured channels the answer may lack.
+    pub(crate) fn not_searched(&self) -> &[ChannelId] {
+        &self.not_searched
     }
 }
 
@@ -485,12 +491,9 @@ async fn execute_search(
         messages.iter_mut().map(|hit| &mut hit.message).collect(),
     )
     .await;
-    Ok(SearchPage::new(
-        messages,
-        request.offset,
-        covered.len(),
-        request.limit,
-    ))
+    let mut page = SearchPage::new(messages, request.offset, covered.len(), request.limit);
+    page.not_searched = scope.not_searched().to_vec();
+    Ok(page)
 }
 
 /// The first message of each result in a channel the scope covers.
