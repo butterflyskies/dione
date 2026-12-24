@@ -183,6 +183,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   library: `SharedState::pending_permissions` is keyed by request ID,
   `PendingPermission` lists its prompts, `remove_permissions_by_request_id` is
   gone, and `PermissionError` has a new `NotDelivered`.
+- A permission request too long for one Discord message now reaches the admins
+  (#164). It used to be dropped, and the session waited in its terminal. The
+  message says it shows only part of the request, and a file with everything
+  Dione received is attached. If Claude Code had already cut the request, the
+  message says that too.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
