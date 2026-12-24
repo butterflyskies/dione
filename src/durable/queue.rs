@@ -770,6 +770,25 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         endpoint: Option<EndpointId>,
         sender: watch::Sender<Option<EndpointId>>,
     ) -> Result<(), QueueError> {
+        self.bind_where(endpoint, sender, |_| true).await
+    }
+    /// Binds what this process was started with, unless something was bound
+    /// meanwhile, even the endpoint the store already named.
+    pub(crate) async fn bind_at_startup_and_publish(
+        &self,
+        endpoint: Option<EndpointId>,
+        sender: watch::Sender<Option<EndpointId>>,
+    ) -> Result<(), QueueError> {
+        self.bind_where(endpoint, sender, |bound| !bound).await
+    }
+    /// `allowed` gets whether this process has bound an endpoint. That check
+    /// and the change are one owned operation.
+    async fn bind_where(
+        &self,
+        endpoint: Option<EndpointId>,
+        sender: watch::Sender<Option<EndpointId>>,
+        allowed: fn(bool) -> bool,
+    ) -> Result<(), QueueError> {
         #[cfg(test)]
         let gate = self
             .queue
@@ -780,10 +799,10 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
         self.queue
             .run_owned(
                 move |store| {
-                    let result = store.transaction(|state, _| {
-                        state.endpoint = endpoint;
-                        Ok(())
-                    });
+                    if !allowed(store.bound) {
+                        return Ok(());
+                    }
+                    let result = store.bind(endpoint);
                     #[cfg(test)]
                     if let Some(gate) = gate {
                         let _ = gate.reached.send(());
@@ -814,10 +833,7 @@ impl<P: Clone + Send + 'static, K: Clone + Eq + Hash + Send + 'static> BindingCo
                             unbound: engine::unbound(&store.state),
                         },
                     };
-                    let result = store.transaction(|state, _| {
-                        state.endpoint = Some(endpoint);
-                        Ok(found)
-                    });
+                    let result = store.bind(Some(endpoint)).map(|()| found);
                     publish_endpoint(store.state.endpoint.as_ref(), &sender);
                     result
                 },

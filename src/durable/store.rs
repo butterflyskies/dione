@@ -1,6 +1,6 @@
 //! Synchronous persistence owned by the queue's blocking operation.
 
-use super::{QueueCodec, QueueError, QueueErrorKind, QueueOptions, QueueSnapshot};
+use super::{EndpointId, QueueCodec, QueueError, QueueErrorKind, QueueOptions, QueueSnapshot};
 #[cfg(test)]
 pub(crate) use crate::private_dir::PersistFailure;
 use crate::private_dir::{Legacy, OwnerLock, PrivateDir, StorageError, StorageErrorKind};
@@ -15,6 +15,9 @@ use std::{
 pub(super) struct DurableStore<P, K> {
     pub(super) state: QueueSnapshot<P, K>,
     pub(super) options: QueueOptions<K>,
+    /// Whether this process has bound an endpoint. The saved one may be an
+    /// earlier process's.
+    pub(super) bound: bool,
     codec: Arc<dyn QueueCodec<Payload = P, Key = K>>,
     path: Utf8PathBuf,
     temporary_name: String,
@@ -93,6 +96,7 @@ impl<P: Clone, K: Clone + Eq + Hash> DurableStore<P, K> {
         Ok(Self {
             state,
             options,
+            bound: false,
             codec,
             path,
             temporary_name,
@@ -123,6 +127,20 @@ impl<P: Clone, K: Clone + Eq + Hash> DurableStore<P, K> {
                 Err(error)
             }
         }
+    }
+
+    /// Binds `endpoint` for this process. A commit that may not be durable
+    /// stays in place, so it counts.
+    pub(super) fn bind(&mut self, endpoint: Option<EndpointId>) -> Result<(), QueueError> {
+        let result = self.transaction(|state, _| {
+            state.endpoint = endpoint;
+            Ok(())
+        });
+        self.bound |= match &result {
+            Ok(()) => true,
+            Err(error) => matches!(error.kind, QueueErrorKind::DurabilityUncertain(_)),
+        };
+        result
     }
 
     pub(super) fn sync_prior(&mut self) -> Result<(), QueueError> {
