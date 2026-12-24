@@ -39,6 +39,7 @@ pub mod queue;
 pub mod rate_limiter;
 pub(crate) mod recent_map;
 pub mod rook;
+mod second_process;
 pub mod slack;
 pub mod state;
 pub(crate) mod status_lint;

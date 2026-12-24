@@ -296,6 +296,17 @@ pub async fn run() -> Result<(), StartupError> {
             None
         }
     };
+    // Held until this function returns, as the connection is.
+    let token_lock = token.as_deref().map(|token| {
+        let home = env::var_os("HOME").map(std::path::PathBuf::from);
+        crate::second_process::join(home.as_deref(), token)
+    });
+    let shared_token = token_lock
+        .as_ref()
+        .is_some_and(|lock| lock.shared_with_another);
+    if shared_token {
+        tracing::warn!("{}", crate::second_process::WARNING);
+    }
     // Without Discord this handle never sends: the Discord tools are removed below.
     let http = discord_client.as_ref().map_or_else(
         || Arc::new(serenity::http::Http::new("")),
@@ -318,7 +329,8 @@ pub async fn run() -> Result<(), StartupError> {
     .await
     .map_err(StartupErrorKind::McpServer)?
     .with_presence(server_presence)
-    .with_slack(slack.clone());
+    .with_slack(slack.clone())
+    .with_shared_token(shared_token);
 
     let running_session = session
         .start(&config.delivery, server.attention.clone(), cancel.clone())

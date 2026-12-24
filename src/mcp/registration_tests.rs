@@ -581,6 +581,20 @@ async fn private_controls_require_transport_assigned_origin_and_remain_undiscove
 }
 
 #[tokio::test]
+async fn initialize_tells_the_seat_when_another_process_has_its_token() {
+    let initialize = json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{}});
+    let (_dir, server) = server(HarnessConnection::claude()).await;
+    let alone = handle_request(&server, initialize.clone()).await.unwrap();
+    assert!(alone["result"].get("instructions").is_none());
+    let server = server.with_shared_token(true);
+    let shared = handle_request(&server, initialize).await.unwrap();
+    assert_eq!(
+        shared["result"]["instructions"],
+        crate::second_process::WARNING
+    );
+}
+
+#[tokio::test]
 async fn private_controls_are_unavailable_without_harness_capability() {
     let (_dir, server) = server(HarnessConnection::claude()).await;
     for name in PRIVATE_CONTROL_TOOLS {
