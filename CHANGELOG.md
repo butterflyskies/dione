@@ -149,7 +149,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#164). It used to be dropped, and the session waited in its terminal. The
   message says it shows only part of the request, and a file with everything
   Dione received is attached. If Claude Code had already cut the request, the
-  message says that too.
+  message says that too. The description is now in a code block, so formatting
+  marks in it, such as `||`, can't hide part of the command.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
