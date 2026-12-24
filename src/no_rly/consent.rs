@@ -478,8 +478,8 @@ impl ConsentGate {
     /// Park a bounced request and mint its ticket.
     ///
     /// `max_pending` caps the queue (values below 1 are treated as 1): a
-    /// bounce arriving at capacity first evicts the held entry closest to
-    /// expiry and journals it as expired, so a runaway loop cannot grow the
+    /// bounce arriving at capacity first evicts an entry whose send was cut off,
+    /// or else the one closest to expiry, and journals it as expired, so a runaway loop cannot grow the
     /// queue without bound between sweeps.
     pub async fn bounce(
         &self,
@@ -496,7 +496,7 @@ impl ConsentGate {
             };
             tracing::warn!(
                 handle = %evicted_handle,
-                "no_rly hold queue at capacity; evicting entry closest to expiry"
+                "no_rly hold queue at capacity; evicting an entry"
             );
             self.journal_expired(&evicted_handle, &entry, now);
         }
@@ -1997,6 +1997,38 @@ mod tests {
             }
             Ok(vec![MessageId::new(777)])
         }
+    }
+
+    /// #1136: shutdown drains once while a send is running and once after it.
+    #[tokio::test]
+    async fn a_send_cut_off_after_the_first_drain_is_journaled_by_the_last_one() {
+        let (_dir, gate) = gate();
+        let gate = Arc::new(gate);
+        let now = Instant::now();
+        let ticket = gate
+            .bounce(request("held text"), reason(), TTL, MAX_PENDING, now)
+            .await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (_proceed, never) = tokio::sync::oneshot::channel();
+        let deliver = BlockingDeliver {
+            entered: entered.clone(),
+            proceed: StdMutex::new(Some(never)),
+        };
+        let release = tokio::spawn({
+            let gate = gate.clone();
+            let handle = ticket.handle.clone();
+            async move { gate.release(&deliver, &handle, now).await }
+        });
+        entered.notified().await;
+        assert_eq!(gate.drain_shutdown().await, 0);
+
+        release.abort();
+        assert!(release.await.unwrap_err().is_cancelled());
+        assert_eq!(gate.drain_shutdown().await, 1);
+        let bounces = journal_bounces(&gate).await;
+        assert_eq!(bounces.len(), 1);
+        assert_eq!(bounces[0].handle, ticket.handle);
+        assert_eq!(bounces[0].outcome, Outcome::Expired);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

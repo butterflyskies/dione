@@ -8,6 +8,7 @@ use crate::{
         HarnessSessionError, supervise,
     },
     mcp::server::{DioneServer, StdioEnd},
+    no_rly::ConsentGate,
     plugins::{Enabled, LoadEnvironment, Loaded, contain},
     slack::{SlackApi, SlackBridge, SlackEndpoints, SlackPolicySource},
     state::SharedState,
@@ -337,6 +338,7 @@ pub async fn run() -> Result<(), StartupError> {
     .with_slack(slack.clone())
     .with_shared_token(shared_token);
 
+    let holds = server.no_rly().clone();
     let running_session = session
         .start(
             crate::config::subscribe_config(),
@@ -500,7 +502,7 @@ pub async fn run() -> Result<(), StartupError> {
                 bridge.drain_replies().await;
             }
         },
-        running_session.shutdown(),
+        end_session(running_session.shutdown(), &holds),
     )
     .await?;
 
@@ -557,6 +559,19 @@ fn stop_outcome(trigger: StopTrigger, stdio: StdioEnd) -> Result<(), StartupErro
             Err(StartupErrorKind::StoppedAfterFailure)
         }
     }
+}
+
+/// Ends the harness session, the last thing that can be sending a held message,
+/// and then journals what is still held. The sweeper's own drain skipped the
+/// messages that were being sent (#1136).
+async fn end_session<T>(session: impl Future<Output = T>, holds: &ConsentGate) -> T {
+    let ended = session.await;
+    match tokio::time::timeout(Duration::from_millis(500), holds.drain_shutdown()).await {
+        Ok(0) => {}
+        Ok(drained) => tracing::info!(drained, "no_rly: drained the last held messages"),
+        Err(_) => tracing::warn!("no_rly: the last drain did not finish in time"),
+    }
+    ended
 }
 
 async fn drain_shutdown(

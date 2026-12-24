@@ -353,6 +353,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - `dione-send` refuses a message that ends in a hand-written evidence marker, or
   would be split so that a part does (#1132). `reply` already did. Nothing is
   posted, and the reason is `contradictionary_bounce`.
+- A guild mute or unmute that failed because the disk refused it no longer takes
+  effect at the next start (#1136). Its line is removed from the log again. If
+  that fails too, the error says that the change may still take effect.
+- A held message whose send was cut off while Dione was stopping now gets its
+  row in the journal (#1136).
+- When too many messages are held, Dione first drops one whose send was cut off
+  and so can't be used any more, not a usable one (#1136).
 - With Codex, a Discord message that was still in the saved inbox when Dione
   restarted can be answered again (#355). Replies, reactions and the other
   message tools were refused in most channels, because Dione had lost its record
