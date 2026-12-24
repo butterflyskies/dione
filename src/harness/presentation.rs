@@ -624,7 +624,7 @@ fn group(
 #[cfg(test)]
 mod single_tests {
     use crate::{
-        core::{AttachmentSummary, Availability, BellStatus},
+        core::{AttachmentSummary, Availability, BellStatus, events::ForwardedContent},
         discord::events::{MessageEvent, MessageTargeting, NotificationEvent},
         harness::test_support::FixtureNotification,
         timestamp::Timestamp,
@@ -1136,6 +1136,13 @@ mod single_tests {
 
     #[test]
     fn a_batch_with_a_file_says_once_how_to_get_it() {
+        let file = || {
+            AttachmentSummary::new(
+                "stranger-named.png".into(),
+                Availability::Known("image/png".into()),
+                2048,
+            )
+        };
         let message = |chat: u64, id: u64, files: usize| {
             NotificationEvent::Message(MessageEvent {
                 chat_id: ChannelId::new(chat),
@@ -1146,15 +1153,7 @@ mod single_tests {
                 content: "text".into(),
                 targeting: MessageTargeting::Ambient,
                 timestamp: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
-                attachments: (0..files)
-                    .map(|_| {
-                        AttachmentSummary::new(
-                            "stranger-named.png".into(),
-                            Availability::Known("image/png".into()),
-                            2048,
-                        )
-                    })
-                    .collect(),
+                attachments: (0..files).map(|_| file()).collect(),
                 is_voice_message: false,
                 embeds: Default::default(),
                 thread_parent_id: None,
@@ -1168,12 +1167,12 @@ mod single_tests {
                 forwarded: None,
             })
         };
-        let hint = |second_files| {
+        let hint = |second| {
             let delivery = crate::discord::delivery::batch(
                 &crate::harness::test_support::module(),
                 message(100, 200, 0),
                 // The file is in another channel than the first message.
-                vec![message(101, 201, second_files)],
+                vec![second],
                 crate::core::delivery::PresentationContext::new(
                     None,
                     crate::core::delivery::EvidenceVisibility::Disabled,
@@ -1188,8 +1187,18 @@ mod single_tests {
             }
         };
 
-        assert_eq!(hint(2), Some(json!(super::ATTACHMENT_HINT)));
-        assert_eq!(hint(0), None);
+        let mut forward = message(101, 201, 0);
+        if let NotificationEvent::Message(event) = &mut forward {
+            event.forwarded = Some(ForwardedContent {
+                text: "words".into(),
+                attachments: vec![file()],
+            });
+        }
+
+        let shown = Some(json!(super::ATTACHMENT_HINT));
+        assert_eq!(hint(message(101, 201, 2)), shown);
+        assert_eq!(hint(forward), shown, "files only in a forward");
+        assert_eq!(hint(message(101, 201, 0)), None);
     }
 
     #[test]

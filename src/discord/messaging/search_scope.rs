@@ -491,6 +491,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn no_search_is_sent_when_the_channels_cannot_be_listed() {
+        let (answer, requests) = search(
+            json!({"content": "word"}),
+            vec![(
+                "500 Internal Server Error",
+                json!({"code": 0, "message": "fixture"}),
+            )],
+        )
+        .await;
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("could not list the server's channels"),
+            "{error}"
+        );
+        assert_eq!(requests, [LIST]);
+    }
+
+    #[tokio::test]
+    async fn no_search_is_sent_when_too_many_channels_are_configured() {
+        let ids: Vec<String> = (1001..=1501).map(|id| id.to_string()).collect();
+        let configured: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let listed: Vec<Value> = (1001..=1501).map(|id| channel(id, 0, None)).collect();
+        let (answer, requests) = search_with(
+            &configured,
+            json!({"content": "word"}),
+            vec![("200 OK", json!(listed))],
+        )
+        .await;
+        assert_eq!(
+            answer,
+            json!({"error": ScopeError::TooManyChannels(501).to_string()})
+        );
+        assert_eq!(requests, [LIST]);
+    }
+
     #[test]
     fn more_channels_than_discord_takes_are_refused_not_cut() {
         let first = |count: u64| SearchScope::new((1..=count).map(ChannelId::new).collect());

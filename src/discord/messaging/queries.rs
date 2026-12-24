@@ -1552,6 +1552,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reactions_fail_as_a_whole_when_a_later_page_fails() {
+        let error = reactions_from(vec![
+            full_reaction_page(),
+            (
+                "500 Internal Server Error",
+                json!({"code": 0, "message": "fixture"}),
+            ),
+        ])
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error.kind, MessagingErrorKind::Discord(_)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn reactions_in_an_unlisted_channel_are_refused_without_a_request() {
         let (ctx, requests, server) = reaction_fixture().await;
 
@@ -1613,6 +1630,44 @@ mod tests {
         assert_eq!(result["failed"][0]["name"], "missing.png");
         assert!(result["saved"].as_array().unwrap().is_empty());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_says_why_without_the_link() {
+        let too_large = MAX_ATTACHMENT_BYTES + 1;
+        for (answer, reason) in [
+            (
+                Some("401 Unauthorized\r\nContent-Length: 0".to_owned()),
+                "forbidden: the link may have expired",
+            ),
+            (
+                Some("403 Forbidden\r\nContent-Length: 0".to_owned()),
+                "forbidden: the link may have expired",
+            ),
+            (
+                Some(format!("200 OK\r\nContent-Length: {too_large}")),
+                "too large",
+            ),
+            // Nobody listens there, so there is no status.
+            (None, "download failed"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/secret-link", listener.local_addr().unwrap());
+            let server = answer.map(|head| {
+                tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 4096];
+                    assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+                    let head = format!("HTTP/1.1 {head}\r\nConnection: close\r\n\r\n");
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                })
+            });
+            let error = download_url(&url).await.unwrap_err();
+            assert_eq!(error.reason(), reason, "{error}");
+            if let Some(server) = server {
+                server.await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
