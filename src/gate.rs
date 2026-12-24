@@ -1,10 +1,11 @@
 use crate::{
     config::{ChannelPolicy, DmPolicy, LoadedConfig},
-    discord::verified_action::LifecycleProvenance,
+    discord::verified_action::{LifecycleProvenance, effective_user_id},
     state::SharedState,
 };
 use camino::Utf8Path;
 use regex::RegexSet;
+use serenity::model::id::UserId;
 use std::fs;
 
 // ── Decision type ─────────────────────────────────────────────────────────────
@@ -140,6 +141,22 @@ pub(crate) fn classify_reply_parent_ignore_default(
 /// not here.
 pub(crate) fn author_ignored(config: &LoadedConfig, author_id: u64) -> bool {
     config.is_ignored(author_id)
+}
+
+/// The ignore list for a message whose transport was verified. It covers the
+/// sender and, for a generic webhook, whoever made the webhook: they control
+/// what it posts (#484).
+pub(crate) fn sender_ignored(
+    config: &LoadedConfig,
+    actor: UserId,
+    provenance: Option<&LifecycleProvenance>,
+) -> bool {
+    if let Some(LifecycleProvenance::AppOnly { creator }) = provenance
+        && config.is_ignored(creator.get())
+    {
+        return true;
+    }
+    config.is_ignored(effective_user_id(provenance, actor).get())
 }
 
 // ── Inbound gate ──────────────────────────────────────────────────────────────
@@ -506,7 +523,7 @@ pub(crate) fn channel_admits(
                 || system_id.is_some_and(|id| policy.allow_pk_systems.contains(&id.to_string()))
                 || member_id.is_some_and(|id| policy.allow_pk_members.contains(&id.to_string()))
         }
-        Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable) => false,
+        Some(LifecycleProvenance::AppOnly { .. } | LifecycleProvenance::Unavailable) => false,
     }
 }
 
@@ -1192,10 +1209,35 @@ mod tests {
 
     fn represented(user: u64, system: Option<&str>, member: Option<&str>) -> LifecycleProvenance {
         LifecycleProvenance::Represented {
-            discord_user_id: serenity::model::id::UserId::new(user),
+            discord_user_id: UserId::new(user),
             system_id: system.map(|id| id.parse().unwrap()),
             member_id: member.map(|id| id.parse().unwrap()),
         }
+    }
+
+    fn app_only(creator: u64) -> LifecycleProvenance {
+        LifecycleProvenance::AppOnly {
+            creator: UserId::new(creator),
+        }
+    }
+
+    #[test_case::test_case(500, None, true; "direct author")]
+    #[test_case::test_case(500, Some(app_only(300)), true; "webhook itself")]
+    #[test_case::test_case(300, Some(app_only(500)), true; "webhook creator")]
+    #[test_case::test_case(300, Some(app_only(400)), false; "webhook of someone else")]
+    #[test_case::test_case(300, Some(represented(500, None, None)), true; "represented user")]
+    #[test_case::test_case(500, Some(represented(300, None, None)), false; "webhook of a represented user")]
+    fn ignore_list_covers_whoever_controls_the_message(
+        actor: u64,
+        provenance: Option<LifecycleProvenance>,
+        ignored: bool,
+    ) {
+        let mut raw = base_config();
+        raw.access.ignore_from = vec!["500".to_string()];
+        assert_eq!(
+            sender_ignored(&loaded(raw), UserId::new(actor), provenance.as_ref()),
+            ignored
+        );
     }
 
     #[test_case::test_case(100, None, true; "listed direct author")]
@@ -1205,7 +1247,7 @@ mod tests {
     #[test_case::test_case(200, Some(represented(300, None, Some(PK_MEMBER))), true; "listed pk member")]
     #[test_case::test_case(200, Some(represented(300, Some(OTHER_PK), Some(OTHER_PK))), false; "unlisted represented sender")]
     #[test_case::test_case(100, Some(represented(300, None, None)), false; "represented sender is judged without the webhook author")]
-    #[test_case::test_case(100, Some(LifecycleProvenance::AppOnly), false; "app only")]
+    #[test_case::test_case(100, Some(app_only(100)), false; "app only")]
     #[test_case::test_case(100, Some(LifecycleProvenance::Unavailable), false; "unavailable")]
     fn filtered_channel_admits_by_identity(
         actor: u64,
@@ -1219,7 +1261,7 @@ mod tests {
     }
 
     #[test_case::test_case(None; "direct")]
-    #[test_case::test_case(Some(LifecycleProvenance::AppOnly); "app only")]
+    #[test_case::test_case(Some(app_only(100)); "app only")]
     #[test_case::test_case(Some(LifecycleProvenance::Unavailable); "unavailable")]
     fn unfiltered_channel_admits_everyone(provenance: Option<LifecycleProvenance>) {
         assert!(channel_admits(

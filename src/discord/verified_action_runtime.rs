@@ -13,7 +13,7 @@ use crate::{
 };
 use serenity::{
     http::Http,
-    model::{channel::Message, event::MessageUpdateEvent},
+    model::{channel::Message, event::MessageUpdateEvent, id::UserId},
 };
 use std::time::Duration;
 
@@ -146,7 +146,9 @@ async fn resolve_with(
         .flatten()?;
     let provider = trusted_provider(trusted, creator_user_id);
     Some(match provider {
-        TransportProvider::GenericWebhook => VerifiedAppAction::app_only(binding, provider),
+        TransportProvider::GenericWebhook => {
+            VerifiedAppAction::app_only(binding, provider, UserId::new(creator_user_id))
+        }
         TransportProvider::PluralKit => match facts(&binding).await {
             Ok(VerifiedPkFacts {
                 discord_user_id,
@@ -197,7 +199,6 @@ mod tests {
         },
     };
     use proptest::prelude::*;
-    use serenity::model::id::UserId;
     use std::future::ready;
 
     fn message(
@@ -313,7 +314,8 @@ mod tests {
         assert_eq!(unrestricted.provider(), TransportProvider::GenericWebhook);
         assert!(matches!(
             gate(unrestricted, &restricted(false)),
-            VerifiedGateVerdict::Allow(facts) if facts.provenance() == &LifecycleProvenance::AppOnly
+            VerifiedGateVerdict::Allow(facts)
+                if facts.provenance() == &LifecycleProvenance::AppOnly { creator: UserId::new(999) }
         ));
 
         let denied = resolve_generic(11)
