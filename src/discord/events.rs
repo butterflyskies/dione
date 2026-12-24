@@ -8,14 +8,14 @@ use crate::{
         },
         verified_action::{
             EventBinding, EventContext, LifecycleAdmissionFacts, VerifiedActionGate,
-            VerifiedAppAction, VerifiedGateVerdict, effective_user_id,
+            VerifiedAppAction, VerifiedGateVerdict,
         },
         verified_action_runtime::{resolve, update_binding},
     },
     gate::{
         GateDecision, GuildPreflight, InboundGate, MentionDetector, MentionKind, ReplyParentAction,
         ReplyParentResolution, bot_author_dropped, channel_admits, channel_envelope,
-        classify_reply_parent_ignore_default, gate_channel,
+        classify_reply_parent_ignore_default, gate_channel, sender_ignored,
     },
     ingress_ledger::LifecycleSnapshot,
     mute_store::guild_muted,
@@ -1115,7 +1115,7 @@ const IGNORE_PARENT_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// (#369 v2), 3-tier ladder, first hit wins:
 ///   tier1: gateway-inlined `referenced_message.author.id` (any age)
 ///   tier2: ingress-ledger active snapshot for the parent (≤7d, survives a
-///          Discord-side deletion) → its `effective_user_id`
+///          Discord-side deletion) → its sender, and a generic webhook's creator
 ///   tier3: one **bounded** live `get_message` on the reference's OWN channel,
 ///          wrapped in a timeout
 ///
@@ -1178,6 +1178,14 @@ async fn resolve_reply_parent_resolution(
         }
     };
 
+    let recorded = |snapshot: LifecycleSnapshot| match snapshot.attributable_user_id() {
+        None => ReplyParentResolution::Unresolvable,
+        Some(_) if sender_ignored(config, snapshot.actor_id(), snapshot.provenance()) => {
+            ReplyParentResolution::ParentIgnored
+        }
+        Some(_) => ReplyParentResolution::Clear,
+    };
+
     // Establish that this is a genuine reply. A forward/crosspost is decided
     // explicitly as Unresolvable: we do not trust its reference to name an
     // author, and it carries no quoted preview to leak.
@@ -1203,8 +1211,7 @@ async fn resolve_reply_parent_resolution(
         if parent.webhook_id.is_some() {
             return ingress_ledger
                 .active_snapshot(parent.id, parent.channel_id, EventContext::of(msg.guild_id))
-                .and_then(|snapshot| snapshot.attributable_user_id())
-                .map_or(ReplyParentResolution::Unresolvable, |id| ignored(id.get()));
+                .map_or(ReplyParentResolution::Unresolvable, recorded);
         }
         return ignored(parent.author.id.get());
     }
@@ -1225,9 +1232,7 @@ async fn resolve_reply_parent_resolution(
     // retained ≤7d, surviving a Discord-side deletion of the parent. Like tier 1,
     // an Unavailable parent has no attributable sender (#1010).
     if let Some(snapshot) = ingress_ledger.active_snapshot(parent_id, parent_channel, context) {
-        return snapshot
-            .attributable_user_id()
-            .map_or(ReplyParentResolution::Unresolvable, |id| ignored(id.get()));
+        return recorded(snapshot);
     }
 
     // tier3: one bounded, best-effort live fetch (no retries), with a timeout.
@@ -1360,9 +1365,9 @@ struct VerifiedEditPlan {
 /// The verified admission decision shared by creates and edits: take the
 /// verdict observation prepared under this config generation, or gate this
 /// handler's own resolution against the live channel policy. Then drop an
-/// ignored principal (#369): the blocklist applies to the represented user
-/// behind a proxy, never the webhook transport id, and runs before the ledger
-/// records anything.
+/// ignored sender (#369): the blocklist applies to the represented user behind
+/// a proxy, or to a generic webhook and its creator (#484), and runs before the
+/// ledger records anything.
 fn verified_admission(
     prepared: PreparedAdmission,
     action: Option<VerifiedAppAction>,
@@ -1382,11 +1387,10 @@ fn verified_admission(
             }
         }
     };
-    let principal_id = effective_user_id(Some(facts.provenance()), observed_author).get();
-    if config.is_ignored(principal_id) {
+    if sender_ignored(config, observed_author, Some(facts.provenance())) {
         tracing::trace!(
-            principal_id,
-            "verified guild message dropped: principal on identity ignore list"
+            provenance = ?facts.provenance(),
+            "verified guild message dropped: sender on identity ignore list"
         );
         return None;
     }
@@ -1575,9 +1579,9 @@ pub(crate) fn passive_edit_policy_allows(
 ) -> bool {
     // #369 (P1 fix): identity-ignore is a stateless blocklist that also governs
     // EDITS. An ignored author editing a previously-admitted message was a
-    // bypass — resolve the effective author (represented principal for proxied
-    // lineage, else the observed actor) and drop before any policy check.
-    if config.is_ignored(lineage.effective_user_id().get()) {
+    // bypass — judge the sender recorded at admission, a generic webhook's
+    // creator included, and drop before any policy check.
+    if sender_ignored(config, lineage.actor_id(), lineage.provenance()) {
         return false;
     }
     let muted = guild_id.is_some_and(guild_muted);
@@ -3178,7 +3182,9 @@ mod tests {
             ChannelId::new(message.channel_id.get()),
             GuildId::new(30),
             WebhookId::new(40),
-            LifecycleProvenance::AppOnly,
+            LifecycleProvenance::AppOnly {
+                creator: UserId::new(600),
+            },
         );
         let ledger = crate::ingress_ledger::IngressLedger::new();
         assert_eq!(
@@ -3875,6 +3881,115 @@ mod tests {
             plan.is_none(),
             "an ignored principal's verified edit must be dropped (P1 bypass)"
         );
+    }
+
+    /// #484: whoever made a generic webhook controls what it posts, so ignoring
+    /// them drops its messages and edits, and redacts previews of what it
+    /// already posted. User 900 made webhook 40; 901 is someone else.
+    #[tokio::test]
+    async fn ignoring_a_webhook_creator_covers_creates_edits_and_reply_previews() {
+        use crate::discord::verified_action_runtime::{
+            resolve_test_create_with_sources, resolve_test_update_with_sources,
+        };
+
+        let ignoring = |user: u64| Arc::new(ignore_channel_config(20, &[], &[user], false));
+        let create = async |ledger: &crate::ingress_ledger::IngressLedger, ignored: u64| {
+            let message = verified_message(160, "before", Some(60));
+            let action = resolve_test_create_with_sources(
+                message.clone(),
+                std::future::ready(Some(900)),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_create_after_wait(
+                PreparedAdmission::Unobserved,
+                &message,
+                999,
+                ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        let ledger = crate::ingress_ledger::IngressLedger::new();
+        assert!(!create(&ledger, 900).await, "an ignored creator's message");
+        assert!(create(&ledger, 901).await, "someone else is ignored");
+
+        let event = verified_update_event(160, 500, Some(60), Some(40));
+        let edit = async |ignored: u64| {
+            let action = resolve_test_update_with_sources(
+                update_binding(&event, None, None)
+                    .expect("consistent raw update")
+                    .expect("raw update is sufficient"),
+                std::future::ready(Some(900)),
+                std::future::ready(Ok(represented_test_facts(42))),
+            );
+            admit_verified_edit_after_wait(
+                PreparedAdmission::Unobserved,
+                &event,
+                None,
+                None,
+                event.author.as_ref().expect("author"),
+                event.content.as_deref().expect("content"),
+                event.edited_timestamp.expect("edited timestamp"),
+                WebhookId::new(40),
+                999,
+                &ledger,
+                action,
+                std::future::ready(None),
+                || ignoring(ignored),
+                |_, _| false,
+            )
+            .await
+            .is_some()
+        };
+        assert!(!edit(900).await, "an ignored creator's edit");
+        assert!(edit(901).await, "someone else is ignored");
+
+        let recorded = ledger
+            .active_snapshot(
+                MessageId::new(160),
+                ChannelId::new(20),
+                EventContext::Guild(GuildId::new(60)),
+            )
+            .expect("the admitted message is recorded");
+        let passive_edit =
+            |ignored| passive_edit_policy_allows(&ignoring(ignored), 20, Some(60), None, &recorded);
+        assert!(!passive_edit(900), "an ignored creator's passive edit");
+        assert!(passive_edit(901), "someone else is ignored");
+
+        for inlined in [true, false] {
+            let mut reply = wire_message_body(161, wire_author(1, "alice"), "my reply");
+            reply["guild_id"] = serde_json::json!("60");
+            reply["channel_id"] = serde_json::json!("20");
+            reply["message_reference"] =
+                serde_json::json!({ "type": 0, "channel_id": "20", "message_id": "160" });
+            if inlined {
+                let mut parent = wire_message_body(160, wire_author(500, "proxy"), "edited");
+                parent["channel_id"] = serde_json::json!("20");
+                parent["webhook_id"] = serde_json::json!("40");
+                reply["referenced_message"] = parent;
+            }
+            let reply = message_from_wire(reply);
+            for (ignored, expected) in [
+                (900, ReplyParentResolution::ParentIgnored),
+                (901, ReplyParentResolution::Clear),
+            ] {
+                assert_eq!(
+                    resolve_reply_parent_resolution(
+                        &ignoring(ignored),
+                        &ledger,
+                        &unused_http(),
+                        &reply
+                    )
+                    .await,
+                    expected,
+                    "ignoring {ignored}, parent inlined: {inlined}"
+                );
+            }
+        }
     }
 
     /// #369 (P1 fix): the passive guild EDIT path drops an edit whose effective

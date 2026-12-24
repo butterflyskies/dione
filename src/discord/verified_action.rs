@@ -167,7 +167,7 @@ impl RepresentedPrincipal {
 /// The one outcome of principal resolution.
 #[derive(Debug)]
 enum ResolvedState {
-    AppOnly,
+    AppOnly { creator: UserId },
     Represented(RepresentedPrincipal),
     Unavailable,
 }
@@ -182,12 +182,16 @@ pub(crate) struct VerifiedAppAction {
 }
 
 impl VerifiedAppAction {
-    /// The app acted only as itself.
-    pub(super) fn app_only(binding: EventBinding, provider: TransportProvider) -> Self {
+    /// The app acted only as itself. `creator` made the webhook it posted through.
+    pub(super) fn app_only(
+        binding: EventBinding,
+        provider: TransportProvider,
+        creator: UserId,
+    ) -> Self {
         Self {
             provider,
             binding,
-            state: ResolvedState::AppOnly,
+            state: ResolvedState::AppOnly { creator },
         }
     }
 
@@ -250,7 +254,7 @@ impl VerifiedActionGate {
             state,
         } = action;
         let provenance = match state {
-            ResolvedState::AppOnly => LifecycleProvenance::AppOnly,
+            ResolvedState::AppOnly { creator } => LifecycleProvenance::AppOnly { creator },
             ResolvedState::Represented(principal) => LifecycleProvenance::Represented {
                 discord_user_id: principal.discord_user_id,
                 system_id: principal.system_id,
@@ -272,7 +276,11 @@ impl VerifiedActionGate {
 /// Durable semantic facts retained independently of identity-cache TTL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LifecycleProvenance {
-    AppOnly,
+    /// A generic webhook. `creator` controls what it posts, so
+    /// `access.ignore_from` applies to them. They are never shown as the sender.
+    AppOnly {
+        creator: UserId,
+    },
     Represented {
         discord_user_id: UserId,
         system_id: Option<Uuid>,
@@ -288,7 +296,9 @@ pub(crate) fn effective_user_id(provenance: Option<&LifecycleProvenance>, actor:
         Some(LifecycleProvenance::Represented {
             discord_user_id, ..
         }) => *discord_user_id,
-        Some(LifecycleProvenance::AppOnly | LifecycleProvenance::Unavailable) | None => actor,
+        Some(LifecycleProvenance::AppOnly { .. } | LifecycleProvenance::Unavailable) | None => {
+            actor
+        }
     }
 }
 
@@ -315,7 +325,7 @@ impl LifecycleAdmissionFacts {
         self.provider == other.provider
             && self.binding.webhook_id == other.binding.webhook_id
             && match (&self.provenance, &other.provenance) {
-                (LifecycleProvenance::AppOnly, LifecycleProvenance::AppOnly)
+                (LifecycleProvenance::AppOnly { .. }, LifecycleProvenance::AppOnly { .. })
                 | (LifecycleProvenance::Unavailable, LifecycleProvenance::Unavailable) => true,
                 (
                     LifecycleProvenance::Represented {
@@ -379,7 +389,11 @@ mod tests {
 
     fn action(kind: u8) -> VerifiedAppAction {
         match kind {
-            0 => VerifiedAppAction::app_only(binding(), TransportProvider::PluralKit),
+            0 => VerifiedAppAction::app_only(
+                binding(),
+                TransportProvider::GenericWebhook,
+                UserId::new(60),
+            ),
             1 => VerifiedAppAction::represented(
                 binding(),
                 TransportProvider::PluralKit,
@@ -428,7 +442,7 @@ mod tests {
         match verdict {
             VerifiedGateVerdict::Deny => (false, 0, None),
             VerifiedGateVerdict::Allow(facts) => match facts.provenance() {
-                LifecycleProvenance::AppOnly => (true, 1, None),
+                LifecycleProvenance::AppOnly { .. } => (true, 1, None),
                 LifecycleProvenance::Represented {
                     discord_user_id, ..
                 } => (true, 2, Some(discord_user_id.get())),
@@ -489,7 +503,12 @@ mod tests {
             VerifiedGateVerdict::Deny
         ));
         let facts = allow_facts(evaluate(action(0), &policy(false, None)));
-        assert_eq!(facts.provenance(), &LifecycleProvenance::AppOnly);
+        assert_eq!(
+            facts.provenance(),
+            &LifecycleProvenance::AppOnly {
+                creator: UserId::new(60)
+            }
+        );
 
         assert!(matches!(
             evaluate(action(2), &policy(true, None)),

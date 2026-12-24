@@ -627,18 +627,19 @@ impl ObservationIngress {
         author: ObservationAuthor<'_>,
         bot: u64,
     ) -> DispatchOutcome {
-        let (principal, verified) = match author {
-            ObservationAuthor::Direct => (message.author.id, false),
+        let (principal, provenance) = match author {
+            ObservationAuthor::Direct => (message.author.id, None),
             ObservationAuthor::Verified(facts) => {
                 if facts.provenance() == &LifecycleProvenance::Unavailable {
                     return DispatchOutcome::Incomplete(ObservationFailure::UnverifiedTransport);
                 }
                 (
                     effective_user_id(Some(facts.provenance()), message.author.id),
-                    true,
+                    Some(facts.provenance()),
                 )
             }
         };
+        let verified = provenance.is_some();
         let enabled = match self.available() {
             Ok(value) => value,
             Err(outcome) => return outcome,
@@ -663,7 +664,7 @@ impl ObservationIngress {
         {
             return DispatchOutcome::Filtered(Exclusion::SelfMessage);
         }
-        if config.is_ignored(principal.get()) {
+        if crate::gate::sender_ignored(config, message.author.id, provenance) {
             return DispatchOutcome::Filtered(Exclusion::Ignored);
         }
         if message.guild_id.is_some_and(|id| {
@@ -1530,6 +1531,42 @@ mod tests {
             DispatchOutcome::Filtered(Exclusion::SelfMessage)
         );
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// #484: the ignore list covers whoever made a generic webhook.
+    #[tokio::test]
+    async fn a_webhook_whose_creator_is_ignored_is_not_offered() {
+        for (ignored, expected) in [
+            ("900", DispatchOutcome::Filtered(Exclusion::Ignored)),
+            ("901", DispatchOutcome::Offered),
+        ] {
+            let (ingress, _receiver, _) = enabled();
+            let mut raw = Config::default();
+            raw.channels.push(ChannelConfig {
+                id: "10".into(),
+                ..Default::default()
+            });
+            raw.access.ignore_from = vec![ignored.into()];
+            let config = Arc::new(LoadedConfig::from_raw(raw));
+            let mut webhook = message();
+            webhook.webhook_id = Some(WebhookId::new(55));
+            let result = ingress
+                .create_with(
+                    &webhook,
+                    99,
+                    || config.clone(),
+                    std::future::ready(None),
+                    |message| {
+                        crate::discord::verified_action_runtime::resolve_test_create_with_sources(
+                            message,
+                            std::future::ready(Some(900)),
+                            std::future::ready(Err(crate::pluralkit::PkResolveError::NotFound)),
+                        )
+                    },
+                )
+                .await;
+            assert_eq!(result.outcome, expected, "ignoring {ignored}");
+        }
     }
 
     #[tokio::test]

@@ -827,7 +827,9 @@ mod tests {
             ChannelId::new(100),
             GuildId::new(200),
             WebhookId::new(400),
-            LifecycleProvenance::AppOnly,
+            LifecycleProvenance::AppOnly {
+                creator: UserId::new(600),
+            },
         );
         let TransitionResult::Admitted(app_only) =
             admit_verified(&app_only_ledger, app_only_facts, "hello", 10)
@@ -1262,7 +1264,9 @@ mod tests {
                     ChannelId::new(100),
                     GuildId::new(200),
                     WebhookId::new(400),
-                    LifecycleProvenance::AppOnly,
+                    LifecycleProvenance::AppOnly {
+                        creator: UserId::new(600),
+                    },
                 ),
                 "original",
                 10,
@@ -1276,7 +1280,9 @@ mod tests {
                     ChannelId::new(100),
                     GuildId::new(200),
                     WebhookId::new(400),
-                    LifecycleProvenance::AppOnly,
+                    LifecycleProvenance::AppOnly {
+                        creator: UserId::new(600),
+                    },
                 ),
                 MessageId::new(11),
                 ChannelId::new(100),
@@ -1320,7 +1326,7 @@ mod tests {
                 ChannelId::new(channel),
                 GuildId::new(guild),
                 WebhookId::new(webhook),
-                LifecycleProvenance::AppOnly,
+                LifecycleProvenance::AppOnly { creator: UserId::new(600) },
             );
             let raw_message = MessageId::new(if dimension == 0 { alternate(message) } else { message });
             let raw_channel = ChannelId::new(if dimension == 1 { alternate(channel) } else { channel });
