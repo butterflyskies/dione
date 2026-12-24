@@ -142,6 +142,16 @@ pub struct ReviewItem {
     pub inclusion_probability: f64,
 }
 
+impl ReviewItem {
+    fn agrees_with_judgment(&self, record: &DecisionRecord) -> bool {
+        record
+            .judgment
+            .as_ref()
+            .is_some_and(|judgment| judgment.scores.wanted.get() == self.wanted_score)
+            && matches!(record.hypothetical, Admission::RetrievalOnly) == self.would_be_deferred
+    }
+}
+
 /// Private source-bound provenance for one recipient-local review selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct ReviewBatch {
@@ -152,6 +162,14 @@ pub(super) struct ReviewBatch {
     pub source_versions: BTreeMap<RecordId, Vec<SourceVersion>>,
     #[serde(default)]
     pub covers_occupied_strata: bool,
+}
+
+impl ReviewBatch {
+    fn names_any(&self, record_ids: &BTreeSet<RecordId>) -> bool {
+        self.items
+            .iter()
+            .any(|item| record_ids.contains(&item.record_id))
+    }
 }
 
 /// Explicit recipient labels converted to wantedness and timeliness training targets.
@@ -247,6 +265,36 @@ impl Default for StoreState {
     }
 }
 
+impl StoreState {
+    /// Reviewed records in the exact state that losing a source leaves them in.
+    fn withdrawn_reviewed_records(&self) -> BTreeSet<RecordId> {
+        self.records
+            .iter()
+            .filter(|(_, record)| {
+                record.delivery == DeliveryState::Invalidated
+                    && record.judgment.is_none()
+                    && record.policy_digest.is_none()
+                    && record.hypothetical == Admission::Unknown
+                    && record.actual == Admission::Unknown
+                    && record.selection_probability.is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Drops the review provenance that names any of these records and returns how many entries
+    /// went. Whatever withdraws or removes a record must call this, or the store fails its own
+    /// load check.
+    fn drop_reviews_naming(&mut self, record_ids: &BTreeSet<RecordId>) -> usize {
+        let before = self.review_batches.len() + self.evaluation_samples.len();
+        self.review_batches
+            .retain(|batch| !batch.names_any(record_ids));
+        self.evaluation_samples
+            .retain(|_, batch| !batch.names_any(record_ids));
+        before - self.review_batches.len() - self.evaluation_samples.len()
+    }
+}
+
 /// Single-owner persisted attention metadata.
 ///
 /// Callers must serialize access to this value.  Mutations clone the bounded state, persist the
@@ -274,7 +322,18 @@ impl AttentionStore {
         if state.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchema(state.schema_version));
         }
-        validate_loaded_bounds(&state, limits)?;
+        // Builds before #1025 kept the reviews of a record that revalidation withdrew. Everything
+        // else about those reviews must still check out before they are dropped.
+        let withdrawn = state.withdrawn_reviewed_records();
+        validate_loaded_bounds(&state, limits, &withdrawn)?;
+        let orphaned_reviews = state.drop_reviews_naming(&withdrawn);
+        if orphaned_reviews > 0 {
+            tracing::warn!(
+                %path,
+                orphaned_reviews,
+                "dropped reviews of withdrawn attention records"
+            );
+        }
 
         // Restart invalidates proof of current source existence/access. Keep the recipient's
         // explicit selection, but make it unenforceable until every membership source is known.
@@ -286,7 +345,7 @@ impl AttentionStore {
             .artifacts
             .values()
             .any(|artifact| artifact.availability == ArtifactAvailability::Available);
-        if had_known || had_available {
+        if had_known || had_available || orphaned_reviews > 0 {
             for entry in &mut state.validations {
                 if entry.status == ValidationStatus::Known {
                     entry.status = ValidationStatus::Unknown;
@@ -321,7 +380,7 @@ impl AttentionStore {
     /// Apply live configuration bounds after checking the retained document against them.
     pub fn update_limits(&mut self, limits: StoreLimits) -> Result<(), StoreError> {
         validate_limits(limits)?;
-        validate_loaded_bounds(&self.state, limits)?;
+        validate_loaded_bounds(&self.state, limits, &BTreeSet::new())?;
         self.limits = limits;
         Ok(())
     }
@@ -706,18 +765,7 @@ impl AttentionStore {
             state
                 .feedback
                 .retain(|feedback| !affected_ids.contains(&feedback.record_id));
-            let includes_affected_record = |batch: &ReviewBatch| {
-                batch
-                    .items
-                    .iter()
-                    .any(|item| affected_ids.contains(&item.record_id))
-            };
-            state
-                .review_batches
-                .retain(|batch| !includes_affected_record(batch));
-            state
-                .evaluation_samples
-                .retain(|_, batch| !includes_affected_record(batch));
+            state.drop_reviews_naming(&affected_ids);
             for entry in &mut state.validations {
                 if matches(&entry.source) {
                     entry.status = ValidationStatus::Invalid;
@@ -767,18 +815,7 @@ impl AttentionStore {
             state
                 .feedback
                 .retain(|feedback| !expired_ids.contains(&feedback.record_id));
-            let includes_expired_record = |batch: &ReviewBatch| {
-                batch
-                    .items
-                    .iter()
-                    .any(|item| expired_ids.contains(&item.record_id))
-            };
-            state
-                .review_batches
-                .retain(|batch| !includes_expired_record(batch));
-            state
-                .evaluation_samples
-                .retain(|_, batch| !includes_expired_record(batch));
+            state.drop_reviews_naming(&expired_ids);
             state.validations.retain(|entry| {
                 !expired_sources
                     .iter()
@@ -969,6 +1006,7 @@ fn apply_revalidation(
         state
             .feedback
             .retain(|feedback| !affected_ids.contains(&feedback.record_id));
+        state.drop_reviews_naming(&affected_ids);
         let (affected_artifacts, active_withdrawn) =
             remove_affected_artifacts(state, &|source| same_source(source, &fact.source));
         return Ok(RevalidationReport {
@@ -1035,7 +1073,12 @@ fn validate_limits(limits: StoreLimits) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn validate_loaded_bounds(state: &StoreState, limits: StoreLimits) -> Result<(), StoreError> {
+/// Reviews may name a `withdrawn` record without its judgment; the caller must drop those reviews.
+fn validate_loaded_bounds(
+    state: &StoreState,
+    limits: StoreLimits,
+    withdrawn: &BTreeSet<RecordId>,
+) -> Result<(), StoreError> {
     if state.records.len() > limits.max_records {
         return Err(StoreError::Capacity("records"));
     }
@@ -1086,7 +1129,7 @@ fn validate_loaded_bounds(state: &StoreState, limits: StoreLimits) -> Result<(),
         .review_batches
         .iter()
         .chain(state.evaluation_samples.values())
-        .any(|batch| !review_batch_is_valid(batch, state, limits))
+        .any(|batch| !review_batch_is_valid(batch, state, limits, withdrawn))
         || state
             .evaluation_samples
             .iter()
@@ -1097,6 +1140,7 @@ fn validate_loaded_bounds(state: &StoreState, limits: StoreLimits) -> Result<(),
                         .get(evaluation_id)
                         .is_some_and(|opened| {
                             opened.recipient == batch.recipient
+                                && (opened.invalidated_source || !batch.names_any(withdrawn))
                                 && opened.record_ids.len() == batch.items.len()
                                 && opened.record_ids.iter().all(|record_id| {
                                     batch.items.iter().any(|item| &item.record_id == record_id)
@@ -1153,7 +1197,12 @@ fn validate_loaded_bounds(state: &StoreState, limits: StoreLimits) -> Result<(),
     Ok(())
 }
 
-fn review_batch_is_valid(batch: &ReviewBatch, state: &StoreState, limits: StoreLimits) -> bool {
+fn review_batch_is_valid(
+    batch: &ReviewBatch,
+    state: &StoreState,
+    limits: StoreLimits,
+    withdrawn: &BTreeSet<RecordId>,
+) -> bool {
     if batch.requested == 0
         || batch.requested > limits.max_review_batch
         || batch.items.len() > batch.requested
@@ -1175,12 +1224,7 @@ fn review_batch_is_valid(batch: &ReviewBatch, state: &StoreState, limits: StoreL
             || !state.records.get(&item.record_id).is_some_and(|record| {
                 record.recipient == batch.recipient
                     && &record.sources == source_versions
-                    && record
-                        .judgment
-                        .as_ref()
-                        .is_some_and(|judgment| judgment.scores.wanted.get() == item.wanted_score)
-                    && matches!(record.hypothetical, Admission::RetrievalOnly)
-                        == item.would_be_deferred
+                    && (withdrawn.contains(&item.record_id) || item.agrees_with_judgment(record))
             })
     })
 }
@@ -1951,6 +1995,181 @@ mod tests {
         assert!(invalidated.judgment.is_none());
         assert!(store.feedback(&RecordId::new("r1").unwrap()).is_empty());
     }
+
+    fn reviewed_store(path: Utf8PathBuf) -> AttentionStore {
+        let mut store = AttentionStore::open(path).unwrap();
+        let mut first = record(1, 0.1);
+        first.expires_at_ms = 500;
+        store.insert_record(first).unwrap();
+        store.insert_record(record(2, 0.9)).unwrap();
+        let mut unaffected = record(3, 0.9);
+        unaffected.recipient = "other".into();
+        store.insert_record(unaffected).unwrap();
+        store.sample_review(&"recipient".into(), 2, 42).unwrap();
+        store.sample_review(&"other".into(), 1, 42).unwrap();
+        assert_eq!(reviewed_recipients(&store), ["recipient", "other"]);
+        store
+    }
+
+    fn reviewed_recipients(store: &AttentionStore) -> Vec<&str> {
+        store
+            .state
+            .review_batches
+            .iter()
+            .map(|batch| batch.recipient.as_str())
+            .collect()
+    }
+
+    fn lose_by_revalidation(store: &mut AttentionStore) {
+        store
+            .revalidate(ValidationFact {
+                source: source(1, "c1"),
+                status: ValidationStatus::Invalid,
+                checked_at_ms: 200,
+            })
+            .unwrap();
+    }
+
+    fn lose_by_gateway(store: &mut AttentionStore) {
+        store.invalidate_source(source(1, "c1").key, None).unwrap();
+    }
+
+    fn lose_by_expiry(store: &mut AttentionStore) {
+        store.prune(600).unwrap();
+    }
+
+    /// Writes the file an older build left behind: revalidation withdrew `r1` and kept its batch.
+    fn write_orphaned_batch(path: &Utf8Path) -> serde_json::Value {
+        let mut store = reviewed_store(path.to_path_buf());
+        let batches = serde_json::to_value(&store.state.review_batches).unwrap();
+        lose_by_revalidation(&mut store);
+        drop(store);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        value["review_batches"] = batches;
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        value
+    }
+
+    type Lose = fn(&mut AttentionStore);
+
+    #[test]
+    fn losing_a_reviewed_source_removes_only_the_batches_that_name_it() {
+        let losses: [(&str, Lose); 3] = [
+            ("revalidation", lose_by_revalidation),
+            ("gateway", lose_by_gateway),
+            ("expiry", lose_by_expiry),
+        ];
+        for (name, lose) in losses {
+            let directory = tempfile::tempdir().unwrap();
+            let path = store_path(&directory);
+            let mut store = reviewed_store(path.clone());
+
+            lose(&mut store);
+
+            assert_eq!(reviewed_recipients(&store), ["other"], "{name}");
+            store.update_limits(store.limits()).unwrap();
+            drop(store);
+            let reopened = AttentionStore::open(path).unwrap();
+            assert_eq!(reviewed_recipients(&reopened), ["other"], "{name}");
+        }
+    }
+
+    #[test]
+    fn open_drops_a_batch_orphaned_by_an_older_revalidation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_path(&directory);
+        write_orphaned_batch(&path);
+
+        let mut store = AttentionStore::open(path.clone()).unwrap();
+
+        assert_eq!(reviewed_recipients(&store), ["other"]);
+        assert_eq!(
+            store
+                .record(&RecordId::new("r1").unwrap())
+                .unwrap()
+                .delivery,
+            DeliveryState::Invalidated
+        );
+        assert!(
+            store
+                .record(&RecordId::new("r2").unwrap())
+                .unwrap()
+                .judgment
+                .is_some()
+        );
+        store.update_limits(store.limits()).unwrap();
+        let persisted: StoreState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted.review_batches, store.state.review_batches);
+    }
+
+    type Tamper = fn(&mut serde_json::Value);
+
+    #[test]
+    fn open_refuses_review_provenance_that_revalidation_could_not_have_orphaned() {
+        fn item<'a>(value: &'a mut serde_json::Value, id: &str) -> &'a mut serde_json::Value {
+            value["review_batches"][0]["items"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|item| item["record_id"] == id)
+                .unwrap()
+        }
+        let tampers: [(&str, Tamper); 11] = [
+            ("missing record", |value| {
+                value["records"].as_object_mut().unwrap().remove("r1");
+            }),
+            ("record still deliverable", |value| {
+                value["records"]["r1"]["delivery"] = "observed".into();
+            }),
+            ("record keeps an outcome", |value| {
+                value["records"]["r1"]["actual"] = "ordinary".into();
+            }),
+            ("record keeps a hypothetical", |value| {
+                value["records"]["r1"]["hypothetical"] = "prompt".into();
+            }),
+            ("record never sampled", |value| {
+                value["records"]["r1"]["selection_probability"] = serde_json::Value::Null;
+            }),
+            ("different sources", |value| {
+                value["review_batches"][0]["source_versions"]["r1"][0]["content_hash"] =
+                    "changed".into();
+            }),
+            ("different recipient", |value| {
+                value["review_batches"][0]["recipient"] = "other".into();
+            }),
+            ("zero inclusion probability", |value| {
+                item(value, "r1")["inclusion_probability"] = serde_json::json!(0.0);
+            }),
+            ("score out of range", |value| {
+                item(value, "r1")["wanted_score"] = serde_json::json!(2.0);
+            }),
+            ("changed score on a live record", |value| {
+                item(value, "r2")["wanted_score"] = serde_json::json!(0.5);
+            }),
+            ("unrelated batch is corrupt", |value| {
+                value["review_batches"][1]["requested"] = serde_json::json!(0);
+            }),
+        ];
+        for (name, tamper) in tampers {
+            let directory = tempfile::tempdir().unwrap();
+            let path = store_path(&directory);
+            let mut value = write_orphaned_batch(&path);
+            tamper(&mut value);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+
+            assert!(
+                matches!(
+                    AttentionStore::open(path.clone()),
+                    Err(StoreError::Invalid("retained review provenance is invalid"))
+                ),
+                "{name}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+        }
+    }
+
     #[test]
     fn revalidation_batch_is_atomic_when_any_fact_is_invalid() {
         let directory = tempfile::tempdir().unwrap();

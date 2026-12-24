@@ -138,6 +138,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   leaves the thread recorded in memory only. Memory changes after the record
   file is renamed into place, so until a restart Dione no longer treats a
   thread as recorded that disk doesn't have (#1002).
+- Attention: losing a reviewed source to revalidation now also removes the
+  review batches and evaluation samples that name it. Before, they stayed
+  behind, so attention failed every maintenance pass and its store refused to
+  open after a restart. A store already in that state opens again: Dione drops
+  the leftover reviews and logs how many. Any other mismatch in the file is
+  still refused (#1025).
 
 ## [0.92.2]
 
