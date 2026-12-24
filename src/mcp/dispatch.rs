@@ -352,6 +352,15 @@ pub(crate) async fn call_tool(
                 refuse_unknown_arguments(&args, CHANNEL_ARGUMENTS)?;
                 // Refused here because the read below takes a wrong type as "not sent".
                 optional(&args, "require_mention", Value::as_bool, "a boolean")?;
+                // Above 2^53 - 1 a client can round a number, and the entry
+                // would be saved for another channel.
+                if args
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|id| id > 9_007_199_254_740_991)
+                {
+                    return Err("invalid id: send an ID this long as a string".to_owned());
+                }
                 check_admin_gate(&config)?;
                 let id = parse_id(&args, "id")?.to_string();
                 let response_id = id.clone();
@@ -754,6 +763,21 @@ mod tests {
                     "{tool} {unknown}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn add_channel_refuses_a_number_too_long_to_be_exact_and_saves_nothing() {
+        scenario(|| async {
+            let (_dir, server) = presence_test_server().await;
+            let config_path = server.state_dir().join("config.toml");
+            let saved = std::fs::read_to_string(&config_path).ok();
+            let args = json!({"id":1_508_300_070_599_000_225_u64});
+            assert_eq!(
+                call_tool(&server, "add_channel", args).await.unwrap_err(),
+                "invalid id: send an ID this long as a string"
+            );
+            assert_eq!(std::fs::read_to_string(&config_path).ok(), saved);
         });
     }
 

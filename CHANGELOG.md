@@ -162,6 +162,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- `add_channel` refuses a channel ID given as a number above 2^53 - 1, which
+  includes real Discord IDs (#1094). A client can round a number that long,
+  which saved the entry for another channel.
 - Memory bells no longer reject a provider's whole answer because one memory is
   in a sub-scope of the provider's scope, such as `my-seat/persona` for
   `my-seat` (#332). The message lost all of that provider's bells and showed
