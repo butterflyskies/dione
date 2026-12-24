@@ -84,6 +84,11 @@ this unit does not delete evidence or automatically recycle request keys. The
 fixed-source scope is stored and checked on reload. Request IDs, SHA pins, and
 native positive numeric IDs validate on construction and restore.
 
+Under Oh My Pi, a notice is settled once it is written to the session, because
+the extension doesn't acknowledge CI notices. A successful write isn't proof that
+the session received it. A crash between the write and the session reading it can
+lose the notice.
+
 Before admission the wait is durably marked `admission_unknown`. Existing Inbox
 admission then owns durable delivery and replay suppression with a typed
 `forgejo_ci` key (fixed-source scope plus explicit request ID). Only committed or

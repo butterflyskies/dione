@@ -79,7 +79,9 @@ impl Store {
                     });
                 }
                 let mut bytes = Vec::new();
-                file.by_ref().take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+                Read::by_ref(&mut file)
+                    .take(MAX_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
                 if bytes.len() > usize::try_from(MAX_BYTES).map_err(|_| StoreErrorKind::Invalid)? {
                     return Err(StoreError {
                         kind: StoreErrorKind::Invalid,
