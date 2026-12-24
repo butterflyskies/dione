@@ -54,6 +54,10 @@ pub(crate) async fn dm_admin(
     }
 }
 
+/// How long a prompt may be. The rest of the message is for the line that
+/// records the answer (#8).
+const PROMPT_LIMIT: usize = DISCORD_MESSAGE_LIMIT - 100;
+
 /// The attached copy of a request that doesn't fit in one message.
 const REQUEST_FILE: &str = "permission-request.txt";
 
@@ -151,7 +155,7 @@ fn permission_prompt(
          Input preview:\n```\n{shown_preview}\n```\n\
          Request ID: `{request_id}`"
     );
-    if units(&whole) <= DISCORD_MESSAGE_LIMIT {
+    if units(&whole) <= PROMPT_LIMIT {
         return (whole, None);
     }
 
@@ -356,7 +360,7 @@ mod tests {
             let long = text.repeat(6000);
             let elided = format!("{long}⋯ 9 code points elided ⋯{long}");
             let (content, file) = permission_prompt(&long, &long, &long, &elided);
-            assert!(units(&content) <= DISCORD_MESSAGE_LIMIT, "{text:?}");
+            assert!(units(&content) <= PROMPT_LIMIT, "{text:?}");
             assert!(file.is_some(), "{text:?}");
         }
     }

@@ -7,6 +7,7 @@ use crate::{
     config::LoadedConfig, discord::events::NotificationEvent, permissions::delete_prompt,
     state::State,
 };
+use serde_json::{Value, json};
 use serenity::{
     builder::{CreateInteractionResponse, CreateInteractionResponseMessage},
     http::Http,
@@ -149,17 +150,42 @@ pub(crate) async fn answer(
     // Claude Code doesn't say when a request was already answered in the
     // terminal, so claim only what is known.
     let label = if granted { "Allow" } else { "Deny" };
-    let update = CreateInteractionResponse::UpdateMessage(
-        CreateInteractionResponseMessage::new()
-            .content(format!(
-                "Permission request `{request_id}` — **{label}** sent to the session by <@{user_id}>"
-            ))
-            .components(vec![]),
-    );
-    if let Err(error) = click.create_response(http, update).await {
-        tracing::warn!(request_id, %error, "permission answer was used, but Discord refused the update; another process may have responded first");
-    }
+    // The prompt stays as the record of what was answered. Prompts are sized to
+    // leave room for this line.
+    // Sent without the builder, which can't keep attachments: it sends an empty
+    // list, and Discord then removes the attached request.
+    let kept: Vec<Value> = click
+        .message
+        .attachments
+        .iter()
+        .map(|file| json!({ "id": file.id }))
+        .collect();
+    let update = json!({
+        "type": 7,
+        "data": {
+            "content": format!(
+                "{}\n**{label}** sent to the session by <@{user_id}>",
+                click.message.content
+            ),
+            "components": [],
+            "attachments": kept,
+        },
+    });
+    let answered = http
+        .create_interaction_response(click.id, &click.token, &update, vec![])
+        .await;
+    let recorded = match answered {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(request_id, %error, "permission answer was used, but Discord refused the update; another process may have responded first");
+            false
+        }
+    };
+    // The other admins' copies, and this one if it couldn't be updated.
     for (channel_id, message_id) in prompts {
+        if recorded && message_id == click.message.id {
+            continue;
+        }
         delete_prompt(http, channel_id, message_id).await;
     }
 }
@@ -185,7 +211,6 @@ mod tests {
         body::Body,
         http::{Method, Response, StatusCode, Uri},
     };
-    use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
     use tokio::sync::{RwLock, mpsc, mpsc::Receiver, watch};
 
@@ -415,11 +440,51 @@ mod tests {
         assert_eq!(
             relay.told(),
             [
-                format!(
-                    "Permission request `{REQUEST}` — **Allow** sent to the session by <@{ADMIN}>"
-                ),
+                format!("prompt\n**Allow** sent to the session by <@{ADMIN}>"),
                 ALREADY_ANSWERED.to_owned()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answered_prompt_keeps_the_attached_request() {
+        let relay = Relay::posted(false).await;
+        let mut clicked = click(&relay.allow_id());
+        clicked.message.attachments = vec![
+            serde_json::from_value(json!({
+                "id": "555", "filename": "permission-request.txt", "size": 1,
+                "url": "https://example.invalid/r", "proxy_url": "https://example.invalid/r"
+            }))
+            .unwrap(),
+        ];
+        answer(
+            &relay.http,
+            &relay.config,
+            &relay.state,
+            &relay.session,
+            &clicked,
+        )
+        .await;
+        assert_eq!(
+            relay.calls_to("POST /callback")[0]["data"]["attachments"],
+            json!([{ "id": "555" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_answered_prompt_keeps_its_text_and_is_not_deleted() {
+        let mut relay = Relay::posted(false).await;
+        relay.answer(&relay.allow_id()).await;
+        assert_eq!(relay.answers(), [allowed()]);
+        assert!(
+            relay.told()[0].starts_with("prompt\n"),
+            "{:?}",
+            relay.told()
+        );
+        assert!(
+            relay
+                .calls_to(&format!("DELETE /messages/{PROMPT}"))
+                .is_empty()
         );
     }
 
