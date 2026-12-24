@@ -315,6 +315,7 @@ fn a_reply_names_who_it_answers() {
         else {
             unreachable!()
         };
+        message.reply_to_user_id = Some(UserId::new(42));
         message.reply_to_user = Some(parent.to_owned());
         NotificationEvent::Message(message)
     };
@@ -338,6 +339,41 @@ fn a_reply_names_who_it_answers() {
     let events = [msg(1001, "x|L=1|>5|to=Syn", 42, "hi")];
     let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
     assert!(result.contains("|x¦L=1¦>5¦to=Syn|L=1\nhi\n"), "{result}");
+}
+
+/// The answered message's line may show a nickname and pronouns that Discord's
+/// copy inside the reply doesn't have. PluralKit members share one account, so
+/// the name comes from the message and not from the ID.
+#[test]
+fn a_reply_names_its_author_as_the_batch_does() {
+    let NotificationEvent::Message(mut reply) = msg_with_reply(1003, "bob", 99, "yes!", 1002)
+    else {
+        unreachable!()
+    };
+    reply.reply_to_user_id = Some(UserId::new(42));
+    reply.reply_to_user = Some("alice.ito".to_owned());
+    let events = [
+        msg(1001, "Janus", 42, "first"),
+        msg(1002, "Wren (she/her)", 42, "second"),
+        NotificationEvent::Message(reply),
+    ];
+    let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+    assert!(result.contains("|>1002|to=Wren (she/her)\n"), "{result}");
+}
+
+/// A webhook can call itself anything, so an unverified name isn't shown as who
+/// was answered.
+#[test]
+fn a_reply_leaves_out_a_name_nobody_could_verify() {
+    let NotificationEvent::Message(mut reply) = msg_with_reply(1002, "bob", 99, "yes!", 1001)
+    else {
+        unreachable!()
+    };
+    reply.reply_to_user_id = None;
+    reply.reply_to_user = Some("Wren".to_owned());
+    let events = [NotificationEvent::Message(reply)];
+    let result = serialize_batch(&events, &ctx_basic()).expect("should serialize");
+    assert!(result.contains("|L=1|>1001\nyes!\n"), "{result}");
 }
 
 // ── Attachments ──────────────────────────────────────────────────────────

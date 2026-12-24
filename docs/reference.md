@@ -175,9 +175,9 @@ Messages that arrive together come as one text, with a line above each message:
 
 The first four fields are always there: message ID, time, sender and the number
 of lines that follow. The others appear only when they apply: `>` the message it
-replies to, `to=` who wrote that message if Dione knows the name, `+` the number
-of files, `fwd` and `unverified`. A `|` in someone's name is shown as `¦`, so a
-name can't add a field.
+replies to, `to=` who wrote that message (left out if Dione couldn't verify it),
+`+` the number of files, `fwd` and `unverified`. A `|` in someone's name is
+shown as `¦`, so a name can't add a field.
 
 Attention settings are described in the [attention guide](attention.md).
 

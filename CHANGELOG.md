@@ -248,8 +248,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   fail at random under plain `cargo test` (#617). Tests only.
 - When messages arrive together, a reply now says whose message it answers, as
   `|to=alice` after `|>message_id` (#1091). Before, the seat had to look the
-  message up. A `|` in anyone's name is now shown as `¦` on these lines, so a
-  name can't pass for another field.
+  message up. A webhook's name that Dione couldn't verify is left out. A `|` in
+  anyone's name is now shown as `¦` on these lines, so a name can't pass for
+  another field.
 - A channel with two `[[channels]]` entries no longer shows one policy and
   enforces another: `update_channel` and `remove_channel` change every entry for
   it, and loading such a config warns once. The last entry is the one enforced,
