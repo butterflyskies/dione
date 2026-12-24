@@ -129,7 +129,9 @@ fn split_piece(text: &str, limit: usize, mode: ChunkMode) -> Option<usize> {
 
 /// Pick the split point for a content line, as [`split_piece`] does, but never
 /// one that leaves a piece reading as a fence delimiter: a backtick run cut off
-/// from its line would close the open fence, or open a new one.
+/// from its line would close the open fence, or open a new one. `None` when no
+/// cut in the upper half of `limit` is safe: smaller pieces would turn one line
+/// into a flood of messages.
 fn split_content_line(
     line: &str,
     limit: usize,
@@ -143,7 +145,7 @@ fn split_content_line(
     let preferred = split_piece(line, limit, mode)?;
     let hard_cut = split_piece(line, limit, ChunkMode::Length)?;
     std::iter::once(preferred)
-        .chain((1..=hard_cut).rev())
+        .chain((hard_cut / 2 + 1..=hard_cut).rev())
         .find(|at| line.is_char_boundary(*at) && stays_content(*at))
 }
 
@@ -466,6 +468,17 @@ mod tests {
             for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
                 balanced(&text, 80, mode);
             }
+        }
+    }
+
+    #[test]
+    fn a_line_with_only_tiny_safe_cuts_is_refused() {
+        let text = format!("````\n{}text\n````\n", "`".repeat(6_000));
+        for mode in [ChunkMode::Length, ChunkMode::Paragraph] {
+            assert_eq!(
+                chunk_preserving_fences(&text, 2_000, mode),
+                Err(FenceChunkError::InlineImpossible { limit: 2_000 })
+            );
         }
     }
 
