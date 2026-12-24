@@ -1,3 +1,6 @@
+pub use crate::evidence::locators::EvidenceMarkerVersion;
+#[cfg(feature = "periapsis")]
+pub use crate::periapsis::{PeriapsisConfig, PeriapsisConfigError};
 use crate::{
     config_candidate::{compose_candidate, resolve_sidecar_path},
     config_store::{BoxError, ConfigStore},
@@ -10,10 +13,6 @@ use crate::{
     slack::{SlackChannelId, SlackExternalUsers, SlackPolicy, SlackUserId},
     teams::ConversationId,
     timestamp::Timestamp,
-};
-pub use crate::{
-    evidence::locators::EvidenceMarkerVersion,
-    periapsis::{PeriapsisConfig, PeriapsisConfigError},
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use regex::RegexSet;
@@ -398,7 +397,10 @@ pub struct Config {
     pub teams: TeamsConfig,
     /// Slack access policy, reread when the config reloads.
     pub slack: SlackConfig,
+    /// Which plugins are turned off, applied at startup.
+    pub plugins: PluginsConfig,
     /// The voice body Periapsis speaks for, applied at startup.
+    #[cfg(feature = "periapsis")]
     pub periapsis: PeriapsisConfig,
     pub access: AccessConfig,
     pub channels: Vec<ChannelConfig>,
@@ -431,14 +433,37 @@ pub struct Config {
     pub phantom_canary: PhantomCanaryConfig,
 }
 
+/// `[plugins]`: which plugins run. It accepts unknown keys and names, so a
+/// config written for another release still loads.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Ids of plugins to leave off. Their own sections are not read.
+    pub off: BTreeSet<String>,
+}
+
 impl Config {
-    /// Parses config text. Every load, reload, and edit parses through here,
-    /// so `toml`'s own error goes no further.
+    /// Parses config text. Every load, reload, and edit parses through here, so
+    /// the section of a plugin that is off is never checked, and `toml`'s own
+    /// errors, which quote the text, go no further.
     pub(crate) fn parse(text: &str) -> Result<Self, ConfigParseError> {
-        let document = toml::Deserializer::parse(text)
-            .map_err(|e| ConfigParseError::new(text, e.span(), e.message(), "syntax error"))?;
-        Self::deserialize(document)
-            .map_err(|e| ConfigParseError::new(text, e.span(), e.message(), "invalid value"))
+        /// The part that decides which other sections are read.
+        #[derive(Deserialize)]
+        struct Switches {
+            #[serde(default)]
+            plugins: PluginsConfig,
+        }
+
+        let refused = |other: &'static str| {
+            move |e: toml::de::Error| ConfigParseError::new(text, e.span(), e.message(), other)
+        };
+        let mut document = toml::de::DeTable::parse(text).map_err(refused("syntax error"))?;
+        let switches = Switches::deserialize(toml::de::Deserializer::from(document.clone()))
+            .map_err(refused("invalid value"))?;
+        for id in crate::plugins::ids().filter(|id| switches.plugins.off.contains(*id)) {
+            document.get_mut().remove(id);
+        }
+        Self::deserialize(toml::de::Deserializer::from(document)).map_err(refused("invalid value"))
     }
 }
 
@@ -3058,6 +3083,81 @@ mod tests {
         assert_eq!(
             parse_error,
             "TOML parse error at line 2, column 27: unknown variant"
+        );
+    }
+
+    const PERIAPSIS_OFF: &str = "[plugins]\noff = ['periapsis']\n";
+    /// A `[periapsis]` section that is refused while Periapsis is on: the key
+    /// is `turn_timeout_secs`.
+    const BROKEN_PERIAPSIS: &str = "[periapsis]\nturn_timeout = 30\n";
+
+    #[test]
+    fn a_plugin_turned_off_keeps_its_broken_section_on_every_load_path() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        fs::write(&path, format!("{PERIAPSIS_OFF}{BROKEN_PERIAPSIS}")).unwrap();
+        let runtime = ConfigRuntime::new(state_dir.clone());
+
+        let (_, warning) = startup_load_now(&runtime, NoLkgPolicy::FailStartup).unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        let (_, error) = reload_now(&runtime);
+        assert!(error.is_none(), "{error:?}");
+        single_thread_rt()
+            .block_on(runtime.mutate(|editor| editor.ensure_in_allow_from("42")))
+            .unwrap();
+        let sent = crate::oneshot::load_config_for_send(&path).unwrap();
+        assert_eq!(sent.access.allow_from, ["42"]);
+
+        // Turning it off keeps its settings, in the file and in last-known-good.
+        for kept in [path.clone(), lkg_path(&path)] {
+            let text = fs::read_to_string(&kept).unwrap();
+            assert!(text.contains("turn_timeout = 30"), "{kept}: {text}");
+        }
+    }
+
+    #[cfg(feature = "periapsis")]
+    #[test]
+    fn a_plugin_turned_on_again_is_checked_before_last_known_good_is_replaced() {
+        let _cache = config_cache_guard();
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        let off = format!("{PERIAPSIS_OFF}{BROKEN_PERIAPSIS}");
+        fs::write(&path, &off).unwrap();
+        let runtime = ConfigRuntime::new(state_dir);
+        startup_load_now(&runtime, NoLkgPolicy::FailStartup).unwrap();
+
+        fs::write(&path, BROKEN_PERIAPSIS).unwrap();
+        let (_, error) = reload_now(&runtime);
+        assert!(error.is_some(), "a plugin that is on refuses its section");
+        assert_eq!(fs::read_to_string(lkg_path(&path)).unwrap(), off);
+    }
+
+    #[test]
+    fn a_name_in_off_that_is_not_a_plugin_drops_no_section() {
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        fs::write(
+            &path,
+            "[plugins]\noff = ['access', 'not-a-plugin']\n[access]\nallow_from = ['42']\n",
+        )
+        .unwrap();
+        let (config, _) = try_load_config(&path).unwrap();
+        assert_eq!(config.access.allow_from, ["42"]);
+    }
+
+    #[test]
+    fn a_refused_value_keeps_its_kind_and_position_beside_a_plugin_switch() {
+        let (_dir, state_dir) = temp_state_dir();
+        let path = state_dir.join("config.toml");
+        let text = format!("{PERIAPSIS_OFF}[delivery]\nevidence_marker_version = 'v4'\n");
+        fs::write(&path, &text).unwrap();
+        let Err(ConfigError::Parse(error)) = try_load_config(&path) else {
+            panic!("an unknown marker version must be a parse error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "TOML parse error at line 4, column 27: unknown variant"
         );
     }
 

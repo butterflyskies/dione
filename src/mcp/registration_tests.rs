@@ -798,6 +798,7 @@ mod slack_codex_tests;
 #[path = "slack_consent_tests.rs"]
 mod slack_consent_tests;
 
+#[cfg(feature = "periapsis")]
 #[path = "periapsis_say_tests.rs"]
 mod periapsis_say_tests;
 

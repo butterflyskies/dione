@@ -30,7 +30,7 @@ const TOKEN: &str = "4815162342108151623";
 /// Configs that hold the token in a mistake, each with the place and kind its
 /// error must give. Between them, `toml`, `serde`, and Dione's own rules quote
 /// what they refuse in every way they have.
-fn broken_configs() -> [(String, &'static str); 7] {
+fn broken_configs() -> [(String, &'static str); 9] {
     [
         (
             format!("token = {TOKEN}\n"),
@@ -61,6 +61,19 @@ fn broken_configs() -> [(String, &'static str); 7] {
                 "[[bell_rings.channel_overrides]]\nchannel_id = \"x{TOKEN}\"\ntrigger = \"all\"\n"
             ),
             "line 2, column 14: invalid value",
+        ),
+        // The section of a plugin that is off holds the token in a mistake of
+        // its own. It is skipped, so the error is the one after it.
+        (
+            format!(
+                "[plugins]\noff = [\"periapsis\"]\n[periapsis]\nbody = {TOKEN}\n[slack]\n{TOKEN} = 1\n"
+            ),
+            "line 6, column 1: unknown field",
+        ),
+        // `[plugins]` is read before the rest.
+        (
+            format!("[plugins]\noff = \"{TOKEN}\"\n"),
+            "line 2, column 7: invalid type",
         ),
     ]
 }

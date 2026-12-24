@@ -72,7 +72,9 @@ are sealed with a state-directory key and carry their destination; see
 A plugin is code compiled into Dione: its tools and one background task, built
 over the seat's inbox. [plugins.rs](src/plugins.rs) lists them, and
 [startup.rs](src/startup.rs) loads those their settings turn on. Periapsis is the
-only one.
+only one. `[plugins] off` turns a plugin off whatever its settings, and the
+config parser then skips the plugin's section. The default-on `periapsis` cargo
+feature builds it in.
 
 [contain.rs](src/plugins/contain.rs) keeps a plugin's crash or hang from the rest
 of Dione. Each plugin has one thread with its own runtime. It loads there, and its

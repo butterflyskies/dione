@@ -68,6 +68,9 @@ webpki-roots.workspace = true
 tempfile = "3"
 
 [features]
+default = ["periapsis"]
+# The Periapsis voice plugin. Build with `--no-default-features` to leave it out.
+periapsis = []
 # Compile-time test seam: lets the one-shot binary and `oneshot::run` be
 # pointed at a mock Discord. NOT in default; production bytes have no
 # endpoint override at all.

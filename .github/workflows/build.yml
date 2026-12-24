@@ -34,7 +34,9 @@ jobs:
           tar xzf /tmp/cargo-nextest.tar.gz -C /usr/local/bin
       - run: cargo fmt --check
       - run: cargo clippy -- -D warnings
+      - run: cargo clippy --no-default-features -- -D warnings
       - run: cargo nextest run --workspace --no-fail-fast
+      - run: cargo nextest run --workspace --no-fail-fast --no-default-features --lib --test startup_cli -E 'binary(startup_cli) | test(/^config::/) | test(plugin)'
 
   native-build:
     name: Native release build (${{ matrix.os }})

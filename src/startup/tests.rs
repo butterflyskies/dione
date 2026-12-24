@@ -585,6 +585,7 @@ fn teams_omp_requires_control_but_direct_omp_and_codex_do_not() {
     );
 }
 
+#[cfg(feature = "periapsis")]
 #[test]
 fn startup_refuses_periapsis_under_oh_my_pi_with_or_without_the_control_socket() {
     let socket = Utf8Path::new("/private/control.sock");
@@ -864,6 +865,7 @@ id = 'C2'",
     }
 }
 
+#[cfg(feature = "periapsis")]
 #[tokio::test]
 async fn startup_refuses_a_plugin_without_a_resident_inbox() {
     let config: crate::config::Config =

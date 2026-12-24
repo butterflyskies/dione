@@ -9,6 +9,19 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ## [Unreleased]
 
+### Added
+
+- A plugin can be turned off and keep its settings, or be left out of the build
+  (#1080). With `[plugins] off = ["periapsis"]`, Dione starts no Periapsis
+  listener or `periapsis_say`, and a mistake in `[periapsis]` no longer stops
+  it. A name Dione doesn't know is logged and ignored. A build with
+  `--no-default-features` has no Periapsis code and logs one warning if the
+  token is still set. An older release ignores `[plugins]`: before going back,
+  unset `PERIAPSIS_BODY_TOKEN` and check that `[periapsis]` is valid. Rust
+  callers of the library: `Config` has a new `plugins` field, and without the
+  default `periapsis` feature `dione::periapsis`, `Config::periapsis`,
+  `PeriapsisConfig` and `PeriapsisConfigError` are absent.
+
 ### Changed
 
 - Dione has a plugin interface, and Periapsis is the first plugin behind it

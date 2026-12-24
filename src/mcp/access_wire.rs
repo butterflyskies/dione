@@ -284,6 +284,29 @@ allowed_channels = ['C1']
         );
     }
 
+    #[tokio::test]
+    async fn a_slack_approval_skips_the_broken_section_of_a_plugin_that_is_off() {
+        let (_dir, ctx) = access_fixture(
+            "[plugins]
+off = ['periapsis']
+[periapsis]
+turn_timeout = 30
+[slack]
+allowed_channels = ['C1']
+",
+        );
+        let user = || crate::queue::AccessRequester::Slack("UADA".parse().unwrap());
+        let request = AccessRequest {
+            user_id: user(),
+            username: "Ada".to_owned(),
+            message_preview: "hello?".to_owned(),
+            timestamp: "2026-01-02T12:00:00Z".parse().unwrap(),
+        };
+        assert!(ctx.queue.lock().await.enqueue(request, 50));
+        let receipt = approval(ctx.access.approve(user()).await);
+        assert_eq!(receipt["ok"], true, "{receipt}");
+    }
+
     fn slack_user(user: &str) -> crate::slack::SlackUserId {
         user.parse().unwrap()
     }

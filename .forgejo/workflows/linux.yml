@@ -82,6 +82,7 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --locked --features oneshot-test-seam -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
 
   test:
     name: Tests
@@ -129,6 +130,10 @@ jobs:
       # Production feature set: proves the endpoint-override seam is absent.
       - name: Verify production oneshot behavior
         run: cargo nextest run --workspace --locked --no-fail-fast --test oneshot_send
+      # The full suite already ran. These tests start Dione, read its config, and
+      # load a missing plugin's saved events.
+      - name: Check that Dione works without Periapsis
+        run: cargo nextest run --workspace --locked --no-fail-fast --no-default-features --lib --test startup_cli -E 'binary(startup_cli) | test(/^config::/) | test(plugin)'
       - name: Record storage after production tests
         if: ${{ always() }}
         run: |
