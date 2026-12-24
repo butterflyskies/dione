@@ -525,7 +525,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   backticks that would then close the block early (#852).
 - claim-once: a held reply released with `no_rly` or sent with `rephrase` now
   claims the message it answers, so two seats no longer both answer it (#637).
-  If another seat has the claim, nothing is sent and the handle stays live.
+  If another seat has the claim, nothing is sent and the handle stays live. If
+  the first part may or may not have posted, the claim is released, so another
+  seat can answer the same message too (#1076).
 - Dione remembers its Discord DM channels across a restart, in
   `dm-channels.json` in the state directory. Before, replying to or reading a
   known DM by its channel id was refused until the person wrote again or
