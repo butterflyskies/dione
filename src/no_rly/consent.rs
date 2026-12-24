@@ -2061,9 +2061,9 @@ mod tests {
             assert_eq!(
                 crate::no_rly::wire::rejected_handle_json(error),
                 serde_json::json!({"error": format!(
-                    "send interrupted: Slack reply failed: reply task failed; the reply may have posted (handle {} can't be used again)",
+                    "send interrupted: Slack reply failed: reply task failed; the reply may have posted (handle {} can't be used again); delivery ambiguous; reconcile before resending",
                     ticket.handle
-                )})
+                ), "delivery_ambiguous": true})
             );
 
             assert!(matches!(

@@ -121,6 +121,12 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   `expired`. A panic in a held Slack reply's send task counts too. Before, the
   error said that the handle was still live, so the next `no_rly` could post
   the reply twice (#1087).
+- A Discord reply that fails in a way that may still have posted it (timeout,
+  5xx, HTTP 408, lost response) now says so: `delivery_ambiguous: true` and
+  "reconcile before resending", as `dione-send` does, so the sender checks the
+  channel before sending again. `send_dm`, `no_rly` and `rephrase` report it
+  too. The claim-once claim is still released. `dione-send` now treats HTTP 408
+  as ambiguous instead of as a plain refusal (#1076).
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

@@ -9,7 +9,9 @@ use crate::{
     no_rly::{
         consent::{BounceTicket, RejectedHandle, Released, Rephrased},
         queue::HoldHandle,
-        wire::{add_partial_receipt, delivered_json, rejected_handle_json},
+        wire::{
+            add_partial_receipt, delivered_json, mark_delivery_ambiguous, rejected_handle_json,
+        },
     },
 };
 use serde_json::{Value, json};
@@ -70,6 +72,10 @@ fn receipt(delivery: DeliveryReceipt) -> Value {
 }
 
 pub(crate) fn error(error: MessagingError) -> Value {
+    let ambiguous = matches!(
+        &error.kind,
+        MessagingErrorKind::Delivery(cause) if cause.may_have_posted()
+    );
     let mut value = match error.kind {
         MessagingErrorKind::Target(target) => target_error(target),
         MessagingErrorKind::Handle(handle) => rejected_handle_json(handle),
@@ -102,6 +108,9 @@ pub(crate) fn error(error: MessagingError) -> Value {
         | MessagingErrorKind::FileNotPermitted
         | MessagingErrorKind::ZeroEmojiId(_)) => json!({"error": cause.to_string()}),
     };
+    if ambiguous {
+        mark_delivery_ambiguous(&mut value);
+    }
     add_auto_rewrite_lines(&mut value, &error.auto_rewrites);
     value
 }
@@ -335,6 +344,34 @@ mod tests {
             })),
             json!({"error":"failed to send chunk 1: connection lost","partially_delivered":true,"message_ids":[101]})
         );
+    }
+
+    /// A held message whose release may have posted says so, so the construct
+    /// does not release the still-live handle into a second copy.
+    #[test]
+    fn failed_release_that_may_have_posted_says_so() {
+        let undecodable = serde_json::from_str::<Value>("not json").unwrap_err();
+        let value = release(
+            &HoldHandle::new("nr-test-1"),
+            Err(RejectedHandle::SendFailed {
+                handle: HoldHandle::new("nr-test-1"),
+                error: crate::no_rly::delivery::DeliveryCause::ChunkSend {
+                    index: 0,
+                    source: serenity::Error::Json(undecodable).into(),
+                },
+                progress: crate::no_rly::delivery::DeliveryProgress::None,
+                expires_in: std::time::Duration::from_secs(30),
+            }),
+        );
+        assert_eq!(value["delivery_ambiguous"], true, "{value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .ends_with("; delivery ambiguous; reconcile before resending"),
+            "{value}"
+        );
+        assert_eq!(value["handle_still_live"], "nr-test-1");
     }
 
     #[test]

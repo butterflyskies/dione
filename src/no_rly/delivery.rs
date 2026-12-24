@@ -3,6 +3,7 @@
 use crate::{
     contradictionary::DiaryRecord,
     discord::{FenceContext, chunker::FenceChunkError},
+    oneshot::classify_rest_error,
     slack::SlackRuntimeErrorKind,
 };
 use serde::{Serialize, Serializer};
@@ -43,6 +44,24 @@ impl DeliveryCause {
     /// bridge posts from its own task, so a panic there arrives as an error.
     pub(crate) fn is_interrupted(&self) -> bool {
         matches!(self, Self::Slack(error) if matches!(error.kind, SlackRuntimeErrorKind::ReplyTask(_)))
+    }
+
+    /// True when a failed Discord send cannot prove that no message was
+    /// created, so the sender has to look before sending again.
+    pub(crate) fn may_have_posted(&self) -> bool {
+        match self {
+            // A body that will not decode follows a 2xx: the message exists.
+            // The empty token is safe here, as the detail is dropped.
+            Self::ChunkSend { source, .. } => {
+                matches!(**source, serenity::Error::Json(_))
+                    || classify_rest_error(source, "").class.post_is_ambiguous()
+            }
+            Self::OutboundDenied(_)
+            | Self::Chunking(_)
+            | Self::SlackUnavailable
+            | Self::Slack(_)
+            | Self::SlackPartial(_) => false,
+        }
     }
 }
 
