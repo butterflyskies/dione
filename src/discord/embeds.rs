@@ -49,8 +49,9 @@ impl RichEmbeds {
     }
 }
 
-/// Whether `message` still reads as it did when it was saved with this hash of
-/// its shown text. A new message is saved with its embeds, an edit without them.
+/// Whether the shown text of `message` matches the hash it was saved with, with
+/// or without its embeds: a new message is saved with them, an edit without. So
+/// a message saved without embeds matches even if it has gained one since.
 pub(crate) fn reads_as_saved(message: &Message, saved_hash: &str) -> bool {
     let embeds = RichEmbeds::from_discord(&message.embeds);
     let shown = with_embeds(&message.content, &embeds);
