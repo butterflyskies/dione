@@ -303,6 +303,15 @@ struct Unanswered {
     waits: u8,
     /// The last look broke the connection, so send without looking.
     send_blind: bool,
+    /// A look found that it had arrived.
+    arrived: Option<Arrived>,
+}
+
+/// A message that a look found in the thread.
+#[derive(Debug, Clone, Copy)]
+struct Arrived {
+    /// Whether a preamble led it. The settings may have changed since.
+    with_preamble: bool,
 }
 
 impl AppServerClient {
@@ -438,7 +447,8 @@ impl AppServerClient {
                 .thread_has_input(&client_message_id, &event.event.to_string())
                 .await
             {
-                Ok(Some((true, _))) => {
+                Ok(Some((Some(arrived), _))) => {
+                    unanswered.arrived = Some(arrived);
                     if let Some(descriptor) = descriptor.as_ref()
                         && let Some(guard) = self.config.attention_guard.as_ref()
                     {
@@ -452,7 +462,7 @@ impl AppServerClient {
                 }
                 // A steered message is recorded late, but by the time another
                 // turn runs, the one it was sent to has recorded it.
-                Ok(Some((false, newest)))
+                Ok(Some((None, newest)))
                     if status == Some("active")
                         && unanswered.waits < MAX_WAITING_LOOKS
                         && unanswered.turn.as_ref().is_none_or(|turn| *turn == newest) =>
@@ -460,7 +470,7 @@ impl AppServerClient {
                     unanswered.waits += 1;
                     return Err(CodexDeliveryErrorKind::ArrivalUnknown.into());
                 }
-                Ok(Some((false, _))) => {}
+                Ok(Some((None, _))) => {}
                 Ok(None) => {
                     tracing::warn!(event_id = %event.event_id, "Codex listed no client ids; sending again");
                 }
@@ -579,7 +589,7 @@ impl AppServerClient {
         &mut self,
         client_message_id: &str,
         body: &str,
-    ) -> Result<Option<(bool, String)>, CodexDeliveryError> {
+    ) -> Result<Option<(Option<Arrived>, String)>, CodexDeliveryError> {
         let turns = self
             .request(
                 "thread/turns/list",
@@ -603,13 +613,16 @@ impl AppServerClient {
         if items.iter().all(|item| item["clientId"].as_str().is_none()) {
             return Ok(None);
         }
-        let found = items.iter().any(|item| {
-            item["type"] == "userMessage"
-                && item["clientId"] == client_message_id
-                && item["content"][0]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.ends_with(body))
-        });
+        let found = items
+            .iter()
+            .filter(|item| item["type"] == "userMessage" && item["clientId"] == client_message_id)
+            .filter_map(|item| item["content"][0]["text"].as_str()?.strip_suffix(body))
+            .map(|before| Arrived {
+                with_preamble: !before.is_empty(),
+            })
+            .reduce(|one, other| Arrived {
+                with_preamble: one.with_preamble || other.with_preamble,
+            });
         let newest = turns["data"][0]["id"].as_str().unwrap_or_default();
         Ok(Some((found, newest.to_owned())))
     }
@@ -1058,6 +1071,7 @@ async fn run_resident_delivery_worker_with_lease(
                     unanswered.as_mut(),
                 ) => delivery,
             };
+            let arrived = unanswered.as_mut().and_then(|event| event.arrived.take());
             if let Some(unanswered) = unanswered {
                 session.unanswered.insert(event.event_id, unanswered);
             }
@@ -1076,7 +1090,7 @@ async fn run_resident_delivery_worker_with_lease(
                 Ok(DeliveryOutcome::Dispatched) => {
                     // A successful request is only an app-server acceptance,
                     // not proof that the recipient observed the notification.
-                    if preamble.is_some() {
+                    if arrived.map_or(preamble.is_some(), |arrived| arrived.with_preamble) {
                         session.preamble_sent = true;
                     }
                     if acknowledge_with_retry(&resident, &event, &config.live, &cancel).await? {
@@ -5516,5 +5530,106 @@ mod tests {
         cancel.cancel();
         worker.await.unwrap().unwrap();
         server.abort();
+    }
+
+    /// A look that finds a message goes by what was sent then, not by the
+    /// settings now (#372, #178).
+    #[tokio::test]
+    async fn a_message_found_after_a_lost_answer_counts_the_preamble_it_had() {
+        for (before, next_has_it) in [(PreambleMode::Never, true), (PreambleMode::First, false)] {
+            let dir = TempDir::new().unwrap();
+            let root = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();
+            let socket_path = root.join("app-server.sock");
+            let listener = UnixListener::bind(socket_path.as_std_path()).unwrap();
+            let (settings, published) = publish(before, "the preamble");
+            let (input_tx, mut inputs) = mpsc::unbounded_channel::<String>();
+            let server = tokio::spawn(async move {
+                let mut lost = None::<Value>;
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut websocket = accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = websocket.next().await {
+                        let request: Value = serde_json::from_str(&text).unwrap();
+                        let Some(id) = request.get("id") else {
+                            continue;
+                        };
+                        let params = &request["params"];
+                        let result = match request["method"].as_str().unwrap() {
+                            "thread/read" => json!({"thread":{"status":{"type":"idle"}}}),
+                            "thread/turns/list" => json!({"data":[{"id":"a","items":[lost]}]}),
+                            "turn/start" => {
+                                let input = params["input"][0]["text"].as_str().unwrap();
+                                input_tx.send(input.to_owned()).unwrap();
+                                if lost.is_none() {
+                                    // Taken, but the answer never arrives.
+                                    lost = Some(json!({
+                                        "type": "userMessage",
+                                        "clientId": params["clientUserMessageId"],
+                                        "content": params["input"]
+                                    }));
+                                    settings.send_replace(crate::config::test_preamble_config(
+                                        PreambleMode::First,
+                                        "the preamble",
+                                    ));
+                                    break;
+                                }
+                                json!({})
+                            }
+                            _ => json!({}),
+                        };
+                        websocket
+                            .send(Message::Text(json!({"id":id,"result":result}).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+
+            let mut config = test_delivery_config(socket_path, Duration::from_secs(5));
+            config.published = published;
+            let queue = CodexEventQueue::open(&root, config.legacy_scope.clone())
+                .await
+                .unwrap();
+            let thread_id = CodexThreadId::parse("thread-found-preamble").unwrap();
+            queue
+                .binding_controller()
+                .bind_live_thread(Some(thread_id.clone()))
+                .await
+                .unwrap();
+            for index in 0..3 {
+                queue
+                    .enqueue(json!({"params":{"content":format!("event {index}")}}))
+                    .await
+                    .unwrap();
+            }
+            let (_binding, watched) = thread_channel(Some(thread_id));
+            let cancel = CancellationToken::new();
+            let worker = tokio::spawn(run_delivery_worker(
+                queue.clone(),
+                config,
+                watched,
+                cancel.clone(),
+            ));
+
+            for (index, has_it) in [before == PreambleMode::First, next_has_it, false]
+                .into_iter()
+                .enumerate()
+            {
+                let input = tokio::time::timeout(Duration::from_secs(30), inputs.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(input.contains(&format!("event {index}")), "{input}");
+                assert_eq!(
+                    input.contains("the preamble"),
+                    has_it,
+                    "{before:?}: {input}"
+                );
+            }
+
+            cancel.cancel();
+            worker.await.unwrap().unwrap();
+            server.abort();
+        }
     }
 }
