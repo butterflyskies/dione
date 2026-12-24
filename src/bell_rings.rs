@@ -264,11 +264,21 @@ impl BellProvider for MemoryMcpProvider {
 /// different scopes get independent sessions so fan-out is genuinely concurrent.
 /// The alias is part of the key so that a renamed provider is logged by its
 /// current name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderKey {
     endpoint: String,
     scope: String,
     alias: String,
+}
+
+impl ProviderKey {
+    fn of(provider: &BellProviderConfig) -> Self {
+        Self {
+            endpoint: provider.url.as_str().to_owned(),
+            scope: provider.scope.as_str().to_owned(),
+            alias: provider.alias().to_owned(),
+        }
+    }
 }
 
 struct ProviderSlot {
@@ -325,6 +335,7 @@ impl BellEvaluator {
         event: NotificationEvent,
         config: &BellRingsConfig,
     ) -> (NotificationEvent, Vec<Bell>, Option<BellStatus>) {
+        self.evict_unwanted(config).await;
         let NotificationEvent::Message(message) = &event else {
             return (event, Vec::new(), None);
         };
@@ -336,33 +347,27 @@ impl BellEvaluator {
         (event, bells, Some(status))
     }
 
+    /// Drops the sessions of providers the config no longer uses. While bells
+    /// are off it uses none. Runs on every event, before anything decides that
+    /// this one rings no bell (#249).
+    async fn evict_unwanted(&self, config: &BellRingsConfig) {
+        self.providers.lock().await.retain(|slot| {
+            config.enabled
+                && config
+                    .providers
+                    .iter()
+                    .any(|provider| ProviderKey::of(provider) == slot.key)
+        });
+    }
+
     async fn providers_for(
         &self,
         config: &BellRingsConfig,
     ) -> Vec<(BellProviderConfig, Arc<dyn BellProvider>)> {
         let mut slots = self.providers.lock().await;
-
-        // Build the set of keys the current config needs.
-        let wanted: std::collections::HashSet<ProviderKey> = config
-            .providers
-            .iter()
-            .map(|p| ProviderKey {
-                endpoint: p.url.as_str().to_owned(),
-                scope: p.scope.as_str().to_owned(),
-                alias: p.alias().to_owned(),
-            })
-            .collect();
-
-        // Evict slots whose key is no longer in the config.
-        slots.retain(|s| wanted.contains(&s.key));
-
         let mut result = Vec::with_capacity(config.providers.len());
         for provider_config in &config.providers {
-            let key = ProviderKey {
-                endpoint: provider_config.url.as_str().to_owned(),
-                scope: provider_config.scope.as_str().to_owned(),
-                alias: provider_config.alias().to_owned(),
-            };
+            let key = ProviderKey::of(provider_config);
             let existing = slots.iter().position(|s| s.key == key);
             let provider = if let Some(idx) = existing {
                 slots[idx].provider.clone()
@@ -1505,33 +1510,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
-        // One provider connects (mock), one refuses → PartialError, not PartialTimeout.
-        let registry = BellEvaluator::default();
-        let cfg = BellRingsConfig {
-            enabled: true,
-            mode: crate::config::BellMode::Live,
-            providers: vec![BellProviderConfig {
-                url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
-                scope: BellScope::parse("error-scope").unwrap(),
-                alias: None,
-            }],
-            trigger: crate::config::BellTrigger::Directed,
-            channel_overrides: vec![],
-            max_semantic_distance: 0.3,
-            max_bells: 3,
-            deadline_ms: 2_000,
+    async fn a_provider_that_was_off_or_removed_starts_a_new_session() {
+        let turn_off: fn(&mut BellRingsConfig) = |config| config.enabled = false;
+        let remove: fn(&mut BellRingsConfig) = |config| config.providers.clear();
+        for (name, change) in [("off", turn_off), ("removed", remove)] {
+            let (handshake_tx, mut handshakes) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+            let started = Arc::new(AtomicUsize::new(0));
+            let counter = started.clone();
+            tokio::spawn(async move {
+                while let Some(answer) = handshakes.recv().await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let _ = answer.send(());
+                }
+            });
+            let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+            let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+            let on = fixture_config(url);
+            let mut changed = on.clone();
+            change(&mut changed);
+
+            let evaluator = BellEvaluator::default();
+            for (config, status, sessions) in [
+                (&on, Some(BellStatus::Ok), 1),
+                (&on, Some(BellStatus::Ok), 1),
+                (&changed, None, 1),
+                (&on, Some(BellStatus::Ok), 2),
+            ] {
+                let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+                assert_eq!(evaluator.evaluate(event, config).await.2, status, "{name}");
+                assert_eq!(started.load(Ordering::SeqCst), sessions, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_that_differ_only_in_alias_connect_at_the_same_time() {
+        let (handshake_tx, mut handshakes) = mpsc::unbounded_channel();
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_gated_memory_mcp(recalled, Some(handshake_tx)).await;
+        let mut config = fixture_config(url);
+        config.deadline_ms = 10_000;
+        let mut other = config.providers[0].clone();
+        other.alias = Some("other".to_owned());
+        config.providers.push(other);
+
+        let evaluator = BellEvaluator::default();
+        let event = NotificationEvent::Message(message(MessageTargeting::DirectMessage));
+        // Neither handshake is answered until both have started.
+        let answer_both = async {
+            let first: oneshot::Sender<()> = handshakes.recv().await.unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
+                .await
+                .expect("the second provider doesn't wait for the first")
+                .unwrap();
+            first.send(()).unwrap();
+            second.send(()).unwrap();
         };
-        let providers = registry.providers_for(&cfg).await;
+        let ((_, bells, status), ()) =
+            tokio::join!(evaluator.evaluate(event, &config), answer_both);
+
+        assert_eq!(status, Some(BellStatus::Ok));
+        let mut aliases: Vec<_> = bells
+            .iter()
+            .map(|bell| bell.provider_alias.as_str())
+            .collect();
+        aliases.sort_unstable();
+        assert_eq!(aliases, ["other", "scope-a"]);
+    }
+
+    #[tokio::test]
+    async fn multi_provider_mixed_ready_and_error_reports_partial_error() {
+        // One provider answers and one refuses the connection.
+        let recalled = envelope(vec![hit("a", "found", 0.1, "semantic")]);
+        let (url, _) = spawn_memory_mcp(recalled).await;
+        let mut cfg = fixture_config(url);
+        cfg.providers.push(BellProviderConfig {
+            url: BellProviderUrl::parse("http://127.0.0.1:1/mcp").unwrap(),
+            scope: BellScope::parse("error-scope").unwrap(),
+            alias: None,
+        });
+        let providers = BellEvaluator::default().providers_for(&cfg).await;
         let event = message(MessageTargeting::GuildDirected(MentionKind::DirectMention));
 
-        let (_, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
+        let (bells, status) = evaluate_multi_provider(&event, &cfg, &providers).await;
 
-        // All providers errored (none connected) → Error, not Timeout
-        assert_eq!(
-            status,
-            BellStatus::Error,
-            "all-error (no timeouts) should produce Error, got {status:?}"
-        );
+        assert_eq!(bells.len(), 1);
+        assert_eq!(status, BellStatus::PartialError);
     }
 }
