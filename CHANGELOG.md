@@ -19,7 +19,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   past Discord's embed limits is cut and marked `embeds_truncated`. Link
   unfurls and other Discord-generated embed types, embed authors, providers
   and media are not shown.
-- Breaking Rust API: `MessageEvent` gains a public `embeds` field.
 
 ### Changed
 
