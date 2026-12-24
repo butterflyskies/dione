@@ -103,6 +103,7 @@ fn observed_message(attachments: Value) -> Value {
 
 #[tokio::test]
 async fn registered_queries_parse_execute_project_and_reload_policy() {
+    let _configuration = crate::config::config_cache_guard_async().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let attachment_url = format!("{base}/bytes");
@@ -366,6 +367,7 @@ fn malformed_search_retains_field_path_and_concrete_cause() {
 
 #[tokio::test]
 async fn registered_queries_reject_wrong_observations_before_receipts_or_downloads() {
+    let _configuration = crate::config::config_cache_guard_async().await;
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         wrong_observation_exchange(),

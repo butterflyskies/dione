@@ -653,6 +653,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_contract_dispatch_gate_parser_and_tool_error_envelopes() {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let (_dir, server) = presence_test_server().await;
         std::fs::write(
             server.state_dir().join("config.toml"),
@@ -834,6 +835,7 @@ mod tests {
 
     #[tokio::test]
     async fn introspection_contract_registered_member_uses_reloaded_configuration() {
+        let _configuration = crate::config::config_cache_guard_async().await;
         let member = json!({
             "user":{"id":"91","username":"returned"}, "nick":null,
             "roles":[], "joined_at":"2026-07-10T12:30:00Z",
