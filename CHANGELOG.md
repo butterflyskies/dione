@@ -114,6 +114,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 
 ### Fixed
 
+- Slack, Teams and Periapsis messages no longer stop arriving after several
+  thousand in a week (#1160; with Codex, 10,000 in 30 days). When the list that
+  recognises repeats is full, Dione now forgets its oldest entry for a message
+  your session already took. Before, it refused every new message.
 - Slack: with a delivery delay set, a DM is one conversation, as
   `docs/slack.md` says. Its top-level and threaded messages share one window,
   keyed by the DM channel. Before, each top-level DM message opened a window

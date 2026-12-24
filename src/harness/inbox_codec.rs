@@ -19,7 +19,8 @@ pub(crate) const VERSION: u32 = 2;
 pub(crate) const RESIDENT_LEASE: Duration = Duration::from_secs(120);
 
 /// The store names a host picks, under the replay policy every resident host
-/// shares: each key is timed, at most 8192 are kept, for seven days.
+/// shares: each key is timed, at most 8192 are kept, for seven days. Beyond
+/// that, the oldest key of a taken event goes first.
 pub(crate) fn resident_options(
     file_name: &'static str,
     lock_name: &'static str,

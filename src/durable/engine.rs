@@ -162,6 +162,40 @@ fn retained<K>(options: &QueueOptions<K>, receipt: &ReplayReceipt<K>, now: DateT
     (options.replay_class)(&receipt.key) == ReplayClass::Rolling
         || receipt.acknowledged_at > now - options.timed_retention
 }
+fn timed<K>(options: &QueueOptions<K>, key: &K) -> bool {
+    (options.replay_class)(key) == ReplayClass::Timed
+}
+/// Makes room for one more timed key by forgetting the oldest receipts of
+/// taken events, so old ones never block a new event. The keys of events that
+/// still wait are never forgotten; if they alone fill the limit, the new event
+/// is refused.
+fn make_timed_room<P, K>(
+    state: &mut QueueSnapshot<P, K>,
+    options: &QueueOptions<K>,
+) -> Result<(), QueueError> {
+    let waiting = state
+        .entries
+        .iter()
+        .flat_map(|entry| &entry.replay_keys)
+        .filter(|key| timed(options, key))
+        .count();
+    let Some(receipts) = options.timed_limit.checked_sub(waiting + 1) else {
+        return Err(error(QueueErrorKind::ReplayCapacity));
+    };
+    let held = state
+        .acknowledged
+        .iter()
+        .filter(|receipt| timed(options, &receipt.key))
+        .count();
+    let mut excess = held.saturating_sub(receipts);
+    // Oldest first: `ack` appends.
+    state.acknowledged.retain(|receipt| {
+        let forget = excess > 0 && timed(options, &receipt.key);
+        excess -= usize::from(forget);
+        !forget
+    });
+    Ok(())
+}
 /// The live primary registration when it is the owner's resident.
 fn resident_primary<P, K>(state: &QueueSnapshot<P, K>, options: &QueueOptions<K>) -> Option<usize> {
     let primary = state.primary_consumer.as_ref()?;
@@ -205,20 +239,8 @@ pub(super) fn enqueue<P, K: Clone + Eq + Hash>(
     state
         .acknowledged
         .retain(|receipt| retained(options, receipt, now));
-    if key
-        .as_ref()
-        .is_some_and(|key| (options.replay_class)(key) == ReplayClass::Timed)
-    {
-        let retained: HashSet<&K> = state
-            .entries
-            .iter()
-            .flat_map(|entry| &entry.replay_keys)
-            .chain(state.acknowledged.iter().map(|receipt| &receipt.key))
-            .filter(|key| (options.replay_class)(key) == ReplayClass::Timed)
-            .collect();
-        if retained.len() >= options.timed_limit {
-            return Err(error(QueueErrorKind::ReplayCapacity));
-        }
+    if key.as_ref().is_some_and(|key| timed(options, key)) {
+        make_timed_room(state, options)?;
     }
     expire(state, now);
     let resident_primary = resident_primary(state, options).is_some();
