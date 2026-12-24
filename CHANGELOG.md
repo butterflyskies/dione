@@ -75,6 +75,14 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   unfurls and other Discord-generated embed types, embed authors, providers
   and media are not shown, and neither is PluralKit's quote of the message a
   proxied reply answers, which can carry an ignored person's words.
+- CI tests each PR into `main` or `develop` merged with its base branch's
+  current tip (#1038). The new `Candidate merge` job runs Clippy and the full
+  Nextest suite on that merge without pushing it. The trusted receipt
+  workflow publishes `Dione integration / Candidate merge` on the PR head
+  from Forgejo's own task and activity records, and keeps it pending for a
+  PR that changes CI workflows or scripts. A push to `develop` now refreshes
+  the statuses of PRs into `develop`, as a push to `main` does for PRs into
+  `main`. See docs/pr-ready.md.
 
 ### Changed
 

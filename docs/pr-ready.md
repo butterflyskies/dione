@@ -65,8 +65,9 @@ Keep the legacy `Release Hygiene / Version + changelog accompany source changes`
 workflow until its required branch-rule context has been retired.
 The disposable PR must also prove that the workflow token can read official PR
 reviews and publish a status, and that rebasing the PR revokes a stale receipt.
-Keep `block_on_outdated_branch` and stale-approval dismissal enabled until the
-candidate-merge check from #1038 is a required status.
+Keep `block_on_outdated_branch` and stale-approval dismissal enabled. The
+`Dione integration / Candidate merge` status alone does not make it safe to
+turn off; see [Candidate merge status](#candidate-merge-status).
 Repository files cannot prove the server rule is enabled.
 
 ## Collect evidence without running the candidate
@@ -152,7 +153,9 @@ validate its TLS certificate.
    `official` PR review flag, which reflects whether an approval counts under
    the protected branch's `lacuna-constructs`, `friends-of-lacuna`, or
    `lacuna-blinkers` approval whitelist. It does not need access to the teams'
-   member lists.
+   member lists. The same scopes let it read the PR's changed files, the
+   repository's Actions tasks and activity feed, and the base branch for the
+   candidate-merge status.
 4. Copy the integration's generated Audience into the repository Actions
    variable `DIONE_REVIEW_AUDIENCE`. It is a public identifier. Check that no
    organization variable with the same name overrides it.
@@ -174,6 +177,63 @@ The release-tag job uses a separate integration and account described in
 [Forgejo release tag writer](release-tagger.md). Its audience is already a
 different repository variable. Neither integration gives the review-status
 account merge authority.
+
+## Candidate merge status
+
+`Dione integration / Candidate merge` on a PR head means CI's `Candidate merge`
+job passed Clippy and the full Nextest suite on that head merged with its base
+branch's current tip. The job runs on every `pull_request` event into `main`
+or `develop`. It merges `origin/<base>` into the head without committing or
+pushing; a merge conflict fails it. The job is not a prerequisite of
+`Forgejo Linux CI / Required checks`.
+
+`review-receipt.yml` writes this status on every run, after the six-lens
+status, from records only Forgejo writes. A same-repository token can post any
+commit status, so the checker never reads one as evidence. In order:
+
+1. If the PR changes a path under `.forgejo/workflows/`, `.forgejo/scripts/`
+   or `scripts/`, including a rename's old path, the status stays `pending`:
+   "workflow change needs a blinker's eyes". Under `pull_request` the PR runs
+   its own copy of these files, so it could rewrite the job that tests it. A
+   blinker reviews the job's run before merging such a PR.
+2. The newest Actions task named `Candidate merge` from `linux.yml` for a
+   `pull_request` event at the PR head must have succeeded. Otherwise:
+   "candidate merge has not passed at this head".
+3. The newest `commit_repo` push to the base branch in the repository's
+   activity feed must name the branch's current tip, and the task must have
+   been created after Forgejo recorded that push. Otherwise: "candidate merge
+   is behind <base>; re-run the PR's CI". The job fetches the base after
+   Forgejo creates its task, so a task created after the push merged that tip.
+   No commit date is compared: a rebased or fast-forwarded tip can carry an
+   older one. The checker reads at most 20 pages of tasks and of feed
+   entries; evidence older than that reads as missing.
+4. Otherwise the status is `success`: "tested merged with <base> at <sha>".
+
+Each run first marks the status `pending`, and a failed check leaves it
+`pending`, or `error` after a dispatched run. After writing success the
+checker reads the base tip again and retracts the success if it moved. When
+the `Candidate merge` job finishes, linux.yml's `Re-check candidate merge` job
+dispatches `review-receipt.yml` at `main` for the PR, as `review-nudge.yml`
+does for reviews, with no authority of its own. A push to `main` or `develop`
+re-checks every open PR into that branch, so their candidate merges turn
+`pending` until each PR's CI runs again. Re-run the PR's CI, then let its
+nudge or a PR comment refresh the status.
+
+Forgejo hides the activity of a user who keeps it private from accounts that
+are not site administrators. If the review-status account cannot see the push
+that made the base tip, the status stays `pending` until a visible push. A run
+does not record which base it merged, so after changing a PR's target branch,
+re-run its CI before relying on this status.
+
+Keep `block_on_outdated_branch` enabled. This status is not a merge-time
+guarantee: a `success` stays posted until a base push's re-check gets a
+runner, so for that window a PR can show green against a base that has since
+moved. Only Forgejo's outdated-branch rule runs inside the merge itself.
+Turning the rule off needs a check that is atomic with the merge and refuses
+it when the base's old tip differs from the PR's tested target, plus this
+status required by the `main` and `develop` branch rules (#1040). A manual
+check of the named `<sha>` is not a substitute: another merge can land
+between the read and the merge.
 
 ## Review before opening a PR
 
@@ -240,9 +300,8 @@ the live review state and workflow run. Forgejo's review-list total also counts
 drafts hidden from the integration, so the checker cannot independently inspect
 those omitted records. The status
 refreshes when the PR or any PR comment changes, when a review is submitted,
-and when `main` advances. A push to `develop` does not refresh PRs into `develop`.
-Instead, `block_on_outdated_branch` holds those PRs until their branch is updated, and
-the update starts a new check. [Forgejo v16's review notifier][forgejo-review-notifier]
+and when its base branch, `main` or `develop`, advances. A push to either branch
+re-checks the open PRs into it. [Forgejo v16's review notifier][forgejo-review-notifier]
 addresses the reviewed commit, and [workflow selection][forgejo-workflow-selection]
 does not move this event to the default branch, so this privileged status
 workflow does not listen for the review event itself. Instead
@@ -260,9 +319,10 @@ next comment, review or push. The `main` branch rule's
 the merger must check the live review state. A reviewer can post a PR comment
 after changing a review to refresh the status. `Base` is the PR's merge base,
 so the base branch advancing leaves a receipt valid and only a rebase or a new
-head makes it stale (#1038). Until a required check tests the PR merged with
-its current base branch, keep `block_on_outdated_branch` enabled so an untested
-combination cannot merge. After a reviewer leaves an eligible
+head makes it stale (#1038). Keep `block_on_outdated_branch` enabled so an
+untested combination cannot merge; the
+[candidate merge status](#candidate-merge-status) does not replace it on its
+own. After a reviewer leaves an eligible
 team, dismiss that person's pending approvals and refresh affected PR statuses
 with a new comment before another merge. The `lacuna-blinkers` merger confirms
 the reviewer is still authorized and all required approvals and checks cover
