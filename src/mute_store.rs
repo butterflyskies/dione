@@ -693,6 +693,9 @@ impl MuteCore {
             .create(true)
             .append(true)
             .open(&self.receipt_path)?;
+        // Another Dione may share the state directory. Held until the file
+        // closes, so its cut of a torn line can't remove a line added here.
+        file.lock()?;
         let mut log = Vec::new();
         file.read_to_end(&mut log)?;
         if let Some(start) = torn_tail_start(&log) {
@@ -1161,6 +1164,26 @@ mod tests {
             assert!(!reloaded.is_guild_muted(2), "cut at {cut}");
             assert!(reloaded.is_guild_muted(3), "cut at {cut}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mute_waits_while_another_holds_the_log() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = camino::Utf8Path::from_path(dir.path()).unwrap();
+        let log = path.join("guild_mute_receipts.jsonl");
+        let store = MuteStore::load(path).await.expect("load should succeed");
+        let other = std::fs::File::create(&log).unwrap();
+        other.lock().unwrap();
+
+        let mute =
+            tokio::spawn(
+                async move { store.mute_guild(3, 60, "admin".into(), None).await.is_ok() },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!mute.is_finished());
+
+        other.unlock().unwrap();
+        assert!(mute.await.unwrap());
     }
 
     #[tokio::test]

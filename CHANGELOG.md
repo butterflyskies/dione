@@ -257,8 +257,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message instead of the first one (#1012).
 - A half-written last line in `guild_mute_receipts.jsonl`, left by a crash
   during a guild mute, no longer stops Dione from starting. Dione logs a
-  warning and ignores that line, and the next mute change removes it.
-  Corruption anywhere else in the file still stops startup (#987).
+  warning and ignores that line, and the next mute change removes it. That
+  change locks the file, so a second Dione on the same state directory keeps
+  its receipts. Corruption anywhere else in the file still stops startup
+  (#987).
 - The access-request `queue.json` is synced to disk before it replaces the old
   file, and its directory after. A crash or power loss could leave it empty or
   cut short, losing pending requests (#1001).
@@ -384,7 +386,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   second seat to answer the same message (#1014).
 - A held Discord reply that resumes after posting only some of its chunks
   follows `reply_to_mode` for the rest. In `first` mode the resumed chunks are
-  not threaded, and in `all` mode they reply to the reply's first chunk.
+  not threaded, and in `all` mode they reply to the reply's first chunk, or
+  post without a reference if that chunk has been deleted.
   Before, the first resumed chunk replied to the original message again
   (#1015).
 - Attention: losing a reviewed source to revalidation now also removes the
