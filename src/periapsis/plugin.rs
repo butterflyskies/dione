@@ -5,7 +5,7 @@ use super::{PeriapsisConfig, PeriapsisSettings, PeriapsisVoice, mcp_tools, runti
 use crate::{
     delivery::Inbox,
     mcp::ToolNameError,
-    plugins::{Enabled, Environment, Loaded, PluginError},
+    plugins::{Enabled, Environment, LoadEnvironment, Loaded, PluginError},
     startup::SecretEnvironmentError,
 };
 use futures_util::future::BoxFuture;
@@ -57,10 +57,11 @@ pub(crate) fn plugin(config: &PeriapsisConfig, environment: Environment<'_>) -> 
         };
     let config = config.clone();
     Some(Enabled {
+        id: "periapsis",
         name: "Periapsis",
         switch: "PERIAPSIS_BODY_TOKEN",
         load: Box::new(
-            move |inbox: Inbox, environment: Environment<'_>| -> Result<Loaded, PluginError> {
+            move |inbox: Inbox, environment: LoadEnvironment| -> Result<Loaded, PluginError> {
                 let prepared = prepare_periapsis(&config, token, inbox, environment)?;
                 let tools = mcp_tools(Some(prepared.voice.clone()))
                     .map_err(PeriapsisStartError::ToolDefinition)?;
@@ -162,7 +163,7 @@ mod tests {
             let found = plugin(&periapsis_config(), &|_| Err(read.clone()));
             assert_eq!(found.is_some(), enabled);
             if let Some(found) = found {
-                let error = (found.load)(inbox.clone(), &unread).err().unwrap();
+                let error = (found.load)(inbox.clone(), unread).err().unwrap();
                 assert!(
                     matches!(
                         error.downcast_ref::<PeriapsisStartError>(),
@@ -177,7 +178,7 @@ mod tests {
             Ok(String::new())
         })
         .unwrap();
-        let error = (found.load)(inbox, &unread).err().unwrap();
+        let error = (found.load)(inbox, unread).err().unwrap();
         assert_eq!(error.to_string(), "PERIAPSIS_BODY_TOKEN is empty");
     }
 
@@ -240,7 +241,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let inbox = resident_inbox(&dir).await;
         let found = plugin(&periapsis_config(), &|_| Ok("token".to_owned())).unwrap();
-        let loaded = (found.load)(inbox, &|_| Ok("127.0.0.1:0".to_owned())).unwrap();
+        let loaded = (found.load)(inbox, |_| Ok("127.0.0.1:0".to_owned())).unwrap();
         assert_eq!(loaded.tools.len(), 1);
         let cancel = CancellationToken::new();
         cancel.cancel();

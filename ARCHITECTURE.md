@@ -74,6 +74,19 @@ over the seat's inbox. [plugins.rs](src/plugins.rs) lists them, and
 [startup.rs](src/startup.rs) loads those their settings turn on. Periapsis is the
 only one.
 
+[contain.rs](src/plugins/contain.rs) keeps a plugin's crash or hang from the rest
+of Dione. Each plugin has one thread with its own runtime. It loads there, and its
+task and tool calls run there. Its inbox writes run on the main runtime, so a
+stuck plugin cannot hold the inbox's lock. A load that panics or takes more than
+10 s is logged, and Dione starts without that plugin. Refused settings still stop
+startup, and so does a start with no platform left. A tool call has 20 s, after
+which the caller is told the outcome is unknown. A reply handle that does not
+start with the plugin's id is refused before the plugin runs.
+
+Containment has limits. A plugin's tool listing runs on the main runtime without
+a time limit. A plugin task that loops forever still counts as a live platform.
+A stack overflow, an abort or running out of memory ends the whole process.
+
 Optional [Periapsis voice](src/periapsis/runtime.rs) serves one voice body's
 bridge over WebSocket. Each connection's task drives a pure
 [session machine](src/periapsis/session.rs) that owns the open turn in memory:
@@ -303,17 +316,20 @@ session owns the Claude inbox pump, the Codex delivery worker, or the OMP
 session actor. Config watching, coordination forwarding, and access-request
 pruning also run as background tasks. Trace events go straight onto the bounded
 notification event bus ([tracing_channel.rs](src/tracing_channel.rs)) and are
-dropped when it is full. A platform ingress that fails (a Teams or Periapsis
-listener, Slack Socket Mode, or the Discord client) logs its error and leaves
-the other platforms running. A resident control server failure stops the process.
+dropped when it is full. A platform ingress that fails or panics (a Teams or
+Periapsis listener, Slack Socket Mode, or the Discord client) leaves the other
+platforms running, and stops the process when it was the last one. A resident
+control server failure stops the process.
 
 SIGINT, SIGTERM, or internal cancellation starts shutdown. Startup cancels the
 shared token, aborts Discord and mute expiry, joins Teams ingress, Slack
-Socket Mode, resident control, and MCP, then drains accepted Teams and Slack
-replies. The harness session then cancels and joins delivery, including the
-Claude inbox pump, before releasing its retained connection.
-These outer joins have no deadline. MCP separately gives its notification and consent sweep tasks
-one shared 500 millisecond window. The notification task attempts a final buffer flush;
+Socket Mode, plugin tasks, resident control, and MCP, then drains accepted Teams
+and Slack replies. The harness session then cancels and joins delivery, including
+the Claude inbox pump, before releasing its retained connection.
+These outer joins have no deadline, except that a plugin task still running 20 s
+after the drain starts is aborted. MCP separately gives its notification and
+consent sweep tasks one shared 500 millisecond window. The notification task
+attempts a final buffer flush;
 the consent sweeper resolves pending holds as expired.
 
 OMP stdin EOF shuts down the child even when a resident control socket exists.

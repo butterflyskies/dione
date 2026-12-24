@@ -7,7 +7,13 @@ use crate::harness::{
     AttentionPolicy, CodexSessionOptions, HarnessSelection, HarnessSession, HarnessSessionError,
     HarnessSessionErrorKind,
 };
-use crate::mcp::server::StdioEnd;
+use crate::{
+    mcp::server::StdioEnd,
+    plugins::contain::{
+        self,
+        test_support::{idle, looping, no_environment, plugin},
+    },
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
 use secrecy::SecretString;
@@ -65,6 +71,18 @@ async fn an_ingress_that_panicked_does_not_count_as_live() {
     assert!(panicked.is_panic());
     assert!(!process.is_cancelled());
     ingresses.spawn("Teams", failed_ingress()).await.unwrap();
+    assert!(process.is_cancelled());
+}
+
+#[tokio::test]
+async fn the_last_live_platform_ingress_panicking_stops_the_process() {
+    let process = CancellationToken::new();
+    let ingresses = PlatformIngresses::new(1, process.clone());
+    let panicked = ingresses
+        .spawn("Periapsis", panicking_ingress())
+        .await
+        .unwrap_err();
+    assert!(panicked.is_panic());
     assert!(process.is_cancelled());
 }
 
@@ -851,10 +869,91 @@ async fn startup_refuses_a_plugin_without_a_resident_inbox() {
     let config: crate::config::Config =
         toml::from_str("[periapsis]\nbody = 'test-body'\nconstruct = 'TestConstruct'").unwrap();
     let plugins = crate::plugins::enabled(&config, &|_| Ok("token".to_owned()));
-    let error = load_plugins(&HarnessSession::claude(), plugins, &|key| {
-        panic!("{key} must not be read")
-    })
+    let error = load_plugins(
+        &HarnessSession::claude(),
+        plugins,
+        |key| panic!("{key} must not be read"),
+        contain::Limits::DEFAULT,
+    )
+    .await
     .err()
     .unwrap();
     assert!(matches!(error.kind, StartupErrorKind::Harness(_)));
+}
+
+async fn codex_session(directory: &tempfile::TempDir) -> HarnessSession {
+    let state = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+    let discord = crate::core::ModuleInstanceId::new(
+        crate::core::ProviderId::new("discord").unwrap(),
+        crate::core::ModuleSlotId::new("primary").unwrap(),
+    );
+    let options =
+        CodexSessionOptions::new(None, None, crate::codex::LegacyDiscordScope::new(discord));
+    HarnessSession::codex(&state, options).await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_gives_up_on_a_plugin_that_does_not_stop() {
+    let stuck = tokio::spawn(std::future::pending::<()>());
+    let mcp = tokio::spawn(async { StdioEnd::ClientClosed });
+    let drain = drain_shutdown(
+        None,
+        None,
+        vec![("stuck", stuck)],
+        None,
+        mcp,
+        async {},
+        async { Ok(()) },
+    );
+    let stopped = timeout(contain::STOP_LIMIT * 2, drain)
+        .await
+        .expect("shutdown does not wait for a plugin forever")
+        .unwrap();
+    assert_eq!(stopped, StdioEnd::ClientClosed);
+}
+
+#[tokio::test]
+async fn startup_goes_on_without_a_plugin_that_panics_or_hangs_while_loading() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = codex_session(&directory).await;
+    let (_release, spin) = looping();
+    let plugins = vec![
+        plugin("panics", |_| panic!("plugin load panic sentinel")),
+        plugin("hangs", move |_| {
+            spin();
+            Ok(idle())
+        }),
+        plugin("healthy", |_| Ok(idle())),
+    ];
+    let limits = contain::Limits {
+        load: Duration::from_secs(2),
+        ..contain::Limits::DEFAULT
+    };
+    let loaded = timeout(
+        Duration::from_secs(10),
+        load_plugins(&session, plugins, no_environment, limits),
+    )
+    .await
+    .expect("a hung load does not hold startup")
+    .unwrap();
+    let names: Vec<_> = loaded.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["healthy"]);
+}
+
+#[tokio::test]
+async fn startup_stops_for_a_plugin_that_refuses_its_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = codex_session(&directory).await;
+    let refusing = plugin("refusing", |_| Err("its settings are wrong".into()));
+    let error = load_plugins(
+        &session,
+        vec![refusing],
+        no_environment,
+        contain::Limits::DEFAULT,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(error.kind, StartupErrorKind::Plugin(_)));
+    assert_eq!(error.to_string(), "its settings are wrong");
 }
