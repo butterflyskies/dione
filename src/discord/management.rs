@@ -885,6 +885,79 @@ mod tests {
         }
     }
 
+    /// The operator hears of every refused management call, also when the
+    /// lookup refused it (#486) or the message was queued before a restart.
+    #[tokio::test]
+    async fn a_delete_refused_after_asking_discord_alerts_the_operator() {
+        let (channel, message) = (ChannelId::new(42), MessageId::new(9001));
+        for (queued, lookup, expected) in [
+            (
+                false,
+                (
+                    "403 Forbidden",
+                    json!({"code":50001,"message":"Missing Access"}),
+                ),
+                "canonical_lookup_failed",
+            ),
+            (
+                true,
+                (
+                    "404 Not Found",
+                    json!({"code":10008,"message":"Unknown Message"}),
+                ),
+                "queued_message_deleted",
+            ),
+        ] {
+            let alert = crate::discord::messaging::tests::wire_message(
+                9002,
+                "alert",
+                "2026-08-15T09:00:00.000000+00:00",
+                json!([]),
+            );
+            let (mut ctx, server) = fixture(vec![lookup, ("200 OK", alert)]).await;
+            let mut config = config_with_channel(42);
+            config.phantom_canary_channel = Some(ChannelId::new(99));
+            ctx.config = Arc::new(config);
+            ctx.state.write().await.set_own_bot(UserId::new(77));
+            if queued {
+                ctx.ingress_ledger
+                    .note_queued(vec![crate::ingress_ledger::QueuedMessage {
+                        channel_id: channel,
+                        message_id: message,
+                        content_hash: crate::attention::types::content_hash("queued"),
+                    }]);
+            }
+
+            let result = management_wire::mutation(
+                mutate_message(
+                    &ctx,
+                    MessageCommand {
+                        channel,
+                        message,
+                        action: MessageAction::Delete,
+                    },
+                )
+                .await,
+            );
+
+            assert_eq!(result["reason"], expected);
+            let requests = timeout(Duration::from_secs(10), server)
+                .await
+                .expect("the operator must be alerted")
+                .unwrap();
+            assert_eq!(
+                requests[0].line,
+                "GET /api/v10/channels/42/messages/9001 HTTP/1.1"
+            );
+            assert_eq!(
+                requests[1].line,
+                "POST /api/v10/channels/99/messages HTTP/1.1"
+            );
+            let text = requests[1].body["content"].as_str().unwrap();
+            assert!(text.contains("9001"), "{text}");
+        }
+    }
+
     /// A message that was in the saved inbox when Dione started is admitted
     /// again and can be managed, before the gateway has named the bot (#355).
     #[tokio::test]

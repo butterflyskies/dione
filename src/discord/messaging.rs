@@ -185,41 +185,9 @@ async fn verify_message_target_with_mute_store(
     let verdict = ledger.verify(message_id, channel_id);
     if matches!(&verdict, VerifyResult::Unknown) && !own_send {
         let queued = ledger.queued_hash(message_id, channel_id);
-        // Management accepts only our own message or a queued one here, so
-        // otherwise it has nothing to look up while we don't know who we are.
-        let fetched = if management && own == OwnAuthorship::Unknown && queued.is_none() {
-            None
-        } else {
-            fetch_target(http, channel_id, message_id).await?
-        };
-        if let Some(message) = &fetched
-            && own == OwnAuthorship::IfWrittenBy(message.author.id)
-        {
-            tracing::debug!(
-                message_id = message_id.get(),
-                channel_id = channel_id.get(),
-                operation = %operation,
-                "egress: Discord names this bot as the target's author; phantom canary exempt"
-            );
-            return Ok(());
-        }
-        let mut refused = TargetError::CanonicalRequiresIngress;
-        if let Some(hash) = queued {
-            let Some(refusal) =
-                readmit_queued(ledger, http, config, channel_id, fetched.as_ref(), &hash).await?
-            else {
-                return Ok(());
-            };
-            refused = TargetError::Queued {
-                message: message_id,
-                refusal,
-                operation,
-            };
-            if management || fetched.is_none() {
-                return Err(refused);
-            }
-        }
-        if management {
+        // Tells the operator about a refused management call, whatever
+        // refused it.
+        let report_management = || {
             tracing::warn!(
                 message_id = message_id.get(),
                 channel_id = channel_id.get(),
@@ -236,6 +204,63 @@ async fn verify_message_target_with_mute_store(
                 };
                 page_operator(ledger, http, config, alarm);
             }
+        };
+        let failed = |error| {
+            if management {
+                report_management();
+            }
+            error
+        };
+        // Management accepts only our own message or a queued one here, so
+        // otherwise it has nothing to look up while we don't know who we are.
+        let fetched = if management && own == OwnAuthorship::Unknown && queued.is_none() {
+            None
+        } else {
+            fetch_target(http, channel_id, message_id)
+                .await
+                .map_err(failed)?
+        };
+        if let Some(message) = &fetched
+            && own == OwnAuthorship::IfWrittenBy(message.author.id)
+        {
+            tracing::debug!(
+                message_id = message_id.get(),
+                channel_id = channel_id.get(),
+                operation = %operation,
+                "egress: Discord names this bot as the target's author; phantom canary exempt"
+            );
+            return Ok(());
+        }
+        let mut refused = TargetError::CanonicalRequiresIngress;
+        if let Some(hash) = queued {
+            let Some(refusal) =
+                readmit_queued(ledger, http, config, channel_id, fetched.as_ref(), &hash)
+                    .await
+                    .map_err(failed)?
+            else {
+                return Ok(());
+            };
+            refused = TargetError::Queued {
+                message: message_id,
+                refusal,
+                operation,
+            };
+            if management {
+                report_management();
+                return Err(refused);
+            }
+            if fetched.is_none() {
+                tracing::warn!(
+                    message_id = message_id.get(),
+                    channel_id = channel_id.get(),
+                    operation = %operation,
+                    "egress: queued target no longer exists; blocked"
+                );
+                return Err(refused);
+            }
+        }
+        if management {
+            report_management();
             return Err(TargetError::IngressRequired);
         }
         let unrestricted = config
