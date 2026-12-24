@@ -741,8 +741,9 @@ fn log_filter(level: &str) -> Result<EnvFilter, StartupError> {
 /// Refuses resident modules the selected harness cannot carry.
 ///
 /// A plugin is refused under Oh My Pi whatever the socket: the extension
-/// cannot consume voice events yet (lacuna/dione#929), so every one would be
-/// redelivered. Teams and Slack under Oh My Pi need the control socket.
+/// cannot consume voice events yet (lacuna/dione#929). Dione would drop each
+/// one once written, with no receipt that the seat got it. Teams and Slack
+/// under Oh My Pi need the control socket.
 fn validate_teams_control(
     mode: HarnessSelection,
     teams_or_slack_enabled: bool,
