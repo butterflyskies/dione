@@ -289,14 +289,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - A permission request shows characters that change the direction of text as
   their code, such as `<U+202E>`. Before, they could make a command look
   different from the one that runs.
-- `send_file` refuses files that hold Dione's own secrets (#1155). It checks the
-  file that it opened, and knows the config file and its copies under any name
-  (#1168). Only regular files are sent.
-- `react` refuses an empty emoji, dots alone, and a custom emoji whose name
-  Discord doesn't allow (#1156).
-- `set_trace_level` and `set_stderr_level` show only Dione's own log lines
-  (#1157). A level alone means all of Dione. `RUST_LOG` and `--log-level` work
-  as before.
 - In Claude Code, the text of a message can no longer pass for a message from
   somebody else (#1159). A tag of joined words in a message, such as
   `<my-tag>`, arrives as `&lt;my-tag>`. Tags with lookalike or invisible
