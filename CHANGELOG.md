@@ -576,16 +576,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   it was already answered, or the session isn't taking events. Buttons posted
   before the upgrade can't be used; answer those in the terminal. Rust callers
   of the library: `SharedState::pending_permissions` is keyed by request ID,
-  `PendingPermission` lists its prompts and can only be made by Dione itself,
-  `remove_permissions_by_request_id` is gone, and `PermissionError` has a new
-  `NotDelivered`.
+  `PendingPermission` lists its prompts, `remove_permissions_by_request_id` is
+  gone, and `PermissionError` has a new `NotDelivered`.
 - A permission request too long for one Discord message now reaches the admins
   (#164). It used to be dropped, and the session waited in its terminal. The
   message says it shows only part of the request, and a file with everything
-  Dione received is attached. Such a request can only be denied in Discord; to
-  allow it, answer in the session's terminal (#1174). If Claude Code had already
-  cut the request, the message says that too. That alone doesn't take Allow
-  away.
+  Dione received is attached. If Claude Code had already cut the request, the
+  message says that too.
 - A long message is refused, before anything is posted, when splitting it would
   end a part in a hand-written evidence marker. A reader could have taken that
   marker for one Dione attached. The error names the part (#685).

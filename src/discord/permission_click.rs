@@ -4,10 +4,8 @@
 //! clicked is told when an answer couldn't be used.
 
 use crate::{
-    config::LoadedConfig,
-    discord::events::NotificationEvent,
-    permissions::delete_prompt,
-    state::{NotTaken, State},
+    config::LoadedConfig, discord::events::NotificationEvent, permissions::delete_prompt,
+    state::State,
 };
 use serde_json::{Value, json};
 use serenity::{
@@ -128,28 +126,15 @@ pub(crate) async fn answer(
         tell(http, click, NOT_HANDED_OVER).await;
         return;
     };
-    let taken = state.write().await.take_permission(request_id, granted);
-    let prompts = match taken {
-        Ok(prompts) => prompts,
-        Err(NotTaken::NotPending) => {
-            tracing::info!(
-                request_id,
-                user_id,
-                granted,
-                "permission click not used: already answered"
-            );
-            tell(http, click, ALREADY_ANSWERED).await;
-            return;
-        }
-        Err(NotTaken::AllowRefused(reason)) => {
-            tracing::warn!(
-                request_id,
-                user_id,
-                "permission click not used: the prompt shows only part of the request"
-            );
-            tell(http, click, reason).await;
-            return;
-        }
+    let Some(prompts) = state.write().await.take_permission(request_id) else {
+        tracing::info!(
+            request_id,
+            user_id,
+            granted,
+            "permission click not used: already answered"
+        );
+        tell(http, click, ALREADY_ANSWERED).await;
+        return;
     };
     slot.send(NotificationEvent::PermissionResponse {
         request_id: request_id.to_owned(),
@@ -220,11 +205,7 @@ async fn tell(http: &Http, click: &ComponentInteraction, content: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::Config,
-        permissions::{Shown, send_permission_request},
-        state::SharedState,
-    };
+    use crate::{config::Config, permissions::send_permission_request, state::SharedState};
     use axum::{
         Router,
         body::Body,
@@ -532,36 +513,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_too_long_for_the_message_can_only_be_denied() {
-        let (_returns, post_returns) = watch::channel(true);
-        let mut relay = Relay::new(false, post_returns).await;
-        relay.post_input(&"x".repeat(3000)).await;
-        // The message has no such button, so this one is built by hand.
-        let allow = PermissionButton::new(
-            true,
-            relay.state.read().await.permission_relay_id(),
-            REQUEST,
-        )
-        .custom_id();
-
-        relay.answer(&allow).await;
-        assert!(relay.answers().is_empty());
-        assert_eq!(
-            relay.told(),
-            [Shown::CutByDione.why_not_allow().expect("a reason")]
-        );
-
-        relay.answer(&allow.replace("allow", "deny")).await;
-        assert_eq!(relay.answers(), [(REQUEST.to_owned(), false)]);
-    }
-
-    #[tokio::test]
-    async fn a_request_cut_by_claude_code_can_be_allowed() {
-        let (_returns, post_returns) = watch::channel(true);
-        let mut relay = Relay::new(false, post_returns).await;
-        relay.post_input("ls ...").await;
-        relay.answer(&relay.allow_id()).await;
-        assert_eq!(relay.answers(), [allowed()]);
+    async fn a_request_that_is_not_shown_whole_can_be_allowed() {
+        for input_preview in ["x".repeat(3000), "ls ...".to_owned()] {
+            let (_returns, post_returns) = watch::channel(true);
+            let mut relay = Relay::new(false, post_returns).await;
+            relay.post_input(&input_preview).await;
+            let allow = PermissionButton::new(
+                true,
+                relay.state.read().await.permission_relay_id(),
+                REQUEST,
+            )
+            .custom_id();
+            relay.answer(&allow).await;
+            assert_eq!(relay.answers(), [allowed()]);
+        }
     }
 
     #[tokio::test]
