@@ -275,7 +275,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message your session already took; before, it refused new messages. A message
   that still waits is never dropped. A list that is already full recovers by
   itself.
-- A permission request always shows its whole text, in code blocks (#1147).
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
@@ -653,9 +652,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   or it is told to stop (#46). Calls already received get 5 seconds; one that is
   still running then is answered as of unknown outcome, since it may have partly
   taken effect. Before, the process stayed up and kept taking events.
-- A permission request shows its whole text (#1147). The description was read as
-  formatting, and a command could close its own code block, so a part could be
-  hidden behind a spoiler. Both are now in code blocks they can't close.
+- A permission request shows its description and its command each in a code block
+  (#164). Discord no longer reads any of their text as formatting.
 - A held reply that has posted a part, and is then rephrased and held again,
   still counts that part. If the next send may have posted, the handle can't be
   used again, and the answer names every part known to be in the channel.
