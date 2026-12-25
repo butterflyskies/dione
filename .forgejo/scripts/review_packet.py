@@ -18,7 +18,7 @@ import time
 from typing import Callable
 
 
-FORMAT = "dione-review-packet/v1"
+FORMAT = "dione-review-packet/v2"
 FORGE = "https://forgejo.svc.echoes"
 LIMIT = 2 * 1024 * 1024
 TIMEOUT = 20
@@ -204,6 +204,7 @@ class Forge:
             raise PacketError("wrong-pr-number")
         return {"head": sha(fields(pr.get("head")).get("sha")),
                 "base": sha(fields(pr.get("base")).get("sha")),
+                "merge_base": merge_base(pr),
                 "base_ref": text(fields(pr.get("base")).get("ref")),
                 "state": text(pr.get("state")),
                 "author": text(fields(pr.get("user")).get("login"))}
@@ -307,6 +308,14 @@ def attempt(read: Callable) -> dict:
         return gap(state, reason)
 
 
+def merge_base(pr: dict) -> dict:
+    """The merge base as Forgejo reports it. A gap is never filled with base.sha."""
+    value = pr.get("merge_base")
+    if value is None or value == "":
+        return gap("missing", "merge-base-not-reported")
+    return attempt(lambda: sha(value))
+
+
 def rule(forge: Forge, path: str, base: str) -> dict:
     def read() -> dict:
         value, _ = forge.get(f"contents/{path}?ref={base}")
@@ -374,8 +383,8 @@ def collect(forge: Forge) -> dict:
         changed_rules.update(state="partial", reason="renamed-source-not-reported")
     return {"format": FORMAT, "repository": forge.repo, "pull": forge.number,
             "pins": pin, "notice": NOTICE, "sections": sections,
-            "base_semantics": "Forgejo PR base.sha is the current target-branch tip, not a merge base",
-            "merge_base": gap("unavailable", "not-collected"),
+            "base_semantics": "pins.base is Forgejo's PR base.sha, the current target-branch tip, not a merge "
+                              "base; pins.merge_base is the merge base, which the review receipt calls Base",
             "files_basis": "Forgejo PR changed-files metadata; not an established target-tip diff",
             "candidate_changed_rules": changed_rules,
             "comparison_url": f"{FORGE}/{forge.repo}/compare/{base}...{head}",
@@ -393,15 +402,24 @@ def previous(path: Path, current: dict) -> dict:
     if len(raw) > LIMIT:
         raise PacketError("previous-size-limit")
     value = fields(strict_json(raw))
-    if set(value) != set(current) or value.get("format") != FORMAT:
+    if value.get("format") != FORMAT:
+        raise PacketError("previous-format-unsupported")
+    if set(value) != set(current):
         raise PacketError("previous-schema-mismatch")
     if value.get("repository") != current["repository"] or value.get("pull") != current["pull"]:
         raise PacketError("previous-target-mismatch")
     pins = fields(value.get("pins"))
-    if set(pins) != {"head", "base", "base_ref", "state", "author"}:
+    if set(pins) != {"head", "base", "merge_base", "base_ref", "state", "author"}:
         raise PacketError("previous-pins-mismatch")
     sha(pins["head"])
     sha(pins["base"])
+    old_base = fields(pins["merge_base"])
+    if old_base.get("state") == "observed" and set(old_base) == {"state", "value"}:
+        sha(old_base["value"])
+    elif old_base.get("state") in ("missing", "malformed") and set(old_base) == {"state", "reason"}:
+        text(old_base["reason"])
+    else:
+        raise PacketError("previous-pins-mismatch")
     text(pins["base_ref"])
     text(pins["state"])
     text(pins["author"])
@@ -460,7 +478,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="Forgejo owner/repository, not a URL")
     parser.add_argument("--pull", required=True, type=int, help="positive PR number")
-    parser.add_argument("--previous", type=Path, help="bounded local v1 packet to compare, not trust")
+    parser.add_argument("--previous", type=Path, help="bounded local v2 packet to compare, not trust")
     args = parser.parse_args()
     try:
         forge = Forge(args.repo, args.pull)

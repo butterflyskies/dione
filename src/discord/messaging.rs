@@ -7,13 +7,14 @@ pub(crate) mod search;
 mod search_scope;
 mod types;
 use crate::{
-    attention::types::{DirectAuthorKind, content_hash},
+    attention::types::DirectAuthorKind,
     config::{ChunkMode, DeliveryConfig, DmPolicy, LoadedConfig, ReplyToMode},
     contradictionary::{Action, AutoRewrite, AutoRewritten},
     coordination::{ClaimOutcome, ClaimProgress, Coordinator},
     discord::{
         chunk_preserving_fences, chunk_preserving_fences_with_context,
         chunker::FenceChunk,
+        embeds::reads_as_saved,
         events::NotificationEvent,
         outbound::{self, OutboundRefusal},
         phantom_alarm::{Alarm, AlarmReason, Page},
@@ -342,7 +343,7 @@ async fn readmit_queued(
     {
         return Ok(Some(QueuedRefusal::Unverifiable));
     }
-    if content_hash(&message.content) != queued_hash {
+    if !reads_as_saved(message, queued_hash) {
         return Ok(Some(QueuedRefusal::Changed));
     }
     let author = message.author.id;
@@ -2266,6 +2267,7 @@ fn parse_reaction_type(
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        attention::types::content_hash,
         config::{ChannelConfig, Config, EvidenceMarkerVersion, ReplyToMode},
         contradictionary::{Action, Entry, MatchMode},
         ingress_ledger::QueuedMessage,
@@ -2297,6 +2299,8 @@ pub(crate) mod tests {
             "# it`s a heading\nnext\\nline",
             r"`code` and ` then\nprose",
             r"\`escaped\nprose`",
+            r"\``one\ntwo``",
+            r"\``code` then\nprose",
         ] {
             let error = reject_literal_newlines(text).unwrap_err();
             assert!(error.to_string().contains("backticks"), "{text}: {error}");
@@ -2311,6 +2315,8 @@ pub(crate) mod tests {
             "it`s first\n```\na\\nb\n```",
             r"a ` then ``\n`` here",
             r"`` a ` and \n ``",
+            r"\``one\ntwo`",
+            r"\```one\ntwo``",
             "`one\ntwo\\n`",
         ] {
             assert!(reject_literal_newlines(text).is_ok(), "{text}");
@@ -3353,6 +3359,22 @@ pub(crate) mod tests {
         let same = "explicit read";
         for (id, inbox, ignored, refusal) in [
             (9001, queued(9001, same), None, None),
+            // It was saved with the text of its embed (#1180).
+            (
+                9022,
+                queued(9022, "explicit read\n[embed]\nDisk almost full"),
+                None,
+                None,
+            ),
+            // An edit is saved without the embed.
+            (9022, queued(9022, "explicit read"), None, None),
+            // The embed was another one then.
+            (
+                9022,
+                queued(9022, "explicit read\n[embed]\nDisk full"),
+                None,
+                Some("queued_message_changed"),
+            ),
             // Another message in the inbox doesn't help.
             (
                 9001,
@@ -3614,7 +3636,7 @@ pub(crate) mod tests {
                 } else if request_line.starts_with("GET ")
                     // 7001 is a source message whose id no posted reply
                     // shares (posted ids start at 9001).
-                    && [7001, 9001, 9004, 9006, 9007, 9008, 9017, 9018, 9019, 9020, 9021]
+                    && [7001, 9001, 9004, 9006, 9007, 9008, 9017, 9018, 9019, 9020, 9021, 9022]
                         .iter()
                         .any(|id| path.ends_with(&format!("/channels/42/messages/{id}")))
                 {
@@ -3638,6 +3660,9 @@ pub(crate) mod tests {
                     }
                     if id == 9018 {
                         message["webhook_id"] = json!("40");
+                    }
+                    if id == 9022 {
+                        message["embeds"] = json!([{"type": "rich", "title": "Disk almost full"}]);
                     }
                     if id == 9021 {
                         message["webhook_id"] = message["author"]["id"].clone();

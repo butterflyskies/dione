@@ -16,6 +16,7 @@ import review_packet as packet
 
 HEAD = "a" * 40
 BASE = "b" * 40
+MERGE_BASE = "d" * 40
 REPO = "example/parcel"
 
 
@@ -23,7 +24,7 @@ def wire():
     responses = {
         "": {"full_name": REPO, "html_url": f"{packet.FORGE}/{REPO}"},
         "pulls/7": {"number": 7, "head": {"sha": HEAD},
-                    "base": {"sha": BASE, "ref": "main"}, "state": "open",
+                    "base": {"sha": BASE, "ref": "main"}, "merge_base": MERGE_BASE, "state": "open",
                     "user": {"login": "example-author"}},
         "pulls/7/files?limit=50&page=1": [
             {"filename": "AGENTS.md", "status": "modified", "additions": 1, "deletions": 0}],
@@ -74,12 +75,12 @@ class PacketTests(unittest.TestCase):
         result = packet.collect(FakeForge())
         self.assertEqual(packet.canonical(result), packet.canonical(packet.collect(FakeForge())))
         self.assertEqual({"head": HEAD, "base": BASE, "base_ref": "main", "state": "open",
+                          "merge_base": {"state": "observed", "value": MERGE_BASE},
                           "author": "example-author"}, result["pins"])
         self.assertEqual({"state": "observed", "value": ["AGENTS.md"]}, result["candidate_changed_rules"])
         self.assertEqual("unavailable", result["sections"]["branch_policy"]["state"])
         self.assertEqual({"state": "unchanged-observed", "changed": [], "atomic": False},
                          result["consistency"])
-        self.assertEqual({"state": "unavailable", "reason": "not-collected"}, result["merge_base"])
         self.assertIn("target-branch tip, not a merge base", result["base_semantics"])
         self.assertIn("not an established target-tip diff", result["files_basis"])
         statuses = result["sections"]["statuses"]["value"]["items"]
@@ -111,6 +112,24 @@ class PacketTests(unittest.TestCase):
         self.assertEqual("missing", result["sections"]["rules"]["value"]["AGENTS.md"]["state"])
         self.assertEqual("malformed", result["sections"]["commits"]["value"]["items"][0]["forge_verification"]["state"])
         self.assertEqual("not-established", result["consistency"]["state"])
+
+    def test_merge_base_gaps_stay_explicit_and_never_become_the_target_tip(self):
+        missing = {"state": "missing", "reason": "merge-base-not-reported"}
+        malformed = {"state": "malformed", "reason": "malformed-commit-sha"}
+        for value, expected in ((None, missing), ("", missing), ("d" * 39, malformed),
+                                ("D" * 40, malformed), (7, malformed), ([], malformed)):
+            with self.subTest(value=value):
+                responses = wire()
+                responses["pulls/7"]["merge_base"] = value
+                forge = FakeForge(responses)
+                result = packet.collect(forge)
+                self.assertEqual(expected, result["pins"]["merge_base"])
+                self.assertEqual(BASE, result["pins"]["base"])
+                self.assertEqual("unchanged-observed", result["consistency"]["state"])
+                self.assertEqual(set(wire()), set(forge.calls))
+        responses = wire()
+        del responses["pulls/7"]["merge_base"]
+        self.assertEqual(missing, packet.collect(FakeForge(responses))["pins"]["merge_base"])
 
     def test_missing_signature_metadata_is_not_a_negative_verification(self):
         responses = wire()
@@ -150,7 +169,7 @@ class PacketTests(unittest.TestCase):
                          result["candidate_changed_rules"])
 
     def test_head_base_and_mutable_evidence_changes_are_visible(self):
-        for field in ("head", "base", "reviews", "statuses"):
+        for field in ("head", "base", "merge_base", "reviews", "statuses"):
             with self.subTest(field=field):
                 forge = FakeForge()
                 original = forge.get
@@ -162,6 +181,8 @@ class PacketTests(unittest.TestCase):
                     if counts[tail] == 2:
                         if tail == "pulls/7" and field in ("head", "base"):
                             value[field]["sha"] = "c" * 40
+                        elif tail == "pulls/7" and field == "merge_base":
+                            value[field] = "c" * 40
                         elif "/reviews?" in tail and field == "reviews":
                             value[0]["dismissed"] = True
                         elif "/status?" in tail and field == "statuses":
@@ -171,7 +192,7 @@ class PacketTests(unittest.TestCase):
                 forge.get = changing
                 result = packet.collect(forge)
                 self.assertEqual("changed", result["consistency"]["state"])
-                self.assertIn("pins" if field in ("head", "base") else field,
+                self.assertIn("pins" if field in ("head", "base", "merge_base") else field,
                               result["consistency"]["changed"])
 
     def test_pagination_detects_duplicates_hidden_records_and_caps(self):
@@ -222,7 +243,16 @@ class PacketTests(unittest.TestCase):
             changes = packet.previous(path, newer)["value"]["changes"]
             self.assertEqual(["pins"], [c["field"] for c in changes])
             self.assertEqual({"field", "before_sha256", "after_sha256"}, set(changes[0]))
+            older = copy.deepcopy(current)
+            older["format"] = "dione-review-packet/v1"
+            path.write_bytes(packet.canonical(older))
+            with self.assertRaisesRegex(packet.PacketError, "previous-format-unsupported"):
+                packet.previous(path, current)
             for mutate in (lambda p: p.update(format="wrong"), lambda p: p.update(pull=8),
+                           lambda p: p["pins"].pop("merge_base"),
+                           lambda p: p["pins"].update(merge_base=MERGE_BASE),
+                           lambda p: p["pins"].update(merge_base=packet.observed("short")),
+                           lambda p: p["pins"].update(merge_base={"state": ["observed"]}),
                            lambda p: p.update(approval="approved"),
                            lambda p: p["sections"].update(untrusted_verdict={})):
                 old = copy.deepcopy(current)

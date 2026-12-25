@@ -623,6 +623,25 @@ class ReceiptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete list"):
                 review_receipt.complete_list(build_opener(), "base", "token", "repos/lacuna/dione/pulls?limit=50")
 
+    def test_only_the_page_after_the_last_may_be_null(self) -> None:
+        def files(*pages: tuple[object, int]) -> list[dict[str, object]]:
+            with patch.object(review_receipt, "api_request", side_effect=pages):
+                return review_receipt.complete_list(
+                    build_opener(), "base", "token", "repos/lacuna/dione/pulls/1/files?limit=50",
+                    identity=review_receipt.changed_file_path,
+                )
+
+        first = [{"filename": f"src/{number}.rs"} for number in range(50)]
+        for end in (None, []):
+            with self.subTest(end=end):
+                self.assertEqual(first, files((first, 50), (end, 50)))
+        with self.assertRaisesRegex(ValueError, "list page must be a list"):
+            files((None, 50))
+        with self.assertRaisesRegex(ValueError, "list page must be a list"):
+            files((first, 51), (None, 51))
+        with self.assertRaisesRegex(ValueError, "underreported or changed"):
+            files((first, 50), (None, 51))
+
     def test_complete_list_rejects_an_underreported_full_page(self) -> None:
         first = [comment(number=number) for number in range(1, 51)]
         second = [comment(number=number) for number in range(51, 101)]
@@ -1072,7 +1091,7 @@ class ReceiptTests(unittest.TestCase):
             with self.subTest(entries=entries), patch.object(review_receipt, "api_request", return_value=(entries, len(entries))):
                 with self.assertRaises(ValueError):
                     review_receipt.complete_list(build_opener(), "base", "token", "path?limit=50")
-        final_pages: tuple[object, ...] = (None, {}, "", False)
+        final_pages: tuple[object, ...] = ({}, "", False)
         for final in final_pages:
             with self.subTest(final=final), patch.object(review_receipt, "api_request", side_effect=[([{"id": 1}], 1), (final, 1)]):
                 with self.assertRaisesRegex(ValueError, "final list page"):
@@ -1741,7 +1760,6 @@ class CandidateTests(unittest.TestCase):
         tests = job_block(linux, "test")
         for required in (
             f"    name: {review_receipt.CANDIDATE_JOB}\n",
-            "    if: ${{ forgejo.event_name == 'pull_request' }}\n",
             "          persist-credentials: false\n",
             "          fetch-depth: 0\n",
             "          BASE_REF: ${{ forgejo.event.pull_request.base.ref }}\n",
@@ -1763,7 +1781,7 @@ class CandidateTests(unittest.TestCase):
         self.assertNotIn("candidate", job_block(linux, "required"))
         nudge = job_block(linux, "candidate-nudge")
         for required in ("    needs: [candidate]\n", "    runs-on: [docker, docs-release]\n", "    timeout-minutes: 5\n",
-                         "    if: ${{ always() && forgejo.event_name == 'pull_request' && (forgejo.event.pull_request.base.ref"
+                         "    if: ${{ always() && needs.candidate.result != 'skipped' && (forgejo.event.pull_request.base.ref"
                          " == 'main' || forgejo.event.pull_request.base.ref == 'develop') }}\n"):
             with self.subTest(required=required):
                 self.assertIn(required, nudge)

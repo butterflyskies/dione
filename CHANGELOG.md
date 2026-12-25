@@ -541,7 +541,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   asks Discord anything. A thread Dione hasn't seen since it started is searched
   if you name it. If Discord can't look up a configured channel just then, the
   answer names it in `not_searched`: hits in it may be missing. A configured
-  channel that is gone or hidden from the bot is looked up at most once a minute.
+  channel that is gone or hidden from the bot is looked up at most once a minute,
+  so one the bot has just been let into can be missing for up to 60 seconds.
 - A forwarded message now arrives with its text and attachments, marked as
   forwarded (#337). Before, it arrived empty, because Dione never read the copy
   Discord sends with a forward. Live delivery, message reads, pins, search and
@@ -602,6 +603,11 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   nickname, global name or username, as it would have the first time (#1032). It
   showed `<@id>`. A forward from the same channel is no longer shown as a reply
   (#1006).
+- The reading tools, such as `fetch_new_since` and `get_message`, no longer show
+  a forward as a reply (#1186). They gave the forwarded message's ID as
+  `reply_to_message_id`, often one the agent can't open, and could give its
+  author as `reply_to_user_id`. With `response_version` 2, `relation` still says
+  where a forward came from.
 - `dione-send` runs the pre-send hooks when `[pre_send]` is enabled, as its
   documentation says (#1009). It ran none. The hooks only log, at `info` and to
   stderr, so `dione-send` prints and sends the same as before.
@@ -626,7 +632,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   of the message. It now fetches the message and checks the sender and the
   channel under the current rules. If the message was deleted or its text has
   changed, or if it came through a webhook or is a forward, it gets no new
-  record and the error says why. This doesn't cover messages that were delivered
+  record and the error says why. A message saved with the text of its embeds is
+  compared with them too (#1180). This doesn't cover messages that were delivered
   together as one batch. Rust callers of the library: `TargetError` has a new
   `Queued` variant.
 - After a restart, Dione can delete, pin, react to, reply to and start a thread
