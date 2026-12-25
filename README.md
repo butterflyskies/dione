@@ -237,12 +237,7 @@ requires:
   `--mode oh-my-pi` for now: the extension cannot consume voice events yet.
 
 The listener binds `PERIAPSIS_LISTEN_ADDR`, default `127.0.0.1:3979`, and
-speaks plain WebSocket, so Dione accepts only a loopback address. For a bridge
-on another machine, open an encrypted tunnel from that machine, for example
-`ssh -N -L 3979:127.0.0.1:3979 user@dione-host`, and point the bridge at
-`ws://127.0.0.1:3979` there. SSH checks the Dione machine's host key. A TLS
-proxy on the Dione machine also works, but only with a bridge built to open
-`wss://`. The bridge sends the token as
+speaks plain WebSocket: put TLS in front of it. The bridge sends the token as
 `Authorization: Bearer`. Each `heard` reaches the seat with a single-use reply
 handle for `periapsis_say`, which expires after `turn_timeout_secs` (default
 60). At the deadline Dione speaks `timeout_notice`, if set, and ends the turn.

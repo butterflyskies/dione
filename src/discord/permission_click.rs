@@ -4,10 +4,8 @@
 //! clicked is told when an answer couldn't be used.
 
 use crate::{
-    config::LoadedConfig,
-    discord::events::NotificationEvent,
-    permissions::delete_prompt,
-    state::{NotTaken, State},
+    config::LoadedConfig, discord::events::NotificationEvent, permissions::delete_prompt,
+    state::State,
 };
 use serde_json::{Value, json};
 use serenity::{
@@ -33,7 +31,6 @@ const OTHER_PROCESS_GRACE: Duration = Duration::from_secs(2);
 const NOT_AUTHORIZED: &str = "Not authorized.";
 const NOT_HELD: &str = "Your answer wasn't used. Dione has restarted since this was posted, or it belongs to another session. If that session is still waiting, answer in its terminal.";
 const ALREADY_ANSWERED: &str = "This request was already answered.";
-const EDITED: &str = "Your Allow wasn't used. This request was edited after Dione posted it, so it may not show what the session asked for. Read it in the session's terminal and answer there. Deny still works here.";
 const NOT_HANDED_OVER: &str =
     "The session didn't take your answer. Click again, or answer in its terminal.";
 
@@ -117,20 +114,6 @@ pub(crate) async fn answer(
         return;
     }
 
-    // Dione doesn't edit a prompt before it is answered, but its edit tool can,
-    // also from another session with the same bot. The text may then hide what
-    // would be allowed. Discord keeps this mark when the text is put back.
-    if granted && click.message.edited_timestamp.is_some() {
-        tracing::warn!(
-            request_id,
-            user_id,
-            message_id = click.message.id.get(),
-            "permission click not used: the prompt was edited after it was posted"
-        );
-        tell(http, click, EDITED).await;
-        return;
-    }
-
     // Reserve before taking the request, so it stays answerable when the
     // session can't take the answer.
     let Ok(Ok(slot)) = timeout(HANDOFF_TIMEOUT, session.reserve()).await else {
@@ -143,28 +126,15 @@ pub(crate) async fn answer(
         tell(http, click, NOT_HANDED_OVER).await;
         return;
     };
-    let taken = state.write().await.take_permission(request_id, granted);
-    let prompts = match taken {
-        Ok(prompts) => prompts,
-        Err(NotTaken::NotPending) => {
-            tracing::info!(
-                request_id,
-                user_id,
-                granted,
-                "permission click not used: already answered"
-            );
-            tell(http, click, ALREADY_ANSWERED).await;
-            return;
-        }
-        Err(NotTaken::AllowRefused(reason)) => {
-            tracing::warn!(
-                request_id,
-                user_id,
-                "permission click not used: the prompt shows only part of the request"
-            );
-            tell(http, click, reason).await;
-            return;
-        }
+    let Some(prompts) = state.write().await.take_permission(request_id) else {
+        tracing::info!(
+            request_id,
+            user_id,
+            granted,
+            "permission click not used: already answered"
+        );
+        tell(http, click, ALREADY_ANSWERED).await;
+        return;
     };
     slot.send(NotificationEvent::PermissionResponse {
         request_id: request_id.to_owned(),
@@ -235,11 +205,7 @@ async fn tell(http: &Http, click: &ComponentInteraction, content: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::Config,
-        permissions::{Shown, send_permission_request},
-        state::SharedState,
-    };
+    use crate::{config::Config, permissions::send_permission_request, state::SharedState};
     use axum::{
         Router,
         body::Body,
@@ -530,40 +496,6 @@ mod tests {
         );
     }
 
-    /// A click on a prompt that shows its first text again after an edit.
-    fn click_after_edit(custom_id: &str) -> ComponentInteraction {
-        let mut clicked = click(custom_id);
-        clicked.message.edited_timestamp = Some(clicked.message.timestamp);
-        clicked
-    }
-
-    #[tokio::test]
-    async fn an_edited_prompt_cannot_allow_and_another_admins_copy_still_can() {
-        let mut relay = Relay::posted(false).await;
-        let edited = click_after_edit(&relay.allow_id());
-        relay.answer_click(&edited).await;
-        assert!(relay.answers().is_empty());
-        assert_eq!(relay.told(), [EDITED]);
-
-        let mut other_copy = click(&relay.allow_id());
-        other_copy.message.id = serenity::model::id::MessageId::new(PROMPT + 1);
-        relay.answer_click(&other_copy).await;
-        assert_eq!(relay.answers(), [allowed()]);
-        assert_eq!(
-            relay.calls_to(&format!("DELETE /messages/{PROMPT}")).len(),
-            1,
-            "the edited copy goes once the request is answered"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_edited_prompt_can_still_deny() {
-        let mut relay = Relay::posted(false).await;
-        let deny = relay.allow_id().replace("allow", "deny");
-        relay.answer_click(&click_after_edit(&deny)).await;
-        assert_eq!(relay.answers(), [(REQUEST.to_owned(), false)]);
-    }
-
     #[tokio::test]
     async fn somebody_who_is_not_an_admin_cannot_answer() {
         let mut relay = Relay::posted(false).await;
@@ -581,36 +513,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_too_long_for_the_message_can_only_be_denied() {
-        let (_returns, post_returns) = watch::channel(true);
-        let mut relay = Relay::new(false, post_returns).await;
-        relay.post_input(&"x".repeat(3000)).await;
-        // The message has no such button, so this one is built by hand.
-        let allow = PermissionButton::new(
-            true,
-            relay.state.read().await.permission_relay_id(),
-            REQUEST,
-        )
-        .custom_id();
-
-        relay.answer(&allow).await;
-        assert!(relay.answers().is_empty());
-        assert_eq!(
-            relay.told(),
-            [Shown::CutByDione.why_not_allow().expect("a reason")]
-        );
-
-        relay.answer(&allow.replace("allow", "deny")).await;
-        assert_eq!(relay.answers(), [(REQUEST.to_owned(), false)]);
-    }
-
-    #[tokio::test]
-    async fn a_request_cut_by_claude_code_can_be_allowed() {
-        let (_returns, post_returns) = watch::channel(true);
-        let mut relay = Relay::new(false, post_returns).await;
-        relay.post_input("ls ...").await;
-        relay.answer(&relay.allow_id()).await;
-        assert_eq!(relay.answers(), [allowed()]);
+    async fn a_request_that_is_not_shown_whole_can_be_allowed() {
+        for input_preview in ["x".repeat(3000), "ls ...".to_owned()] {
+            let (_returns, post_returns) = watch::channel(true);
+            let mut relay = Relay::new(false, post_returns).await;
+            relay.post_input(&input_preview).await;
+            let allow = PermissionButton::new(
+                true,
+                relay.state.read().await.permission_relay_id(),
+                REQUEST,
+            )
+            .custom_id();
+            relay.answer(&allow).await;
+            assert_eq!(relay.answers(), [allowed()]);
+        }
     }
 
     #[tokio::test]

@@ -206,14 +206,14 @@ pub(crate) fn builtin_definitions(
                 "type": "object",
                 "required": ["filter"],
                 "properties": {
-                    "filter": { "type": "string", "description": "Which of Dione's own log lines to show, as a tracing filter: a level, or modules with a level, e.g. \"dione=debug\", \"dione::discord::events=trace\", or \"off\" to disable" }
+                    "filter": { "type": "string", "description": "tracing EnvFilter string, e.g. \"dione=debug\", \"dione::discord::events=trace\", or \"off\" to disable" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("set_stderr_level") }, "Set the stderr logging trace filter", json!({
                 "type": "object",
                 "required": ["filter"],
                 "properties": {
-                    "filter": { "type": "string", "description": "Which of Dione's own log lines to show, as a tracing filter: a level, or modules with a level, e.g. \"dione=debug\", \"dione::discord::events=trace\"" }
+                    "filter": { "type": "string", "description": "tracing EnvFilter string, e.g. \"dione=debug\", \"dione::discord::events=trace\"" }
                 }
             })),
             ToolDefinition::new(const { ToolName::fixed("list_config_channels") }, "List all channels in dione's config with their settings. Active guild mutes are listed in a separate guild_mutes array because channel-to-guild mapping requires Discord event context and is not available at config-list time.", json!({

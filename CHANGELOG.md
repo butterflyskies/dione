@@ -194,13 +194,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   such check: `dione-send`, because a script can't reword a refused message;
   `teams_reply`, which has none of the checks a Discord reply goes through; and
   speech, which nobody reads.
-- **Breaking:** Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR`
-  (#1123). Its link is plain WebSocket, so any other address sent the body token
-  and the speech across the network unencrypted. If yours listens on another
-  address, such as `0.0.0.0` in a container, Dione now refuses to start and says
-  `PERIAPSIS_LISTEN_ADDR must be a loopback address`. Unset it, or set it to
-  `127.0.0.1:3979`, and reach that from elsewhere through an SSH tunnel, or
-  through a TLS proxy on the same machine or in the same network namespace.
 - **Breaking: nameplates are off until you set a source** (#374). Dione no
   longer has a built-in address for the file that adds pronouns to bots' names.
   The old one pointed at a GitHub copy that is no longer updated. To keep
@@ -282,25 +275,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message your session already took; before, it refused new messages. A message
   that still waits is never dropped. A list that is already full recovers by
   itself.
-- Allow is refused on a permission request that was edited after Dione posted it
-  (#1147). Deny still works. Until you upgrade, don't click Allow on a request
-  that Discord marks as edited: answer in the session's terminal.
-- A permission request always shows its whole text, in code blocks (#1147).
-- A permission request shows characters that change the direction of text as
-  their code, such as `<U+202E>`. Before, they could make a command look
-  different from the one that runs.
-- `send_file` refuses files that hold Dione's own secrets (#1155). It checks the
-  file that it opened, and knows the config file and its copies under any name
-  (#1168). Only regular files are sent.
-- `react` refuses an empty emoji, dots alone, and a custom emoji whose name
-  Discord doesn't allow (#1156).
-- `set_trace_level` and `set_stderr_level` show only Dione's own log lines
-  (#1157). A level alone means all of Dione. `RUST_LOG` and `--log-level` work
-  as before.
-- In Claude Code, the text of a message can no longer pass for a message from
-  somebody else (#1159). A tag of joined words in a message, such as
-  `<my-tag>`, arrives as `&lt;my-tag>`. Tags with lookalike or invisible
-  characters count too (#1168).
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
@@ -601,16 +575,13 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   it was already answered, or the session isn't taking events. Buttons posted
   before the upgrade can't be used; answer those in the terminal. Rust callers
   of the library: `SharedState::pending_permissions` is keyed by request ID,
-  `PendingPermission` lists its prompts and can only be made by Dione itself,
-  `remove_permissions_by_request_id` is gone, and `PermissionError` has a new
-  `NotDelivered`.
+  `PendingPermission` lists its prompts, `remove_permissions_by_request_id` is
+  gone, and `PermissionError` has a new `NotDelivered`.
 - A permission request too long for one Discord message now reaches the admins
   (#164). It used to be dropped, and the session waited in its terminal. The
   message says it shows only part of the request, and a file with everything
-  Dione received is attached. Such a request can only be denied in Discord; to
-  allow it, answer in the session's terminal (#1174). If Claude Code had already
-  cut the request, the message says that too. That alone doesn't take Allow
-  away.
+  Dione received is attached. If Claude Code had already cut the request, the
+  message says that too.
 - A long message is refused, before anything is posted, when splitting it would
   end a part in a hand-written evidence marker. A reader could have taken that
   marker for one Dione attached. The error names the part (#685).
@@ -681,15 +652,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   or it is told to stop (#46). Calls already received get 5 seconds; one that is
   still running then is answered as of unknown outcome, since it may have partly
   taken effect. Before, the process stayed up and kept taking events.
-- A click on Allow is refused if the permission request was edited after Dione
-  posted it (#1147). A session could rewrite a waiting request with
-  `edit_message`, its own or that of another session with the same bot, and an
-  admin would allow a command they never saw. Putting the text back doesn't
-  help. Deny still works. Until you upgrade, don't click Allow on a request that
-  Discord marks as edited: answer in the session's terminal.
-- A permission request shows its whole text (#1147). The description was read as
-  formatting, and a command could close its own code block, so a part could be
-  hidden behind a spoiler. Both are now in code blocks they can't close.
+- A permission request shows its description and its command each in a code block
+  (#164). Discord no longer reads any of their text as formatting.
 - A held reply that has posted a part, and is then rephrased and held again,
   still counts that part. If the next send may have posted, the handle can't be
   used again, and the answer names every part known to be in the channel.
