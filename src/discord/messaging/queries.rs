@@ -2,7 +2,7 @@
 
 use super::{
     super::{
-        events::{forwarded_snapshot, judge_forward},
+        events::{forwarded_snapshot, is_reply_reference, judge_forward},
         ids::{actor_ref, conversation_ref, message_ref},
     },
     MessagingCtx, MessagingError, MessagingErrorKind, check_outbound, parse_reaction_type,
@@ -269,8 +269,20 @@ impl MessageView {
     pub(crate) fn embeds(&self) -> &RichEmbeds {
         &self.embeds
     }
-    /// Returns the referenced message identity, preferring the explicit reference.
+    /// Whether the message's reference, if it has one, is a reply. A forward
+    /// has one too, but answers nothing (#1186).
+    fn may_be_reply(&self) -> bool {
+        self.native
+            .reference
+            .as_ref()
+            .is_none_or(is_reply_reference)
+    }
+    /// Returns the identity of the message this one replies to, preferring the
+    /// explicit reference. A forward has none.
     pub fn reply_to_message_id(&self) -> Option<MessageId> {
+        if !self.may_be_reply() {
+            return None;
+        }
         self.native
             .reference
             .as_ref()
@@ -282,8 +294,12 @@ impl MessageView {
                     .map(|reference| reference.message_id)
             })
     }
-    /// Returns the resolved reference's author, when available.
+    /// Returns the author of the message this one replies to, when available.
+    /// A forward has none.
     pub fn reply_to_user_id(&self) -> Option<UserId> {
+        if !self.may_be_reply() {
+            return None;
+        }
         self.native
             .resolved_reference
             .as_ref()
@@ -2228,13 +2244,17 @@ mod tests {
             json!([]),
         );
         parent["author"]["id"] = json!("333333333333333333");
-        reply["referenced_message"] = parent;
+        reply["referenced_message"] = parent.clone();
         let mut forward = wire_message(3003, "", "2026-06-09T12:02:00.000000+00:00", json!([]));
         forward["message_reference"] = json!({
             "type": 1,
             "message_id": "4001",
             "channel_id": "1080000000000000002"
         });
+        // Even with its source resolved, a forward names no reply (#1186).
+        parent["id"] = json!("4001");
+        parent["channel_id"] = json!("1080000000000000002");
+        forward["referenced_message"] = parent;
         let messages = from_wire(json!([reply, forward]));
         let projected = messages
             .iter()
@@ -2259,8 +2279,7 @@ mod tests {
                                  "size":7,"content_type":null}],
                  "reply_to_message_id":"3001","reply_to_user_id":"333333333333333333"},
                 {"id":"3003","author":"example-user","author_id":"210987654321098765",
-                 "content":"","timestamp":"2026-06-09T12:02:00+00:00","attachments":[],
-                 "reply_to_message_id":"4001"}
+                 "content":"","timestamp":"2026-06-09T12:02:00+00:00","attachments":[]}
             ])
         );
     }

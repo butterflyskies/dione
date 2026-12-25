@@ -1798,7 +1798,8 @@ pub(crate) fn is_voice(msg: &Message) -> bool {
 }
 
 /// True when the reference denotes a genuine reply (not a forward/crosspost).
-fn is_reply_reference(reference: &MessageReference) -> bool {
+/// The reading tools use it too (#1186).
+pub(crate) fn is_reply_reference(reference: &MessageReference) -> bool {
     matches!(reference.kind, MessageReferenceKind::Default)
 }
 
