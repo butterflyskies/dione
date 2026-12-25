@@ -473,9 +473,13 @@ inbox. Plan for these consequences:
   started with Dione enabled as a channel, or an organization policy blocks
   channels, Claude Code discards each notification without an error. Dione
   cannot detect this and counts those events as delivered.
-- **A storage failure stops Dione.** If Dione cannot update the inbox, it
-  stops delivery and exits, and Slack redelivers what it has not
-  acknowledged. Pending events stay in the inbox for the next process.
+- **A storage failure pauses delivery.** If Dione cannot update the inbox, it
+  tells the session, keeps trying, and goes on by itself once saving works
+  again. Events already in the inbox stay there, also for the next process.
+  Dione does not acknowledge a new event it could not store, so Slack sends it
+  again: up to three times, the last about six minutes after the first try. If
+  saving still fails then, that event is lost, unless **Delayed Events** is on
+  in the Slack app's settings. Slack then tries hourly for another 24 hours.
 
 ## Run with Codex or OMP
 

@@ -282,10 +282,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message your session already took; before, it refused new messages. A message
   that still waits is never dropped. A list that is already full recovers by
   itself.
-- Allow is refused on a permission request that was edited after Dione posted it
-  (#1147). Deny still works. Until you upgrade, don't click Allow on a request
-  that Discord marks as edited: answer in the session's terminal.
-- A permission request always shows its whole text, in code blocks (#1147).
 - A permission request shows characters that change the direction of text as
   their code, such as `<U+202E>`. Before, they could make a command look
   different from the one that runs.
@@ -566,8 +562,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   channels: name fewer. If you name more than 500, it is refused before Dione
   asks Discord anything. A thread Dione hasn't seen since it started is searched
   if you name it. If Discord can't look up a configured channel just then, the
-  answer names it in `not_searched`: hits in it may be missing. A configured
-  channel that is gone or hidden from the bot is looked up at most once a minute.
+  answer names it in `not_searched`: hits in it may be missing. Channels Dione
+  knows to be in another server are not looked up and never named. A configured
+  channel that is gone or hidden from the bot is looked up at most once a minute,
+  so one the bot has just been let into can be missing for up to 60 seconds.
 - A forwarded message now arrives with its text and attachments, marked as
   forwarded (#337). Before, it arrived empty, because Dione never read the copy
   Discord sends with a forward. Live delivery, message reads, pins, search and
@@ -608,9 +606,10 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#164). It used to be dropped, and the session waited in its terminal. The
   message says it shows only part of the request, and a file with everything
   Dione received is attached. Such a request can only be denied in Discord; to
-  allow it, answer in the session's terminal (#1174). If Claude Code had already
-  cut the request, the message says that too. That alone doesn't take Allow
-  away.
+  allow it, answer in the session's terminal (#1174). The same goes for a
+  request that Claude Code had already cut, and the message says so (#1176).
+  Claude Code before 2.1.211 cuts the input at 200 characters, so there longer
+  commands need the terminal.
 - A long message is refused, before anything is posted, when splitting it would
   end a part in a hand-written evidence marker. A reader could have taken that
   marker for one Dione attached. The error names the part (#685).
@@ -655,7 +654,8 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   of the message. It now fetches the message and checks the sender and the
   channel under the current rules. If the message was deleted or its text has
   changed, or if it came through a webhook or is a forward, it gets no new
-  record and the error says why. This doesn't cover messages that were delivered
+  record and the error says why. A message saved with the text of its embeds is
+  compared with them too (#1180). This doesn't cover messages that were delivered
   together as one batch. Rust callers of the library: `TargetError` has a new
   `Queued` variant.
 - After a restart, Dione can delete, pin, react to, reply to and start a thread

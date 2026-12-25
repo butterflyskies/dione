@@ -61,15 +61,8 @@ const PROMPT_LIMIT: usize = DISCORD_MESSAGE_LIMIT - 100;
 /// The attached copy of a request that doesn't fit in one message.
 const REQUEST_FILE: &str = "permission-request.txt";
 
-/// Warns that the sender cut the request, so the attached copy isn't whole either.
-const CUT_BEFORE_DIONE: &str = "\u{26a0}\u{fe0f} **Claude Code cut this request before Dione got it.** \
-     Read the whole request in the session's terminal, or deny it.\n";
-
-/// Whether an admin can allow a request in Discord that Claude Code cut before
-/// Dione got it. Deny always works.
-const ALLOW_WHEN_CLAUDE_CODE_CUT: bool = true;
-
-/// Says why there is no Allow, once [`ALLOW_WHEN_CLAUDE_CODE_CUT`] is off.
+/// Says why a request that Claude Code cut can't be allowed in Discord, in its
+/// message and to someone who clicked Allow. An attached copy isn't whole either.
 const CLAUDE_CODE_CUT: &str =
     "Claude Code shortened this request. Review the full command in your terminal to allow it.";
 
@@ -93,7 +86,7 @@ impl Shown {
         match self {
             Self::Whole => None,
             Self::CutByDione => Some(DIONE_CUT),
-            Self::CutByClaudeCode => (!ALLOW_WHEN_CLAUDE_CODE_CUT).then_some(CLAUDE_CODE_CUT),
+            Self::CutByClaudeCode => Some(CLAUDE_CODE_CUT),
         }
     }
 }
@@ -190,20 +183,19 @@ fn cut_before_dione(description: &str, input_preview: &str) -> bool {
 
 /// The message for one request. A request too long for Discord is shown in
 /// part, says so before any of its own text, and comes with a file holding
-/// everything Dione received (#164). It can only be denied in Discord (#1174).
-/// In both, [`in_written_order`] applies.
+/// everything Dione received (#164). A request that Dione or Claude Code cut can
+/// only be denied in Discord (#1174, #1176).
+/// In the message and the file, [`in_written_order`] applies.
 fn permission_prompt(
     request_id: &str,
     tool_name: &str,
     description: &str,
     input_preview: &str,
 ) -> (String, Option<CreateAttachment>) {
-    let cut = if !cut_before_dione(description, input_preview) {
-        String::new()
-    } else if ALLOW_WHEN_CLAUDE_CODE_CUT {
-        CUT_BEFORE_DIONE.to_owned()
-    } else {
+    let cut = if cut_before_dione(description, input_preview) {
         format!("\u{26a0}\u{fe0f} **{CLAUDE_CODE_CUT}**\n")
+    } else {
+        String::new()
     };
     let tool_name = in_written_order(tool_name);
     let description = in_written_order(description);
@@ -433,14 +425,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_cut_by_claude_code_offers_allow_unless_dione_cuts_it_too() {
+    async fn a_request_cut_by_claude_code_offers_only_deny() {
         let (upload, content, _) = relay("Lists files", "ls ...").await;
-        assert!(content.contains(CUT_BEFORE_DIONE));
-        assert!(upload.contains("perm:allow:") && upload.contains("perm:deny:"));
+        assert!(content.contains(CLAUDE_CODE_CUT));
+        assert!(upload.contains("perm:deny:"));
+        assert!(!upload.contains("perm:allow:"));
         assert!(!upload.contains(REQUEST_FILE), "nothing is attached");
 
         let (upload, content, _) = relay("Lists files", &format!("{}...", "a".repeat(3000))).await;
-        assert!(content.contains(CUT_BEFORE_DIONE), "the file isn't whole");
+        assert!(content.contains(CLAUDE_CODE_CUT), "the file isn't whole");
         assert!(upload.contains("perm:deny:"));
         assert!(!upload.contains("perm:allow:"));
     }
@@ -466,7 +459,7 @@ mod tests {
             ("ls", false),
         ] {
             let (content, _) = permission_prompt("abcde", "Bash", "Lists files", preview);
-            assert_eq!(content.contains(CUT_BEFORE_DIONE), cut, "{preview}");
+            assert_eq!(content.contains(CLAUDE_CODE_CUT), cut, "{preview}");
         }
     }
 
