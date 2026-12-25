@@ -581,29 +581,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_shown_in_part_can_only_be_denied() {
-        for (input, shown) in [
-            ("x".repeat(3000), Shown::CutByDione),
-            ("ls ...".to_owned(), Shown::CutByClaudeCode),
-        ] {
-            let (_returns, post_returns) = watch::channel(true);
-            let mut relay = Relay::new(false, post_returns).await;
-            relay.post_input(&input).await;
-            // The message has no such button, so this one is built by hand.
-            let allow = PermissionButton::new(
-                true,
-                relay.state.read().await.permission_relay_id(),
-                REQUEST,
-            )
-            .custom_id();
+    async fn a_request_too_long_for_the_message_can_only_be_denied() {
+        let (_returns, post_returns) = watch::channel(true);
+        let mut relay = Relay::new(false, post_returns).await;
+        relay.post_input(&"x".repeat(3000)).await;
+        // The message has no such button, so this one is built by hand.
+        let allow = PermissionButton::new(
+            true,
+            relay.state.read().await.permission_relay_id(),
+            REQUEST,
+        )
+        .custom_id();
 
-            relay.answer(&allow).await;
-            assert!(relay.answers().is_empty(), "{shown:?}");
-            assert_eq!(relay.told(), [shown.why_not_allow().expect("a reason")]);
+        relay.answer(&allow).await;
+        assert!(relay.answers().is_empty());
+        assert_eq!(
+            relay.told(),
+            [Shown::CutByDione.why_not_allow().expect("a reason")]
+        );
 
-            relay.answer(&allow.replace("allow", "deny")).await;
-            assert_eq!(relay.answers(), [(REQUEST.to_owned(), false)], "{shown:?}");
-        }
+        relay.answer(&allow.replace("allow", "deny")).await;
+        assert_eq!(relay.answers(), [(REQUEST.to_owned(), false)]);
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_by_claude_code_can_be_allowed() {
+        let (_returns, post_returns) = watch::channel(true);
+        let mut relay = Relay::new(false, post_returns).await;
+        relay.post_input("ls ...").await;
+        relay.answer(&relay.allow_id()).await;
+        assert_eq!(relay.answers(), [allowed()]);
     }
 
     #[tokio::test]

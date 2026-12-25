@@ -606,10 +606,9 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   (#164). It used to be dropped, and the session waited in its terminal. The
   message says it shows only part of the request, and a file with everything
   Dione received is attached. Such a request can only be denied in Discord; to
-  allow it, answer in the session's terminal (#1174). The same goes for a
-  request that Claude Code had already cut, and the message says so (#1176).
-  Claude Code before 2.1.211 cuts the input at 200 characters, so there longer
-  commands need the terminal.
+  allow it, answer in the session's terminal (#1174). If Claude Code had already
+  cut the request, the message says that too. That alone doesn't take Allow
+  away.
 - A long message is refused, before anything is posted, when splitting it would
   end a part in a hand-written evidence marker. A reader could have taken that
   marker for one Dione attached. The error names the part (#685).
