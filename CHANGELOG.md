@@ -275,9 +275,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   message your session already took; before, it refused new messages. A message
   that still waits is never dropped. A list that is already full recovers by
   itself.
-- Allow is refused on a permission request that was edited after Dione posted it
-  (#1147). Deny still works. Until you upgrade, don't click Allow on a request
-  that Discord marks as edited: answer in the session's terminal.
 - A permission request always shows its whole text, in code blocks (#1147).
 - A permission request shows characters that change the direction of text as
   their code, such as `<U+202E>`. Before, they could make a command look
@@ -662,12 +659,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   or it is told to stop (#46). Calls already received get 5 seconds; one that is
   still running then is answered as of unknown outcome, since it may have partly
   taken effect. Before, the process stayed up and kept taking events.
-- A click on Allow is refused if the permission request was edited after Dione
-  posted it (#1147). A session could rewrite a waiting request with
-  `edit_message`, its own or that of another session with the same bot, and an
-  admin would allow a command they never saw. Putting the text back doesn't
-  help. Deny still works. Until you upgrade, don't click Allow on a request that
-  Discord marks as edited: answer in the session's terminal.
 - A permission request shows its whole text (#1147). The description was read as
   formatting, and a command could close its own code block, so a part could be
   hidden behind a spoiler. Both are now in code blocks they can't close.

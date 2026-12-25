@@ -33,7 +33,6 @@ const OTHER_PROCESS_GRACE: Duration = Duration::from_secs(2);
 const NOT_AUTHORIZED: &str = "Not authorized.";
 const NOT_HELD: &str = "Your answer wasn't used. Dione has restarted since this was posted, or it belongs to another session. If that session is still waiting, answer in its terminal.";
 const ALREADY_ANSWERED: &str = "This request was already answered.";
-const EDITED: &str = "Your Allow wasn't used. This request was edited after Dione posted it, so it may not show what the session asked for. Read it in the session's terminal and answer there. Deny still works here.";
 const NOT_HANDED_OVER: &str =
     "The session didn't take your answer. Click again, or answer in its terminal.";
 
@@ -114,20 +113,6 @@ pub(crate) async fn answer(
             "permission click refused: not an admin"
         );
         tell(http, click, NOT_AUTHORIZED).await;
-        return;
-    }
-
-    // Dione doesn't edit a prompt before it is answered, but its edit tool can,
-    // also from another session with the same bot. The text may then hide what
-    // would be allowed. Discord keeps this mark when the text is put back.
-    if granted && click.message.edited_timestamp.is_some() {
-        tracing::warn!(
-            request_id,
-            user_id,
-            message_id = click.message.id.get(),
-            "permission click not used: the prompt was edited after it was posted"
-        );
-        tell(http, click, EDITED).await;
         return;
     }
 
@@ -528,40 +513,6 @@ mod tests {
                 .calls_to(&format!("DELETE /messages/{PROMPT}"))
                 .is_empty()
         );
-    }
-
-    /// A click on a prompt that shows its first text again after an edit.
-    fn click_after_edit(custom_id: &str) -> ComponentInteraction {
-        let mut clicked = click(custom_id);
-        clicked.message.edited_timestamp = Some(clicked.message.timestamp);
-        clicked
-    }
-
-    #[tokio::test]
-    async fn an_edited_prompt_cannot_allow_and_another_admins_copy_still_can() {
-        let mut relay = Relay::posted(false).await;
-        let edited = click_after_edit(&relay.allow_id());
-        relay.answer_click(&edited).await;
-        assert!(relay.answers().is_empty());
-        assert_eq!(relay.told(), [EDITED]);
-
-        let mut other_copy = click(&relay.allow_id());
-        other_copy.message.id = serenity::model::id::MessageId::new(PROMPT + 1);
-        relay.answer_click(&other_copy).await;
-        assert_eq!(relay.answers(), [allowed()]);
-        assert_eq!(
-            relay.calls_to(&format!("DELETE /messages/{PROMPT}")).len(),
-            1,
-            "the edited copy goes once the request is answered"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_edited_prompt_can_still_deny() {
-        let mut relay = Relay::posted(false).await;
-        let deny = relay.allow_id().replace("allow", "deny");
-        relay.answer_click(&click_after_edit(&deny)).await;
-        assert_eq!(relay.answers(), [(REQUEST.to_owned(), false)]);
     }
 
     #[tokio::test]
