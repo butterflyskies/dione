@@ -194,13 +194,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   such check: `dione-send`, because a script can't reword a refused message;
   `teams_reply`, which has none of the checks a Discord reply goes through; and
   speech, which nobody reads.
-- **Breaking:** Periapsis now accepts only a loopback `PERIAPSIS_LISTEN_ADDR`
-  (#1123). Its link is plain WebSocket, so any other address sent the body token
-  and the speech across the network unencrypted. If yours listens on another
-  address, such as `0.0.0.0` in a container, Dione now refuses to start and says
-  `PERIAPSIS_LISTEN_ADDR must be a loopback address`. Unset it, or set it to
-  `127.0.0.1:3979`, and reach that from elsewhere through an SSH tunnel, or
-  through a TLS proxy on the same machine or in the same network namespace.
 - **Breaking: nameplates are off until you set a source** (#374). Dione no
   longer has a built-in address for the file that adds pronouns to bots' names.
   The old one pointed at a GitHub copy that is no longer updated. To keep
