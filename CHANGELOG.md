@@ -289,10 +289,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
 - A permission request shows characters that change the direction of text as
   their code, such as `<U+202E>`. Before, they could make a command look
   different from the one that runs.
-- In Claude Code, the text of a message can no longer pass for a message from
-  somebody else (#1159). A tag of joined words in a message, such as
-  `<my-tag>`, arrives as `&lt;my-tag>`. Tags with lookalike or invisible
-  characters count too (#1168).
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
