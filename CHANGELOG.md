@@ -276,9 +276,6 @@ Changes to `src/` add an entry under `## [Unreleased]`; a release PR made with
   that still waits is never dropped. A list that is already full recovers by
   itself.
 - A permission request always shows its whole text, in code blocks (#1147).
-- A permission request shows characters that change the direction of text as
-  their code, such as `<U+202E>`. Before, they could make a command look
-  different from the one that runs.
 - Memory bells: `deadline_ms` bounds the whole evaluation, connect included,
   as the config template says. Before, it bounded only the recall, so in live
   mode a hung provider held each message for up to 5 s plus `deadline_ms`. A
