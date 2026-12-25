@@ -327,13 +327,6 @@ impl EventHandler for Handler {
             .await;
     }
 
-    /// Discord sends every server with its channels when Dione connects.
-    async fn guild_create(&self, _ctx: Context, guild: Guild, _is_new: Option<bool>) {
-        let threads = guild.threads.iter().map(|thread| thread.id);
-        let channels = guild.channels.keys().copied().chain(threads);
-        self.state.write().await.record_server(guild.id, channels);
-    }
-
     async fn message(&self, ctx: Context, msg: Message) {
         let prepared = self.observation.create(self, &ctx.http, &msg).await;
         prepared.outcome.record(msg.channel_id, msg.id);

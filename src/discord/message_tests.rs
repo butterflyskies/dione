@@ -22,7 +22,7 @@ use serenity::{
     http::Http,
     model::{
         gateway::ShardInfo,
-        id::{ChannelId, GuildId, MessageId, ShardId},
+        id::{MessageId, ShardId},
     },
     prelude::{Context, EventHandler, GatewayIntents, TypeMap},
 };
@@ -636,37 +636,5 @@ fn a_reply_to_the_construct_or_an_allowed_bot_keeps_the_quote(author: Value, in_
             reply.reply_to_content_preview.as_deref(),
             Some("the east wall is free")
         );
-    });
-}
-
-/// Discord sends each server with its channels and open threads on connecting.
-#[test]
-fn a_server_that_arrives_tells_which_channels_are_its_own() {
-    scenario(|| async move {
-        let room = Room::open("").await;
-        let server = json!({
-            "id": "8", "name": "elsewhere", "owner_id": "1",
-            "verification_level": 0, "default_message_notifications": 0,
-            "explicit_content_filter": 0, "roles": [], "emojis": [], "features": [],
-            "mfa_level": 0, "system_channel_flags": 0, "premium_tier": 0,
-            "preferred_locale": "en-US", "nsfw_level": 0, "stickers": [],
-            "premium_progress_bar_enabled": false,
-            "joined_at": "2026-01-01T00:00:00Z", "large": false, "member_count": 1,
-            "voice_states": [], "members": [], "presences": [], "stage_instances": [],
-            "guild_scheduled_events": [],
-            "channels": [{"id": "700", "type": 0, "name": "hall"}],
-            "threads": [{"id": "701", "type": 11, "name": "plans", "parent_id": "700"}],
-        });
-        let server = serde_json::from_value(server).unwrap();
-        room.handler
-            .guild_create(room.context.clone(), server, None)
-            .await;
-
-        let state = room.handler.state.read().await;
-        for channel in [700, 701].map(ChannelId::new) {
-            assert!(state.in_another_server(channel, GuildId::new(7)));
-            assert!(!state.in_another_server(channel, GuildId::new(8)));
-        }
-        assert!(!state.in_another_server(ChannelId::new(702), GuildId::new(7)));
     });
 }

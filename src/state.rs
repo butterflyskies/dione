@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serenity::{
     http::Http,
-    model::id::{ChannelId, GuildId, MessageId, UserId, WebhookId},
+    model::id::{ChannelId, MessageId, UserId, WebhookId},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -91,9 +91,6 @@ pub struct SharedState {
     /// `None` means the channel was looked up and confirmed **not** to be a thread
     /// (negative cache), avoiding repeated HTTP calls.
     pub thread_parents: BTreeMap<u64, Option<u64>>,
-    /// The server of each channel and open thread, as Discord lists them when
-    /// Dione connects. A channel never moves to another server.
-    channel_servers: HashMap<ChannelId, GuildId>,
     /// Whether each thread was started from a message in its parent channel.
     thread_starters: RecentMap<ChannelId, bool>,
     /// Threads whose starter Discord couldn't say a moment ago. Saves requests
@@ -155,7 +152,6 @@ impl SharedState {
             non_bot_message_ids: BTreeSet::new(),
             user_names: BTreeMap::new(),
             thread_parents: BTreeMap::new(),
-            channel_servers: HashMap::new(),
             thread_starters: RecentMap::new(Some(THREAD_CACHE_CAP), None),
             unanswered_starters: RecentMap::new(
                 Some(THREAD_CACHE_CAP),
@@ -267,23 +263,6 @@ impl SharedState {
             };
             self.thread_parents.remove(&oldest);
         }
-    }
-
-    /// Records the channels and threads Discord lists for a server.
-    pub(crate) fn record_server(
-        &mut self,
-        server: GuildId,
-        channels: impl IntoIterator<Item = ChannelId>,
-    ) {
-        self.channel_servers
-            .extend(channels.into_iter().map(|channel| (channel, server)));
-    }
-
-    /// Whether `channel` is known to belong to another server than `server`.
-    pub(crate) fn in_another_server(&self, channel: ChannelId, server: GuildId) -> bool {
-        self.channel_servers
-            .get(&channel)
-            .is_some_and(|&known| known != server)
     }
 
     /// Whether Discord said a moment ago that `channel` is gone or hidden.
