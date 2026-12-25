@@ -437,7 +437,9 @@ def complete_list(opener: OpenerDirector, base_url: str, token: str, path: str,
     extra, reported_total = api_request(
         opener, base_url, token, f"{path}&page={page}", with_total=True
     )
-    if list_items(extra, "Forgejo final list page") or reported_total != total:
+    # Forgejo 17 answers null, not [], past the last page of a pull request's files.
+    leftover = [] if extra is None else list_items(extra, "Forgejo final list page")
+    if leftover or reported_total != total:
         raise ValueError("Forgejo list total is underreported or changed")
     return items
 
